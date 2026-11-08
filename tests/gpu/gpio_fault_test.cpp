@@ -56,6 +56,7 @@ void reset_fixture(bool ready, bool valid) {
   mock_gpio::now = 0; mock_gpio::reset_clock_edges = 0;
   mock_gpio::sub_us_ticks = 0;
   mock_gpio::first_clock_us = UINT32_MAX; mock_gpio::configuration_ready_us = 0;
+  mock_gpio::unconfigured_high = false;
   mock_gpio::last_clock_edge_ticks = mock_gpio::min_clock_phase_ticks = UINT64_MAX;
   mock_gpio::last_rise_ticks = mock_gpio::min_clock_period_ticks = UINT64_MAX;
   mock_gpio::write_assert_ticks = mock_gpio::read_assert_ticks = 0;
@@ -63,7 +64,9 @@ void reset_fixture(bool ready, bool valid) {
   mock_gpio::reset_writes.clear(); Serial.text.clear();
 }
 
-void check_failure_state() {
+// `retried`: startup never saw the capability fingerprint, so it pulsed reset
+// once per configuration-wait attempt instead of exactly once.
+void check_failure_state(bool retried = false) {
   assert(!gpu.ready());
   assert(!pio_active && !mock_pio2.enabled);
   assert(mock_gpio::output[36] && mock_gpio::level[36]);
@@ -74,19 +77,24 @@ void check_failure_state() {
   assert(!mock_gpio::pio_mux[37] && !mock_gpio::pio_mux[38]);
   assert(!mock_gpio::output[39] && !mock_gpio::output[40]);
   for (unsigned pin : {16u, 17u, 35u, 36u, 37u, 38u}) assert(mock_gpio::drive[pin] == 12);
-  assert(mock_gpio::reset_clock_edges == 32);
+  if (retried) assert(mock_gpio::reset_clock_edges > 32 && mock_gpio::reset_clock_edges % 32 == 0);
+  else assert(mock_gpio::reset_clock_edges == 32);
   assert(mock_gpio::first_clock_us >= 1000000);
   assert(mock_gpio::min_clock_period_ticks >= 15); // 25 MHz at 375 MHz clk_sys.
   assert(mock_gpio::min_clock_phase_ticks >= 6);
   assert(mock_gpio::min_write_setup_ticks >= 7);
   assert(mock_gpio::min_read_setup_ticks >= 8);
   assert(mock_gpio::reset_writes.front() == false);
-  bool released = false;
+  // Reset is asserted only by the startup pulses (one per attempt). After the
+  // last release, a failure must never assert reset again.
+  unsigned low_runs = 0;
+  bool previous = true;
   for (bool level : mock_gpio::reset_writes) {
-    if (level) released = true;
-    if (released) assert(level); // A failure must never assert reset again.
+    if (!level && previous) ++low_runs;
+    previous = level;
   }
-  assert(released);
+  assert(low_runs == mock_gpio::reset_clock_edges / 32);
+  assert(mock_gpio::reset_writes.back());
   assert(Serial.text.find("RESET_N=1") != std::string::npos);
 }
 
@@ -98,11 +106,30 @@ int main() {
   assert(mock_gpio::clock_rises == 96); // Reset/idle clocks only. No GPIO transfer fallback.
   assert(Serial.text.find("GPU PIO: PIO2 unavailable.") != std::string::npos);
   reset_fixture(false, false);
-  assert(!gpu_display_begin()); check_failure_state(); // WREADY timeout.
-  assert(mock_gpio::now >= 1250000);
+  assert(!gpu_display_begin()); check_failure_state(true); // WREADY timeout.
+  assert(mock_gpio::now >= kConfigurationDeadlineMs * 1000);
   reset_fixture(true, false);
-  assert(!gpu_display_begin()); check_failure_state(); // RVALID timeout.
-  assert(mock_gpio::now >= 1250000);
+  assert(!gpu_display_begin()); check_failure_state(true); // RVALID timeout.
+  assert(mock_gpio::now >= kConfigurationDeadlineMs * 1000);
+  // Cold power-up: the unconfigured FPGA reads all FF until it finishes
+  // configuring at 2.5 s, past the 1 s allowance. Startup keeps pulsing reset
+  // and re-checking the fingerprint, then reaches status polling (here a
+  // deterministic startup fault) well before the deadline.
+  reset_fixture(true, true);
+  mock_gpio::unconfigured_high = true;
+  mock_gpio::configuration_ready_us = 2500000;
+  mock_gpio::status[1] = 9; mock_gpio::status[2] = 1; mock_gpio::status[32] = 8;
+  assert(!gpu_display_begin()); check_failure_state(true);
+  assert(std::string(gpu.error()) == "GPU startup fault");
+  assert(gpu.boot_status()[1] == 9 && gpu.boot_status()[32] == 8);
+  assert(mock_gpio::now >= 2500000 && mock_gpio::now < kConfigurationDeadlineMs * 1000);
+  // An FPGA that never configures fails after the deadline, reset released.
+  reset_fixture(true, true);
+  mock_gpio::unconfigured_high = true;
+  mock_gpio::configuration_ready_us = UINT32_MAX;
+  assert(!gpu_display_begin()); check_failure_state(true);
+  assert(std::string(gpu.error()) == "invalid capability readback");
+  assert(mock_gpio::now >= kConfigurationDeadlineMs * 1000);
   reset_fixture(true, true);
   mock_gpio::configuration_ready_us = 800000; // FPGA takes 800 ms to configure.
   mock_gpio::status[1] = 9; mock_gpio::status[2] = 1;
@@ -131,7 +158,7 @@ int main() {
   assert(address_sent == 0x23 && address_sensed == 0x23);
   reset_fixture(true, true);
   memset(mock_gpio::status + 64, 0, 16);
-  assert(!gpu_display_begin()); check_failure_state();
+  assert(!gpu_display_begin()); check_failure_state(true);
   assert(std::string(gpu.error()) == "invalid capability readback");
   assert(select(0));
   const unsigned rises_before_retry = mock_gpio::clock_rises;
@@ -201,7 +228,9 @@ int main() {
   const unsigned reset_edges_before = mock_gpio::reset_clock_edges;
   assert(!gpu_display_begin()); // RESET also exits a held read safely.
   assert(!read_held && mock_gpio::level[38] && !mock_gpio::level[16]);
-  assert(mock_gpio::level[36] && mock_gpio::reset_clock_edges == reset_edges_before + 32);
+  // RVALID never answers, so startup retried until its deadline.
+  const unsigned reset_edges_added = mock_gpio::reset_clock_edges - reset_edges_before;
+  assert(mock_gpio::level[36] && reset_edges_added > 32 && reset_edges_added % 32 == 0);
   mock_gpio::valid = true;
   mock_gpio::status[1] = 1; mock_gpio::status[2] = 1;
   memset(mock_gpio::status + 32, 0, 16);
@@ -349,7 +378,7 @@ int main() {
   uint8_t flags;
   assert(read_at(1, &flags) && read_edges == 4);
   assert(mock_gpio::min_clock_period_ticks >= period && mock_gpio::min_clock_period_ticks <= period + 1);
-  std::cout << "PASS PIO transport and GPIO diagnostics: 256 write/read byte patterns, WREADY retry, PIO allocation failure, configuration startup wait, reset pulse, timeouts, "
+  std::cout << "PASS PIO transport and GPIO diagnostics: 256 write/read byte patterns, WREADY retry, PIO allocation failure, configuration startup wait, late cold-power-up configuration retry, reset pulse, timeouts, "
                "startup fault and malformed reply leave reset HIGH and data released; "
                "startup diagnostics, address echo, capability probe, held reads, idle handshake check, "
                "release/reset transitions, D5/D6 swap and RVALID edge-count signatures, address-latch tests, edge-free drive holds and read/write HCLK periods verified.\n";
