@@ -30,6 +30,9 @@ inline uint8_t last_data_write = 0;
 inline uint32_t now = 0;
 inline uint32_t sub_us_ticks = 0;
 inline uint32_t first_clock_us = UINT32_MAX, configuration_ready_us = 0;
+// An unconfigured FPGA can bias its inputs HIGH: WREADY, RVALID and released
+// data then read HIGH (an all-FF readback) until configuration finishes.
+inline bool unconfigured_high = false;
 inline uint64_t last_clock_edge_ticks = UINT64_MAX, min_clock_phase_ticks = UINT64_MAX;
 inline uint64_t last_rise_ticks = UINT64_MAX, min_clock_period_ticks = UINT64_MAX;
 inline uint64_t write_assert_ticks = 0, read_assert_ticks = 0;
@@ -123,7 +126,10 @@ inline PinStatus digitalRead(unsigned pin) {
   assert(pin < __GPIOCNT);
   const bool configured = mock_gpio::now >= mock_gpio::configuration_ready_us;
   bool value;
-  if (pin >= 18 && pin < 26 && !mock_gpio::output[pin] &&
+  if (!configured && mock_gpio::unconfigured_high &&
+      (pin == 39 || pin == 40 || (pin >= 18 && pin < 26 && !mock_gpio::output[pin])))
+    value = true;
+  else if (pin >= 18 && pin < 26 && !mock_gpio::output[pin] &&
       !mock_gpio::level[38] && mock_gpio::level[17] && mock_gpio::level[37])
     value = ((mock_gpio::wire_byte(mock_gpio::status[mock_gpio::address]) >> (pin - 18)) & 1u) != 0;
   else if (pin == 39) value = configured && mock_gpio::ready && mock_gpio::level[38] && !mock_gpio::write_wait_edges;

@@ -255,6 +255,10 @@ void setup()
   // PIO receives PS/2 frames independently; Core 1 drains complete frames.
 
   memset(gridBuffer_char, ' ', sizeof(gridBuffer_char));
+  // Start the GPU only after the final clock change: the PIO divider for HCLK
+  // is derived from clk_sys. Core 1 already services the keyboard meanwhile.
+  // gpu_display_begin() waits for the FPGA to finish configuring after a
+  // cold power-up, within a bounded deadline.
   gpu_display_begin();
 
   // Startup terminal message.

@@ -28,7 +28,12 @@ byte deadline. PS/2 remains on PIO1.
 the N20K-SYS-0.2 capabilities and replies, uploads the font once as a 64 KiB
 RGB565 heap texture, and uses GPU `COPY_RECT`, `FENCE` and `PRESENT` commands.
 Startup keeps GPU_RESET_N LOW and data released for **1000 ms** before clocking
-the reset/release sequence and reading status, allowing for flash configuration.
+the reset/release sequence, allowing for flash configuration. It then reads the
+immutable capability prefix `0 2 8 20`. While that prefix is wrong (an
+unconfigured FPGA reads all `FF` or times out), it releases the bus, waits
+100 ms, pulses reset again and retries. It stops on success or **10 s** after
+startup began, then polls status. `gpu_display_begin()` runs in `setup()` after
+the final clock change, because the HCLK PIO divider comes from `clk_sys`.
 The client remembers which characters each of the GPU's two colour buffers
 shows. For a changed frame it picks the cheapest way to bring the back buffer
 up to date. Either it draws only the glyphs that differ from what that buffer
@@ -298,9 +303,11 @@ to hard-reset and retry. `GPU BOOT` reports the last captured startup flags and
 core/link fault codes; it is a saved snapshot, not a new live status read.
 If the capability check fails first, the snapshot is still zero-initialized
 and unread; zero `GPU BOOT` fields then do not establish that the GPU has no fault.
-The one-second startup allowance is not a configuration-DONE detector. If the
-Tang is powered later or reprogrammed while the RP is running, wait for its
-configuration to finish and issue `GPU_RESET` (or restart the RP).
+Startup has no configuration-DONE input. It infers configuration from the
+capability prefix and keeps retrying for up to 10 s, which covers a cold
+power-up of both boards together. If the Tang is powered later or reprogrammed
+while the RP is running, issue `GPU_RESET` (or restart the RP) after it has
+configured.
 An entirely `FF` startup snapshot is reported as `all-ones startup readback`,
 not a decoded GPU fault. Use `GPU_PROBE` and check the data wiring before
 interpreting fault fields from that invalid snapshot.

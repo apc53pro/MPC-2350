@@ -17,6 +17,10 @@ constexpr unsigned kAbort = 35, kReset = 36, kAddress = 37, kRead = 38;
 constexpr unsigned kReady = 39, kValid = 40;
 constexpr uint32_t kTimeoutUs = 250000;
 constexpr uint32_t kConfigurationWaitMs = 1000;
+// A cold power-up can configure the FPGA after the fixed allowance. Startup
+// keeps re-checking the capability fingerprint until this deadline.
+constexpr uint32_t kConfigurationDeadlineMs = 10000;
+constexpr uint32_t kConfigurationRetryMs = 100;
 // Edit this one value to set the GPU HCLK burst rate in Hz.
 constexpr uint32_t kHostClockHz = 250000;
 static_assert(kHostClockHz > 0 && kHostClockHz <= 25000000,
@@ -231,6 +235,31 @@ void pulse_gpu_reset() {
 }
 bool read_register(void *, uint8_t address, uint8_t *out) { return read_at(address, out); }
 uint32_t now_ms(void *) { return millis(); }
+// The immutable sideband prefix answers only from the configured GPU image.
+// An unconfigured FPGA reads back pulled levels (all FF) or times out.
+bool configured_fingerprint() {
+  constexpr uint8_t prefix[4] = {0, 2, 8, 32};
+  for (unsigned i = 0; i < 4; ++i) {
+    uint8_t byte;
+    if (!read_at(64 + i, &byte) || byte != prefix[i]) return false;
+  }
+  return true;
+}
+// Reset the GPU logic and confirm the configured image, retrying while the
+// FPGA may still be loading its bitstream. Every attempt starts from a fresh
+// reset pulse, so a configuration that finishes mid-attempt is harmless.
+void await_configured_gpu(uint32_t start_ms) {
+  for (;;) {
+    pulse_gpu_reset();
+    if (configured_fingerprint()) return;
+    release_bus();
+    // No PIO: no transfer can ever succeed, so waiting longer cannot help.
+    if (pio_sm < 0) return;
+    if ((uint32_t)(millis() - start_ms) >= kConfigurationDeadlineMs) return;
+    usb_storage_poll(); audio_core0_poll();
+    delay(kConfigurationRetryMs);
+  }
+}
 }
 
 bool gpu_display_begin() {
@@ -249,9 +278,11 @@ bool gpu_display_begin() {
   data_pins = 0;
   // Flash configuration can take several hundred milliseconds. Keep GPU
   // logic reset asserted and the bus released before attempting any transfer.
-  // This is a startup allowance, not a configuration-DONE measurement.
+  // After this minimum allowance, poll the capability fingerprint: a cold
+  // power-up can need longer than the allowance to finish configuring.
+  const uint32_t start_ms = millis();
   delay(kConfigurationWaitMs);
-  pulse_gpu_reset();
+  await_configured_gpu(start_ms);
   const bool ok = gpu.begin({nullptr, write_byte, read_byte, read_register, now_ms}, font);
   if (!ok) release_bus();
   gpu_display_diagnostics();
