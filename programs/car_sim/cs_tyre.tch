@@ -1,0 +1,675 @@
+#ifndef CS_TYRE_TCH
+#define CS_TYRE_TCH
+
+// Tyre shape contact: the WHEEL CONTACT = SHAPE setting (csWheelShape).
+// Plain C: the host tests compile it. Included by cs_physics.tch after its
+// vector helpers.
+//
+// The tyre is a convex solid: a cylinder of radius CS_TYRE_CORE_R and half
+// width CS_TYRE_CORE_HW, rounded by a sphere of radius CS_TYRE_SHOULDER. That
+// gives a 205 mm tread with 30 mm rounded shoulders and the wheel's outer
+// radius CS_WHEEL_RADIUS. Its support function (the farthest point in a
+// direction) is closed form, which is all the queries below need.
+//
+// Terrain: each step, each wheel's tyre is moved along its strut, from
+// CS_TYRE_CAST_ABOVE above the mount down to full droop, and stopped at its
+// first contact with the ground (a shape cast). Where it stops gives the
+// spring compression; the contact gives the point and normal of the tyre
+// forces. Candidates are the baseplate (y = 0) and every patch triangle under
+// the swept tyre:
+//   - lower bounds first: a triangle whose highest point the tyre's lowest
+//     point cannot reach before the best contact so far is skipped, and so is
+//     one whose plane it reaches later;
+//   - the plane through the best contact so far: the tyre lies above it at
+//     every earlier point of the cast, so a triangle wholly below it cannot
+//     be touched first (on a crest, the faces falling away from the one the
+//     tyre stands on). The cheap face tests all run first to find that
+//     contact, then the GJK casts, earliest plane first;
+//   - a face contact is closed form: the tyre's support point against the
+//     triangle's normal, if it touches inside the triangle;
+//   - otherwise (edges and corners: kerb edges, crests, cell borders) a GJK
+//     ray cast of the tyre against the triangle (van den Bergen, "Ray Casting
+//     against General Convex Objects", 2004) finds the exact first contact.
+//     The triangle is first clipped to the swept tyre's box, which cannot
+//     change the contact (it lies inside the box) but keeps GJK well
+//     conditioned: the speed bumps' cells are 14 m by 0.225 m slivers.
+//
+// Walls and other cars: cs_collide.tch tests each tyre against the boxes with
+// GJK and resolves overlaps as rigid contacts (see cs_tyre_box).
+
+#define CS_TYRE_WIDTH 0.205f
+#define CS_TYRE_SHOULDER 0.03f
+#define CS_TYRE_CORE_R (CS_WHEEL_RADIUS - CS_TYRE_SHOULDER)
+#define CS_TYRE_CORE_HW (0.5f * CS_TYRE_WIDTH - CS_TYRE_SHOULDER)
+#define CS_TYRE_CAST_ABOVE 0.25f  // the cast starts with the wheel centre this far above the mount
+#define CS_TYRE_CN_MIN 0.3f       // contacts steeper than 72.5 deg to the strut carry at most this share
+#define CS_TYRE_MAX_TRIS 96       // candidate triangles examined per wheel at most
+// Contacts within this travel of each other count as simultaneous (the tyre
+// resting on the ground against a kerb's side, in a crease): the one whose
+// normal is nearest the strut wins, so the choice never depends on the order
+// the triangles are tested in. The other takes over as soon as the tyre
+// presses into it, which makes it strictly first.
+#define CS_TYRE_TIE 2e-4f
+#define CS_GJK_ITERATIONS 32
+#define CS_GJK_EPS2 1e-8f         // squared distance (m^2) taken as touching: 0.1 mm
+
+#define CS_SHAPE_POLY 0           // a convex polygon (a clipped terrain triangle)
+#define CS_SHAPE_BOX 1
+
+// Setting: 0 = the downward ray of cs_wheel, 1 = the tyre shape.
+int csWheelShape = 1;
+
+// Statistics for the profiler: triangles examined and GJK casts run.
+int csTyreTriangles;
+int csGjkCasts;
+
+// ---- Supports -----------------------------------------------------------------------
+
+// Farthest point of a tyre in direction dir. tyre: centre[3], axle[3] (unit).
+CS_HOT void cs_tyre_support(const float *tyre, const float *dir, float *out) {
+    const float *a = &tyre[3];
+    float da = dir[0] * a[0] + dir[1] * a[1] + dir[2] * a[2];
+    float px = dir[0] - da * a[0], py = dir[1] - da * a[1], pz = dir[2] - da * a[2];
+    float pl2 = px * px + py * py + pz * pz;
+    float k = pl2 > 1e-20f ? CS_TYRE_CORE_R / sqrtf(pl2) : 0.0f;
+    float hw = da >= 0.0f ? CS_TYRE_CORE_HW : -CS_TYRE_CORE_HW;
+    float dl2 = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
+    float r = dl2 > 1e-20f ? CS_TYRE_SHOULDER / sqrtf(dl2) : 0.0f;
+    out[0] = tyre[0] + k * px + hw * a[0] + r * dir[0];
+    out[1] = tyre[1] + k * py + hw * a[1] + r * dir[1];
+    out[2] = tyre[2] + k * pz + hw * a[2] + r * dir[2];
+}
+
+// The tyre's half extent along a unit direction u (its support distance).
+CS_HOT float cs_tyre_extent(const float *axle, const float *u) {
+    float au = axle[0] * u[0] + axle[1] * u[1] + axle[2] * u[2];
+    float s = 1.0f - au * au;
+    return CS_TYRE_CORE_R * (s > 0.0f ? sqrtf(s) : 0.0f) + CS_TYRE_CORE_HW * cs_absf(au) + CS_TYRE_SHOULDER;
+}
+
+// Shape A of a query: a convex polygon (csShapeCount vertices) or a box
+// (centre, axes as matrix columns, half sizes). Shape B is always a tyre.
+CS_HOT int csShapeKind;
+CS_HOT int csShapeCount;
+CS_HOT float csShape[24];
+
+CS_HOT void cs_shape_support(const float *dir, float *out) {
+    const float *s = &csShape[0];
+    if (csShapeKind == CS_SHAPE_POLY) {
+        int best = 0;
+        float bestDot = dir[0] * s[0] + dir[1] * s[1] + dir[2] * s[2];
+        for (int i = 3; i < csShapeCount * 3; i += 3) {
+            float d = dir[0] * s[i] + dir[1] * s[i + 1] + dir[2] * s[i + 2];
+            if (d > bestDot) { bestDot = d; best = i; }
+        }
+        out[0] = s[best]; out[1] = s[best + 1]; out[2] = s[best + 2];
+        return;
+    }
+    const float *r = &s[3];
+    out[0] = s[0]; out[1] = s[1]; out[2] = s[2];
+    for (int k = 0; k < 3; ++k) {
+        float h = dir[0] * r[k] + dir[1] * r[3 + k] + dir[2] * r[6 + k] >= 0.0f ? s[12 + k] : -s[12 + k];
+        out[0] += h * r[k]; out[1] += h * r[3 + k]; out[2] += h * r[6 + k];
+    }
+}
+
+// ---- Closest point of a simplex to the origin ----------------------------------------
+
+// Parameter t in [0, 1] of the point of segment ab closest to the origin.
+CS_HOT float cs_closest_segment(const float *a, const float *b) {
+    float ab0 = b[0] - a[0], ab1 = b[1] - a[1], ab2 = b[2] - a[2];
+    float den = ab0 * ab0 + ab1 * ab1 + ab2 * ab2;
+    if (den <= 1e-30f) return 0.0f;
+    return cs_clampf(-(a[0] * ab0 + a[1] * ab1 + a[2] * ab2) / den, 0.0f, 1.0f);
+}
+
+// pt = a + t (b - a).
+CS_HOT void cs_lerp3(float *pt, const float *a, const float *b, float t) {
+    pt[0] = a[0] + t * (b[0] - a[0]);
+    pt[1] = a[1] + t * (b[1] - a[1]);
+    pt[2] = a[2] + t * (b[2] - a[2]);
+}
+
+// The point pt of triangle abc closest to the origin and its barycentric
+// weights w (Ericson, Real-Time Collision Detection, 5.1.5, for the region).
+// Inside the face the point is the origin's projection on the plane: Ericson's
+// weights lose about a millimetre to cancellation on metre-sized triangles,
+// which stalled the cast. A degenerate triangle uses the best of its edges.
+CS_HOT void cs_closest_triangle(const float *a, const float *b, const float *c, float *w, float *pt) {
+    float ab[3], ac[3];
+    ab[0] = b[0] - a[0]; ab[1] = b[1] - a[1]; ab[2] = b[2] - a[2];
+    ac[0] = c[0] - a[0]; ac[1] = c[1] - a[1]; ac[2] = c[2] - a[2];
+    float d1 = -cs_dot3(ab, a), d2 = -cs_dot3(ac, a);
+    if (d1 <= 0.0f && d2 <= 0.0f) {
+        w[0] = 1.0f; w[1] = 0.0f; w[2] = 0.0f;
+        pt[0] = a[0]; pt[1] = a[1]; pt[2] = a[2];
+        return;
+    }
+    float d3 = -cs_dot3(ab, b), d4 = -cs_dot3(ac, b);
+    if (d3 >= 0.0f && d4 <= d3) {
+        w[0] = 0.0f; w[1] = 1.0f; w[2] = 0.0f;
+        pt[0] = b[0]; pt[1] = b[1]; pt[2] = b[2];
+        return;
+    }
+    float vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
+        float t = cs_closest_segment(a, b);
+        w[0] = 1.0f - t; w[1] = t; w[2] = 0.0f;
+        cs_lerp3(pt, a, b, t);
+        return;
+    }
+    float d5 = -cs_dot3(ab, c), d6 = -cs_dot3(ac, c);
+    if (d6 >= 0.0f && d5 <= d6) {
+        w[0] = 0.0f; w[1] = 0.0f; w[2] = 1.0f;
+        pt[0] = c[0]; pt[1] = c[1]; pt[2] = c[2];
+        return;
+    }
+    float vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
+        float t = cs_closest_segment(a, c);
+        w[0] = 1.0f - t; w[1] = 0.0f; w[2] = t;
+        cs_lerp3(pt, a, c, t);
+        return;
+    }
+    float va = d3 * d6 - d5 * d4;
+    if (va <= 0.0f && d4 - d3 >= 0.0f && d5 - d6 >= 0.0f) {
+        float t = cs_closest_segment(b, c);
+        w[0] = 0.0f; w[1] = 1.0f - t; w[2] = t;
+        cs_lerp3(pt, b, c, t);
+        return;
+    }
+    float nn[3];
+    cs_cross3(nn, ab, ac);
+    float n2 = cs_dot3(nn, nn);
+    float sum = va + vb + vc;
+    if (sum > 1e-30f && n2 > 1e-30f) {
+        float v = vb / sum, t = vc / sum;
+        w[0] = 1.0f - v - t; w[1] = v; w[2] = t;
+        float k = cs_dot3(nn, a) / n2;
+        pt[0] = nn[0] * k; pt[1] = nn[1] * k; pt[2] = nn[2] * k;
+        return;
+    }
+    // Degenerate (collinear) triangle: the best of its three edges.
+    float q[3], best;
+    float t = cs_closest_segment(a, b);
+    cs_lerp3(pt, a, b, t);
+    w[0] = 1.0f - t; w[1] = t; w[2] = 0.0f;
+    best = cs_dot3(pt, pt);
+    t = cs_closest_segment(a, c);
+    cs_lerp3(q, a, c, t);
+    float d = cs_dot3(q, q);
+    if (d < best) {
+        best = d;
+        w[0] = 1.0f - t; w[1] = 0.0f; w[2] = t;
+        pt[0] = q[0]; pt[1] = q[1]; pt[2] = q[2];
+    }
+    t = cs_closest_segment(b, c);
+    cs_lerp3(q, b, c, t);
+    d = cs_dot3(q, q);
+    if (d < best) {
+        w[0] = 0.0f; w[1] = 1.0f - t; w[2] = t;
+        pt[0] = q[0]; pt[1] = q[1]; pt[2] = q[2];
+    }
+}
+
+// The simplex of the cast: points y of the Minkowski difference A - B, the
+// A support point that made each, and w = x - y for the current ray point x.
+CS_HOT float csSimY[12];
+CS_HOT float csSimA[12];
+CS_HOT float csSimW[12];
+CS_HOT float csSimBary[4];
+CS_HOT int csSimCount;
+
+// Faces of a tetrahedron: three vertices, then the opposite one.
+CS_HOT int csTetraFace[16] = { 0, 1, 2, 3,  0, 1, 3, 2,  0, 2, 3, 1,  1, 2, 3, 0 };
+
+// The point v of conv(csSimW) closest to the origin. Keeps only the vertices
+// whose weight is positive (with their weights in csSimBary). Returns 1 when
+// the origin is inside a full tetrahedron.
+CS_HOT int cs_simplex_solve(float *v) {
+    float bary[4], w3[3], pt[3], fp[3];
+    bary[0] = 0.0f; bary[1] = 0.0f; bary[2] = 0.0f; bary[3] = 0.0f;
+    float *W = &csSimW[0];
+    int n = csSimCount;
+    if (n == 1) {
+        bary[0] = 1.0f;
+        pt[0] = W[0]; pt[1] = W[1]; pt[2] = W[2];
+    } else if (n == 2) {
+        float t = cs_closest_segment(W, &W[3]);
+        bary[0] = 1.0f - t; bary[1] = t;
+        cs_lerp3(pt, W, &W[3], t);
+    } else if (n == 3) {
+        cs_closest_triangle(W, &W[3], &W[6], w3, pt);
+        bary[0] = w3[0]; bary[1] = w3[1]; bary[2] = w3[2];
+    } else {
+        // The origin is inside only if it lies strictly on the inner side
+        // of all four faces of a tetrahedron that is not flat. Otherwise the
+        // closest point is on one of the faces: all four are tested, since
+        // side tests on a nearly flat tetrahedron are unreliable (they made
+        // the cast stall by dropping each new point).
+        float best = 3.4e38f;
+        int inside = 1;
+        float ab0[3], ac0[3], ad0[3], n0[3];
+        for (int k = 0; k < 3; ++k) {
+            ab0[k] = W[3 + k] - W[k]; ac0[k] = W[6 + k] - W[k]; ad0[k] = W[9 + k] - W[k];
+        }
+        cs_cross3(n0, ab0, ac0);
+        float volume = cs_absf(cs_dot3(n0, ad0));
+        float scale = cs_dot3(ab0, ab0) + cs_dot3(ac0, ac0) + cs_dot3(ad0, ad0);
+        if (volume <= 1e-6f * scale * sqrtf(scale)) inside = 0;
+        for (int f = 0; f < 4; ++f) {
+            const int *idx = &csTetraFace[f * 4];
+            const float *a = &W[idx[0] * 3], *b = &W[idx[1] * 3], *c = &W[idx[2] * 3], *d = &W[idx[3] * 3];
+            float ab[3], ac[3], nn[3], ad[3];
+            ab[0] = b[0] - a[0]; ab[1] = b[1] - a[1]; ab[2] = b[2] - a[2];
+            ac[0] = c[0] - a[0]; ac[1] = c[1] - a[1]; ac[2] = c[2] - a[2];
+            ad[0] = d[0] - a[0]; ad[1] = d[1] - a[1]; ad[2] = d[2] - a[2];
+            cs_cross3(nn, ab, ac);
+            float sp = -cs_dot3(a, nn), sd = cs_dot3(ad, nn);
+            if (!(sp * sd > 0.0f)) inside = 0;
+            cs_closest_triangle(a, b, c, w3, fp);
+            float dist = cs_dot3(fp, fp);
+            if (dist < best) {
+                best = dist;
+                pt[0] = fp[0]; pt[1] = fp[1]; pt[2] = fp[2];
+                bary[0] = 0.0f; bary[1] = 0.0f; bary[2] = 0.0f; bary[3] = 0.0f;
+                bary[idx[0]] = w3[0]; bary[idx[1]] = w3[1]; bary[idx[2]] = w3[2];
+            }
+        }
+        if (inside) {
+            v[0] = 0.0f; v[1] = 0.0f; v[2] = 0.0f;
+            return 1;
+        }
+    }
+    v[0] = pt[0]; v[1] = pt[1]; v[2] = pt[2];
+    int k = 0;
+    for (int i = 0; i < n; ++i) {
+        if (bary[i] <= 0.0f) continue;
+        if (k != i) {
+            for (int j = 0; j < 3; ++j) {
+                csSimY[k * 3 + j] = csSimY[i * 3 + j];
+                csSimA[k * 3 + j] = csSimA[i * 3 + j];
+                csSimW[k * 3 + j] = csSimW[i * 3 + j];
+            }
+        }
+        csSimBary[k] = bary[i];
+        ++k;
+    }
+    if (k == 0) { csSimBary[0] = 1.0f; k = 1; }
+    csSimCount = k;
+    return 0;
+}
+
+// ---- GJK ray cast ---------------------------------------------------------------------
+
+CS_HOT float csGjkNormal[3];     // contact normal, unit, from shape A towards the tyre
+CS_HOT float csGjkPoint[3];      // contact point on shape A
+CS_HOT int csGjkInside;          // the shapes already overlapped at the start
+
+// Moves the tyre (centre, axle: its start position) along the unit direction
+// r until it first touches shape A, at most lambdaMax. Returns the distance
+// moved, or -1 if it does not touch. With lambdaMax = 0 it is an overlap
+// test: 0 if the shapes overlap, -1 if not.
+CS_HOT float cs_gjk_cast(const float *tyre, const float *r, float lambdaMax) {
+    float x[3], v[3], n[3], q[3], p[3], y[3], nv[3];
+    float lambda = 0.0f;
+    int hasNormal = 0;
+    ++csGjkCasts;
+    x[0] = 0.0f; x[1] = 0.0f; x[2] = 0.0f;
+    n[0] = 0.0f; n[1] = 0.0f; n[2] = 0.0f;
+    cs_shape_support(r, q);
+    v[0] = tyre[0] - q[0]; v[1] = tyre[1] - q[1]; v[2] = tyre[2] - q[2];
+    csSimCount = 0;
+    for (int it = 0; it < CS_GJK_ITERATIONS; ++it) {
+        if (cs_dot3(v, v) <= CS_GJK_EPS2) break;
+        cs_shape_support(v, q);
+        nv[0] = -v[0]; nv[1] = -v[1]; nv[2] = -v[2];
+        cs_tyre_support(tyre, nv, p);
+        y[0] = q[0] - p[0]; y[1] = q[1] - p[1]; y[2] = q[2] - p[2];
+        float vw = v[0] * (x[0] - y[0]) + v[1] * (x[1] - y[1]) + v[2] * (x[2] - y[2]);
+        if (vw > 0.0f) {
+            // A plane through y separates the ray point from A - B: move the
+            // ray point to it, or give up if the ray leaves.
+            float vr = cs_dot3(v, r);
+            if (vr >= 0.0f) return -1.0f;
+            lambda -= vw / vr;
+            if (lambda > lambdaMax) return -1.0f;
+            x[0] = lambda * r[0]; x[1] = lambda * r[1]; x[2] = lambda * r[2];
+            n[0] = v[0]; n[1] = v[1]; n[2] = v[2];
+            hasNormal = 1;
+        }
+        // A point already in the simplex: no more progress is possible.
+        int dup = 0;
+        for (int i = 0; i < csSimCount; ++i) {
+            float e0 = y[0] - csSimY[i * 3], e1 = y[1] - csSimY[i * 3 + 1], e2 = y[2] - csSimY[i * 3 + 2];
+            if (e0 * e0 + e1 * e1 + e2 * e2 < 1e-14f) dup = 1;
+        }
+        if (dup) break;
+        int k = csSimCount * 3;
+        csSimY[k] = y[0]; csSimY[k + 1] = y[1]; csSimY[k + 2] = y[2];
+        csSimA[k] = q[0]; csSimA[k + 1] = q[1]; csSimA[k + 2] = q[2];
+        ++csSimCount;
+        for (int i = 0; i < csSimCount * 3; i += 3) {
+            csSimW[i] = x[0] - csSimY[i];
+            csSimW[i + 1] = x[1] - csSimY[i + 1];
+            csSimW[i + 2] = x[2] - csSimY[i + 2];
+        }
+        if (cs_simplex_solve(v)) break;
+    }
+    csGjkInside = !hasNormal;
+    if (hasNormal) {
+        float l = 1.0f / sqrtf(cs_dot3(n, n));
+        csGjkNormal[0] = n[0] * l; csGjkNormal[1] = n[1] * l; csGjkNormal[2] = n[2] * l;
+    } else {
+        csGjkNormal[0] = -r[0]; csGjkNormal[1] = -r[1]; csGjkNormal[2] = -r[2];
+    }
+    csGjkPoint[0] = 0.0f; csGjkPoint[1] = 0.0f; csGjkPoint[2] = 0.0f;
+    for (int i = 0; i < csSimCount; ++i) {
+        csGjkPoint[0] += csSimBary[i] * csSimA[i * 3];
+        csGjkPoint[1] += csSimBary[i] * csSimA[i * 3 + 1];
+        csGjkPoint[2] += csSimBary[i] * csSimA[i * 3 + 2];
+    }
+    return lambda;
+}
+
+// ---- Tyre against the terrain ------------------------------------------------------
+
+// Wheel w's axle (world, unit): the car's right axis turned by the steering.
+CS_HOT void cs_tyre_axle(int w, float *axle) {
+    float st = csSteerTan[w], local[3];
+    float ic = 1.0f / sqrtf(1.0f + st * st);
+    local[0] = ic; local[1] = 0.0f; local[2] = -st * ic;
+    cs_to_world(axle, local);
+}
+
+// Is (x, z) inside the triangle's projection on the ground plane? The
+// terrain's triangles never stand vertical, so the projection is a triangle.
+CS_HOT int cs_inside_xz(const float *t, float x, float z) {
+    float e0 = (t[3] - t[0]) * (z - t[2]) - (t[5] - t[2]) * (x - t[0]);
+    float e1 = (t[6] - t[3]) * (z - t[5]) - (t[8] - t[5]) * (x - t[3]);
+    float e2 = (t[0] - t[6]) * (z - t[8]) - (t[2] - t[8]) * (x - t[6]);
+    float tol = 1e-7f;
+    return (e0 >= -tol && e1 >= -tol && e2 >= -tol) || (e0 <= tol && e1 <= tol && e2 <= tol);
+}
+
+// Centre of pressure across the tread, from its middle along the axle (m).
+// c = axle . contact normal: the sine of the tread's tilt to the contact.
+// The tread deflects by CS_TYRE_DEFLECTION at its lowest point and the
+// pressure falls linearly with the gap across it, so the centre moves
+// smoothly: at the middle when flat, towards the low edge as the tilt grows,
+// a third of the contact width in from the edge once the high side lifts.
+#define CS_TYRE_DEFLECTION 0.02f
+CS_HOT float cs_tread_centre(float c) {
+    float cc = cs_absf(c), width = 2.0f * CS_TYRE_CORE_HW;
+    float z1 = cc * width <= CS_TYRE_DEFLECTION ? width : CS_TYRE_DEFLECTION / cc;
+    float area = CS_TYRE_DEFLECTION * z1 - 0.5f * cc * z1 * z1;
+    float moment = 0.5f * CS_TYRE_DEFLECTION * z1 * z1 - cc * z1 * z1 * z1 * (1.0f / 3.0f);
+    float z = moment / area;            // from the low edge
+    // The low edge is at -half width when c > 0 (the support picks it there).
+    return c >= 0.0f ? z - CS_TYRE_CORE_HW : CS_TYRE_CORE_HW - z;
+}
+
+// Best contact of the current wheel's cast so far, and the plane through it
+// (point csTyreBestP, normal csTyreBestN): until the cast reaches that
+// contact the tyre lies wholly above the plane. csTyreUp: up the strut.
+CS_HOT float csTyreBest;
+CS_HOT float csTyreBestN[3];
+CS_HOT float csTyreBestP[3];
+CS_HOT float csTyreUp[3];
+CS_HOT int csTyreHasPlane;
+
+// Keeps a contact if it comes first (see CS_TYRE_TIE for near ties).
+CS_HOT void cs_tyre_offer(float lam, const float *n, const float *p) {
+    if (csTyreHasPlane) {
+        if (lam >= csTyreBest + CS_TYRE_TIE) return;
+        if (lam > csTyreBest - CS_TYRE_TIE && cs_dot3(n, csTyreUp) <= cs_dot3(&csTyreBestN[0], csTyreUp)) return;
+    }
+    csTyreBest = lam;
+    csTyreBestN[0] = n[0]; csTyreBestN[1] = n[1]; csTyreBestN[2] = n[2];
+    csTyreBestP[0] = p[0]; csTyreBestP[1] = p[1]; csTyreBestP[2] = p[2];
+    csTyreHasPlane = 1;
+}
+
+// Clips the convex polygon in (count vertices) to side * (v[axis] - bound)
+// >= 0 into out; returns the new count.
+CS_HOT int cs_clip(const float *in, int count, float *out, int axis, float bound, float side) {
+    int k = 0;
+    for (int i = 0; i < count; ++i) {
+        const float *a = &in[i * 3], *b = &in[(i + 1 == count ? 0 : i + 1) * 3];
+        float da = side * (a[axis] - bound), db = side * (b[axis] - bound);
+        if (da >= 0.0f) {
+            out[k * 3] = a[0]; out[k * 3 + 1] = a[1]; out[k * 3 + 2] = a[2];
+            ++k;
+        }
+        if ((da >= 0.0f) != (db >= 0.0f)) {
+            float t = da / (da - db);
+            out[k * 3] = a[0] + t * (b[0] - a[0]);
+            out[k * 3 + 1] = a[1] + t * (b[1] - a[1]);
+            out[k * 3 + 2] = a[2] + t * (b[2] - a[2]);
+            ++k;
+        }
+    }
+    return k;
+}
+
+CS_HOT float csClip[24];
+
+// Clips triangle t to the swept tyre's box (lo, hi) into csShape, the GJK
+// shape; returns its vertex count. The tyre cannot touch the rest.
+CS_HOT int cs_tyre_clip(const float *t, const float *lo, const float *hi) {
+    float *poly = &csShape[0];
+    int count = cs_clip(t, 3, &csClip[0], 0, lo[0], 1.0f);
+    count = cs_clip(&csClip[0], count, poly, 0, hi[0], -1.0f);
+    count = cs_clip(poly, count, &csClip[0], 2, lo[2], 1.0f);
+    count = cs_clip(&csClip[0], count, poly, 2, hi[2], -1.0f);
+    csShapeKind = CS_SHAPE_POLY;
+    csShapeCount = count;
+    return count;
+}
+
+// Triangles the face test could not settle, for the GJK pass: vertices,
+// the travel to their plane (a lower bound) and their normal.
+#define CS_TYRE_PENDING 24
+CS_HOT float csPendTri[CS_TYRE_PENDING * 9];
+CS_HOT float csPendLam[CS_TYRE_PENDING];
+CS_HOT float csPendN[CS_TYRE_PENDING * 3];
+CS_HOT int csPendCount;
+
+// First pass over one terrain triangle t (vertices relative to the mount):
+// the bounds, then the face contact (kept if it is the best so far).
+// Returns 1 if an edge or corner may touch first; then writes the travel to
+// the triangle's plane (-1 if the cast runs along it) and its normal. Needs
+// no clipping: only triangles left for the GJK pass are clipped.
+CS_HOT int cs_tyre_face(const float *tyre, const float *d, float lowU, const float *t,
+                        float *planeLam, float *nt) {
+    ++csTyreTriangles;
+    // The tyre's lowest point along the strut cannot reach the triangle's
+    // highest vertex before lowU - top.
+    float top = cs_maxf(-cs_dot3(t, d), cs_maxf(-cs_dot3(&t[3], d), -cs_dot3(&t[6], d)));
+    if (lowU - top >= csTyreBest + CS_TYRE_TIE) return 0;
+    float ab[3], ac[3];
+    ab[0] = t[3] - t[0]; ab[1] = t[4] - t[1]; ab[2] = t[5] - t[2];
+    ac[0] = t[6] - t[0]; ac[1] = t[7] - t[1]; ac[2] = t[8] - t[2];
+    cs_cross3(nt, ab, ac);
+    if (nt[1] < 0.0f) { nt[0] = -nt[0]; nt[1] = -nt[1]; nt[2] = -nt[2]; }
+    float l = cs_dot3(nt, nt);
+    if (l <= 1e-20f) return 0;
+    l = 1.0f / sqrtf(l);
+    nt[0] *= l; nt[1] *= l; nt[2] *= l;
+    float denom = cs_dot3(nt, d);
+    *planeLam = -1.0f;
+    if (denom < -1e-4f) {
+        // The triangle's plane: where the tyre's support point against the
+        // normal reaches it. That is a lower bound for the triangle, and the
+        // contact itself if the point lands inside.
+        float neg[3], ps[3], c[3];
+        neg[0] = -nt[0]; neg[1] = -nt[1]; neg[2] = -nt[2];
+        cs_tyre_support(tyre, neg, ps);
+        float lam = (cs_dot3(nt, t) - cs_dot3(nt, ps)) / denom;
+        if (lam >= csTyreBest + CS_TYRE_TIE) return 0;
+        *planeLam = lam;
+        if (lam >= 0.0f) {
+            c[0] = ps[0] + d[0] * lam; c[1] = ps[1] + d[1] * lam; c[2] = ps[2] + d[2] * lam;
+            if (cs_inside_xz(t, c[0], c[2])) {
+                cs_tyre_offer(lam, nt, c);
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+// Second pass over a triangle the face test left open: an edge or corner of
+// it touches first, if anything; the exact GJK cast finds where.
+CS_HOT void cs_tyre_edges(const float *tyre, const float *d, float lowU, const float *t,
+                          const float *lo, const float *hi, float planeLam, const float *nt) {
+    if (planeLam >= csTyreBest + CS_TYRE_TIE) return;
+    int count = cs_tyre_clip(t, lo, hi);
+    if (count < 1) return;
+    // The reachable part's highest vertex: a tighter bound than the
+    // whole triangle's.
+    const float *part = &csShape[0];
+    float top = -cs_dot3(part, d);
+    for (int i = 3; i < count * 3; i += 3) top = cs_maxf(top, -cs_dot3(&part[i], d));
+    if (lowU - top >= csTyreBest + CS_TYRE_TIE) return;
+    if (csTyreHasPlane) {
+        // Wholly below the best contact's plane: the tyre reaches that
+        // contact first.
+        const float *poly = &csShape[0];
+        float above = -1.0f;
+        for (int i = 0; i < count * 3; i += 3) {
+            float e = csTyreBestN[0] * (poly[i] - csTyreBestP[0]) + csTyreBestN[1] * (poly[i + 1] - csTyreBestP[1]) +
+                      csTyreBestN[2] * (poly[i + 2] - csTyreBestP[2]);
+            above = cs_maxf(above, e);
+        }
+        if (above <= 1e-5f) return;
+    }
+    float lam = cs_gjk_cast(tyre, d, csTyreBest + CS_TYRE_TIE);
+    if (lam < 0.0f) return;
+    if (lam < planeLam) lam = planeLam;    // never before the triangle's own plane
+    cs_tyre_offer(lam, csGjkInside ? nt : &csGjkNormal[0], &csGjkPoint[0]);
+}
+
+// Shape cast of wheel w's tyre along its strut (mount m, unit direction d,
+// both world). Returns the spring compression (0 or less: in the air). On
+// contact writes the contact normal n (unit, from the ground towards the
+// tyre), the contact point p (world) and the rolling radius: the distance from
+// the axle to the contact point.
+CS_HOT float cs_tyre_terrain(int w, const float *m, const float *d, float *n, float *p, float *rolling) {
+    float tyre[6], u[3];
+    float start = -CS_TYRE_CAST_ABOVE;
+    float lambdaMax = csRest[w] - start;
+    // Work relative to the mount: small numbers keep float precision.
+    tyre[0] = d[0] * start; tyre[1] = d[1] * start; tyre[2] = d[2] * start;
+    cs_tyre_axle(w, &tyre[3]);
+    u[0] = -d[0]; u[1] = -d[1]; u[2] = -d[2];
+    csTyreUp[0] = u[0]; csTyreUp[1] = u[1]; csTyreUp[2] = u[2];
+    float lowU = cs_dot3(tyre, u) - cs_tyre_extent(&tyre[3], u);
+    csTyreBest = lambdaMax + 1.0f;
+    csTyreHasPlane = 0;
+    csPendCount = 0;
+    // The baseplate, y = 0 everywhere (patches only ever rise above it).
+    if (d[1] < -1e-4f) {
+        float down[3], ps[3], up[3], c[3];
+        down[0] = 0.0f; down[1] = -1.0f; down[2] = 0.0f;
+        up[0] = 0.0f; up[1] = 1.0f; up[2] = 0.0f;
+        cs_tyre_support(tyre, down, ps);
+        float lam = (-m[1] - ps[1]) / d[1];
+        if (lam < 0.0f) lam = 0.0f;
+        c[0] = ps[0] + d[0] * lam; c[1] = -m[1]; c[2] = ps[2] + d[2] * lam;
+        cs_tyre_offer(lam, up, c);
+    }
+    // Patch triangles under the swept tyre (world box).
+    float lo[3], hi[3];
+    for (int k = 0; k < 3; ++k) {
+        float e[3];
+        e[0] = 0.0f; e[1] = 0.0f; e[2] = 0.0f; e[k] = 1.0f;
+        float ext = cs_tyre_extent(&tyre[3], e);
+        float a = tyre[k], b = tyre[k] + d[k] * lambdaMax;
+        lo[k] = m[k] + cs_minf(a, b) - ext;
+        hi[k] = m[k] + cs_maxf(a, b) + ext;
+    }
+    float loRel[3], hiRel[3], tri[9], nt[3], planeLam;
+    for (int k = 0; k < 3; ++k) { loRel[k] = lo[k] - m[k]; hiRel[k] = hi[k] - m[k]; }
+    int budget = CS_TYRE_MAX_TRIS;
+    for (int pt = 0; pt < csPatchCount && budget > 0; ++pt) {
+        const float *box = &csPatchBox[pt * 4];
+        if (hi[0] <= box[0] || hi[2] <= box[1] || lo[0] >= box[2] || lo[2] >= box[3]) continue;
+        int gx = csPatchGx[pt], gz = csPatchGz[pt], nx = csPatchNx[pt], nz = csPatchNz[pt];
+        int i0 = cs_grid_cell(gx, nx, cs_maxf(lo[0], box[0]));
+        int i1 = cs_grid_cell(gx, nx, cs_minf(hi[0], box[2]));
+        int j0 = cs_grid_cell(gz, nz, cs_maxf(lo[2], box[1]));
+        int j1 = cs_grid_cell(gz, nz, cs_minf(hi[2], box[3]));
+        int row = nx + 1;
+        for (int j = j0; j <= j1 && budget > 0; ++j) {
+            for (int i = i0; i <= i1 && budget > 0; ++i) {
+                int a = csPatchV0[pt] + j * row + i;
+                const float *v00 = &csTV[a * 3], *v10 = &csTV[(a + 1) * 3];
+                const float *v01 = &csTV[(a + row) * 3], *v11 = &csTV[(a + row + 1) * 3];
+                // The cell's two triangles, split as in cs_ground():
+                // (i,j) (i+1,j) (i+1,j+1) and (i,j) (i+1,j+1) (i,j+1).
+                for (int half = 0; half < 2; ++half) {
+                    const float *b = half ? v11 : v10, *c = half ? v01 : v11;
+                    if (v00[1] == 0.0f && b[1] == 0.0f && c[1] == 0.0f) continue;   // the baseplate
+                    for (int k = 0; k < 3; ++k) {
+                        tri[k] = v00[k] - m[k]; tri[3 + k] = b[k] - m[k]; tri[6 + k] = c[k] - m[k];
+                    }
+                    --budget;
+                    if (!cs_tyre_face(tyre, d, lowU, tri, &planeLam, nt)) continue;
+                    if (csPendCount < CS_TYRE_PENDING) {
+                        int q = csPendCount++;
+                        for (int k = 0; k < 9; ++k) csPendTri[q * 9 + k] = tri[k];
+                        csPendLam[q] = planeLam;
+                        csPendN[q * 3] = nt[0]; csPendN[q * 3 + 1] = nt[1]; csPendN[q * 3 + 2] = nt[2];
+                    } else {
+                        cs_tyre_edges(tyre, d, lowU, tri, loRel, hiRel, planeLam, nt);
+                    }
+                }
+            }
+        }
+    }
+    // The GJK pass, earliest plane first: an early contact culls the rest.
+    for (int done = 0; done < csPendCount; ++done) {
+        int q = -1;
+        float least = 3.4e38f;
+        for (int k = 0; k < csPendCount; ++k)
+            if (csPendLam[k] < least) { least = csPendLam[k]; q = k; }
+        if (q < 0) break;
+        csPendLam[q] = 3.4e38f;
+        cs_tyre_edges(tyre, d, lowU, &csPendTri[q * 9], loRel, hiRel, least, &csPendN[q * 3]);
+    }
+    if (csTyreBest > lambdaMax) return 0.0f;
+    float centre[3], rw[3], neg[3];
+    for (int k = 0; k < 3; ++k) {
+        n[k] = csTyreBestN[k];
+        neg[k] = -n[k];
+        centre[k] = tyre[k] + d[k] * csTyreBest;
+    }
+    // Where the force acts: a rigid flat tread touches at one of its edges
+    // whenever it is tilted at all, and that point jumps across the tread
+    // (and rocks the car) as the tilt changes sign. A real tread flexes, so
+    // the force acts at its centre of pressure: on the tread's middle line
+    // under the normal, shifted across the tread by cs_tread_centre().
+    const float *axle = &tyre[3];
+    float na = cs_dot3(neg, axle);
+    float px = neg[0] - na * axle[0], py = neg[1] - na * axle[1], pz = neg[2] - na * axle[2];
+    float pl2 = px * px + py * py + pz * pz;
+    if (pl2 > 0.25f) {
+        // The tread faces the contact (not a sidewall): use its middle line.
+        float k = CS_TYRE_CORE_R / sqrtf(pl2);
+        float y = cs_tread_centre(-na);
+        for (int i = 0; i < 3; ++i)
+            csTyreBestP[i] = centre[i] + k * (i == 0 ? px : i == 1 ? py : pz) + CS_TYRE_SHOULDER * neg[i] +
+                             y * axle[i];
+    }
+    for (int k = 0; k < 3; ++k) {
+        p[k] = csTyreBestP[k] + m[k];
+        rw[k] = csTyreBestP[k] - centre[k];
+    }
+    float ra = cs_dot3(rw, &tyre[3]);
+    rw[0] -= ra * tyre[3]; rw[1] -= ra * tyre[4]; rw[2] -= ra * tyre[5];
+    *rolling = cs_clampf(sqrtf(cs_dot3(rw, rw)), 0.5f * CS_WHEEL_RADIUS, CS_WHEEL_RADIUS);
+    return lambdaMax - csTyreBest;
+}
+
+#endif

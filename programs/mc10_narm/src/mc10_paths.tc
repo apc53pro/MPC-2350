@@ -2,10 +2,21 @@
 #define MC_GAME_PATH_CAP 256
 
 unsigned mc_game_storage = NARM_STORAGE_SD;
-char mc_asset_path[MC_GAME_PATH_CAP] = "/assets.mc10";
+char mc_asset_path[MC_GAME_PATH_CAP] =
+#ifdef MC10_RGB565_ASSETS
+    "/assets565.mc10";
+#else
+    "/assets.mc10";
+#endif
 char mc_options_path[MC_GAME_PATH_CAP] = "/options.txt";
 char mc_block_mesh_path[MC_GAME_PATH_CAP] = "/blocks10.dat";
-char mc_block_tint_path[MC_GAME_PATH_CAP] = "/blocktint10.dat";
+char mc_block_index_path[MC_GAME_PATH_CAP] = "/blocks10.idx"; /* optional: every 32nd mesh key */
+char mc_block_tint_path[MC_GAME_PATH_CAP] =
+#ifdef MC10_RGB565_ASSETS
+    "/blocktint565.dat";
+#else
+    "/blocktint10.dat";
+#endif
 char mc_block_color_path[MC_GAME_PATH_CAP] = "/biomecolor10.dat";
 char mc_math_path[MC_GAME_PATH_CAP] = "/math10.dat";
 char mc_sky_path[MC_GAME_PATH_CAP] = "/sky10.dat";

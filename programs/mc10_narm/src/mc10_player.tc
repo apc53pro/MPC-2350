@@ -9,10 +9,23 @@ struct MCPhysicalPlayer {
     int grounded;int horizontal;int vertical;int sneak;int jump_delay;
     int water;int lava;int ticks;int sprint;int sprint_timer;int sprint_left;
     int flying;int fly_timer;int previous_jump;int food;int mayfly;
+    float width;float height;float y_offset; /* Entity.setSize / yOffset (death shrinks them) */
 };
 struct MCPhysicalPlayer mc_player;
 int mc_player_status;
 struct MCJDouble mc_player_backup_numbers[12];
+#ifdef MC10_WORLD_EDIT
+/* Survival hooks (mc10_survival.tc): damage, fire, air, food and eating. */
+void mc_sv_tick_begin(void);
+void mc_sv_entity_update(void);
+void mc_sv_living_update(void);
+void mc_sv_fall(float distance);
+void mc_sv_move_collisions(void);
+void mc_sv_exhaust(float amount);
+void mc_sv_movement_stat(int x,int y,int z);
+void mc_sv_tick_end(int ok);
+int mc_sv_using_item(void);
+#endif
 struct MCPhysicalPlayer mc_player_backup;
 void mc_player_copy(struct MCPhysicalPlayer *out,struct MCPhysicalPlayer *in)
 {uint *a=(uint *)out;uint *b=(uint *)in;int i;for(i=0;i<(int)sizeof(struct MCPhysicalPlayer)/4;i=i+1)a[i]=b[i];}
@@ -50,7 +63,7 @@ float mc_player_rotation(float value)
 }
 void mc_player_init(void)
 {
-    int a;int half,feet;mc_fp_init();mc_collision_error=0;mc_player_status=0;
+    int a;int half,feet,spawn=!mc_runtime_player.present;mc_fp_init();mc_collision_error=0;mc_player_status=0;
     mc_fp_values[0].lo=mc_runtime_player.pos_x.lo;mc_fp_values[0].hi=mc_runtime_player.pos_x.hi;
     mc_fp_values[1].lo=mc_runtime_player.pos_y.lo;mc_fp_values[1].hi=mc_runtime_player.pos_y.hi;
     mc_fp_values[2].lo=mc_runtime_player.pos_z.lo;mc_fp_values[2].hi=mc_runtime_player.pos_z.hi;
@@ -67,7 +80,8 @@ void mc_player_init(void)
     if(!mc_runtime_player.present)
     {
         mc_fp_store(0,mc_fp_add(mc_fp_i32(mc_runtime_player.block_x),D05));
-        mc_fp_store(1,mc_fp_add(mc_fp_i32(mc_runtime_player.block_y+1),mc_fp_f32(1.62f)));
+        /* EntityPlayer: setLocationAndAngles(spawn + 0.5, spawnY + 1, ...) */
+        mc_fp_store(1,mc_fp_i32(mc_runtime_player.block_y+1));
         mc_fp_store(2,mc_fp_add(mc_fp_i32(mc_runtime_player.block_z),D05));
         mc_runtime_player.present=1;
     }
@@ -80,11 +94,26 @@ void mc_player_init(void)
     mc_player.sprint=0;mc_player.sprint_timer=0;mc_player.sprint_left=0;
     mc_player.flying=mc_runtime_player.flying;mc_player.mayfly=mc_runtime_player.mayfly||mc_runtime_world.info->game_type==1;
     mc_player.food=mc_runtime_player.food;mc_player.fly_timer=0;mc_player.previous_jump=0;
-    half=mc_fp_f32(.6f/2.0f);feet=mc_fp_sub(1,mc_fp_f32(1.62f));
+    mc_player.width=.6f;mc_player.height=1.8f;mc_player.y_offset=1.62f;
+    half=mc_fp_f32(mc_player.width/2.0f);feet=mc_fp_sub(1,mc_fp_f32(mc_player.y_offset));
     mc_player.box.low[0]=mc_fp_sub(0,half);mc_player.box.high[0]=mc_fp_add(0,half);
-    mc_player.box.low[1]=feet;mc_player.box.high[1]=mc_fp_add(feet,mc_fp_f32(1.8f));
+    mc_player.box.low[1]=feet;mc_player.box.high[1]=mc_fp_add(feet,mc_fp_f32(mc_player.height));
     mc_player.box.low[2]=mc_fp_sub(2,half);mc_player.box.high[2]=mc_fp_add(2,half);
-    mc_player_commit_box();mc_player_sync_runtime();
+    mc_player_commit_box();
+    if(spawn)
+    {
+        /* Entity.preparePlayerToSpawn, then PlayerControllerSP.flipPlayer. */
+        for(a=0;a<256&&mc_fp_gt(1,D0);a=a+1)
+        {
+            mc_collision_error=0;
+            if(mc_collision_query(&mc_player.box)==0&&!mc_collision_error)break;
+            mc_fp_store(1,mc_fp_add(1,D1));mc_fp_store(7,mc_fp_add(7,D1));mc_fp_store(10,mc_fp_add(10,D1));
+        }
+        mc_collision_error=0;
+        for(a=3;a<6;a=a+1)mc_fp_store(a,D0);
+        mc_player.pitch=0;mc_player.yaw=-180.0f;mc_player.fall_distance=0;
+    }
+    mc_player_sync_runtime();
 }
 void mc_player_look(float dx,float dy)
 {
@@ -198,13 +227,23 @@ void mc_player_move(int dx,int dy,int dz)
         {fraction=mc_fp_sub(mc_player.box.low[1],mc_fp_i32(mc_fp_trunc(mc_player.box.low[1])));if(mc_fp_gt(fraction,D0))mc_player.y_size=mc_fp_to_f32(mc_fp_add(mc_fp_add(mc_fp_f32(mc_player.y_size),fraction),D001));}
     }
     mc_fp_store(0,mc_fp_mul(mc_fp_add(mc_player.box.low[0],mc_player.box.high[0]),D05));
-    mc_fp_store(1,mc_fp_sub(mc_fp_add(mc_player.box.low[1],mc_fp_f32(1.62f)),mc_fp_f32(mc_player.y_size)));
+    mc_fp_store(1,mc_fp_sub(mc_fp_add(mc_player.box.low[1],mc_fp_f32(mc_player.y_offset)),mc_fp_f32(mc_player.y_size)));
     mc_fp_store(2,mc_fp_mul(mc_fp_add(mc_player.box.low[2],mc_player.box.high[2]),D05));
     mc_player.horizontal=!mc_fp_eq(ox,dx)||!mc_fp_eq(oz,dz);mc_player.vertical=!mc_fp_eq(oy,dy);
     mc_player.grounded=mc_player.vertical&&mc_fp_lt(oy,D0);
-    if(mc_player.grounded)mc_player.fall_distance=0;
+    /* Entity.updateFallState */
+    if(mc_player.grounded)
+    {
+#ifdef MC10_WORLD_EDIT
+        if(mc_player.fall_distance>0)mc_sv_fall(mc_player.fall_distance);
+#endif
+        mc_player.fall_distance=0;
+    }
     else if(mc_fp_lt(dy,D0))mc_player.fall_distance=mc_fp_to_f32(mc_fp_sub(mc_fp_f32(mc_player.fall_distance),dy));
     if(!mc_fp_eq(ox,dx))mc_fp_store(3,D0);if(!mc_fp_eq(oy,dy))mc_fp_store(4,D0);if(!mc_fp_eq(oz,dz))mc_fp_store(5,D0);
+#ifdef MC10_WORLD_EDIT
+    mc_sv_move_collisions(); /* onEntityCollidedWithBlock, then burning blocks */
+#endif
 }
 void mc_player_move_flying(float strafe,float forward,float acceleration)
 {
@@ -294,21 +333,33 @@ int mc_player_tick(float strafe,float forward,int jump,int sneak)
     struct MCAABB liquid;int i,was_forward,old_vertical,amount,fy;float angle;int good_food;
     mc_fp_reset();mc_collision_error=0;mc_player_copy(&mc_player_backup,&mc_player);
     for(i=0;i<12;i=i+1){mc_player_backup_numbers[i].lo=mc_fp_values[i].lo;mc_player_backup_numbers[i].hi=mc_fp_values[i].hi;}
+#ifdef MC10_WORLD_EDIT
+    mc_sv_tick_begin(); /* EntityPlayer.onUpdate: the item in use */
+#endif
     /* Entity.onEntityUpdate handles water before EntityPlayerSP input updates. */
     mc_box_expand(&liquid,&mc_player.box,D0,mc_fp_f32(-.4f),D0);
     mc_box_expand(&liquid,&liquid,mc_fp_neg(D0001),mc_fp_neg(D0001),mc_fp_neg(D0001));
     mc_player.water=mc_player_liquid(&liquid,MC_MATERIAL_WATER,1);if(mc_player.water)mc_player.fall_distance=0;
     mc_box_expand(&liquid,&mc_player.box,mc_fp_f32(-.1f),mc_fp_f32(-.4f),mc_fp_f32(-.1f));
     mc_player.lava=mc_player_liquid(&liquid,MC_MATERIAL_LAVA,0);
+#ifdef MC10_WORLD_EDIT
+    mc_sv_entity_update(); /* fire, lava, void; EntityLiving: walls, air, timers */
+#endif
     if(mc_player.sprint_left>0){mc_player.sprint_left=mc_player.sprint_left-1;if(mc_player.sprint_left==0)mc_player.sprint=0;}
     if(mc_player.sprint_timer>0)mc_player.sprint_timer=mc_player.sprint_timer-1;
     was_forward=mc_player.move_forward>=.8f;mc_player.sneak=sneak;
     if(sneak){strafe=mc_fp_to_f32(mc_fp_mul(mc_fp_f32(strafe),mc_fp_bits(0x33333333,0x3fd33333)));forward=mc_fp_to_f32(mc_fp_mul(mc_fp_f32(forward),mc_fp_bits(0x33333333,0x3fd33333)));if(mc_player.y_size<.2f)mc_player.y_size=.2f;}
+#ifdef MC10_WORLD_EDIT
+    if(mc_sv_using_item()){strafe=strafe*.2f;forward=forward*.2f;mc_player.sprint_timer=0;}
+#endif
     mc_player.move_forward=forward;
-    amount=mc_fp_mul(mc_fp_f32(.6f),mc_fp_bits(0x66666666,0x3fd66666));fy=mc_fp_add(mc_player.box.low[1],D05);
+    amount=mc_fp_mul(mc_fp_f32(mc_player.width),mc_fp_bits(0x66666666,0x3fd66666));fy=mc_fp_add(mc_player.box.low[1],D05);
     mc_player_push_out(mc_fp_sub(0,amount),fy,mc_fp_add(2,amount));mc_player_push_out(mc_fp_sub(0,amount),fy,mc_fp_sub(2,amount));
     mc_player_push_out(mc_fp_add(0,amount),fy,mc_fp_sub(2,amount));mc_player_push_out(mc_fp_add(0,amount),fy,mc_fp_add(2,amount));
     good_food=mc_player.food>6;
+#ifdef MC10_WORLD_EDIT
+    if(mc_sv_using_item())good_food=0; /* !isUsingItem() */
+#endif
     if(mc_player.grounded&&!was_forward&&forward>=.8f&&!mc_player.sprint&&good_food)
     {if(mc_player.sprint_timer==0)mc_player.sprint_timer=7;else{mc_player.sprint=1;mc_player.sprint_left=600;mc_player.sprint_timer=0;}}
     if(sneak)mc_player.sprint_timer=0;
@@ -319,6 +370,9 @@ int mc_player_tick(float strafe,float forward,int jump,int sneak)
     if(mc_player.flying){if(sneak)mc_fp_store(4,mc_fp_sub(4,mc_fp_bits(0x33333333,0x3fc33333)));if(jump)mc_fp_store(4,mc_fp_add(4,mc_fp_bits(0x33333333,0x3fc33333)));}
     /* EntityPlayer.onLivingUpdate follows EntityPlayerSP's double-jump test. */
     if(mc_player.fly_timer>0)mc_player.fly_timer=mc_player.fly_timer-1;
+#ifdef MC10_WORLD_EDIT
+    mc_sv_living_update(); /* EntityPlayer.onLivingUpdate: peaceful regeneration */
+#endif
     if(mc_player.jump_delay>0)mc_player.jump_delay=mc_player.jump_delay-1;
     if(mc_runtime_player.health<=0){jump=0;strafe=0;forward=0;}
     if(jump)
@@ -328,16 +382,33 @@ int mc_player_tick(float strafe,float forward,int jump,int sneak)
         {
             mc_fp_store(4,mc_fp_f32(.42f));mc_player.jump_delay=10;
             if(mc_player.sprint){angle=mc_player.yaw*(3.141592741f/180.0f);mc_fp_store(3,mc_fp_sub(3,mc_fp_f32(mc_math_sin(angle)*.2f)));mc_fp_store(5,mc_fp_add(5,mc_fp_f32(mc_math_cos(angle)*.2f)));}
+#ifdef MC10_WORLD_EDIT
+            mc_sv_exhaust(mc_player.sprint?.8f:.2f); /* EntityPlayer.jump */
+#endif
         }
     }
     else mc_player.jump_delay=0;
     old_vertical=mc_fp_bits(mc_fp_values[4].lo,mc_fp_values[4].hi);
+#ifdef MC10_WORLD_EDIT
+    {
+        /* EntityPlayer.moveEntityWithHeading: addMovementStat of the move. */
+        int start_x=mc_fp_bits(mc_fp_values[0].lo,mc_fp_values[0].hi),start_y=mc_fp_bits(mc_fp_values[1].lo,mc_fp_values[1].hi);
+        int start_z=mc_fp_bits(mc_fp_values[2].lo,mc_fp_values[2].hi);
+        mc_player_heading(strafe*.98f,forward*.98f);
+        if(mc_player.flying)mc_fp_store(4,mc_fp_mul(old_vertical,mc_fp_bits(0x33333333,0x3fe33333)));
+        mc_sv_movement_stat(mc_fp_sub(0,start_x),mc_fp_sub(1,start_y),mc_fp_sub(2,start_z));
+    }
+#else
     mc_player_heading(strafe*.98f,forward*.98f);
     if(mc_player.flying)mc_fp_store(4,mc_fp_mul(old_vertical,mc_fp_bits(0x33333333,0x3fe33333)));
+#endif
     mc_player.land_factor=.1f;mc_player.air_factor=.02f;
     if(mc_player.sprint)
     {mc_player.land_factor=mc_fp_to_f32(mc_fp_add(mc_fp_f32(.1f),mc_fp_mul(mc_fp_f32(.1f),mc_fp_bits(0x33333333,0x3fd33333))));mc_player.air_factor=mc_fp_to_f32(mc_fp_add(mc_fp_f32(.02f),mc_fp_mul(mc_fp_f32(.02f),mc_fp_bits(0x33333333,0x3fd33333))));}
     if(mc_player.grounded)mc_player.flying=0;
+#ifdef MC10_WORLD_EDIT
+    mc_sv_tick_end(!(mc_collision_error||mc_fp_error)); /* FoodStats.onUpdate; or roll back */
+#endif
     if(mc_collision_error||mc_fp_error)
     {
         mc_player_status=mc_collision_error?mc_collision_error:4;mc_player_copy(&mc_player,&mc_player_backup);

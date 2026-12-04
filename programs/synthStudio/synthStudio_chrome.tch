@@ -1,0 +1,220 @@
+/* Project, transport and track navigation for the Studio workspace. */
+
+#define STUDIO_ACT_PLAY 1
+#define STUDIO_ACT_HOME 2
+#define STUDIO_ACT_NEW 3
+#define STUDIO_ACT_NEW_ACCEPT 4
+#define STUDIO_ACT_NEW_CANCEL 5
+#define STUDIO_ACT_OPEN 6
+#define STUDIO_ACT_SAVE 7
+#define STUDIO_ACT_EXPORT 8
+#define STUDIO_ACT_ZOOM 9
+#define STUDIO_ACT_ADD 10
+#define STUDIO_ACT_TRACK 11
+#define STUDIO_ACT_TRACK_EDIT 12
+#define STUDIO_ACT_TRACK_REMOVE 13
+#define STUDIO_ACT_TRACK_SCROLL 14
+#define STUDIO_ACT_EXIT 15
+
+#define STUDIO_CONFIRM_NEW 1
+#define STUDIO_CONFIRM_EXIT 2
+int studio_project_prompt = 0;
+int studio_exit_requested = 0;
+
+int studio_chrome_cancel(void) {
+    if (!studio_project_prompt) return 0;
+    studio_project_prompt = 0;
+    return 1;
+}
+
+int studio_last_track_page(void) {
+    int last = track_count - VISIBLE_TRACKS + 1;
+    return last > 0 ? last : 0;
+}
+
+void studio_draw_clock(void) {
+    char time[12];
+    format_time(playhead_frame, time);
+    narm_fill_rect(148, 40, 273, 60, UI_BG);
+    draw_text(157, 44, time, UI_CLOCK);
+}
+
+void studio_draw_header(void) {
+    char span[12];
+    int available = track_count > 0 ? UI_NORMAL : UI_DISABLED;
+
+    narm_fill_rect(0, 0, 639, 33, UI_PANEL);
+    narm_fill_rect(8, 8, 11, 25, UI_ACCENT);
+    draw_text(18, 10, "SYNTH STUDIO", UI_INK);
+    narm_line(168, 7, 168, 26, UI_BORDER);
+    draw_small_text_n(179, 14, project_named ? project_name : "UNTITLED PROJECT", 27u, UI_MUTED);
+
+    if (studio_project_prompt) {
+        int exit = studio_project_prompt == STUDIO_CONFIRM_EXIT;
+        draw_small_text(357, 14, exit ? "EXIT SYNTH STUDIO" : "START A NEW PROJECT", UI_BAD);
+        studio_button(STUDIO_ACT_NEW_CANCEL, 0, 511, 5, 565, 28, "KEEP", UI_NORMAL);
+        studio_button(STUDIO_ACT_NEW_ACCEPT, 0, 570, 5, 631, 28, exit ? "EXIT" : "REPLACE", UI_DANGER);
+    } else {
+        studio_button(STUDIO_ACT_NEW, 0, 350, 5, 397, 28, "NEW", UI_NORMAL);
+        studio_button(STUDIO_ACT_OPEN, 0, 402, 5, 449, 28, "OPEN", UI_NORMAL);
+        studio_button(STUDIO_ACT_SAVE, 0, 454, 5, 501, 28, "SAVE", UI_NORMAL);
+        studio_button(STUDIO_ACT_EXPORT, 0, 506, 5, 584, 28, "EXPORT WAV", available);
+        studio_button(STUDIO_ACT_EXIT, 0, 589, 5, 631, 28, "EXIT", UI_NORMAL);
+    }
+
+    narm_fill_rect(0, 34, 639, 62, UI_SURFACE);
+    studio_button(STUDIO_ACT_PLAY, 0, 8, 37, 81, 61,
+                  playing ? "II PAUSE" : "> PLAY",
+                  playing ? UI_ACTIVE : (track_count > 0 ? UI_PRIMARY : UI_DISABLED));
+    studio_button(STUDIO_ACT_HOME, 0, 86, 37, 137, 61, "HOME", UI_NORMAL);
+    narm_fill_rect(147, 39, 274, 61, UI_BORDER);
+    studio_draw_clock();
+
+    format_time(view_span_frames, span);
+    draw_small_text(288, 46, "ZOOM", UI_MUTED);
+    studio_button(STUDIO_ACT_ZOOM, 1, 319, 37, 343, 61, "-",
+                  view_span_frames < project_frames ? UI_NORMAL : UI_DISABLED);
+    draw_small_text(352, 46, span, UI_INK);
+    studio_button(STUDIO_ACT_ZOOM, -1, 414, 37, 438, 61, "+",
+                  view_span_frames > SAMPLE_RATE / 4u ? UI_NORMAL : UI_DISABLED);
+
+    draw_small_number(456, 46, (int)tempo_bpm, UI_INK);
+    draw_small_text(482, 46, "BPM", UI_MUTED);
+    studio_button(STUDIO_ACT_ADD, 0, 531, 37, 631, 61, "+ TRACK",
+                  track_count < MAX_TRACKS ? UI_PRIMARY : UI_DISABLED);
+
+    narm_fill_rect(8, 65, 135, 78, UI_PANEL);
+    draw_small_text(14, 69, "TRACKS", UI_MUTED);
+    draw_small_number(56, 69, track_count, UI_INK);
+    studio_button(STUDIO_ACT_TRACK_SCROLL, -1, 82, 65, 106, 78, "UP",
+                  first_visible_track > 0 ? UI_NORMAL : UI_DISABLED);
+    studio_button(STUDIO_ACT_TRACK_SCROLL, 1, 110, 65, 134, 78, "DN",
+                  first_visible_track < studio_last_track_page() ? UI_NORMAL : UI_DISABLED);
+}
+
+void studio_draw_track_header(int row, int track, int top, int bottom) {
+    char label[10];
+    int synth, tint;
+
+    narm_fill_rect(8, top, 135, bottom, UI_PANEL);
+    if (track == track_count && track_count < MAX_TRACKS) {
+        studio_button(STUDIO_ACT_ADD, 1, 10, top + 2, 134, bottom - 2,
+                      "+ ADD TRACK", selected_track == track_count ? UI_PRIMARY : UI_NORMAL);
+        return;
+    }
+    if (track < 0 || track >= track_count) return;
+
+    synth = tracks[track].type == TRACK_SYNTH;
+    tint = synth ? UI_SYNTH : UI_AUDIO;
+    narm_fill_rect(8, top, 10, bottom, tracks[track].enabled ? tint : UI_MUTED);
+    str_copy_cap(label, synth ? "SYNTH 00" : "AUDIO 00", sizeof(label));
+    label[6] = (char)('0' + (track + 1) / 10);
+    label[7] = (char)('0' + (track + 1) % 10);
+    studio_button(STUDIO_ACT_TRACK, track, 13, top + 1, 134, top + 23,
+                  label, selected_track == track ? UI_ACTIVE : UI_NORMAL);
+    studio_button(STUDIO_ACT_TRACK_EDIT, track, 13, top + 27, 70, bottom - 1,
+                  synth ? "PATCH" : "SOURCE",
+                  synth && selected_track == track && focus_mode == FOCUS_SYNTH ? UI_ACTIVE : UI_NORMAL);
+    studio_button(STUDIO_ACT_TRACK_REMOVE, track, 74, top + 27, 134, bottom - 1,
+                  "REMOVE", UI_DANGER);
+}
+
+void studio_draw_status(void) {
+    int color = status_code < 0 ? UI_BAD : UI_INK;
+
+    narm_fill_rect(0, 455, 639, 479, UI_PANEL);
+    narm_line(0, 455, 639, 455, UI_BORDER);
+    narm_fill_rect(9, 464, 13, 470, status_code < 0 ? UI_BAD : (playing ? UI_GOOD : UI_ACCENT));
+    draw_small_text_n(20, 464, status_text[0] ? status_text : "READY", 68u, color);
+
+    if (rendering) {
+        int fill = render_percent * 101 / 100;
+        narm_fill_rect(484, 462, 586, 472, UI_BORDER);
+        narm_fill_rect(485, 463, 585, 471, UI_BG);
+        if (fill > 0) narm_fill_rect(485, 463, 484 + fill, 471, UI_ACCENT);
+        draw_small_number(595, 464, render_percent, UI_INK);
+        draw_small_text(618, 464, "%", UI_MUTED);
+    } else {
+        draw_small_text(491, 464, project_dirty ? "MIX PENDING" : "MIX READY",
+                        project_dirty ? UI_MUTED : UI_GOOD);
+        narm_line(563, 460, 563, 474, UI_BORDER);
+        draw_small_text(572, 464, playing ? "PLAYING" : "44.1 KHZ",
+                        playing ? UI_GOOD : UI_MUTED);
+    }
+}
+
+void studio_chrome_action(int id, int arg) {
+    if (id == STUDIO_ACT_NEW_CANCEL) {
+        studio_chrome_cancel();
+        return;
+    }
+    if (id == STUDIO_ACT_EXIT) {
+        if (track_count > 0 || project_named) studio_project_prompt = STUDIO_CONFIRM_EXIT;
+        else studio_exit_requested = 1;
+        return;
+    }
+    if (id == STUDIO_ACT_NEW_ACCEPT && studio_project_prompt == STUDIO_CONFIRM_EXIT) {
+        studio_exit_requested = 1;
+        return;
+    }
+
+    if (id == STUDIO_ACT_PLAY) {
+        toggle_playback();
+    } else if (id == STUDIO_ACT_HOME) {
+        pause_playback();
+        playhead_frame = 0u;
+        view_start_frame = 0u;
+    } else if (id == STUDIO_ACT_NEW || id == STUDIO_ACT_NEW_ACCEPT) {
+        if (id == STUDIO_ACT_NEW && (track_count > 0 || project_named)) {
+            studio_project_prompt = STUDIO_CONFIRM_NEW;
+            return;
+        }
+        studio_project_prompt = 0;
+        pause_playback();
+        clear_temp_workspace();
+        set_unsaved_identity();
+        init_default_project();
+        set_status("NEW PROJECT. ADD A TRACK TO BEGIN.");
+    } else if (id == STUDIO_ACT_OPEN) {
+        pause_playback();
+        open_project_browser();
+    } else if (id == STUDIO_ACT_SAVE) {
+        pause_playback();
+        status_code = save_project();
+    } else if (id == STUDIO_ACT_EXPORT) {
+        pause_playback();
+        status_code = export_mix();
+    } else if (id == STUDIO_ACT_ZOOM) {
+        set_timeline_zoom(arg);
+        waveform_loaded_track = -1;
+    } else if (id == STUDIO_ACT_ADD) {
+        pause_playback();
+        add_choice = 0;
+        focus_mode = FOCUS_ADD;
+    } else if (id == STUDIO_ACT_TRACK_SCROLL) {
+        int last = studio_last_track_page();
+        first_visible_track += arg;
+        if (first_visible_track < 0) first_visible_track = 0;
+        if (first_visible_track > last) first_visible_track = last;
+    } else if (arg >= 0 && arg < track_count) {
+        int synth = tracks[arg].type == TRACK_SYNTH;
+        if (id == STUDIO_ACT_TRACK) {
+            selected_track = arg;
+            selected_param = 0;
+            focus_mode = synth ? FOCUS_NOTES : FOCUS_TIMELINE;
+        } else if (id == STUDIO_ACT_TRACK_EDIT) {
+            selected_track = arg;
+            selected_param = 0;
+            if (synth) focus_mode = FOCUS_SYNTH;
+            else {
+                pause_playback();
+                open_browser(arg);
+            }
+        } else if (id == STUDIO_ACT_TRACK_REMOVE) {
+            pause_playback();
+            remove_track(arg);
+            focus_mode = FOCUS_TIMELINE;
+            set_status("TRACK REMOVED");
+        }
+    }
+}

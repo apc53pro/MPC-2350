@@ -1,0 +1,244 @@
+// demo_3d_engine6_timing.tc - the unchanged demo, with each frame phase timed.
+// At start it writes /D3DTIME.TXT on flash to prove file access. After 30
+// warm-up frames it rewrites that file with averages and maxima (microseconds)
+// every 180 frames. A square in the top-left corner shows the state:
+// yellow = measuring, green = report saved, red = file write failed.
+// The frame work matches gpu_draw_present(): this file only splits the SDK
+// flush into its steps so each one can be timed.
+
+#define main demo_original_main
+#include "demo_3d_engine6.tc"
+#undef main
+
+#define T_PHASES 8
+#define WARMUP_FRAMES 30u
+#define MEASURED_FRAMES 180u
+
+uint tSum[T_PHASES];
+uint tMax[T_PHASES];
+uint tFrames;
+uint tWritten;
+uint tReports;
+int tWriteResult;
+int tWriteFailed;
+uint tBytes;
+char tText[1024];
+uint tLen;
+
+void t_add(int phase, uint us) {
+    tSum[phase] = tSum[phase] + us;
+    if (us > tMax[phase]) tMax[phase] = us;
+}
+
+void t_put(const char *s) {
+    while (*s && tLen < 1023u) { tText[tLen] = *s; tLen = tLen + 1u; s = s + 1; }
+}
+
+void t_newline() {
+    if (tLen < 1023u) { tText[tLen] = (char)10; tLen = tLen + 1u; }
+}
+
+void t_num(uint v) {
+    char digits[12];
+    int n = 0;
+    if (v == 0u) { digits[0] = '0'; n = 1; }
+    while (v != 0u) { digits[n] = (char)('0' + (int)(v % 10u)); v = v / 10u; n = n + 1; }
+    while (n > 0) { n = n - 1; if (tLen < 1023u) { tText[tLen] = digits[n]; tLen = tLen + 1u; } }
+}
+
+// The firmware accepts paths only in process data or stack memory; a string
+// literal lives with the code, so copy the name into a data array first.
+char tPath[16];
+
+void t_save() {
+    const char *name = "/D3DTIME.TXT";
+    int i = 0;
+    while (name[i]) { tPath[i] = name[i]; i = i + 1; }
+    tPath[i] = (char)0;
+    narm_file_create(tPath, 0u);
+    tWriteResult = narm_file_write(tPath, tText, 0u, tLen, 0u);
+    if (tWriteResult != (int)tLen) tWriteFailed = 1;
+    tShow[9] = tWriteResult < 0 ? (uint)(-tWriteResult) : (uint)tWriteResult;
+}
+
+void t_line(const char *name, int phase) {
+    t_put(name); t_put(" avg_us="); t_num(tSum[phase] / MEASURED_FRAMES);
+    t_put(" max_us="); t_num(tMax[phase]); t_newline();
+}
+
+void t_report() {
+    // On screen: tenths of a millisecond, at most three digits (99.9 ms).
+    for (int i = 0; i < 8; ++i) tShow[i] = (tSum[i] / MEASURED_FRAMES + 50u) / 100u;
+    tShow[8] = (tMax[7] + 50u) / 100u;
+    for (int i = 0; i < 9; ++i) if (tShow[i] > 999u) tShow[i] = 999u;
+    tLen = 0u;
+    t_put("demo_3d_engine6 phase timing, frames="); t_num(MEASURED_FRAMES); t_newline();
+    t_line("1 cpu_build (clear, transform, records)", 0);
+    t_line("2 back_target + tile binning", 1);
+    t_line("3 uploads (records, lists, table, pass)", 2);
+    t_line("4 submit_pass", 3);
+    t_line("5 fence wait (GPU render)", 4);
+    t_line("6 present wait (swap at vblank)", 5);
+    t_line("7 loop outside render (input, sleep)", 6);
+    t_line("8 whole frame", 7);
+    t_put("raw upload bytes per frame="); t_num(tBytes / MEASURED_FRAMES); t_newline();
+    t_put("reports written="); t_num(tReports + 1u); t_newline();
+    t_save();
+}
+
+// gpu_draw_flush() split into timed steps; identical protocol traffic.
+void timedFlush(uint *t) {
+    uint now = narm_micros();
+    if (!gd_begin()) return;
+    uint used = 0;
+    for (uint tile = 0; tile < 300; ++tile) {
+        uint tx = tile % 20, ty = tile / 20;
+        uint start = used;
+        for (uint i = 0; i < gdCount; ++i) {
+            uint b = gdBounds[i];
+            if (tx >= (b & 31u) && tx <= ((b >> 10) & 31u) &&
+                ty >= ((b >> 5) & 31u) && ty <= ((b >> 15) & 31u))
+                gdLists[used++] = GD_RECORDS + gdRecordAt[i] * 4u;
+        }
+        gdTable[tile * 2] = start == used ? 0 : GD_LISTS + start * 4;
+        gdTable[tile * 2 + 1] = used - start;
+    }
+    gdPass[0] = 0x3153504eu;
+    gdPass[1] = (uint)gdBack;
+    gdPass[2] = gdClear ? 7 : 6;
+    gdPass[3] = gdClear ? gdClearColor : 0;
+    gdPass[4] = 0xffffffu;
+    gdPass[5] = GD_TABLE;
+    gdPass[6] = 300;
+    gdPass[7] = 0;
+    uint after = narm_micros(); t[1] = after - now; now = after;
+    tBytes = tBytes + gdRecordWords * 4u + used * 4u + 2400u + 32u;
+    if (!gd_upload(GD_RECORDS, gdRecords, gdRecordWords * 4u) ||
+        !gd_upload(GD_LISTS, gdLists, used * 4) ||
+        !gd_upload(GD_TABLE, gdTable, 2400) ||
+        !gd_upload(NARM_GPU_USER_HEAP, gdPass, 32)) return;
+    after = narm_micros(); t[2] = after - now; now = after;
+    gdArgs[0] = NARM_GPU_USER_HEAP;
+    gd_call(NARM_GPU_SUBMIT_PASS, 1);
+    after = narm_micros(); t[3] = after - now; now = after;
+    gd_fence();
+    after = narm_micros(); t[4] = after - now;
+    gdCount = 0;
+    gdRefCount = 0;
+    gdClear = 0;
+}
+
+// 3x5 digits, one row per entry, bit 2 = left column.
+int tFont[50] = {7,5,5,5,7, 2,6,2,2,7, 7,1,7,4,7, 7,1,7,1,7, 5,5,7,1,1,
+                 7,4,7,1,7, 7,4,7,5,7, 7,1,1,1,1, 7,5,7,5,7, 7,5,7,1,7};
+uint tShow[10];
+uint tMask[5];
+
+// One mask record per number: up to 8 digits of 4x5 cells (160 bits).
+void t_draw_number(int x, int y, uint value, uint rgb) {
+    int digits[8];
+    int n = 0;
+    if (value == 0u) { digits[0] = 0; n = 1; }
+    while (value != 0u && n < 8) { digits[n] = (int)(value % 10u); value = value / 10u; n = n + 1; }
+    int width = n * 4 - 1;
+    for (int i = 0; i < 5; ++i) tMask[i] = 0u;
+    for (int k = 0; k < n; ++k) {
+        int d = digits[n - 1 - k];
+        for (int row = 0; row < 5; ++row) {
+            int bits = tFont[d * 5 + row];
+            for (int col = 0; col < 3; ++col) {
+                if (bits & (4 >> col)) {
+                    uint bit = (uint)(row * width + k * 4 + col);
+                    tMask[bit >> 5] = tMask[bit >> 5] | (0x80000000u >> (bit & 31u));
+                }
+            }
+        }
+    }
+    // Scale 2 keeps three digits inside the SDK's 1 KB mask texture slot.
+    gpu_draw_mask(x, y, width, 5, tMask, 2, rgb);
+}
+
+void timedRenderFrame(uint *t) {
+    uint now = narm_micros();
+    gpu_draw_clear(0);
+    transformAll();
+    drawAllFaces();
+    // Colors are 0xBBGGRR. Square: yellow measuring, green saved, red failed.
+    uint square = 0x00ffffu;
+    if (tWriteFailed) square = 0x0000ffu;
+    else if (tWritten) square = 0x00ff00u;
+    gpu_draw_rect(0, 0, 23, 23, square);
+    // Lines 1-8: average tenths of a millisecond of phases 1-8 from the last
+    // report. Line 9: longest whole frame, same unit. Line 10: file write
+    // result (bytes written, or its error code when the square is red).
+    for (int i = 0; i < 10; ++i)
+        t_draw_number(8, 32 + i * 20, tShow[i] > 999u ? 999u : tShow[i],
+                      i == 9 ? 0x0000ffu : 0x00ff00u);
+    uint after = narm_micros(); t[0] = after - now;
+    timedFlush(t);
+    now = narm_micros();
+    if (!gdFault && gdBack >= 0) {
+        gdArgs[0] = (uint)gdBack;
+        gdArgs[1] = ++gdToken;
+        gd_call(NARM_GPU_PRESENT, 2);
+        gdBack = -1;
+    }
+    after = narm_micros(); t[5] = after - now;
+}
+
+int main() {
+    uint previousMs;
+    uint nowMs;
+    uint elapsedMs;
+    uint t[T_PHASES];
+    uint frameStart;
+    uint renderEnd;
+
+    initState();
+    tLen = 0u;
+    t_put("demo_3d_engine6 timing started; first report after 210 frames");
+    t_newline();
+    t_save();
+    renderFrame();
+    previousMs = narm_millis();
+    renderEnd = narm_micros();
+    frameStart = renderEnd;
+
+    while (1) {
+        if (narm_poll_system_event() == NARM_EVENT_CLOSE_REQUESTED ||
+            narm_key_down(NARM_KEY_ESCAPE)) return 0;
+        if (!narm_has_focus()) { narm_sleep_ms(20); continue; }
+        nowMs = narm_millis();
+        elapsedMs = nowMs - previousMs;
+        if (elapsedMs < FRAME_MS) {
+            narm_sleep_ms(FRAME_MS - elapsedMs);
+            continue;
+        }
+        previousMs = nowMs;
+        if (elapsedMs > MAX_FRAME_MS) elapsedMs = MAX_FRAME_MS;
+        updateMotion((float)elapsedMs * 0.001f);
+
+        uint start = narm_micros();
+        for (int i = 0; i < T_PHASES; ++i) t[i] = 0u;
+        t[6] = start - renderEnd;
+        timedRenderFrame(t);
+        renderEnd = narm_micros();
+        t[7] = renderEnd - frameStart;
+        frameStart = renderEnd;
+        tFrames = tFrames + 1u;
+        if (tFrames > WARMUP_FRAMES) {
+            for (int i = 0; i < T_PHASES; ++i) t_add(i, t[i]);
+        } else {
+            tBytes = 0u;
+        }
+        if (tFrames == WARMUP_FRAMES + MEASURED_FRAMES) {
+            t_report();
+            tWritten = 1u;
+            tReports = tReports + 1u;
+            tFrames = WARMUP_FRAMES;
+            tBytes = 0u;
+            for (int i = 0; i < T_PHASES; ++i) { tSum[i] = 0u; tMax[i] = 0u; }
+        }
+    }
+    return 0;
+}

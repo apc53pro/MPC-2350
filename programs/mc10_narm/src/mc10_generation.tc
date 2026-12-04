@@ -222,12 +222,24 @@ int mc_gen_surface_blocks(int cx,int cz,char *blocks)
     }
     return mc_fp_error==0;
 }
+/* mc10_generation_fast.tc: the same decisions from binary32 values with
+ * error bounds, binary64 only where a decision is too close to call. Build
+ * with MC10_REFERENCE_GENERATION for the direct binary64 port above. */
+int mc_gf_density_field(int cx,int cz);
+void mc_gf_terrain_blocks(char *blocks);
+int mc_gf_surface_blocks(int cx,int cz,char *blocks);
 int mc_gen_base_surface(int cx,int cz,char *blocks)
 {
     mc_gen_phase=0;
+#ifdef MC10_REFERENCE_GENERATION
     if(!mc_gen_density_field(cx,cz))return 0;
     mc_gen_terrain_blocks(blocks);if(mc_fp_error)return 0;
     if(!mc_gen_surface_blocks(cx,cz,blocks))return 0;
+#else
+    if(!mc_gf_density_field(cx,cz))return 0;
+    mc_gf_terrain_blocks(blocks);if(mc_fp_error)return 0;
+    if(!mc_gf_surface_blocks(cx,cz,blocks))return 0;
+#endif
     mc_gen_phase=MC_GEN_PHASE_BASE_SURFACE;return 1;
 }
 #ifdef MC10_GENERATION_CARVERS

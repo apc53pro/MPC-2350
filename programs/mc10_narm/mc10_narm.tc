@@ -1,6 +1,16 @@
 #include "narm.tch"
+/* Block breaking/placing, lighting updates and block picking. */
+#if defined(MC10_PLAYER_FOUNDATION) && !defined(MC10_AUTOPROFILE)
+#define MC10_WORLD_EDIT 1
+#endif
 
+#ifdef MC10_NANO_GPU
+#define MC10_RGB565_ASSETS 1
+#endif
 #include "src/mc10_types.tc"
+#ifdef MC10_NANO_GPU
+#include "src/mc10_gpu.tc"
+#endif
 #include "src/mc10_paths.tc"
 #include "src/mc10_u64.tc"
 #include "src/mc10_java_double.tc"
@@ -18,6 +28,7 @@ int mc_biome_yield(void){narm_yield();return 1;}
 #include "src/mc10_generation.tc"
 #include "src/mc10_generation_ravine.tc"
 #include "src/mc10_generation_cave.tc"
+#include "src/mc10_generation_fast.tc"
 #endif
 #include "src/mc10_blocks.tc"
 #include "src/mc10_blocks_extra.tc"
@@ -36,6 +47,10 @@ int mc_biome_yield(void){narm_yield();return 1;}
 #ifdef MC10_PLAYER_FOUNDATION
 #include "src/mc10_items.tc"
 #include "src/mc10_inventory.tc"
+#include "src/mc10_recipes_table.tc"
+#include "src/mc10_recipes.tc"
+#include "src/mc10_furnace_table.tc"
+#include "src/mc10_container.tc"
 #endif
 #include "src/mc10_startup_trace.tc"
 #include "src/mc10_region.tc"
@@ -58,6 +73,15 @@ int mc_biome_yield(void){narm_yield();return 1;}
 #include "src/mc10_viewmodel.tc"
 #include "src/mc10_third_person.tc"
 #include "src/mc10_stream.tc"
+#ifdef MC10_WORLD_EDIT
+#include "src/mc10_edit.tc"
+#include "src/mc10_world_items.tc"
+#include "src/mc10_save.tc"
+#include "src/mc10_tiles.tc"
+#include "src/mc10_survival.tc"
+#include "src/mc10_populate.tc"
+#include "src/mc10_create_world.tc"
+#endif
 #endif
 #include "src/mc10_game.tc"
 #include "src/mc10_benchmark.tc"

@@ -1,0 +1,401 @@
+#ifndef CS_TERRAIN_TCH
+#define CS_TERRAIN_TCH
+
+// Terrain of car_sim: an endless flat baseplate at y = 0 plus a few test
+// features. Each feature is a heightfield patch on its own rectilinear grid
+// (grid lines need not be evenly spaced, so a ramp can have a 0.3 m skirt next
+// to 2 m cells). Every cell is two triangles split along the same diagonal,
+// and physics and rendering use exactly these triangles: what you see is what
+// the tyres touch. Triangles whose three corners are at height 0 are part of
+// the baseplate and are not stored for drawing.
+//
+// Drawing uses levels of detail: level k keeps every 2^k-th grid line (and
+// the last) on axes with enough cells, over the same vertices. The renderer
+// picks per patch the finest level whose cells still project to about
+// 48 pixels, so distant features cost a quarter or a sixteenth of the
+// triangles. Physics always uses the full grid.
+//
+// Plain C: the vehicle tests compile it on the host.
+
+// CS_HOT marks per-frame code and data for on-chip SRAM in the NARM build.
+#ifndef CS_HOT
+#define CS_HOT
+#endif
+
+#define CS_MAX_PATCHES 12
+#define CS_MAX_GRID 400
+// Close to what the features use (881 vertices, 1768 triangles): the vertex
+// cache and the terrain are in on-chip SRAM, and every unused slot wastes it.
+// physics_test fails when a feature does not fit.
+#define CS_MAX_TVERTS 900
+#define CS_MAX_TTRIS 1800
+#define CS_LODS 3
+
+// Feature kinds (cs_feature_height).
+#define CS_F_BUMPS 0
+#define CS_F_KICKER 1
+#define CS_F_LANDING 2
+#define CS_F_HILL 3
+#define CS_F_MOGULS 4
+#define CS_F_TWIST 5
+#define CS_F_BERM 6
+#define CS_F_CURB 7
+#define CS_F_WEDGE 8
+
+// Sun direction (towards the sun), normalized. Terrain shading is baked with
+// it once; the car is shaded with it every frame.
+#define CS_SUN_X 0.3713907f
+#define CS_SUN_Y 0.8355290f
+#define CS_SUN_Z 0.4049813f
+
+int csPatchCount;
+float csPatchBox[CS_MAX_PATCHES * 4];     // x0, z0, x1, z1
+int csPatchNx[CS_MAX_PATCHES];            // cells along x
+int csPatchNz[CS_MAX_PATCHES];
+int csPatchGx[CS_MAX_PATCHES];            // first x grid line in csGrid
+int csPatchGz[CS_MAX_PATCHES];
+int csPatchV0[CS_MAX_PATCHES];            // first vertex in csTV
+int csPatchT0[CS_MAX_PATCHES * CS_LODS];  // first drawable triangle, per level of detail
+int csPatchTn[CS_MAX_PATCHES * CS_LODS];  // drawable triangles, per level
+float csPatchCell[CS_MAX_PATCHES];        // smaller average cell size of the two axes (m)
+float csPatchSphere[CS_MAX_PATCHES * 4];  // centre x, y, z, radius
+float csTerrainTop;                       // highest point of any patch
+
+float csGrid[CS_MAX_GRID];
+int csGridUsed;
+CS_HOT float csTV[CS_MAX_TVERTS * 3];            // world vertices (x, height, z)
+int csTVUsed;
+CS_HOT unsigned short csTTri[CS_MAX_TTRIS * 3];  // drawable triangles: csTV indices
+CS_HOT float csTPlane[CS_MAX_TTRIS * 4];         // outward normal, d = n . v0
+CS_HOT uint csTColour[CS_MAX_TTRIS];             // baked shaded colour 0xBBGGRR
+int csTTUsed;
+int csTerrainDropped;                     // features or triangles that did not fit
+
+CS_HOT float cs_absf(float v) { return v < 0.0f ? -v : v; }
+CS_HOT float cs_minf(float a, float b) { return a < b ? a : b; }
+CS_HOT float cs_maxf(float a, float b) { return a > b ? a : b; }
+CS_HOT float cs_clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+// sin and cos for the generators only (start-up, not per frame): a Taylor
+// series after range reduction, so the host and NARM builds agree.
+float cs_sin_slow(float x) {
+    float twoPi = 6.2831853f;
+    while (x > 3.1415927f) x -= twoPi;
+    while (x < -3.1415927f) x += twoPi;
+    float x2 = x * x;
+    return x * (1.0f - x2 / 6.0f * (1.0f - x2 / 20.0f * (1.0f - x2 / 42.0f * (1.0f - x2 / 72.0f))));
+}
+
+// ---- Feature shapes -----------------------------------------------------------
+
+// Height of a feature at world (x, z). Each patch's grid lines are chosen so
+// that its border is at height 0 and the shapes' corners lie on grid lines.
+float cs_feature_height(int kind, float x, float z) {
+    switch (kind) {
+    case CS_F_BUMPS: {
+        // Four speed bumps 0.09 m high, 0.9 m long, 7 m apart, across
+        // x = -7..7 (0.3 m skirts at the ends).
+        float w = 1.0f;
+        if (x < -7.0f) w = (x + 7.3f) / 0.3f;
+        if (x > 7.0f) w = (7.3f - x) / 0.3f;
+        for (int k = 0; k < 4; ++k) {
+            float t = (z - (40.0f + 7.0f * (float)k)) / 0.9f;
+            if (t > 0.0f && t < 1.0f) {
+                float s = cs_sin_slow(3.1415927f * t);
+                return 0.09f * s * s * cs_clampf(w, 0.0f, 1.0f);
+            }
+        }
+        return 0.0f;
+    }
+    case CS_F_KICKER: {
+        // Take-off ramp: rises 1.2 m over z = 100..108 along a parabola
+        // (17 degrees at the lip), then a 0.4 m drop at the back.
+        if (x <= -3.3f || x >= 3.3f || z <= 100.0f || z >= 108.4f) return 0.0f;
+        float h = z <= 108.0f ? 1.2f * ((z - 100.0f) / 8.0f) * ((z - 100.0f) / 8.0f)
+                              : 1.2f * (108.4f - z) / 0.4f;
+        if (x < -3.0f) h *= (x + 3.3f) / 0.3f;
+        if (x > 3.0f) h *= (3.3f - x) / 0.3f;
+        return h;
+    }
+    case CS_F_LANDING: {
+        // Landing deck: a 0.4 m wall up to 1.2 m at z = 116, then down to
+        // the ground at z = 136.
+        if (x <= -4.4f || x >= 4.4f || z <= 115.6f || z >= 136.0f) return 0.0f;
+        float h = z < 116.0f ? 1.2f * (z - 115.6f) / 0.4f : 1.2f * (136.0f - z) / 20.0f;
+        if (x < -4.0f) h *= (x + 4.4f) / 0.4f;
+        if (x > 4.0f) h *= (4.4f - x) / 0.4f;
+        return h;
+    }
+    case CS_F_HILL: {
+        // A smooth 5 m hill of radius 20 m centred at (60, 30).
+        float dx = (x - 60.0f) / 20.0f, dz = (z - 30.0f) / 20.0f;
+        float q = 1.0f - dx * dx - dz * dz;
+        return q > 0.0f ? 5.0f * q * q : 0.0f;
+    }
+    case CS_F_MOGULS: {
+        // 3 x 3 moguls, 0.35 m high, 8 m apart, over x = -72..-48, z = 18..42.
+        float u = cs_sin_slow(3.1415927f * (x + 72.0f) / 8.0f);
+        float v = cs_sin_slow(3.1415927f * (z - 18.0f) / 8.0f);
+        return 0.35f * u * u * v * v;
+    }
+    case CS_F_TWIST: {
+        // Alternating left/right bumps (axle articulation), 0.14 m high,
+        // 4 m period, over x = 20..28, z = 10..30. The halves are in
+        // opposite phase; the centre 0.8 m blends them.
+        float s = cs_sin_slow(6.2831853f * (z - 10.0f) / 4.0f);
+        float left = 0.07f * (1.0f - s), right = 0.07f * (1.0f + s);
+        float e = 1.0f;
+        if (z < 11.0f) e = z - 10.0f;
+        if (z > 29.0f) e = 30.0f - z;
+        e = cs_clampf(e, 0.0f, 1.0f);
+        float h;
+        if (x < 23.6f) h = left;
+        else if (x > 24.4f) h = right;
+        else h = left + (right - left) * (x - 23.6f) / 0.8f;
+        if (x < 20.3f) h *= (x - 20.0f) / 0.3f;
+        if (x > 27.7f) h *= (28.0f - x) / 0.3f;
+        return cs_maxf(0.0f, h * e);
+    }
+    case CS_F_BERM: {
+        // A banked ring around (0, -80): the bank rises from radius 18 to a
+        // 3 m crest at radius 28 and falls back by radius 32.
+        float dx = x, dz = z + 80.0f;
+        float r2 = dx * dx + dz * dz;
+        if (r2 <= 324.0f || r2 >= 1024.0f) return 0.0f;
+        float r = sqrtf(r2);
+        if (r <= 28.0f) { float t = (r - 18.0f) / 10.0f; return 3.0f * t * t; }
+        return 3.0f * (32.0f - r) / 4.0f;
+    }
+    case CS_F_CURB: {
+        // A 0.15 m platform over x = -30..-20, z = 52..68 with sharp edges.
+        if (x <= -30.05f || x >= -19.95f || z <= 51.95f || z >= 68.05f) return 0.0f;
+        return 0.15f;
+    }
+    case CS_F_WEDGE: {
+        // A side slope: rises 3 m across x = 30..45 (11 degrees) and drops
+        // back by x = 47; along z it ramps in over z = 55..65 and out over
+        // z = 105..115, so you can drive onto it lengthwise and feel the camber.
+        if (x <= 30.0f || x >= 47.0f || z <= 55.0f || z >= 115.0f) return 0.0f;
+        float h = x <= 45.0f ? 0.2f * (x - 30.0f) : 3.0f * (47.0f - x) / 2.0f;
+        if (z < 65.0f) h *= (z - 55.0f) / 10.0f;
+        if (z > 105.0f) h *= (115.0f - z) / 10.0f;
+        return h;
+    }
+    }
+    return 0.0f;
+}
+
+// ---- Patch construction ---------------------------------------------------------
+
+int cs_grid_push(float v) {
+    if (csGridUsed >= CS_MAX_GRID) return 0;
+    csGrid[csGridUsed++] = v;
+    return 1;
+}
+
+// Uniform grid lines from a to b (count cells), appended to csGrid.
+void cs_grid_uniform(float a, float b, int cells) {
+    for (int i = 0; i <= cells; ++i) cs_grid_push(a + (b - a) * (float)i / (float)cells);
+}
+
+uint cs_shade(uint colour, float nx, float ny, float nz) {
+    float l = nx * CS_SUN_X + ny * CS_SUN_Y + nz * CS_SUN_Z;
+    if (l < 0.0f) l = 0.0f;
+    int k = (int)((0.50f + 0.62f * l) * 256.0f);
+    int r = (int)(colour & 255u) * k >> 8;
+    int g = (int)((colour >> 8) & 255u) * k >> 8;
+    int b = (int)((colour >> 16) & 255u) * k >> 8;
+    if (r > 255) r = 255;
+    if (g > 255) g = 255;
+    if (b > 255) b = 255;
+    return (uint)r | ((uint)g << 8) | ((uint)b << 16);
+}
+
+void cs_add_triangle(int a, int b, int c, uint colour) {
+    if (csTTUsed >= CS_MAX_TTRIS) { ++csTerrainDropped; return; }
+    float *pa = &csTV[a * 3], *pb = &csTV[b * 3], *pc = &csTV[c * 3];
+    if (pa[1] == 0.0f && pb[1] == 0.0f && pc[1] == 0.0f) return; // baseplate
+    float ux = pb[0] - pa[0], uy = pb[1] - pa[1], uz = pb[2] - pa[2];
+    float vx = pc[0] - pa[0], vy = pc[1] - pa[1], vz = pc[2] - pa[2];
+    float nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+    if (ny < 0.0f) { nx = -nx; ny = -ny; nz = -nz; }   // terrain faces up
+    float l = sqrtf(nx * nx + ny * ny + nz * nz);
+    if (l <= 0.0f) return;
+    nx /= l; ny /= l; nz /= l;
+    int t = csTTUsed++;
+    csTTri[t * 3] = (unsigned short)a;
+    csTTri[t * 3 + 1] = (unsigned short)b;
+    csTTri[t * 3 + 2] = (unsigned short)c;
+    csTPlane[t * 4] = nx; csTPlane[t * 4 + 1] = ny; csTPlane[t * 4 + 2] = nz;
+    csTPlane[t * 4 + 3] = nx * pa[0] + ny * pa[1] + nz * pa[2];
+    csTColour[t] = cs_shade(colour, nx, ny, nz);
+}
+
+// Adds a patch over the grid lines csGrid[gx .. gx+nx] (x) and
+// csGrid[gz .. gz+nz] (z). Cells alternate between two colours so their
+// size and the slopes read on screen.
+void cs_patch_add(int kind, int gx, int nx, int gz, int nz, uint colourA, uint colourB) {
+    if (csPatchCount >= CS_MAX_PATCHES || csTVUsed + (nx + 1) * (nz + 1) > CS_MAX_TVERTS) {
+        ++csTerrainDropped;
+        return;
+    }
+    int p = csPatchCount++;
+    csPatchNx[p] = nx; csPatchNz[p] = nz;
+    csPatchGx[p] = gx; csPatchGz[p] = gz;
+    csPatchBox[p * 4] = csGrid[gx];
+    csPatchBox[p * 4 + 1] = csGrid[gz];
+    csPatchBox[p * 4 + 2] = csGrid[gx + nx];
+    csPatchBox[p * 4 + 3] = csGrid[gz + nz];
+    int v0 = csTVUsed;
+    csPatchV0[p] = v0;
+    float top = 0.0f;
+    for (int j = 0; j <= nz; ++j) {
+        for (int i = 0; i <= nx; ++i) {
+            float x = csGrid[gx + i], z = csGrid[gz + j];
+            float h = cs_feature_height(kind, x, z);
+            if (i == 0 || j == 0 || i == nx || j == nz) h = 0.0f; // seamless border
+            float *v = &csTV[csTVUsed * 3];
+            v[0] = x; v[1] = h; v[2] = z;
+            ++csTVUsed;
+            if (h > top) top = h;
+        }
+    }
+    if (top > csTerrainTop) csTerrainTop = top;
+    int row = nx + 1;
+    int xs[64], zs[64];
+    for (int k = 0; k < CS_LODS; ++k) {
+        // Grid lines kept at this level: every s-th, and always the last;
+        // an axis with too few cells keeps all of them.
+        int s = 1 << k;
+        int sx = nx >= 2 * s ? s : 1, sz = nz >= 2 * s ? s : 1;
+        int cx = 0, cz = 0;
+        for (int i = 0; i < nx; i += sx) xs[cx++] = i;
+        xs[cx] = nx;
+        for (int j = 0; j < nz; j += sz) zs[cz++] = j;
+        zs[cz] = nz;
+        csPatchT0[p * CS_LODS + k] = csTTUsed;
+        for (int b = 0; b < cz; ++b) {
+            for (int a = 0; a < cx; ++a) {
+                int c00 = v0 + zs[b] * row + xs[a], c10 = v0 + zs[b] * row + xs[a + 1];
+                int c01 = v0 + zs[b + 1] * row + xs[a], c11 = v0 + zs[b + 1] * row + xs[a + 1];
+                uint colour = ((a + b) & 1) ? colourB : colourA;
+                // Split along (i, j)-(i+1, j+1), the same as cs_ground().
+                cs_add_triangle(c00, c10, c11, colour);
+                cs_add_triangle(c00, c11, c01, colour);
+            }
+        }
+        csPatchTn[p * CS_LODS + k] = csTTUsed - csPatchT0[p * CS_LODS + k];
+    }
+    float x0 = csPatchBox[p * 4], z0 = csPatchBox[p * 4 + 1];
+    float x1 = csPatchBox[p * 4 + 2], z1 = csPatchBox[p * 4 + 3];
+    float hx = (x1 - x0) * 0.5f, hz = (z1 - z0) * 0.5f, hy = top * 0.5f;
+    csPatchCell[p] = cs_minf((x1 - x0) / (float)nx, (z1 - z0) / (float)nz);
+    csPatchSphere[p * 4] = x0 + hx;
+    csPatchSphere[p * 4 + 1] = hy;
+    csPatchSphere[p * 4 + 2] = z0 + hz;
+    csPatchSphere[p * 4 + 3] = sqrtf(hx * hx + hy * hy + hz * hz);
+}
+
+void cs_terrain_init() {
+    csPatchCount = 0; csGridUsed = 0; csTVUsed = 0; csTTUsed = 0; csTerrainTop = 0.0f;
+    int gx, gz;
+    // Speed bumps: x skirts, then each bump sampled at five points.
+    gx = csGridUsed;
+    cs_grid_push(-7.3f); cs_grid_push(-7.0f); cs_grid_push(7.0f); cs_grid_push(7.3f);
+    gz = csGridUsed;
+    for (int k = 0; k < 4; ++k)
+        for (int s = 0; s <= 4; ++s) cs_grid_push(40.0f + 7.0f * (float)k + 0.225f * (float)s);
+    cs_patch_add(CS_F_BUMPS, gx, 3, gz, 19, 0x20c8f0u, 0x2a2a2au);
+    // Jump: kicker and landing deck.
+    gx = csGridUsed;
+    cs_grid_push(-3.3f); cs_grid_push(-3.0f); cs_grid_push(3.0f); cs_grid_push(3.3f);
+    gz = csGridUsed;
+    cs_grid_push(100.0f); cs_grid_push(102.0f); cs_grid_push(104.0f); cs_grid_push(105.5f);
+    cs_grid_push(107.0f); cs_grid_push(108.0f); cs_grid_push(108.4f);
+    cs_patch_add(CS_F_KICKER, gx, 3, gz, 6, 0x1878e8u, 0x2090ffu);
+    gx = csGridUsed;
+    cs_grid_push(-4.4f); cs_grid_push(-4.0f); cs_grid_push(4.0f); cs_grid_push(4.4f);
+    gz = csGridUsed;
+    cs_grid_push(115.6f); cs_grid_push(116.0f);
+    cs_grid_uniform(120.0f, 136.0f, 4);
+    cs_patch_add(CS_F_LANDING, gx, 3, gz, 5, 0x1878e8u, 0x2090ffu);
+    // Hill: 4 m cells.
+    gx = csGridUsed; cs_grid_uniform(40.0f, 80.0f, 10);
+    gz = csGridUsed; cs_grid_uniform(10.0f, 50.0f, 10);
+    cs_patch_add(CS_F_HILL, gx, 10, gz, 10, 0x3c9a46u, 0x34883du);
+    // Moguls: 2 m cells, four per bump.
+    gx = csGridUsed; cs_grid_uniform(-72.0f, -48.0f, 12);
+    gz = csGridUsed; cs_grid_uniform(18.0f, 42.0f, 12);
+    cs_patch_add(CS_F_MOGULS, gx, 12, gz, 12, 0x4a7aa8u, 0x3f6a94u);
+    // Twist road: 1 m cells along z.
+    gx = csGridUsed;
+    cs_grid_push(20.0f); cs_grid_push(20.3f); cs_grid_push(23.6f); cs_grid_push(24.4f);
+    cs_grid_push(27.7f); cs_grid_push(28.0f);
+    gz = csGridUsed; cs_grid_uniform(10.0f, 30.0f, 20);
+    cs_patch_add(CS_F_TWIST, gx, 5, gz, 20, 0xa08a70u, 0x8c7860u);
+    // Banked ring: 4 m cells.
+    gx = csGridUsed; cs_grid_uniform(-32.0f, 32.0f, 16);
+    gz = csGridUsed; cs_grid_uniform(-112.0f, -48.0f, 16);
+    cs_patch_add(CS_F_BERM, gx, 16, gz, 16, 0x3030d8u, 0xe8e8e8u);
+    // Curb platform.
+    gx = csGridUsed;
+    cs_grid_push(-30.05f); cs_grid_push(-30.0f); cs_grid_push(-20.0f); cs_grid_push(-19.95f);
+    gz = csGridUsed;
+    cs_grid_push(51.95f); cs_grid_push(52.0f); cs_grid_push(68.0f); cs_grid_push(68.05f);
+    cs_patch_add(CS_F_CURB, gx, 3, gz, 3, 0xb4b4b4u, 0xa8a8a8u);
+    // Side slope.
+    gx = csGridUsed;
+    cs_grid_push(30.0f); cs_grid_push(37.5f); cs_grid_push(45.0f); cs_grid_push(47.0f);
+    gz = csGridUsed;
+    cs_grid_uniform(55.0f, 115.0f, 6);
+    cs_patch_add(CS_F_WEDGE, gx, 3, gz, 6, 0x9a5ab0u, 0x8a4ea0u);
+}
+
+// ---- Height queries ---------------------------------------------------------------
+
+// Index i of the grid cell with g[i] <= v < g[i+1], for g[0] <= v < g[n].
+CS_HOT int cs_grid_cell(int first, int n, float v) {
+    int lo = 0, hi = n;
+    while (hi - lo > 1) {
+        int mid = (lo + hi) >> 1;
+        if (csGrid[first + mid] <= v) lo = mid; else hi = mid;
+    }
+    return lo;
+}
+
+// Ground height at (x, z). Writes the unit surface normal to n[0..2]. Uses
+// exactly the drawn triangles.
+CS_HOT float cs_ground(float x, float z, float *n) {
+    for (int p = 0; p < csPatchCount; ++p) {
+        const float *box = &csPatchBox[p * 4];
+        if (x <= box[0] || z <= box[1] || x >= box[2] || z >= box[3]) continue;
+        int gx = csPatchGx[p], gz = csPatchGz[p], nx = csPatchNx[p];
+        int i = cs_grid_cell(gx, nx, x);
+        int j = cs_grid_cell(gz, csPatchNz[p], z);
+        float xa = csGrid[gx + i], xb = csGrid[gx + i + 1];
+        float za = csGrid[gz + j], zb = csGrid[gz + j + 1];
+        float dx = xb - xa, dz = zb - za;
+        float u = (x - xa) / dx, v = (z - za) / dz;
+        int row = nx + 1;
+        int a = csPatchV0[p] + j * row + i;
+        float h00 = csTV[a * 3 + 1], h10 = csTV[(a + 1) * 3 + 1];
+        float h01 = csTV[(a + row) * 3 + 1], h11 = csTV[(a + row + 1) * 3 + 1];
+        float sx, sz, h;   // slopes dh/dx, dh/dz
+        if (u >= v) {      // triangle (i,j), (i+1,j), (i+1,j+1)
+            sx = (h10 - h00) / dx;
+            sz = (h11 - h10) / dz;
+            h = h00 + u * (h10 - h00) + v * (h11 - h10);
+        } else {           // triangle (i,j), (i+1,j+1), (i,j+1)
+            sz = (h01 - h00) / dz;
+            sx = (h11 - h01) / dx;
+            h = h00 + v * (h01 - h00) + u * (h11 - h01);
+        }
+        float k = 1.0f / sqrtf(1.0f + sx * sx + sz * sz);
+        n[0] = -sx * k; n[1] = k; n[2] = -sz * k;
+        return h;
+    }
+    n[0] = 0.0f; n[1] = 1.0f; n[2] = 0.0f;
+    return 0.0f;
+}
+
+#endif

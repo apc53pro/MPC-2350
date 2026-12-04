@@ -12,7 +12,7 @@
 #define MC_WORLD_NAME_CAP 80
 #define MC_WORLD_PATH_CAP MC_GAME_PATH_CAP
 #define MC_WORLD_LABEL_BYTES 256
-#define MC_WORLD_BG_WORDS 64
+#define MC_WORLD_BG_WORDS (64 * MC_PIXEL_BYTES)
 #define MC_WORLD_SAVE_VERSION 19132
 #define MC_WORLD_LIST_TOP 32
 #define MC_WORLD_LIST_BOTTOM 176
@@ -46,6 +46,9 @@ struct MCWorldInfo {
 
 /* Implemented after this screen because it consumes MCWorldInfo. */
 void mc_world_bootstrap_wait(struct MCWorldInfo *world);
+#ifdef MC10_WORLD_EDIT
+void mc_create_world_run(void);
+#endif
 
 struct MCWorldInfo mc_world_list[MC_WORLD_MAX];
 struct MCWorldInfo *mc_world_loaded;
@@ -374,9 +377,12 @@ int mc_world_init(void)
     uint bytes;
     mc_world_ready = 0;
     if (!mc_asset_read_payload("gui/background.png", mc_world_background,
-                               256, &bytes) || bytes != 256) return 0;
+                               256*MC_PIXEL_BYTES, &bytes) || bytes != 256*MC_PIXEL_BYTES) return 0;
     if (!mc_asset_read_payload("mc10/select_world/labels", mc_world_labels,
                                MC_WORLD_LABEL_BYTES, &bytes)) return 0;
+#ifdef MC10_NANO_GPU
+    mc_gpu_static_region(mc_world_background, sizeof(mc_world_background));
+#endif
     mc_world_bind_labels();
     mc_world_init_buttons();
     mc_world_scan();
@@ -386,11 +392,15 @@ int mc_world_init(void)
 
 void mc_world_draw_tiled_background(void)
 {
+#ifdef MC10_NANO_GPU
+    mc_gpu_tiled_background(16, mc_world_background);
+#else
     int y;
     int x;
     for (y = 0; y < MC_SCREEN_HEIGHT; y = y + 16)
         for (x = 0; x < MC_SCREEN_WIDTH; x = x + 16)
             narm_half_blit(x, y, 16, 16, mc_world_background);
+#endif
 }
 
 void mc_world_div_u64_small(uint hi, uint lo, uint divisor,
@@ -649,7 +659,11 @@ int mc_world_activate_pointer(void)
             mc_world_loaded = &mc_world_list[mc_world_selected];
             mc_world_loaded_wait();
         }
+#ifdef MC10_WORLD_EDIT
+        else if (button == 3) mc_create_world_run();
+#else
         else if (button == 3) mc_world_placeholder("CREATE WORLD PENDING");
+#endif
         else if (button == 6) mc_world_placeholder("RENAME WORLD PENDING");
         else if (button == 2) mc_world_placeholder("DELETE WORLD PENDING");
 #ifdef MC10_MOUSE

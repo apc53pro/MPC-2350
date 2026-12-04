@@ -55,6 +55,23 @@ Scanner s=new Scanner(new File(args[1]));s.useLocale(Locale.ROOT);SkyOracle o=ne
         assert sum(v!=0 for v in canvas)==100
         lib.fixture_triangle((C.c_float*9)(-10000,-10000,1,20000,-10000,1,0,20000,1),0x808080,0)
         assert all(v==0x808080 for v in canvas)
+        gpu_dll=tmp/'sky_gpu.dll'
+        subprocess.run(['gcc','-shared','-O2','-fno-strict-aliasing','-ffp-contract=off',
+                        '-DMC10_NANO_GPU',str(ROOT/'tests/sky_fixture.c'),'-o',str(gpu_dll)],check=True)
+        gpu=C.CDLL(str(gpu_dll))
+        gpu.fixture_triangle.argtypes=lib.fixture_triangle.argtypes
+        fast_canvas=(C.c_uint32*76800).in_dll(gpu,'mc_sky_canvas')
+        C.memset(canvas,0,C.sizeof(canvas))
+        triangle_cases=[(-10000,-10000,20000,-10000,0,20000),
+                        (0.5,0.5,320.5,0.5,0.5,240.5),(0,0,16,0,16,16),(0,0,16,16,0,16)]
+        triangle_cases.extend(tuple(rng.uniform(-512,832) for _ in range(6)) for _ in range(140))
+        for i,coords in enumerate(triangle_cases):
+            values=(C.c_float*9)(coords[0],coords[1],1,coords[2],coords[3],1,coords[4],coords[5],1)
+            color=(i+1)*0x010101
+            lib.fixture_triangle(values,color,0)
+            gpu.fixture_triangle(values,color,0)
+            assert bytes(canvas)==bytes(fast_canvas),coords
         import _ctypes;_ctypes.FreeLibrary(lib._handle)
-    print(f'Sky: PASS {len(rows)} exact owned-Java colors; original780star quads, CRC/payload, additive triangle seam and offscreen clipping')
+        _ctypes.FreeLibrary(gpu._handle)
+    print(f'Sky: PASS {len(rows)} exact owned-Java colors, 780 original stars, asset CRC, blend seams and {len(triangle_cases)} exact fast sky triangles')
 if __name__=='__main__':run()

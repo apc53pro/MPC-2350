@@ -6,7 +6,11 @@
 #ifdef MC10_WORLD_SYSTEMS
 uint mc_sky_texture[9216];
 float mc_sky_stars[1500*12];
+#ifdef MC10_NANO_GPU
+#define mc_sky_canvas (&mc_gpu_log[MC_GPU_LOG_WORDS-MC_GPU_SKY_CANVAS_WORDS])
+#else
 uint mc_sky_canvas[76800];
+#endif
 int mc_sky_count,mc_sky_ready;
 float mc_sky_red,mc_sky_green,mc_sky_blue,mc_sky_angle,mc_sky_sin,mc_sky_cos;
 struct MCSkyVertex {float x;float y;float z;float u;float v;float a;};
@@ -15,10 +19,12 @@ struct MCSkyVertex mc_sky_clip[8];
 struct MCSkyVertex mc_sky_projected[8];
 int mc_third_interpolated_eye_y(float partial);
 uint mc_sky_crc(uint crc,char *bytes,int length)
-{int i,b;for(i=0;i<length;i=i+1){crc=crc^((uint)bytes[i]&255);for(b=0;b<8;b=b+1)crc=(crc>>1)^((crc&1)?0xedb88320:0);}return crc;}
+{return mc_crc32_update(crc,(const unsigned char *)bytes,(uint)length);}
 int mc_sky_init(void)
 {
-    uint header[8],crc;mc_sky_ready=0;
+    uint header[8],crc;
+    if(mc_sky_ready)return 1; /* verified data is read-only */
+    mc_sky_ready=0;
     if(narm_file_read(mc_sky_path,header,0,32,mc_game_storage)!=32)return 0;
     if(header[0]!=0x4b53434d||header[1]!=1||header[2]>1500||header[3]!=32||header[4]!=36864||header[5]!=36864+header[2]*48)return 0;
     if(narm_file_read(mc_sky_path,mc_sky_texture,32,36864,mc_game_storage)!=36864)return 0;
@@ -74,6 +80,109 @@ float mc_sky_edge(struct MCSkyVertex *a,struct MCSkyVertex *b,float x,float y)
 {return (b->x-a->x)*(y-a->y)-(b->y-a->y)*(x-a->x);}
 int mc_sky_top_left(struct MCSkyVertex *a,struct MCSkyVertex *b)
 {return b->y<a->y||(b->y==a->y&&b->x>a->x);}
+#ifdef MC10_NANO_GPU
+/* GPU sky: the canvas holds only tiles touched by blended or textured
+ * polygons (sunrise fan, sun, moon, stars). Each touched 16x16 tile is first
+ * filled with the base color. Untouched tiles are the pass clear color. Solid
+ * polygons (the lower planes) become GPU flat triangles drawn after the tiles,
+ * in the same order as the CPU canvas would have painted them. */
+uint mc_sky_base;
+uint mc_sky_touched[10];
+#define MC_SKY_SOLID_LIMIT 64
+float mc_sky_solid_xy[MC_SKY_SOLID_LIMIT*6];
+uint mc_sky_solid_rgb[MC_SKY_SOLID_LIMIT];
+int mc_sky_solid_count;
+void mc_sky_flush_solids(void);
+void mc_sky_touch(int x0,int y0,int x1,int y1)
+{
+    int tx,ty,tile,row,col;uint *top;
+    if(mc_sky_solid_count)mc_sky_flush_solids();
+    for(ty=y0>>4;ty<=(y1>>4);ty=ty+1)for(tx=x0>>4;tx<=(x1>>4);tx=tx+1)
+    {
+        tile=ty*20+tx;
+        if(mc_sky_touched[tile>>5]&(1u<<(tile&31)))continue;
+        mc_sky_touched[tile>>5]|=1u<<(tile&31);
+        top=mc_sky_canvas+ty*5120+tx*16;
+        for(row=0;row<16;row=row+1)
+        {
+            uint *p=top+row*320;
+            for(col=0;col<16;col=col+4){p[col]=mc_sky_base;p[col+1]=mc_sky_base;p[col+2]=mc_sky_base;p[col+3]=mc_sky_base;}
+        }
+    }
+}
+int mc_sky_contains(float value,int top_left)
+{
+    return value>0 || (value==0 && top_left);
+}
+
+/* An edge is monotone in both pixel axes. Its extreme corners prove that
+ * every sample in this rectangle is inside, or that none can be inside. */
+int mc_sky_solid_edge(struct MCSkyVertex *a,struct MCSkyVertex *b,
+                      float x0,float y0,float x1,float y1,int inclusive)
+{
+    int reverse_x=b->y>a->y, reverse_y=b->x<a->x;
+    float low=mc_sky_edge(a,b,reverse_x?x1:x0,reverse_y?y1:y0);
+    if (mc_sky_contains(low,inclusive)) return 1;
+    float high=mc_sky_edge(a,b,reverse_x?x0:x1,reverse_y?y0:y1);
+    return mc_sky_contains(high,inclusive)?0:-1;
+}
+
+__prefer_sram void mc_sky_solid(struct MCSkyVertex *a,struct MCSkyVertex *b,struct MCSkyVertex *c,
+                                int x0,int y0,int x1,int y1,uint color,int tl0,int tl1,int tl2)
+{
+    for (int y=y0;y<=y1;y+=16) for (int x=x0;x<=x1;x+=16)
+    {
+        int right=mc_gpu_min(x+15,x1), bottom=mc_gpu_min(y+15,y1);
+        float l=(float)x+.5f,r=(float)right+.5f,t=(float)y+.5f,d=(float)bottom+.5f;
+        int ab=mc_sky_solid_edge(a,b,l,t,r,d,tl2);
+        if (ab<0) continue;
+        int bc=mc_sky_solid_edge(b,c,l,t,r,d,tl0);
+        if (bc<0) continue;
+        int ca=mc_sky_solid_edge(c,a,l,t,r,d,tl1);
+        if (ca<0) continue;
+        if (ab && bc && ca)
+        {
+            for (int row=y;row<=bottom;++row)
+                for (int col=x;col<=right;++col) mc_sky_canvas[row*320+col]=color;
+            continue;
+        }
+        for (int row=y;row<=bottom;++row) for (int col=x;col<=right;++col)
+        {
+            float px=(float)col+.5f,py=(float)row+.5f;
+            if ((ab || mc_sky_contains(mc_sky_edge(a,b,px,py),tl2)) &&
+                (bc || mc_sky_contains(mc_sky_edge(b,c,px,py),tl0)) &&
+                (ca || mc_sky_contains(mc_sky_edge(c,a,px,py),tl1)))
+                mc_sky_canvas[row*320+col]=color;
+        }
+    }
+}
+/* A blended polygon after queued solids: paint the solids on the CPU first,
+ * preserving the source drawing order. Normal frames never take this path. */
+void mc_sky_flush_solids(void)
+{
+    int i,count=mc_sky_solid_count,x0,y0,x1,y1;float left,right,top,bottom,*q;
+    struct MCSkyVertex a,b,c,*pb,*pc,*swap;
+    mc_sky_solid_count=0;
+    for(i=0;i<count;i=i+1)
+    {
+        q=&mc_sky_solid_xy[i*6];
+        a.x=q[0];a.y=q[1];b.x=q[2];b.y=q[3];c.x=q[4];c.y=q[5];pb=&b;pc=&c;
+        float area=mc_sky_edge(&a,pb,pc->x,pc->y);
+        if(area==0)continue;
+        if(area<0){swap=pb;pb=pc;pc=swap;}
+        left=a.x;if(pb->x<left)left=pb->x;if(pc->x<left)left=pc->x;
+        right=a.x;if(pb->x>right)right=pb->x;if(pc->x>right)right=pc->x;
+        top=a.y;if(pb->y<top)top=pb->y;if(pc->y<top)top=pc->y;
+        bottom=a.y;if(pb->y>bottom)bottom=pb->y;if(pc->y>bottom)bottom=pc->y;
+        if(left>=320||right<0||top>=240||bottom<0)continue;
+        x0=left<0?0:(int)left;x1=right>=319?319:(int)right;y0=top<0?0:(int)top;y1=bottom>=239?239:(int)bottom;
+        mc_sky_touch(x0,y0,x1,y1);
+        mc_sky_solid(&a,pb,pc,x0,y0,x1,y1,mc_sky_solid_rgb[i],
+                     mc_sky_top_left(pb,pc),mc_sky_top_left(pc,&a),mc_sky_top_left(&a,pb));
+    }
+}
+#endif
+
 void mc_sky_triangle(int ia,int ib,int ic,int texture,uint color,int additive)
 {
     struct MCSkyVertex *a=&mc_sky_projected[ia],*b=&mc_sky_projected[ib],*c=&mc_sky_projected[ic],*swap;
@@ -87,6 +196,18 @@ void mc_sky_triangle(int ia,int ib,int ic,int texture,uint color,int additive)
     if(left>=320||right<0||top>=240||bottom<0)return;
     x0=left<0?0:(int)left;x1=right>=319?319:(int)right;y0=top<0?0:(int)top;y1=bottom>=239?239:(int)bottom;
     tl0=mc_sky_top_left(b,c);tl1=mc_sky_top_left(c,a);tl2=mc_sky_top_left(a,b);
+#ifdef MC10_NANO_GPU
+    if (texture<0 && !additive && a->a==a->z && b->a==b->z && c->a==c->z)
+    {
+        if(mc_sky_solid_count==MC_SKY_SOLID_LIMIT)mc_sky_flush_solids();
+        float *q=&mc_sky_solid_xy[mc_sky_solid_count*6];
+        q[0]=a->x;q[1]=a->y;q[2]=b->x;q[3]=b->y;q[4]=c->x;q[5]=c->y;
+        mc_sky_solid_rgb[mc_sky_solid_count]=color;
+        mc_sky_solid_count=mc_sky_solid_count+1;
+        return;
+    }
+    mc_sky_touch(x0,y0,x1,y1);
+#endif
     for(y=y0;y<=y1;y=y+1)for(x=x0;x<=x1;x=x+1)
     {
         px=(float)x+.5f;py=(float)y+.5f;w0=mc_sky_edge(b,c,px,py);w1=mc_sky_edge(c,a,px,py);w2=mc_sky_edge(a,b,px,py);
@@ -106,7 +227,7 @@ void mc_sky_triangle(int ia,int ib,int ic,int texture,uint color,int additive)
         if(additive){dr=dr+sr*alpha;dg=dg+sg*alpha;db=db+sb*alpha;}
         else {dr=dr*(1-alpha)+sr*alpha;dg=dg*(1-alpha)+sg*alpha;db=db*(1-alpha)+sb*alpha;}
         if(dr>255)dr=255;if(dg>255)dg=255;if(db>255)db=255;
-        mc_sky_canvas[y*320+x]=(uint)(dr+.5f)|((uint)(dg+.5f)<<8)|((uint)(db+.5f)<<16);
+        mc_sky_canvas[y*320+x]=(dst&0xff000000u)|(uint)(dr+.5f)|((uint)(dg+.5f)<<8)|((uint)(db+.5f)<<16);
     }
 }
 void mc_sky_polygon(int input_count,int texture,uint color,int additive)
@@ -173,7 +294,13 @@ void mc_sky_draw(float partial)
     if(!mc_sky_ready)return;
     mc_sky_angle=mc_world_celestial_angle(partial);value=mc_sky_angle*6.283185482f;mc_sky_sin=narm_sin(value);mc_sky_cos=narm_cos(value);
     mc_sky_colors(partial);color=mc_sky_rgb(mc_sky_red,mc_sky_green,mc_sky_blue);
+#ifdef MC10_NANO_GPU
+    mc_gpu_sky_canvas_live=1;
+    mc_sky_base=color;mc_sky_solid_count=0;
+    for(i=0;i<10;i=i+1)mc_sky_touched[i]=0;
+#else
     for(i=0;i<76800;i=i+1)mc_sky_canvas[i]=color;
+#endif
     /* Source sunrise triangle fan, same 16 rim vertices and alpha falloff. */
     value=mc_math_cos(mc_sky_angle*3.141592741f*2.0f);
     if(value>=-.4f&&value<=.4f)
@@ -208,9 +335,17 @@ void mc_sky_draw(float partial)
         }
     }
     mc_sky_lower(partial);
+#ifdef MC10_NANO_GPU
+    mc_gpu_sky(mc_sky_canvas,mc_sky_base,mc_sky_touched);
+    mc_gpu_sky_canvas_live=0;
+    for(i=0;i<mc_sky_solid_count;i=i+1)
+        mc_gpu_sky_triangle(&mc_sky_solid_xy[i*6],mc_sky_solid_rgb[i]);
+    mc_sky_solid_count=0;
+#else
     packed=(unsigned char *)&mc_asset_pixels[0];
     for(i=0;i<76800;i=i+1){color=mc_sky_canvas[i];packed[i]=(unsigned char)((color&0xe0)|((color>>11)&0x1c)|((color>>22)&3));}
     narm_half_blit(0,0,320,240,mc_asset_pixels);
+#endif
 }
 #endif
 

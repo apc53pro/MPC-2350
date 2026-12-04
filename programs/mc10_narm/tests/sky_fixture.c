@@ -24,6 +24,11 @@ int mc_biome_query(int x,int z,struct MCBiomeSample *sample){sample->temperature
 float mc_render_camera[18];uint mc_asset_pixels[19200];
 float mc_render_double_to_float(struct MCJDouble *v){return mc_fp_to_f32(mc_fp_bits(v->lo,v->hi));}
 int mc_third_interpolated_eye_y(float partial){return mc_fp_bits(mc_runtime_player.pos_y.lo,mc_runtime_player.pos_y.hi);}
+#ifdef MC10_NANO_GPU
+#define __prefer_sram
+static int mc_gpu_min(int a,int b){return a<b?a:b;}
+static void mc_gpu_sky(uint *canvas){(void)canvas;}
+#endif
 #include "../src/mc10_cos_celestial.tc"
 #include "../src/mc10_world_clock.tc"
 #include "../src/mc10_sky.tc"

@@ -1,0 +1,513 @@
+#ifndef CS_MENU_TCH
+#define CS_MENU_TCH
+
+// Esc menu: five tabs, VEHICLES (each car's setup and paint), PHYSICS,
+// GRAPHICS, AUDIO and CONTROLS (key bindings, stick sensitivity), driven by
+// the mouse. The game is paused while it is open. The rows themselves (labels, ranges, what they change) are in
+// cs_menu_rows.tch; this file lays them out, draws them and handles input.
+//
+// Number fields: "-" and "+" step the value (hold to repeat), the mouse wheel
+// over a row steps it too, and a click on the value box lets you type a
+// value (Enter applies it, clamped to the field's range; Esc cancels). A
+// typed value always goes to the row and car it was typed for: changing the
+// tab or the car applies it first. Switches flip on a click; choices and
+// paint swatches select on a click. A click on a key binding listens for the
+// next key or mouse button and binds it (the left button and a few keys
+// cannot be bound); Esc or a click cancels. Buttons: RESUME, DEFAULTS (this tab;
+// on VEHICLES, the car shown) and QUIT.
+//
+// GPU cost: menu frames never clear. The frozen scene stays in both colour
+// buffers (the SDK copies only changed tiles between them), the panel's
+// records are drawn again only when something on it changes, and the mouse
+// pointer uses the SDK's saved-background pointer. An idle menu frame sends
+// no records at all.
+
+#include "cs_menu_rows.tch"
+#include "cs_config.tch"
+#include "cs_config_file.tch"
+
+// The tab bar: five tabs of CS_TAB_W pixels from x 16 (to 523), then
+// "ESC BACK" from x 529.
+#define CS_TAB_W 100
+#define CS_TAB_STEP 102
+
+// ---- State ----------------------------------------------------------------------------
+
+#define CS_ID_NONE (-1)
+#define CS_ID_RESUME 400
+#define CS_ID_DEFAULTS 401
+#define CS_ID_QUIT 402
+#define CS_ID_TAB 1000        // + tab
+#define CS_ID_CAR 1100        // + car
+#define CS_ID_ROW 10000       // + tab * 1000 + row * 16 + part
+
+int csMenuOpen, csMenuDirty, csMenuQuit, csMenuSceneNeeded;
+int csMenuHover = CS_ID_NONE;
+int csMenuHeld = CS_ID_NONE;      // a "-" or "+" held for auto-repeat
+uint csMenuHoldNext;
+uint csMenuOpenedAt;
+int csMenuMouseX = 320, csMenuMouseY = 240;
+uint csMenuButtons;
+// The value being typed: its tab, row, car and part (row -1: none).
+int csMenuEditTab, csMenuEditRow = -1, csMenuEditCar, csMenuEditPart;
+// CONTROLS: the binding that waits for a key (-1: none), and until when its
+// box says that the key cannot be bound (ms, 0: it does not).
+int csMenuBindRow = -1;
+uint csMenuRefusedUntil;
+char csMenuText[12];
+int csMenuTextLen;
+
+// ---- Layout ----------------------------------------------------------------------------
+
+#define CS_MENU_X0 8
+#define CS_MENU_X1 631
+#define CS_MENU_Y0 4
+#define CS_MENU_Y1 475
+#define CS_LABEL_X 20
+#define CS_CTRL_X 330
+#define CS_CAR_Y 40           // VEHICLES: the car selector
+#define CS_BUTTON_Y 448
+#define CS_CHOICE_W 84
+#define CS_CHOICE_STEP 88
+#define CS_SWATCH_STEP 22
+#define CS_RGB_STEP 98
+#define CS_BIND_W 142
+
+int cs_row_id(int tab, int row, int part) { return CS_ID_ROW + tab * 1000 + row * 16 + part; }
+
+int cs_in(int x, int y, int x0, int y0, int x1, int y1) {
+    return x >= x0 && x <= x1 && y >= y0 && y <= y1;
+}
+
+// The part of row (kind) under x, or -1. Numbers: 0 "-", 1 box, 2 "+";
+// RGB: channel * 3 + the same; choices and swatches: their index;
+// switches and bindings: 0.
+int cs_row_part(int tab, int row, int x) {
+    int kind = cs_row_kind(tab, row);
+    if (kind == CS_ROW_NUMBER) {
+        if (x >= CS_CTRL_X && x <= CS_CTRL_X + 21) return 0;
+        if (x >= CS_CTRL_X + 26 && x <= CS_CTRL_X + 115) return 1;
+        if (x >= CS_CTRL_X + 120 && x <= CS_CTRL_X + 141) return 2;
+    } else if (kind == CS_ROW_SWITCH) {
+        if (x >= CS_CTRL_X && x <= CS_CTRL_X + 43) return 0;
+    } else if (kind == CS_ROW_CHOICE) {
+        for (int k = 0; k < cs_row_choices(tab, row); ++k) {
+            int x0 = CS_CTRL_X + k * CS_CHOICE_STEP;
+            if (x >= x0 && x <= x0 + CS_CHOICE_W - 1) return k;
+        }
+    } else if (kind == CS_ROW_SWATCH) {
+        for (int k = 0; k < CS_SWATCHES; ++k) {
+            int x0 = CS_CTRL_X + k * CS_SWATCH_STEP;
+            if (x >= x0 && x <= x0 + 15) return k;
+        }
+    } else if (kind == CS_ROW_BIND) {
+        if (x >= CS_CTRL_X && x <= CS_CTRL_X + CS_BIND_W - 1) return 0;
+    } else {
+        for (int g = 0; g < 3; ++g) {
+            int x0 = CS_CTRL_X + g * CS_RGB_STEP;
+            if (x >= x0 && x <= x0 + 15) return g * 3;
+            if (x >= x0 + 18 && x <= x0 + 63) return g * 3 + 1;
+            if (x >= x0 + 66 && x <= x0 + 81) return g * 3 + 2;
+        }
+    }
+    return -1;
+}
+
+int cs_menu_hit(int x, int y) {
+    for (int t = 0; t < CS_TABS; ++t)
+        if (cs_in(x, y, 16 + t * CS_TAB_STEP, 10, 16 + t * CS_TAB_STEP + CS_TAB_W - 1, 29)) return CS_ID_TAB + t;
+    if (csMenuTab == CS_TAB_VEHICLES)
+        for (int i = 0; i < CS_CARS; ++i)
+            if (cs_in(x, y, 16 + i * 156, CS_CAR_Y, 163 + i * 156, CS_CAR_Y + 19)) return CS_ID_CAR + i;
+    for (int r = 0; r < cs_tab_rows(csMenuTab); ++r) {
+        int ry = cs_row_y(csMenuTab, r);
+        if (y < ry || y > ry + CS_ROW_H - 1) continue;
+        int part = cs_row_part(csMenuTab, r, x);
+        if (part >= 0) return cs_row_id(csMenuTab, r, part);
+    }
+    if (cs_in(x, y, 20, CS_BUTTON_Y, 131, CS_BUTTON_Y + 21)) return CS_ID_RESUME;
+    if (cs_in(x, y, 148, CS_BUTTON_Y, 267, CS_BUTTON_Y + 21)) return CS_ID_DEFAULTS;
+    if (cs_in(x, y, 532, CS_BUTTON_Y, 615, CS_BUTTON_Y + 21)) return CS_ID_QUIT;
+    return CS_ID_NONE;
+}
+
+// The number row of the current tab under (x, y) (for the mouse wheel), or -1.
+int cs_menu_row(int x, int y) {
+    if (x < CS_MENU_X0 || x > CS_MENU_X1) return -1;
+    for (int r = 0; r < cs_tab_rows(csMenuTab); ++r) {
+        int ry = cs_row_y(csMenuTab, r);
+        if (cs_row_kind(csMenuTab, r) == CS_ROW_NUMBER && y >= ry - 1 && y <= ry + CS_ROW_H) return r;
+    }
+    return -1;
+}
+
+float cs_scale10(int decimals) { return decimals == 2 ? 100.0f : decimals == 1 ? 10.0f : 1.0f; }
+
+const char *cs_row_text(int tab, int row, int car, int part) {
+    int dec = cs_row_decimals(tab, row);
+    return cs_number(cs_round(cs_row_get(tab, row, car, part) * cs_scale10(dec)), dec);
+}
+
+// Parses an optionally signed decimal number; returns 0 if there are no digits.
+int cs_parse(const char *t, float *out) {
+    int i = 0, neg = 0, digits = 0;
+    float v = 0.0f, scale = 0.0f;
+    if (t[i] == '-') { neg = 1; ++i; }
+    for (; t[i]; ++i) {
+        char c = t[i];
+        if (c == '.') { if (scale != 0.0f) return 0; scale = 1.0f; continue; }
+        if (c < '0' || c > '9') return 0;
+        ++digits;
+        if (scale != 0.0f) { scale *= 0.1f; v += (float)(c - '0') * scale; }
+        else v = v * 10.0f + (float)(c - '0');
+    }
+    if (!digits) return 0;
+    *out = neg ? -v : v;
+    return 1;
+}
+
+// Applies the value being typed to the row and car it was typed for.
+void cs_menu_commit() {
+    float v;
+    if (csMenuEditRow >= 0 && cs_parse(csMenuText, &v))
+        cs_row_set(csMenuEditTab, csMenuEditRow, csMenuEditCar, csMenuEditPart, v);
+    csMenuEditRow = -1;
+    csMenuDirty = 1;
+}
+
+// Starts typing into row of the current tab (part: the RGB channel, else 0).
+void cs_menu_begin_edit(int row, int part) {
+    csMenuEditTab = csMenuTab;
+    csMenuEditRow = row;
+    csMenuEditCar = csMenuCar;
+    csMenuEditPart = part;
+    const char *t = cs_row_text(csMenuTab, row, csMenuCar, part);
+    csMenuTextLen = 0;
+    while (t[csMenuTextLen] && csMenuTextLen < 10) { csMenuText[csMenuTextLen] = t[csMenuTextLen]; ++csMenuTextLen; }
+    csMenuText[csMenuTextLen] = 0;
+    csMenuDirty = 1;
+}
+
+int cs_menu_editing(int tab, int row, int part) {
+    return csMenuEditRow == row && csMenuEditTab == tab && csMenuEditCar == csMenuCar && csMenuEditPart == part;
+}
+
+void cs_menu_open() {
+    csMenuOpen = 1;
+    csMenuDirty = 1;
+    csMenuEditRow = -1;
+    csMenuBindRow = -1;
+    csMenuHover = CS_ID_NONE;
+    csMenuHeld = CS_ID_NONE;
+    csMenuCar = csActive;       // the car you drive; the tab stays the last one used
+    csMenuOpenedAt = narm_millis();
+    cs_engine_key_cancel(csC);  // E may be let go while paused
+    cs_audio_mute(1);
+#ifndef CS_FRAMES
+    narm_mouse_set_relative_mode(0);   // a free pointer; clears queued events
+#endif
+}
+
+void cs_menu_close() {
+    csMenuOpen = 0;
+    csMenuEditRow = -1;
+    csMenuBindRow = -1;
+    cs_audio_mute(0);
+#ifndef CS_FRAMES
+    cs_config_save();
+    narm_mouse_set_relative_mode(1);
+#endif
+}
+
+// One "-" or "+" step of a number or RGB part (part: 0/2 or channel*3 + 0/2).
+void cs_menu_step(int tab, int row, int part) {
+    int kind = cs_row_kind(tab, row);
+    int channel = kind == CS_ROW_RGB ? part / 3 : 0;
+    float dir = part % 3 == 0 ? -1.0f : 1.0f;
+    cs_row_set(tab, row, csMenuCar, channel, cs_row_get(tab, row, csMenuCar, channel) + dir * cs_row_step(tab, row));
+}
+
+// A key or mouse button for the binding that waits for one.
+void cs_menu_bind(int code) {
+    csMenuDirty = 1;
+    if (cs_bind_set(csMenuBindRow, code)) {
+        csMenuBindRow = -1;
+        return;
+    }
+    csMenuRefusedUntil = (narm_millis() + 1200u) | 1u;
+}
+
+void cs_menu_press(int x, int y) {
+    int id = cs_menu_hit(x, y);
+    int waiting = csMenuBindRow;        // a click ends the wait
+    csMenuBindRow = -1;
+    if (csMenuEditRow >= 0) {
+        // A click anywhere but the box being typed in applies the value.
+        int box = cs_row_id(csMenuEditTab, csMenuEditRow,
+                            cs_row_kind(csMenuEditTab, csMenuEditRow) == CS_ROW_RGB ? csMenuEditPart * 3 + 1 : 1);
+        if (id != box || csMenuEditCar != csMenuCar || csMenuEditTab != csMenuTab) cs_menu_commit();
+    }
+    if (id >= CS_ID_ROW) {
+        int rest = (id - CS_ID_ROW) % 1000;
+        int row = rest / 16, part = rest % 16;
+        int kind = cs_row_kind(csMenuTab, row);
+        if (kind == CS_ROW_NUMBER || kind == CS_ROW_RGB) {
+            if (part % 3 == 1) {
+                int channel = kind == CS_ROW_RGB ? part / 3 : 0;
+                if (!cs_menu_editing(csMenuTab, row, channel)) cs_menu_begin_edit(row, channel);
+            } else {
+                cs_menu_step(csMenuTab, row, part);
+                csMenuHeld = id;
+                csMenuHoldNext = narm_millis() + 400u;
+            }
+        } else if (kind == CS_ROW_SWITCH) {
+            cs_row_set(csMenuTab, row, csMenuCar, 0, cs_row_get(csMenuTab, row, csMenuCar, 0) != 0.0f ? 0.0f : 1.0f);
+        } else if (kind == CS_ROW_CHOICE) {
+            cs_row_set(csMenuTab, row, csMenuCar, 0, (float)part);
+        } else if (kind == CS_ROW_BIND) {
+            if (row != waiting) { csMenuBindRow = row; csMenuRefusedUntil = 0; }
+        } else {
+            cs_row_set(csMenuTab, row, csMenuCar, part, 1.0f);   // swatch
+        }
+    } else if (id >= CS_ID_CAR) {
+        csMenuCar = id - CS_ID_CAR;
+    } else if (id >= CS_ID_TAB) {
+        csMenuTab = id - CS_ID_TAB;
+    } else if (id == CS_ID_RESUME) {
+        cs_menu_close();
+    } else if (id == CS_ID_DEFAULTS) {
+        cs_tab_defaults(csMenuTab, csMenuCar);
+    } else if (id == CS_ID_QUIT) {
+        csMenuQuit = 1;
+    }
+    csMenuDirty = 1;
+}
+
+void cs_menu_key(uint key, uint ch, uint action) {
+    if (csMenuBindRow >= 0) {
+        if (action != NARM_KEY_ACTION_PRESS) return;
+        if (key == NARM_KEY_ESCAPE) { csMenuBindRow = -1; csMenuDirty = 1; }
+        else cs_menu_bind((int)key);
+        return;
+    }
+    if (csMenuEditRow >= 0) {
+        if (key == NARM_KEY_ENTER) cs_menu_commit();
+        else if (key == NARM_KEY_ESCAPE) { csMenuEditRow = -1; }
+        else if (key == NARM_KEY_BACKSPACE) { if (csMenuTextLen) csMenuText[--csMenuTextLen] = 0; }
+        else if (((ch >= '0' && ch <= '9') || ch == '.' || ch == '-') && csMenuTextLen < 7) {
+            csMenuText[csMenuTextLen++] = (char)ch;
+            csMenuText[csMenuTextLen] = 0;
+        }
+        csMenuDirty = 1;
+        return;
+    }
+    // The press that opened the menu may still be queued, and a held Esc
+    // auto-repeats: only a fresh press closes it.
+    if (key == NARM_KEY_ESCAPE && action == NARM_KEY_ACTION_PRESS &&
+        narm_millis() - csMenuOpenedAt > 150u) cs_menu_close();
+}
+
+// ---- Drawing ----------------------------------------------------------------------------
+
+#define CS_MENU_BG 0x2a2420u
+#define CS_MENU_LINE 0x807060u
+#define CS_MENU_BUTTON 0x50483fu
+#define CS_MENU_HOT 0x806e60u
+#define CS_MENU_EDITING 0x9a5a20u
+#define CS_MENU_REFUSED 0x3030c0u
+#define CS_MENU_ON 0x40b048u
+#define CS_MENU_OFF 0x4c4844u
+#define CS_MENU_KNOB 0xe8e8e8u
+#define CS_MENU_PICK 0xc07830u
+
+uint cs_menu_fill(int id, uint normal) { return csMenuHover == id ? CS_MENU_HOT : normal; }
+
+int cs_text_width(const char *t, int scale) {
+    int n = 0;
+    while (t[n]) ++n;
+    return n ? n * 6 * scale - scale : 0;
+}
+
+// Text centred in [x0, x1] on a control at y (16 px tall).
+void cs_text_centred(const char *t, int x0, int x1, int y) {
+    cs_text(t, (x0 + x1 + 1 - cs_text_width(t, 2)) / 2, y + 1, 2, 0xffffffu);
+}
+
+// A value box [x0, x1] at y showing the number, or the text being typed.
+void cs_menu_box(int id, int x0, int x1, int y, int editing, const char *value) {
+    gpu_draw_rect(x0, y, x1, y + CS_ROW_H - 1, editing ? CS_MENU_EDITING : cs_menu_fill(id, CS_MENU_OFF));
+    const char *t = editing ? &csMenuText[0] : value;
+    cs_text(t, x1 - 6 - cs_text_width(t, 2), y + 1, 2, 0xffffffu);
+    if (editing) gpu_draw_rect(x1 - 4, y + 1, x1 - 3, y + CS_ROW_H - 2, 0xffffffu);   // caret
+}
+
+void cs_menu_draw_row(int tab, int row) {
+    int y = cs_row_y(tab, row), car = csMenuCar;
+    int kind = cs_row_kind(tab, row);
+    cs_text(cs_row_label(tab, row), CS_LABEL_X, y + 1, 2, 0xffffffu);
+    int x = CS_CTRL_X;
+    if (kind == CS_ROW_NUMBER) {
+        gpu_draw_rect(x, y, x + 21, y + CS_ROW_H - 1, cs_menu_fill(cs_row_id(tab, row, 0), CS_MENU_BUTTON));
+        cs_text_centred("-", x, x + 21, y);
+        cs_menu_box(cs_row_id(tab, row, 1), x + 26, x + 115, y, cs_menu_editing(tab, row, 0),
+                    cs_row_text(tab, row, car, 0));
+        gpu_draw_rect(x + 120, y, x + 141, y + CS_ROW_H - 1, cs_menu_fill(cs_row_id(tab, row, 2), CS_MENU_BUTTON));
+        cs_text_centred("+", x + 120, x + 141, y);
+    } else if (kind == CS_ROW_SWITCH) {
+        // The track lights up and the knob moves right when on.
+        int on = cs_row_get(tab, row, car, 0) != 0.0f;
+        uint track = on ? CS_MENU_ON : CS_MENU_OFF;
+        if (csMenuHover == cs_row_id(tab, row, 0) && !on) track = CS_MENU_HOT;
+        gpu_draw_rect(x, y, x + 43, y + CS_ROW_H - 1, track);
+        int kx = on ? x + 26 : x + 2;
+        gpu_draw_rect(kx, y + 2, kx + 15, y + CS_ROW_H - 3, CS_MENU_KNOB);
+        cs_text(on ? "ON" : "OFF", x + 52, y + 1, 2, 0xffffffu);
+    } else if (kind == CS_ROW_CHOICE) {
+        int pick = cs_round(cs_row_get(tab, row, car, 0));
+        for (int k = 0; k < cs_row_choices(tab, row); ++k) {
+            int x0 = x + k * CS_CHOICE_STEP;
+            uint fill = pick == k ? CS_MENU_PICK : cs_menu_fill(cs_row_id(tab, row, k), CS_MENU_BUTTON);
+            gpu_draw_rect(x0, y, x0 + CS_CHOICE_W - 1, y + CS_ROW_H - 1, fill);
+            cs_text_centred(cs_row_choice(tab, row, k), x0, x0 + CS_CHOICE_W - 1, y);
+        }
+    } else if (kind == CS_ROW_SWATCH) {
+        int pick = cs_round(cs_row_get(tab, row, car, 0));
+        for (int k = 0; k < CS_SWATCHES; ++k) {
+            int x0 = x + k * CS_SWATCH_STEP;
+            // The chosen (or hovered) swatch gets a frame.
+            if (pick == k || csMenuHover == cs_row_id(tab, row, k))
+                gpu_draw_rect(x0 - 2, y - 2, x0 + 17, y + CS_ROW_H + 1, pick == k ? 0xffffffu : CS_MENU_HOT);
+            gpu_draw_rect(x0, y, x0 + 15, y + CS_ROW_H - 1, cs_swatch(k));
+        }
+    } else if (kind == CS_ROW_BIND) {
+        int waiting = csMenuBindRow == row;
+        uint fill = waiting ? (csMenuRefusedUntil ? CS_MENU_REFUSED : CS_MENU_EDITING) : cs_menu_fill(cs_row_id(tab, row, 0), CS_MENU_OFF);
+        gpu_draw_rect(x, y, x + CS_BIND_W - 1, y + CS_ROW_H - 1, fill);
+        cs_text_centred(!waiting ? cs_bind_name(csBind[row]) : csMenuRefusedUntil ? "NOT ALLOWED" : "PRESS A KEY",
+                        x, x + CS_BIND_W - 1, y);
+    } else {
+        for (int g = 0; g < 3; ++g) {
+            int x0 = x + g * CS_RGB_STEP;
+            gpu_draw_rect(x0, y, x0 + 15, y + CS_ROW_H - 1, cs_menu_fill(cs_row_id(tab, row, g * 3), CS_MENU_BUTTON));
+            cs_text_centred("-", x0, x0 + 15, y);
+            cs_menu_box(cs_row_id(tab, row, g * 3 + 1), x0 + 18, x0 + 63, y, cs_menu_editing(tab, row, g),
+                        cs_row_text(tab, row, car, g));
+            gpu_draw_rect(x0 + 66, y, x0 + 81, y + CS_ROW_H - 1, cs_menu_fill(cs_row_id(tab, row, g * 3 + 2), CS_MENU_BUTTON));
+            cs_text_centred("+", x0 + 66, x0 + 81, y);
+        }
+    }
+}
+
+const char *cs_tab_name(int t) {
+    if (t == CS_TAB_VEHICLES) return "VEHICLES";
+    if (t == CS_TAB_PHYSICS) return "PHYSICS";
+    if (t == CS_TAB_GRAPHICS) return "GRAPHICS";
+    return t == CS_TAB_AUDIO ? "AUDIO" : "CONTROLS";
+}
+
+// "CAR n" and, on the car you drive, "YOU".
+void cs_menu_car_button(int i) {
+    int x0 = 16 + i * 156, y = CS_CAR_Y;
+    uint fill = csMenuCar == i ? CS_MENU_PICK : cs_menu_fill(CS_ID_CAR + i, CS_MENU_BUTTON);
+    gpu_draw_rect(x0, y, x0 + 147, y + 19, fill);
+    gpu_draw_rect(x0 + 4, y + 3, x0 + 17, y + 16, csCars[i].paint);
+    int x = cs_text("CAR ", x0 + 24, y + 3, 2, 0xffffffu);
+    x = cs_text(cs_number(i + 1, 0), x, y + 3, 2, 0xffffffu);
+    if (i == csActive) cs_text(" YOU", x, y + 3, 2, 0xffffffu);
+}
+
+void cs_menu_draw() {
+    gpu_draw_rect(CS_MENU_X0, CS_MENU_Y0, CS_MENU_X1, CS_MENU_Y1, CS_MENU_BG);
+    gpu_draw_rect(CS_MENU_X0, CS_MENU_Y0, CS_MENU_X1, CS_MENU_Y0 + 1, CS_MENU_LINE);
+    gpu_draw_rect(CS_MENU_X0, CS_MENU_Y1 - 1, CS_MENU_X1, CS_MENU_Y1, CS_MENU_LINE);
+    gpu_draw_rect(CS_MENU_X0, CS_MENU_Y0, CS_MENU_X0 + 1, CS_MENU_Y1, CS_MENU_LINE);
+    gpu_draw_rect(CS_MENU_X1 - 1, CS_MENU_Y0, CS_MENU_X1, CS_MENU_Y1, CS_MENU_LINE);
+    for (int t = 0; t < CS_TABS; ++t) {
+        int x0 = 16 + t * CS_TAB_STEP;
+        uint fill = csMenuTab == t ? CS_MENU_PICK : cs_menu_fill(CS_ID_TAB + t, CS_MENU_BUTTON);
+        gpu_draw_rect(x0, 10, x0 + CS_TAB_W - 1, 29, fill);
+        cs_text(cs_tab_name(t), x0 + (CS_TAB_W - cs_text_width(cs_tab_name(t), 2)) / 2, 13, 2, 0xffffffu);
+    }
+    cs_text("ESC BACK", 529, 13, 2, 0xffffffu);
+    gpu_draw_rect(16, 34, 623, 34, CS_MENU_LINE);
+    if (csMenuTab == CS_TAB_VEHICLES)
+        for (int i = 0; i < CS_CARS; ++i) cs_menu_car_button(i);
+    for (int r = 0; r < cs_tab_rows(csMenuTab); ++r) cs_menu_draw_row(csMenuTab, r);
+    gpu_draw_rect(16, CS_BUTTON_Y - 6, 623, CS_BUTTON_Y - 6, CS_MENU_LINE);
+    gpu_draw_rect(20, CS_BUTTON_Y, 131, CS_BUTTON_Y + 21, cs_menu_fill(CS_ID_RESUME, CS_MENU_BUTTON));
+    cs_text_centred("RESUME", 20, 131, CS_BUTTON_Y + 2);
+    gpu_draw_rect(148, CS_BUTTON_Y, 267, CS_BUTTON_Y + 21, cs_menu_fill(CS_ID_DEFAULTS, CS_MENU_BUTTON));
+    cs_text_centred("DEFAULTS", 148, 267, CS_BUTTON_Y + 2);
+    gpu_draw_rect(532, CS_BUTTON_Y, 615, CS_BUTTON_Y + 21, cs_menu_fill(CS_ID_QUIT, CS_MENU_BUTTON));
+    cs_text_centred("QUIT", 532, 615, CS_BUTTON_Y + 2);
+}
+
+// One menu frame: input, then the panel (only if it changed) and the
+// pointer. Returns 0 to quit, 1 to go on, 2 on a GPU fault.
+int cs_menu_frame() {
+#ifndef CS_FRAMES
+    struct NarmMouseState state;
+    struct NarmMouseEvent event;
+    if (narm_mouse_get_state(&state) == 0) {
+        csMenuMouseX = state.x; csMenuMouseY = state.y; csMenuButtons = state.buttons;
+    }
+    while (narm_mouse_poll_event(&event) == 1) {
+        if ((event.type & NARM_MOUSE_EVENT_PRESS) &&
+            (event.changed_buttons & event.buttons & NARM_MOUSE_BUTTON_LEFT))
+            cs_menu_press(event.x, event.y);
+        else if ((event.type & NARM_MOUSE_EVENT_PRESS) && csMenuBindRow >= 0)
+            cs_menu_bind(CS_BIND_MOUSE | (int)(event.changed_buttons & event.buttons & 0xffu));
+        if ((event.type & NARM_MOUSE_EVENT_WHEEL) && event.wheel) {
+            int row = cs_menu_row(event.x, event.y);
+            if (row >= 0) {
+                if (csMenuEditRow >= 0) cs_menu_commit();
+                csMenuBindRow = -1;
+                cs_menu_step(csMenuTab, row, event.wheel > 0 ? 2 : 0);
+                csMenuDirty = 1;
+            }
+        }
+    }
+    uint key, action, mods, ch;
+    while (narm_next_key_event(&key, &action, &mods, &ch) == 1)
+        if (action != NARM_KEY_ACTION_RELEASE) cs_menu_key(key, ch, action);
+    if (csMenuRefusedUntil && (int)(narm_millis() - csMenuRefusedUntil) > 0) {
+        csMenuRefusedUntil = 0;
+        csMenuDirty = 1;
+    }
+    // Held "-" or "+": repeat every 70 ms after 400 ms.
+    if (csMenuHeld != CS_ID_NONE) {
+        if ((csMenuButtons & NARM_MOUSE_BUTTON_LEFT) && cs_menu_hit(csMenuMouseX, csMenuMouseY) == csMenuHeld) {
+            uint now = narm_millis();
+            if ((int)(now - csMenuHoldNext) >= 0) {
+                int rest = (csMenuHeld - CS_ID_ROW) % 1000;
+                cs_menu_step(csMenuTab, rest / 16, rest % 16);
+                csMenuHoldNext = now + 70u;
+                csMenuDirty = 1;
+            }
+        } else {
+            csMenuHeld = CS_ID_NONE;
+        }
+    }
+#endif
+    int hover = cs_menu_hit(csMenuMouseX, csMenuMouseY);
+    if (hover != csMenuHover) { csMenuHover = hover; csMenuDirty = 1; }
+    if (!csMenuOpen) return 1;        // RESUME or Esc closed it
+    if (csMenuSceneNeeded) {
+        // The colour buffers were lost (focus change): draw the scene again.
+        cs_render();
+        csMenuSceneNeeded = 0;
+        csMenuDirty = 1;
+    }
+    if (csMenuDirty) {
+        cs_menu_draw();
+        csMenuDirty = 0;
+    }
+#ifdef CS_FRAMES
+    if (!gpu_draw_prepare_frame() || !gpu_draw_submit_frame()) return 2;
+#else
+    if (!gpu_draw_present_pointer(csMenuMouseX, csMenuMouseY, 1)) return 2;
+#endif
+    return csMenuQuit ? 0 : 1;
+}
+
+#endif

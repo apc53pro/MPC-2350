@@ -1,0 +1,109 @@
+// cs_stick.tch - DRIVE LAB's gear stick: a position in an H-shaped gate that
+// the mouse moves, and the gear it stands for. Pure functions; car_sim.tc
+// reads the mouse and draws it.
+//
+//     R  1  3  5     y = +1 (up)
+//     |__|__|__|     y = 0, the neutral rail
+//        |  |  |
+//        2  4  6     y = -1 (down)
+//   x =  0  1  2  3
+//
+// The gate is looser than the stick: on the rail it has CS_STICK_PLAY_Y up and
+// down, in a column CS_STICK_PLAY_X left and right. Within that the mouse
+// moves it freely, and it stays where it is left.
+
+struct CsStick {
+    float x;      // along the rail, 0..3: the columns R, 1/2, 3/4, 5/6
+    float y;      // up the column, -1..1; 0 is the rail
+    int column;   // the column it is in, -1 on the rail
+};
+struct CsStick csSticks[CS_CARS];
+float csStickSens = 100.0f;     // percent, set in the CONTROLS tab
+
+#define CS_STICK_COUNTS 50      // mouse counts from the rail to a gear, or between columns, at 100 %
+#define CS_STICK_PLAY_X 0.15f   // sideways play in a column
+#define CS_STICK_PLAY_Y 0.10f   // up and down play on the rail
+#define CS_STICK_GEAR 0.7f      // |y| from here on is in gear
+#define CS_STICK_PIECE 0.05f    // the longest piece of a motion, in column travels
+#define CS_STICK_LONGEST 10.0f  // longer motions are cut to this: past any gate's end
+
+// What the stick is doing.
+#define CS_STICK_NEUTRAL 0      // on the rail
+#define CS_STICK_LOOSE 1        // in a column, no gear in
+#define CS_STICK_ENGAGED 2      // a gear is in
+
+void cs_stick_neutral(struct CsStick *s) {
+    s->x = 1.0f;
+    s->y = 0.0f;
+    s->column = -1;
+}
+
+// Puts the stick in a gear (1..6).
+void cs_stick_set(struct CsStick *s, int gear) {
+    s->column = (gear + 1) / 2;
+    s->x = (float)s->column;
+    s->y = gear & 1 ? 1.0f : -1.0f;
+}
+
+// Moves the stick by a short motion (at most CS_STICK_PIECE): mx right and my
+// up, in column travels.
+void cs_stick_piece(struct CsStick *s, float mx, float my) {
+    if (s->column < 0) {
+        float y = s->y + my;
+        if (cs_absf(y) <= CS_STICK_PLAY_Y || cs_absf(mx) > cs_absf(my)) {
+            s->x = cs_clampf(s->x + mx, -CS_STICK_PLAY_X, 3.0f + CS_STICK_PLAY_X);
+            s->y = cs_clampf(y, -CS_STICK_PLAY_Y, CS_STICK_PLAY_Y);
+            return;
+        }
+        // Pushed up or down past the rail: into the nearest column, sliding
+        // towards it first when it is beside one.
+        int column = (int)(s->x + 0.5f);
+        float off = (float)column - s->x;
+        float slide = cs_minf(cs_maxf(cs_absf(off) - CS_STICK_PLAY_X, 0.0f), cs_absf(my));
+        s->x += off < 0.0f ? -slide : slide;
+        s->y = cs_clampf(y, -CS_STICK_PLAY_Y, CS_STICK_PLAY_Y);
+        // (A hair more than the play, for the rounding of the slide.)
+        if (cs_absf((float)column - s->x) > CS_STICK_PLAY_X + 0.0001f) return;
+        if (column == 0 && y < 0.0f) return;      // no gear below R
+        s->column = column;
+        s->y = y;
+        return;
+    }
+    float centre = (float)s->column;
+    s->x = cs_clampf(s->x + mx, centre - CS_STICK_PLAY_X, centre + CS_STICK_PLAY_X);
+    s->y = cs_clampf(s->y + my, s->column == 0 ? -CS_STICK_PLAY_Y : -1.0f, 1.0f);
+    if (cs_absf(s->y) <= CS_STICK_PLAY_Y) s->column = -1;
+}
+
+// Moves the stick by a mouse motion (counts: dx right, dy down). A long
+// motion runs along the gate in short pieces, so it cannot jump past a wall.
+void cs_stick_move(struct CsStick *s, float dx, float dy) {
+    float scale = csStickSens * (0.01f / (float)CS_STICK_COUNTS);
+    float longest = cs_maxf(cs_absf(dx), cs_absf(dy)) * scale;
+    if (longest > CS_STICK_LONGEST) {
+        scale *= CS_STICK_LONGEST / longest;
+        longest = CS_STICK_LONGEST;
+    }
+    int pieces = (int)(longest * (1.0f / CS_STICK_PIECE)) + 1;
+    scale /= (float)pieces;
+    for (int i = 0; i < pieces; ++i) cs_stick_piece(s, dx * scale, -dy * scale);
+}
+
+// The gear the stick is in: CS_GEAR_N, CS_GEAR_R or 1..6.
+int cs_stick_gear(const struct CsStick *s) {
+    if (s->column < 0 || cs_absf(s->y) < CS_STICK_GEAR) return CS_GEAR_N;
+    if (s->column == 0) return CS_GEAR_R;
+    return s->column * 2 - (s->y > 0.0f ? 1 : 0);
+}
+
+int cs_stick_state(const struct CsStick *s) {
+    if (s->column < 0) return CS_STICK_NEUTRAL;
+    return cs_stick_gear(s) == CS_GEAR_N ? CS_STICK_LOOSE : CS_STICK_ENGAGED;
+}
+
+// Routes a mouse motion: to the stick while held, otherwise to the camera.
+void cs_stick_input(struct CsStick *s, int held, float dx, float dy, float *camDx, float *camDy) {
+    *camDx = held ? 0.0f : dx;
+    *camDy = held ? 0.0f : dy;
+    if (held) cs_stick_move(s, dx, dy);
+}

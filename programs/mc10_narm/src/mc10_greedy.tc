@@ -1,0 +1,300 @@
+/* Build opaque rectangles before the per-block geometry cache is populated.
+ * A slice is bounded to one 16x16x16 chunk section, including its UV range. */
+int mc_greedy_chunk,mc_greedy_group,mc_greedy_plane;
+uint mc_greedy_planes[48];
+uint mc_greedy_rows[768]; /* per plane: slice rows holding a visible face */
+uint mc_greedy_material[256],mc_greedy_tint[256];
+float mc_greedy_frustum[6][4];
+
+void mc_greedy_frustum_plane(int plane,int row,float screen,float depth,float offset)
+{
+    for(int i=0;i<4;++i)
+        mc_greedy_frustum[plane][i]=mc_render_camera[row+i]*screen+
+                                    mc_render_camera[8+i]*depth;
+    mc_greedy_frustum[plane][3]+=offset;
+}
+
+void mc_greedy_prepare_frustum(void)
+{
+    float *m=mc_render_camera;
+    mc_greedy_frustum_plane(0,0,0,1,-m[16]+.001f);
+    mc_greedy_frustum_plane(1,0,0,-1,m[17]+.001f);
+    mc_greedy_frustum_plane(2,0,m[12],m[14],.05f);
+    mc_greedy_frustum_plane(3,0,-m[12],320.0f-m[14],.05f);
+    mc_greedy_frustum_plane(4,4,-m[13],m[15],.05f);
+    mc_greedy_frustum_plane(5,4,m[13],240.0f-m[15],.05f);
+}
+
+__prefer_sram int mc_greedy_in_view(float *v)
+{
+    /* Opposite vertices bound the whole axis-aligned rectangle. A merged
+     * face can cross several of the regular renderer's 8-block sections. */
+    float x0=v[0],x1=v[10],y0=v[1],y1=v[11],z0=v[2],z1=v[12],swap;
+    if(x0>x1){swap=x0;x0=x1;x1=swap;}
+    if(y0>y1){swap=y0;y0=y1;y1=swap;}
+    if(z0>z1){swap=z0;z0=z1;z1=swap;}
+    for(int i=0;i<6;++i)
+    {
+        float *p=mc_greedy_frustum[i];
+        float nearest=p[0]*(p[0]<0?x0:x1)+p[1]*(p[1]<0?y0:y1)+
+                      p[2]*(p[2]<0?z0:z1)+p[3];
+        if(nearest<0)return 0;
+    }
+    return 1;
+}
+
+int mc_greedy_cell(int side,int base_y,int plane,int col,int row)
+{
+    if(side<=1)return (col<<11)|(row<<7)|(base_y+plane);
+    if(side<=3)return (col<<11)|(plane<<7)|(base_y+row);
+    return (plane<<11)|(col<<7)|(base_y+row);
+}
+
+__prefer_sram int mc_greedy_store(int cell,int side,int width,int height,uint material)
+{
+    struct MCResidentChunk *resident=&mc_runtime_chunks[mc_greedy_chunk];
+    uint id=(material>>17)&255u,metadata=(material>>25)&15u,texture=(material>>1)&255u;
+    int x=resident->chunk.x_position*16+(cell>>11),y=cell&127;
+    int z=resident->chunk.z_position*16+((cell>>7)&15);
+    int u_axis=side>=4?2:0,v_axis=side<=1?2:1;
+    float u_start=(float)((side>=4?z-mc_render_origin_z:x-mc_render_origin_x));
+    float v_start=(float)((side<=1?z-mc_render_origin_z:y));
+    float tile_u=(float)((texture&15u)*16u),tile_v=(float)(texture&240u);
+    if(mc_render_geometry_count>=MC_RENDER_GEOMETRY_SOFT&&mc_render_free_head[1]<0)return 0;
+    int start=mc_render_geometry_count;
+    mc_render_capture=1;mc_render_capture_cull=1;
+    mc_render_box_face(id,metadata,x,y,z,side,0,0,0,1,1,1);
+    mc_render_capture=0;mc_render_capture_cull=0;mc_render_source_dynamic=0;
+    if(mc_render_geometry_count==start)return 0;
+    int end=mc_render_geometry_count;
+    struct MCCachedQuad *quad=&mc_render_geometry[start];
+    if(!(quad->style&0x80000000u))quad->style|=texture<<18;
+    else {tile_u=0;tile_v=0;}
+    /* Reuse RenderBlocks' face orientation. Extend by whole texels per
+     * block, with the original inset only at the outer maximum. */
+    for(int i=0;i<4;++i)
+    {
+        float *v=&quad->vertex[i*5];
+        if(v[u_axis]>u_start)v[u_axis]+=(float)(width-1);
+        if(v[v_axis]>v_start)v[v_axis]+=(float)(height-1);
+        v[3]=v[3]-tile_u>8.0f?(float)(width*16)-.01f:0.0f;
+        v[4]=v[4]-tile_v>8.0f?(float)(height*16)-.01f:0.0f;
+    }
+    /* Every captured quad is drawn as a rectangle, as when they formed the
+     * arena prefix. A single quad may reuse a released range. */
+    int quads=end-start,moved=start;
+    if(quads==1)moved=mc_render_free_take(start,1);
+    if(moved==start&&mc_render_geometry_count>MC_RENDER_GEOMETRY_SOFT)
+    {mc_render_geometry_count=start;return 0;}
+    start=moved;
+    for(int at=start;at<start+quads;++at)
+    {
+        mc_greedy_list[mc_render_greedy_count]=(unsigned short)at;
+        mc_greedy_owner[mc_render_greedy_count]=(unsigned char)mc_greedy_chunk;
+        ++mc_render_greedy_count;
+    }
+    return 1;
+}
+
+/* cell = base + col*col_step + row*row_step (see mc_greedy_cell). */
+__prefer_sram void mc_greedy_slice(int side,int base_y,int plane,uint rows)
+{
+    struct MCResidentChunk *resident=&mc_runtime_chunks[mc_greedy_chunk];
+    int chunk_x=resident->chunk.x_position*16,chunk_z=resident->chunk.z_position*16;
+    uint visible=1u<<(24+side);
+    uint *run_end=mc_render_run_end;uint *styles=mc_render_cached_style;
+    uint *materials=mc_greedy_material;uint *tints=mc_greedy_tint;
+    int base,col_step,row_step,found=0;uint found_rows=0;
+    if(side<=1){base=base_y+plane;col_step=2048;row_step=128;}
+    else if(side<=3){base=(plane<<7)|base_y;col_step=2048;row_step=1;}
+    else{base=(plane<<11)|base_y;col_step=128;row_step=1;}
+    /* Rows without a marked face stay empty. */
+    memset(materials,0,sizeof(mc_greedy_material));
+    for(int row=0;row<16;++row)
+    {
+        if(!(rows&(1u<<row)))continue;
+        int row_base=base+row*row_step;
+        for(int col=0;col<16;++col)
+        {
+            int cell=row_base+col*col_step;
+            int at=row*16+col,group=(int)run_end[cell]-1;
+            if(group<0||!(styles[group]&visible))continue;
+            uint key=mc_render_cached_keys[group],id=(key>>19)&255u,metadata=(key>>27)&15u;
+            if(id==2&&side>=2)continue; /* Keep the base and fancy overlay together. */
+            int x=chunk_x+(cell>>11),y=cell&127,z=chunk_z+((cell>>7)&15);
+            int texture=mc_block_texture(id,side,metadata,x,y,z);
+            if(texture<0||texture>255)continue;
+            int tint=0;
+            if(id==2&&texture==0)
+            {
+                tint=mc_block_color_at(id,metadata,x,z);
+                if(tint<0)continue;
+            }
+            mc_render_set_light(x,y,z,side,mc_blocks[id].light_value);
+            materials[at]=1u|((uint)texture<<1)|(mc_render_raw_light_pair<<9)|(id<<17)|(metadata<<25);
+            tints[at]=(uint)tint;found=found+1;found_rows=found_rows|(1u<<row);
+        }
+    }
+    if(found<2)return;
+    for(int row=0;row<16;++row)
+    {
+    if(!(found_rows&(1u<<row)))continue;
+    for(int col=0;col<16;++col)
+    {
+        int at=row*16+col;
+        uint material=materials[at],tint=tints[at];
+        if(!material)continue;
+        int width=1,height=1;
+        while(col+width<16&&materials[at+width]==material&&tints[at+width]==tint)
+            ++width;
+        while(row+height<16)
+        {
+            int i=0,next=at+height*16;
+            while(i<width&&materials[next+i]==material&&tints[next+i]==tint)++i;
+            if(i<width)break;
+            ++height;
+        }
+        if(width*height<2)continue;
+        if(!mc_greedy_store(base+col*col_step+row*row_step,side,width,height,material))
+            continue;
+        for(int dy=0;dy<height;++dy)
+        {
+            int cell=base+col*col_step+(row+dy)*row_step;
+            for(int dx=0;dx<width;++dx)
+            {
+                styles[(int)run_end[cell]-1]&=~visible;cell+=col_step;
+                materials[at+dy*16+dx]=0;
+            }
+        }
+    }
+    }
+}
+
+int mc_greedy_chunk_first;
+void mc_greedy_build_begin(void)
+{
+    int i,n=0,owner;
+    mc_greedy_group=0;mc_greedy_chunk=-1;mc_greedy_plane=-1;
+    /* Each chunk clears only the cells it marked; the section-run pass
+     * initializes this array after meshing. */
+    memset(mc_render_run_end,0,sizeof(mc_render_run_end));
+    /* An incremental rebuild keeps the rectangles of untouched slots. */
+    if(mc_render_incremental)
+        for(i=0;i<mc_render_greedy_count;i=i+1)
+        {
+            owner=mc_greedy_owner[i];
+            if(mc_render_greedy_slots&(1u<<owner))mc_render_free_push((int)mc_greedy_list[i],1);
+            else{mc_greedy_list[n]=mc_greedy_list[i];mc_greedy_owner[n]=(unsigned char)owner;n=n+1;}
+        }
+    mc_render_greedy_count=n;
+}
+
+__prefer_sram int mc_greedy_build_step(void)
+{
+    uint started=narm_millis();
+    if(mc_render_geometry_count>=MC_RENDER_GEOMETRY_SOFT&&mc_render_free_head[1]<0)return 1;
+    if(mc_greedy_plane<0)
+    {
+        if(mc_greedy_chunk<0)
+        {
+            if(mc_greedy_group==mc_render_cache_group_count)return 1;
+            mc_greedy_chunk=(int)((mc_render_cached_keys[mc_greedy_group]>>15)&15u);
+            if(mc_render_incremental&&!(mc_render_greedy_slots&(1u<<mc_greedy_chunk)))
+            {
+                while(mc_greedy_group<mc_render_cache_group_count&&
+                      (int)((mc_render_cached_keys[mc_greedy_group]>>15)&15u)==mc_greedy_chunk)
+                    ++mc_greedy_group;
+                mc_greedy_chunk=-1;
+                return 0;
+            }
+            mc_greedy_chunk_first=mc_greedy_group;
+            memset(mc_greedy_planes,0,sizeof(mc_greedy_planes));
+            memset(mc_greedy_rows,0,sizeof(mc_greedy_rows));
+        }
+        int count=0;
+        while(mc_greedy_group<mc_render_cache_group_count)
+        {
+            uint key=mc_render_cached_keys[mc_greedy_group];
+            if((int)((key>>15)&15u)!=mc_greedy_chunk)break;
+            int group=mc_greedy_group++;
+            uint id=(key>>19)&255u,visible=mc_render_cached_style[group]>>24;
+            if((key>>31)&&mc_blocks[id].opaque_cube&&id!=18&&id!=43&&!mc_block_mesh_has(id))
+            {
+                float x0,y0,z0,x1,y1,z1;
+                int cell=(int)(key&32767u),x=cell>>11,y=cell&127,z=(cell>>7)&15;
+                mc_block_bounds_for_state(id,(key>>27)&15u,&x0,&y0,&z0,&x1,&y1,&z1);
+                if(x0==0&&y0==0&&z0==0&&x1==1&&y1==1&&z1==1)
+                {
+                    if(id==2)visible&=3u;
+                    mc_render_run_end[cell]=(uint)group+1u;
+                    for(int side=0;side<6;++side)
+                        if(visible&(1u<<side))
+                        {
+                            int direction=(y>>4)*6+side,plane=side<=1?(y&15):side<=3?z:x;
+                            mc_greedy_planes[direction]|=1u<<plane;
+                            mc_greedy_rows[direction*16+plane]|=1u<<(side<=1?z:(y&15));
+                        }
+                }
+            }
+            if(++count==512||((count&31)==0&&(uint)(narm_millis()-started)>=4))return 0;
+        }
+        mc_greedy_plane=0;
+        return 0;
+    }
+    int count=0;
+    while(mc_greedy_plane<768)
+    {
+        int plane=mc_greedy_plane++,direction=plane>>4;
+        if(!(mc_greedy_planes[direction]&(1u<<(plane&15))))continue;
+        mc_greedy_slice(direction%6,(direction/6)*16,plane&15,mc_greedy_rows[plane]);
+        if(++count==4||(uint)(narm_millis()-started)>=4)return 0;
+    }
+    for(int group=mc_greedy_chunk_first;group<mc_greedy_group;++group)
+        mc_render_run_end[mc_render_cached_keys[group]&32767u]=0;
+    mc_greedy_chunk=-1;mc_greedy_plane=-1;
+    return 0;
+}
+
+__prefer_sram void mc_greedy_draw(int index)
+{
+    struct MCCachedQuad *quad=&mc_render_geometry[index];
+    /* Greedy rectangles are opaque full-block faces: tested and occluding. */
+    uint style=quad->style,flags=MC_GPU_REPEAT_TILE|MC_GPU_OCC_TEST|MC_GPU_OCCLUDER|0x100u;
+    int side=(int)(style&7u),tile=(int)((style>>18)&255u);
+    float *v=&quad->vertex[0];
+    if(!mc_greedy_in_view(v))return;
+    if((mc_render_cull_mode&1)&&mc_render_cull_frame_allowed)
+    {
+        int axis=side<=1?1:side<=3?2:0;
+        float eye=axis==0?mc_render_view_x:axis==1?mc_render_view_y:mc_render_view_z;
+        if((side&1)?eye<v[axis]-.001f:eye>v[axis]+.001f)
+        {
+            /* Keep the existing near-plane exception for a surface that
+             * could intersect the near plane of any contributing block. */
+            float bound=mc_render_camera[16]+mc_render_abs(mc_render_camera[8+axis])+.001f;
+            int i=0;
+            for(;i<20;i+=5)
+                if(v[i]*mc_render_camera[8]+v[i+1]*mc_render_camera[9]+
+                   v[i+2]*mc_render_camera[10]+mc_render_camera[11]<=bound)break;
+            if(i==20)return;
+        }
+    }
+    mc_render_atlas_variant=mc_render_geometry_light_variant(style);
+    if(style&0x80000000u)
+    {
+        mc_render_source_dynamic=1;
+        mc_render_source_recipe=(int)((style>>18)&8191u);
+        mc_render_source_dynamic_key=mc_tint_recipes[mc_render_source_recipe-1];
+        tile=mc_render_gpu_tile(0);
+        mc_render_source_dynamic=0;
+        if(tile<0){mc_render_list_error=-98;return;}
+        flags|=MC_GPU_RESIDENT;
+    }
+    if(mc_render_list_count==MC_RENDER_LIST_CAPACITY)mc_render_list_flush();
+    if(mc_render_list_error)return;
+    uint *command=&mc_render_list_commands[mc_render_list_count*7];
+    command[0]=(uint)v;command[1]=(uint)tile;command[2]=0;
+    command[3]=16;command[4]=16;command[5]=MC_RENDER_LIGHT|flags;command[6]=4;
+    ++mc_render_list_count;
+    ++mc_render_faces;
+}

@@ -1,3 +1,9 @@
+/* SRAM placement hints are NARM-only; host fixtures compile this file too. */
+#ifndef __NARM__
+#ifndef __prefer_sram
+#define __prefer_sram
+#endif
+#endif
 /*
  * Reproduction of the dependency-free Minecraft 1.0 NibbleArray behavior and
  * read-only Chunk methods.  The fixed shifts 7 and 11 are the 128-high World
@@ -53,7 +59,7 @@ void mc_nibble_array_bind(struct MCNibbleArray *array, char *data, int depth_bit
     array->chunk_size_yz_shift = depth_bits + 4;
 }
 
-uint mc_nibble_array_get(struct MCNibbleArray *array, int x, int y, int z)
+__prefer_sram uint mc_nibble_array_get(struct MCNibbleArray *array, int x, int y, int z)
 {
     int index = x << array->chunk_size_yz_shift |
                 z << array->chunk_size_y_shift | y;
@@ -116,7 +122,7 @@ uint mc_chunk_get_height_value(struct MCChunk *chunk, int x, int z)
     return (uint)chunk->height_map[z << 4 | x] & 255;
 }
 
-uint mc_chunk_get_block_id(struct MCChunk *chunk, int x, int y, int z)
+__prefer_sram uint mc_chunk_get_block_id(struct MCChunk *chunk, int x, int y, int z)
 {
     return (uint)chunk->blocks[x << 11 | z << 7 | y] & 255;
 }

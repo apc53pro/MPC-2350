@@ -1,0 +1,141 @@
+#define main mc10_unused_entry
+#include "mc10_narm.tc"
+#undef main
+
+int fixture_rebuild(void)
+{
+    int pumps=0;
+    while(!mc_render_rebuild_step())
+        if(++pumps==2000)return 0;
+    return mc_render_cache_ready&&!mc_render_rebuild_block_error();
+}
+
+int fixture_top_faces(void)
+{
+    int count=0;
+    for(int i=0;i<mc_render_cache_group_count;++i)
+        if(mc_render_cached_style[i]&(1u<<25))++count;
+    return count;
+}
+
+int fixture_top_spans(void)
+{
+    int count=0;
+    for(int i=0;i<mc_render_greedy_count;++i)
+        if((mc_render_geometry[mc_greedy_list[i]].style&7u)==1u)++count;
+    return count;
+}
+
+int main(void)
+{
+    mc_gpu_ui_skip_enabled=0; /* checks exact pass contents */
+    int enabled=*(int *)0x5000000;
+    int grass=*(int *)0x5000004;
+    int view=*(int *)0x5000008;
+    char label[64];
+    mc_options_defaults();
+    mc_options_fallback_labels=1;
+    mc_options_build_screen(MC_OPTIONS_VIDEO);
+    mc_options_format_option(MC_OPT_GREEDY_MESHING,label);
+    if(mc_options.greedy_meshing||mc_options_button_count!=15||
+       !mc_options_buttons[13].enabled||!mc_menu_text_equals(label,"Greedy Meshing: OFF"))return 10;
+    mc_options_activate(13);
+    mc_options_load();
+    mc_options_format_option(MC_OPT_GREEDY_MESHING,label);
+    if(!mc_options.greedy_meshing||!mc_menu_text_equals(label,"Greedy Meshing: ON"))return 11;
+    mc_options_activate(13);
+    mc_options_load();
+    if(mc_options.greedy_meshing)return 12;
+
+    struct MCResidentChunk *r=&mc_runtime_chunks[0];
+    mc_blocks_init();
+    mc_blocks_set_graphics_level(mc_options.fancy_graphics);
+    mc_runtime_center_x=-1;mc_runtime_center_z=2;
+    mc_nibble_array_bind(&r->data,mc_chunk_metadata,7);
+    mc_nibble_array_bind(&r->skylight,mc_chunk_skylight,7);
+    mc_nibble_array_bind(&r->blocklight,mc_chunk_blocklight,7);
+    mc_chunk_bind(&r->chunk,mc_chunk_blocks,mc_chunk_heightmap,&r->data,&r->skylight,&r->blocklight,-1,2);
+    r->state=1;
+    for(int x=0;x<16;++x)for(int z=0;z<16;++z)mc_chunk_blocks[(x<<11)|(z<<7)|64]=1;
+    memset(mc_chunk_skylight,255,MC_CHUNK_NIBBLE_BYTES);
+    for(int i=0;i<16;++i)mc_runtime_world.light_brightness[i]=(float)i/15.0f;
+
+    mc_render_rebuild_begin();
+    if(!fixture_rebuild()||fixture_top_faces()!=256||mc_render_greedy_count)return 13;
+    mc_runtime_access_ok=1;mc_stream_status=MC_STREAM_IDLE;
+    mc_options_cycle(MC_OPT_GREEDY_MESHING);
+    mc_game_apply_render_settings();
+    if(mc_stream_status!=MC_STREAM_REBUILDING||mc_runtime_access_ok||!fixture_rebuild())return 14;
+    if(fixture_top_faces()||fixture_top_spans()!=1||mc_render_greedy_count!=2)return 15;
+    int top=(mc_render_geometry[mc_greedy_list[0]].style&7u)==1u?mc_greedy_list[0]:mc_greedy_list[1];
+    float *top_vertices=&mc_render_geometry[top].vertex[0];
+    if(top_vertices[0]!=16.0f||top_vertices[1]!=65.0f||top_vertices[2]!=16.0f||
+       top_vertices[3]<255.98f||top_vertices[4]<255.98f)return 16;
+
+    int offset=(8<<11)|(8<<7)|64;
+    mc_chunk_blocks[offset]=3;
+    mc_nibble_array_set(&r->skylight,9,65,8,7);
+    mc_render_rebuild_begin();
+    if(!fixture_rebuild()||fixture_top_faces()!=2||fixture_top_spans()<2)return 17;
+    mc_chunk_blocks[offset]=1;
+    mc_nibble_array_set(&r->skylight,9,65,8,15);
+    if(grass)
+    {
+        mc_block_colors_ready=1;
+        mc_block_colors_x=-16;mc_block_colors_z=32;
+        for(int i=0;i<256;++i)
+        {
+            mc_block_column_grass[i]=0x88cc66u;
+            mc_block_color_tiles[i]=0xff003300u|((uint)(i&15)<<4)|((uint)(i>>4)<<20);
+            mc_chunk_blocks[((i&15)<<11)|((i>>4)<<7)|64]=2;
+        }
+        mc_block_column_grass[0]=0x669944u;
+        mc_render_rebuild_begin();
+        if(!fixture_rebuild()||fixture_top_faces()!=1||fixture_top_spans()!=2)return 22;
+        mc_block_column_grass[0]=0x88cc66u;
+    }
+    if(!enabled)
+    {
+        mc_runtime_access_ok=1;mc_stream_status=MC_STREAM_IDLE;mc_stream_dirty=0;
+        mc_options_cycle(MC_OPT_GREEDY_MESHING);
+        mc_game_apply_render_settings();
+        if(mc_stream_status!=MC_STREAM_REBUILDING||!fixture_rebuild()||
+           fixture_top_faces()!=256||mc_render_greedy_count)return 18;
+    }
+    else
+    {
+        mc_render_rebuild_begin();
+        if(!fixture_rebuild()||fixture_top_faces()||fixture_top_spans()!=1)return 19;
+    }
+    MCPixel *atlas=(MCPixel *)MC_RENDER_ATLAS;
+    for(int y=0;y<16;++y)for(int x=0;x<16;++x)atlas[y*256+16+x]=(MCPixel)((x<<11)|(y<<6)|3);
+    mc_gpu_invalidate_atlas(MC_RENDER_ATLAS);
+    mc_render_texture_override=-1;
+    mc_render_view_x=view==0?8.0f:view==1?-80.0f:-12.0f;
+    mc_render_view_y=81;mc_render_view_z=8;
+    mc_render_camera[0]=1;mc_render_camera[3]=-mc_render_view_x;
+    mc_render_camera[6]=-1;mc_render_camera[7]=8;
+    mc_render_camera[9]=-1;mc_render_camera[11]=81;
+    mc_render_camera[12]=128;mc_render_camera[13]=128;
+    mc_render_camera[14]=160;mc_render_camera[15]=120;
+    mc_render_camera[16]=.05f;mc_render_camera[17]=48;
+    mc_render_prepare_daylight();
+    mc_render_prepare_cull_view();
+    /* The fixture contains only the floor chunk. Its other camera positions
+     * represent eyes in air in the neighboring, unpopulated chunks. */
+    if(view!=0)mc_render_cull_frame_allowed=1;
+    mc_greedy_prepare_frustum();
+    mc_render_list_enabled=1;
+    mc_gpu_counting=1;
+    for(int i=0;i<mc_render_greedy_count;++i)mc_greedy_draw(mc_greedy_list[i]);
+    for(int i=0;i<mc_render_cache_group_count;++i)
+        if(mc_render_cached_style[i]&0x3f000000u)mc_render_cached_group(i);
+    mc_render_list_flush();
+    if(mc_render_list_error)return 20;
+    if(view==0&&mc_render_faces!=(enabled?1:256))return 23;
+    if(view==1&&(mc_render_faces||mc_gpu_tile_uploads))return 24;
+    int expected_faces=view==1?0:enabled?1:view==0?256:128;
+    if(mc_gpu_terrain_faces!=(uint)expected_faces)return 25;
+    if(mc_gpu_present()!=0)return 21;
+    return 0;
+}

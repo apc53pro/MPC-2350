@@ -2,7 +2,7 @@
 """Build the MC10 runtime asset package from an owned Minecraft 1.0 install.
 
 The output contains no PNG decoder requirement: images are converted on the
-host to NARM's padded-row RGB332 texture format plus optional one-bit masks.
+host to padded-row RGB565 or RGB332 plus optional one-bit masks.
 The adjacent JSON manifest records each original resource digest and every
 derived presentation adaptation.
 """
@@ -17,6 +17,7 @@ import struct
 import sys
 import zlib
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -25,6 +26,7 @@ from PIL import Image
 
 MAGIC = b"MCA1"
 VERSION = 1
+RGB565_VERSION = 2
 HEADER = struct.Struct("<4sIIIIIII")
 RECORD = struct.Struct("<IIIIIIIIII")
 KIND_IMAGE = 1
@@ -48,17 +50,22 @@ def rgb332(r: int, g: int, b: int) -> int:
     return ((r >> 5) << 5) | ((g >> 5) << 2) | (b >> 6)
 
 
-def pack_image(image: Image.Image) -> tuple[bytes, bytes]:
+def pack_image(image: Image.Image, pixel_bytes: int = 1) -> tuple[bytes, bytes]:
     rgba = image.convert("RGBA")
     width, height = rgba.size
-    row_bytes = ((width + 3) // 4) * 4
+    row_bytes = align4(width) * pixel_bytes
     pixels = bytearray(row_bytes * height)
     opaque: list[bool] = []
     source = rgba.load()
     for y in range(height):
         for x in range(width):
             r, g, b, a = source[x, y]
-            pixels[y * row_bytes + x] = rgb332(r, g, b)
+            offset = y * row_bytes + x * pixel_bytes
+            if pixel_bytes == 2:
+                color = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
+                struct.pack_into("<H", pixels, offset, color)
+            else:
+                pixels[offset] = rgb332(r, g, b)
             opaque.append(a >= 128)
 
     if all(opaque):
@@ -124,10 +131,11 @@ class ResourceSource:
 
 
 def image_asset(name: str, data: bytes, *, output_name: str | None = None,
-                image: Image.Image | None = None, derived: bool = False) -> Asset:
+                image: Image.Image | None = None, derived: bool = False,
+                pixel_bytes: int = 1) -> Asset:
     decoded = image if image is not None else Image.open(io.BytesIO(data))
     decoded.load()
-    pixels, mask = pack_image(decoded)
+    pixels, mask = pack_image(decoded, pixel_bytes)
     return Asset(
         name=output_name or name,
         kind=KIND_IMAGE,
@@ -335,7 +343,7 @@ def compose_button(gui: Image.Image, width: int, state: int) -> Image.Image:
     return result
 
 
-def derived_assets(source: ResourceSource) -> list[Asset]:
+def derived_assets(source: ResourceSource, pixel_bytes: int = 1) -> list[Asset]:
     logo_bytes = source.read("title/mclogo.png")
     logo = Image.open(io.BytesIO(logo_bytes)).convert("RGBA")
     if logo.width < 155 or logo.height < 89:
@@ -360,15 +368,16 @@ def derived_assets(source: ResourceSource) -> list[Asset]:
     splash_bytes = source.read("title/splashes.txt")
     language_bytes = source.read("lang/en_US.lang")
 
+    converted_image = partial(image_asset, pixel_bytes=pixel_bytes)
     result = [
-        image_asset(
+        converted_image(
             "title/mclogo.png",
             logo_bytes,
             output_name="mc10/title/logo_310x44",
             image=composed,
             derived=True,
         ),
-        image_asset(
+        converted_image(
             "title/mclogo.png",
             logo_bytes,
             output_name="mc10/title/logo_rare_310x44",
@@ -408,7 +417,7 @@ def derived_assets(source: ResourceSource) -> list[Asset]:
     ]
     for width in (200, 150, 98, 70):
         for state, state_name in enumerate(("disabled", "normal", "hover")):
-            result.append(image_asset(
+            result.append(converted_image(
                 "gui/gui.png",
                 gui_bytes,
                 output_name=f"mc10/menu/button_{width}x20_{state_name}",
@@ -418,7 +427,7 @@ def derived_assets(source: ResourceSource) -> list[Asset]:
     knob = Image.new("RGBA", (8, 20), (0, 0, 0, 0))
     knob.alpha_composite(gui.crop((0, 66, 4, 86)), (0, 0))
     knob.alpha_composite(gui.crop((196, 66, 200, 86)), (4, 0))
-    result.append(image_asset(
+    result.append(converted_image(
         "gui/gui.png", gui_bytes,
         output_name="mc10/options/slider_knob_8x20",
         image=knob, derived=True,
@@ -431,7 +440,9 @@ def align4(value: int) -> int:
 
 
 def build_pack(jar: Path | None, resources: Path | None, output: Path,
-               manifest_path: Path) -> None:
+               manifest_path: Path, pixel_bytes: int = 1) -> None:
+    version = RGB565_VERSION if pixel_bytes == 2 else VERSION
+    color_format = 'rgb565' if pixel_bytes == 2 else 'rgb332'
     source = ResourceSource(jar, resources)
     try:
         names = source.names()
@@ -444,10 +455,10 @@ def build_pack(jar: Path | None, resources: Path | None, output: Path,
         for name in names:
             data = source.read(name)
             if name.lower().endswith(".png"):
-                assets.append(image_asset(name, data))
+                assets.append(image_asset(name, data, pixel_bytes=pixel_bytes))
             else:
                 assets.append(text_asset(name, data))
-        assets.extend(derived_assets(source))
+        assets.extend(derived_assets(source, pixel_bytes))
         assets.sort(key=lambda asset: asset.name)
 
         seen_hashes: dict[int, str] = {}
@@ -492,7 +503,7 @@ def build_pack(jar: Path | None, resources: Path | None, output: Path,
                 "kind": "image" if asset.kind == KIND_IMAGE else "text",
                 "width": asset.width,
                 "height": asset.height,
-                "rgb332_bytes": len(asset.data) if asset.kind == KIND_IMAGE else 0,
+                f"{color_format}_bytes": len(asset.data) if asset.kind == KIND_IMAGE else 0,
                 "mask_bytes": len(asset.mask),
                 "source": asset.source_name,
                 "source_sha256": asset.source_sha256,
@@ -502,7 +513,7 @@ def build_pack(jar: Path | None, resources: Path | None, output: Path,
         source_bytes = jar.read_bytes() if jar else b""
         header = HEADER.pack(
             MAGIC,
-            VERSION,
+            version,
             len(assets),
             RECORD.size,
             directory_offset,
@@ -518,7 +529,8 @@ def build_pack(jar: Path | None, resources: Path | None, output: Path,
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_bytes(blob)
         manifest_path.write_text(json.dumps({
-            "format": "MC10 asset pack v1",
+            "format": f"MC10 asset pack v{version}",
+            "pixel_format": color_format,
             "source_jar": str(jar) if jar else None,
             "source_jar_sha256": hashlib.sha256(source_bytes).hexdigest() if source_bytes else None,
             "resource_root": str(resources) if resources else None,
@@ -537,10 +549,11 @@ def inspect_pack(path: Path) -> None:
     if len(data) < HEADER.size:
         raise PackError("file is shorter than the asset header")
     magic, version, count, record_size, directory_offset, payload_offset, source_crc, flags = HEADER.unpack_from(data)
-    if magic != MAGIC or version != VERSION or record_size != RECORD.size:
+    if magic != MAGIC or version not in (VERSION, RGB565_VERSION) or record_size != RECORD.size:
         raise PackError("unsupported or corrupt MC10 asset pack")
     if directory_offset + count * record_size > len(data) or payload_offset > len(data):
         raise PackError("asset directory is out of bounds")
+    pixel_bytes = 2 if version == RGB565_VERSION else 1
     images = 0
     texts = 0
     masked = 0
@@ -553,7 +566,7 @@ def inspect_pack(path: Path) -> None:
             raise PackError(f"record {index} mask is out of bounds")
         if kind == KIND_IMAGE:
             images += 1
-            expected = ((width + 3) // 4) * 4 * height
+            expected = align4(width) * pixel_bytes * height
             if data_bytes != expected:
                 raise PackError(f"record {index} has invalid padded image length")
             if record_flags & FLAG_MASK:
@@ -568,6 +581,7 @@ def inspect_pack(path: Path) -> None:
         "path": str(path),
         "bytes": len(data),
         "version": version,
+        "pixel_format": "RGB565" if pixel_bytes == 2 else "RGB332",
         "records": count,
         "images": images,
         "masked_images": masked,
@@ -576,6 +590,41 @@ def inspect_pack(path: Path) -> None:
         "flags": flags,
         "sha256": hashlib.sha256(data).hexdigest(),
     }, indent=2))
+
+
+def build_rgb565_block_tints(jar: Path | None, resources: Path | None,
+                             audit: Path, output: Path) -> None:
+    slots = json.loads(audit.read_text(encoding="utf-8"))["slots"]
+    if len(slots) > 63 or any(entry["slot"] != i for i, entry in enumerate(slots, 1)):
+        raise PackError("invalid block tint slot order")
+    source = ResourceSource(jar, resources)
+    try:
+        terrain = Image.open(io.BytesIO(source.read("terrain.png"))).convert("RGBA")
+    finally:
+        source.close()
+    if terrain.size != (256, 256):
+        raise PackError("block tints require the original 256×256 terrain atlas")
+    pixels, masks = bytearray(), bytearray()
+    for entry in slots:
+        tile = entry["tile"]
+        red, green, blue = entry["rgb"]
+        if not 0 <= tile < 256:
+            raise PackError("block tint tile outside terrain atlas")
+        ox, oy = (tile & 15) * 16, (tile >> 4) * 16
+        patch = Image.new("RGBA", (16, 16))
+        for y in range(16):
+            for x in range(16):
+                r, g, b, a = terrain.getpixel((ox + x, oy + y))
+                channels = (max(0, min(255, int(struct.unpack("<f", struct.pack("<f", value))[0])))
+                            for value in (r * red, g * green, b * blue))
+                patch.putpixel((x, y), (*channels, a))
+        data, mask = pack_image(patch, pixel_bytes=2)
+        pixels.extend(data)
+        masks.extend(mask or b"\xff" * 32)
+    header = struct.pack("<8s6I", b"MCBT10\0\0", 2, len(slots), 256, 1, 32, 32 + len(pixels))
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_bytes(header + pixels + masks)
+    print(f"packed {len(slots)} RGB565 block tint tiles -> {output}")
 
 
 def default_jar() -> Path:
@@ -594,16 +643,25 @@ def main(argv: list[str] | None = None) -> int:
     pack.add_argument("--resources", type=Path, default=default_resources())
     pack.add_argument("--output", type=Path, required=True)
     pack.add_argument("--manifest", type=Path, required=True)
+    pack.add_argument("--rgb565", action="store_true", help="Write the Nano GPU asset format")
     inspect = sub.add_parser("inspect")
     inspect.add_argument("path", type=Path)
+    tints = sub.add_parser("tints565")
+    tints.add_argument("--jar", type=Path, default=default_jar())
+    tints.add_argument("--resources", type=Path, default=default_resources())
+    tints.add_argument("--audit", type=Path, required=True)
+    tints.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
-        if args.command == "pack":
+        if args.command in ("pack", "tints565"):
             jar = args.jar if args.jar.is_file() else None
             resources = args.resources if args.resources.is_dir() else None
             if jar is None and resources is None:
                 raise PackError("neither the Minecraft 1.0 JAR nor resource directory exists")
-            build_pack(jar, resources, args.output, args.manifest)
+            if args.command == "pack":
+                build_pack(jar, resources, args.output, args.manifest, 2 if args.rgb565 else 1)
+            else:
+                build_rgb565_block_tints(jar, resources, args.audit, args.output)
         else:
             inspect_pack(args.path)
         return 0

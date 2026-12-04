@@ -1,3 +1,9 @@
+/* SRAM placement hints are NARM-only; host fixtures compile this file too. */
+#ifndef __NARM__
+#ifndef __prefer_sram
+#define __prefer_sram
+#endif
+#endif
 /* Minecraft 1.0 GenLayer behavior, bounded regional evaluator.
  * Inputs/outputs and PRNG order are checked against the user's Java oracle.
  * The source allocates and crops expanded zoom images. Here each requested
@@ -28,7 +34,28 @@ int mc_biome_cached[768];
 int mc_biome_cached_x;
 int mc_biome_cached_z;
 int mc_biome_cached_valid;
+/* mc_biome_query keeps the last 16 tiles: population reads an area offset
+ * by 8 blocks, which spans four tiles, and its column loops alternate. */
+#define MC_BIOME_TILES 16
+int mc_biome_tile_data[MC_BIOME_TILES*768];
+int mc_biome_tile_x[MC_BIOME_TILES],mc_biome_tile_z[MC_BIOME_TILES];
+uint mc_biome_tile_used[MC_BIOME_TILES],mc_biome_tile_clock;
+int mc_biome_tile_valid[MC_BIOME_TILES],mc_biome_tile_last;
 struct MCBiomeSample {int biome;float temperature;float rainfall;};
+/* Every GenLayer output cell depends only on its position and the world seed,
+ * so a node's result for one rectangle answers any request contained in it.
+ * The temperature and rainfall chains re-evaluate the biome chain at every
+ * mix level, and the three outputs of one tile share most nodes. The memo
+ * keeps each node's results for the current tile; it is reset per tile. */
+#define MC_BIOME_MEMO_ENTRIES 128
+#define MC_BIOME_MEMO_INTS 16384
+int mc_biome_memo_node[MC_BIOME_MEMO_ENTRIES];
+int mc_biome_memo_x[MC_BIOME_MEMO_ENTRIES],mc_biome_memo_z[MC_BIOME_MEMO_ENTRIES];
+int mc_biome_memo_w[MC_BIOME_MEMO_ENTRIES],mc_biome_memo_h[MC_BIOME_MEMO_ENTRIES];
+int mc_biome_memo_at[MC_BIOME_MEMO_ENTRIES];
+int mc_biome_memo[MC_BIOME_MEMO_INTS];
+int mc_biome_memo_count,mc_biome_memo_used;
+int mc_biome_memo_tag_x,mc_biome_memo_tag_z,mc_biome_memo_tag_valid;
 
 /* Numeric kinds: initial island, fuzzy zoom, island, zoom, snow, mushroom,
  * river init, river, smooth, biome selection, temperature, rainfall,
@@ -43,15 +70,31 @@ int mc_biome_climate(int biome,int rainfall)
     if(biome<0 || biome>15){mc_biome_error=3;return 0;}
     return rainfall?rains[biome]:temperatures[biome];
 }
-void mc_biome_step(struct MCU64 *value,struct MCU64 *addition)
+/* GenLayer's LCG: s = s*(s*6364136223846793005 + 1442695040888963407) + a,
+ * modulo 2^64. Native 64-bit arithmetic (inline UMULL/MLA) gives the same
+ * bits as the two-word helpers it replaces. */
+/* The same arithmetic in 32-bit halves: two products modulo 2^64 (UMULL and
+ * two MLA each), so these functions use no 64-bit C type. */
+/* 32x32 -> 64-bit unsigned product from four 16x16 products: plain 32-bit
+ * C, which NARMCC's optimizing backend keeps in registers. */
+#ifndef MC_UMUL64
+#define MC_UMUL64(a,b,lo,hi)     { uint a0_=(a)&0xffffu,a1_=(a)>>16,b0_=(b)&0xffffu,b1_=(b)>>16;       uint p00_=a0_*b0_,p01_=a0_*b1_,p10_=a1_*b0_,p11_=a1_*b1_;       uint mid_=(p00_>>16)+(p01_&0xffffu)+(p10_&0xffffu);       lo=(p00_&0xffffu)|(mid_<<16); hi=p11_+(p01_>>16)+(p10_>>16)+(mid_>>16); }
+#endif
+/* (ah:al)*(bh:bl) mod 2^64 = al*bl + ((al*bh + ah*bl) mod 2^32) << 32. */
+#define MC_BIOME_MUL64(al,ah,bl,bh,lo,hi)     { uint pl_,ph_; MC_UMUL64((al),(bl),pl_,ph_); lo=pl_; hi=ph_+(al)*(bh)+(ah)*(bl); }
+uint mc_biome_lcg_lo,mc_biome_lcg_hi;
+__prefer_sram void mc_biome_lcg(uint sl,uint sh,uint al,uint ah)
 {
-    struct MCU64 multiplier;struct MCU64 increment;struct MCU64 temporary;
-    mc_u64_set(&multiplier,0x4c957f2d,0x5851f42d);
-    mc_u64_set(&increment,0xf767814f,0x14057b7e);
-    mc_u64_multiply(&temporary,value,&multiplier);
-    mc_u64_add(&temporary,&temporary,&increment);
-    mc_u64_multiply(value,value,&temporary);
-    mc_u64_add(value,value,addition);
+    uint tl,th,ul,uh,c;
+    MC_BIOME_MUL64(sl,sh,0x4c957f2du,0x5851f42du,tl,th);
+    ul=tl+0xf767814fu;c=ul<tl;th=th+0x14057b7eu+c;tl=ul;
+    MC_BIOME_MUL64(sl,sh,tl,th,ul,uh);
+    tl=ul+al;c=tl<ul;mc_biome_lcg_hi=uh+ah+c;mc_biome_lcg_lo=tl;
+}
+__prefer_sram void mc_biome_step(struct MCU64 *value,struct MCU64 *addition)
+{
+    mc_biome_lcg(value->lo,value->hi,addition->lo,addition->hi);
+    value->lo=mc_biome_lcg_lo;value->hi=mc_biome_lcg_hi;
 }
 int mc_biome_node(int kind,int parent,int auxiliary,int parameter,int seed)
 {
@@ -80,6 +123,8 @@ void mc_biome_seed(struct MCU64 *seed)
 {
     int a;int river;int biome;int temperature;int rainfall;int i;
     mc_biome_layer_count=0;mc_biome_error=0;mc_biome_cached_valid=0;
+    for(i=0;i<MC_BIOME_TILES;i=i+1)mc_biome_tile_valid[i]=0;
+    mc_biome_memo_count=0;mc_biome_memo_used=0;mc_biome_memo_tag_valid=0;
     for(i=0;i<MC_BIOME_NODES;i=i+1)mc_biome_seeded[i]=0;
     a=mc_biome_node(0,-1,-1,0,1);
     a=mc_biome_node(1,a,-1,0,2000);a=mc_biome_node(2,a,-1,0,1);
@@ -117,20 +162,25 @@ void mc_biome_seed(struct MCU64 *seed)
     mc_biome_seed_node(biome,seed);mc_biome_seed_node(temperature,seed);
     mc_biome_seed_node(rainfall,seed);mc_biome_seed_node(mc_biome_roots[1],seed);
 }
-void mc_biome_chunk_seed(int n,int x,int z,struct MCU64 *state)
+__prefer_sram void mc_biome_chunk_seed(int n,int x,int z,struct MCU64 *state)
 {
-    struct MCU64 coordinate;int i;
-    state->lo=mc_biome_layers[n].world.lo;state->hi=mc_biome_layers[n].world.hi;
-    for(i=0;i<4;i=i+1)
-    {mc_u64_from_i32(&coordinate,(i&1)?z:x);mc_biome_step(state,&coordinate);}
+    struct MCU64 *world=&mc_biome_layers[n].world;
+    uint xh=x<0?0xffffffffu:0u,zh=z<0?0xffffffffu:0u;
+    mc_biome_lcg(world->lo,world->hi,(uint)x,xh);
+    mc_biome_lcg(mc_biome_lcg_lo,mc_biome_lcg_hi,(uint)z,zh);
+    mc_biome_lcg(mc_biome_lcg_lo,mc_biome_lcg_hi,(uint)x,xh);
+    mc_biome_lcg(mc_biome_lcg_lo,mc_biome_lcg_hi,(uint)z,zh);
+    state->lo=mc_biome_lcg_lo;state->hi=mc_biome_lcg_hi;
 }
-int mc_biome_next(int n,struct MCU64 *state,int bound)
+__prefer_sram int mc_biome_next(int n,struct MCU64 *state,int bound)
 {
     uint lo=(state->lo>>24)|(state->hi<<8);uint hi=state->hi>>24;
     uint carry;uint remainder;int negative=(state->hi&0x80000000)!=0;
+    struct MCU64 *world=&mc_biome_layers[n].world;
     if(negative){hi=hi|0xffffff00;lo=~lo+1;carry=lo==0;hi=~hi+carry;}
     remainder=((hi%(uint)bound)*((0xffffffff%(uint)bound+1)%(uint)bound)+lo%(uint)bound)%(uint)bound;
-    mc_biome_step(state,&mc_biome_layers[n].world);
+    mc_biome_lcg(state->lo,state->hi,world->lo,world->hi);
+    state->lo=mc_biome_lcg_lo;state->hi=mc_biome_lcg_hi;
     if(negative && remainder!=0)return bound-(int)remainder;
     return (int)remainder;
 }
@@ -142,7 +192,7 @@ int mc_biome_allocate(int count)
     if(mc_biome_work_used>mc_biome_work_peak)mc_biome_work_peak=mc_biome_work_used;
     return at;
 }
-int mc_biome_majority(int n,struct MCU64 *state,int a,int b,int c,int d)
+__prefer_sram int mc_biome_majority(int n,struct MCU64 *state,int a,int b,int c,int d)
 {
     int choice;
     if(b==c && c==d)return b;
@@ -178,7 +228,7 @@ int mc_biome_voronoi(int n,int x,int z,int dx,int dz,int a,int b,int c,int d)
     if(mc_fp_lt(distances[2],distances[0])&&mc_fp_lt(distances[2],distances[1])&&mc_fp_lt(distances[2],distances[3]))return c;
     return d;
 }
-int mc_biome_evaluate(int n,int x,int z,int width,int height)
+__prefer_sram int mc_biome_evaluate(int n,int x,int z,int width,int height)
 {
     int result=mc_biome_allocate(width*height);int keep=mc_biome_work_used;
     int kind=mc_biome_layers[n].kind;int parent=mc_biome_layers[n].parent;
@@ -187,7 +237,21 @@ int mc_biome_evaluate(int n,int x,int z,int width,int height)
     int north;int south;int west;int east;int choice;int amount;int count;
     int lower;int right;int middle;int u;int v;int step;struct MCU64 state;
     int allowed[6]={2,4,3,6,1,5};
+    int *memo;int *out;
     if(mc_biome_error)return result;
+    for(i=0;i<mc_biome_memo_count;i=i+1)
+        if(mc_biome_memo_node[i]==n&&x>=mc_biome_memo_x[i]&&z>=mc_biome_memo_z[i]&&
+           x+width<=mc_biome_memo_x[i]+mc_biome_memo_w[i]&&z+height<=mc_biome_memo_z[i]+mc_biome_memo_h[i])
+        {
+            amount=mc_biome_memo_w[i];out=&mc_biome_work[result];
+            memo=&mc_biome_memo[mc_biome_memo_at[i]+(x-mc_biome_memo_x[i])+(z-mc_biome_memo_z[i])*amount];
+            for(j=0;j<height;j=j+1)
+            {
+                for(u=0;u<width;u=u+1)out[u]=memo[u];
+                out=out+width;memo=memo+amount;
+            }
+            return result;
+        }
     if(kind==1 || kind==3 || kind==12){sx=x>>1;sz=z>>1;sw=(width>>1)+3;sh=(height>>1)+3;}
     else if(kind==17){sx=(x-2)>>2;sz=(z-2)>>2;sw=(width>>2)+3;sh=(height>>2)+3;}
     else if(kind==2 || kind==4 || kind==5 || kind==7 || kind==8 || kind==15)
@@ -290,6 +354,15 @@ int mc_biome_evaluate(int n,int x,int z,int width,int height)
             if(!mc_biome_yield()){mc_biome_error=4;return result;}
         }
     }
+    if(mc_biome_memo_count<MC_BIOME_MEMO_ENTRIES&&mc_biome_memo_used+width*height<=MC_BIOME_MEMO_INTS)
+    {
+        i=mc_biome_memo_count;mc_biome_memo_count=i+1;
+        mc_biome_memo_node[i]=n;mc_biome_memo_x[i]=x;mc_biome_memo_z[i]=z;
+        mc_biome_memo_w[i]=width;mc_biome_memo_h[i]=height;mc_biome_memo_at[i]=mc_biome_memo_used;
+        memo=&mc_biome_memo[mc_biome_memo_used];out=&mc_biome_work[result];
+        for(j=0;j<width*height;j=j+1)memo[j]=out[j];
+        mc_biome_memo_used=mc_biome_memo_used+width*height;
+    }
     mc_biome_work_used=keep;return result;
 }
 int mc_biome_region(int output,int x,int z,int width,int height,int *destination,
@@ -299,6 +372,11 @@ int mc_biome_region(int output,int x,int z,int width,int height,int *destination
     if(output<0 || output>3 || width<1 || height<1 || width>16 || height>16)return 0;
     mc_biome_work=workspace;mc_biome_work_capacity=workspace_ints;mc_biome_work_used=0;
     mc_biome_work_peak=0;mc_biome_error=0;mc_biome_work_cells=0;mc_biome_yields=0;
+    if(!mc_biome_memo_tag_valid||mc_biome_memo_tag_x!=x||mc_biome_memo_tag_z!=z)
+    {
+        mc_biome_memo_count=0;mc_biome_memo_used=0;
+        mc_biome_memo_tag_x=x;mc_biome_memo_tag_z=z;mc_biome_memo_tag_valid=1;
+    }
     at=mc_biome_evaluate(mc_biome_roots[output],x,z,width,height);
     if(mc_biome_error)return 0;
     for(i=0;i<width*height;i=i+1)destination[i]=mc_biome_work[at+i];
@@ -306,19 +384,32 @@ int mc_biome_region(int output,int x,int z,int width,int height,int *destination
 }
 int mc_biome_query(int x,int z,struct MCBiomeSample *sample)
 {
-    int tx=x>>4;int tz=z>>4;int index;int output;
-    if(!mc_biome_cached_valid || tx!=mc_biome_cached_x || tz!=mc_biome_cached_z)
+    int tx=x>>4;int tz=z>>4;int index;int output;int t=mc_biome_tile_last,i,oldest;int *tile;
+    if(!mc_biome_tile_valid[t]||mc_biome_tile_x[t]!=tx||mc_biome_tile_z[t]!=tz)
     {
-        mc_biome_cached_valid=0;
-        for(output=1;output<4;output=output+1)
-            if(!mc_biome_region(output,tx*16,tz*16,16,16,
-                mc_biome_cached+(output-1)*256,mc_biome_scratch,3072))return 0;
-        mc_biome_cached_x=tx;mc_biome_cached_z=tz;mc_biome_cached_valid=1;
+        t=-1;oldest=0;
+        for(i=0;i<MC_BIOME_TILES;i=i+1)
+        {
+            if(mc_biome_tile_valid[i]&&mc_biome_tile_x[i]==tx&&mc_biome_tile_z[i]==tz){t=i;break;}
+            if(!mc_biome_tile_valid[i]||mc_biome_tile_used[i]<mc_biome_tile_used[oldest])oldest=i;
+            if(!mc_biome_tile_valid[oldest])continue;
+        }
+        if(t<0)
+        {
+            t=oldest;mc_biome_tile_valid[t]=0;
+            for(output=1;output<4;output=output+1)
+                if(!mc_biome_region(output,tx*16,tz*16,16,16,
+                    &mc_biome_tile_data[t*768+(output-1)*256],mc_biome_scratch,3072))return 0;
+            mc_biome_tile_x[t]=tx;mc_biome_tile_z[t]=tz;mc_biome_tile_valid[t]=1;
+        }
+        mc_biome_tile_last=t;
     }
+    mc_biome_tile_clock=mc_biome_tile_clock+1;mc_biome_tile_used[t]=mc_biome_tile_clock;
+    tile=&mc_biome_tile_data[t*768];
     index=(x&15)+(z&15)*16;
-    sample->biome=mc_biome_cached[index];
-    sample->temperature=(float)mc_biome_cached[index+256]/65536.0f;
-    sample->rainfall=(float)mc_biome_cached[index+512]/65536.0f;
+    sample->biome=tile[index];
+    sample->temperature=(float)tile[index+256]/65536.0f;
+    sample->rainfall=(float)tile[index+512]/65536.0f;
     if(sample->temperature>1.0f)sample->temperature=1.0f;
     if(sample->rainfall>1.0f)sample->rainfall=1.0f;
     return 1;

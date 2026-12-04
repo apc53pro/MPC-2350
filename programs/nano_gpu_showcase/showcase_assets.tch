@@ -1,0 +1,227 @@
+#ifndef SHOWCASE_ASSETS_TCH
+#define SHOWCASE_ASSETS_TCH
+
+// Fixed, disjoint heap allocations. The draw SDK manages its own space below
+// these textures. The application reloads this art only after acquiring VRAM.
+#define SHOW_METAL 0x400000u
+#define SHOW_ENERGY 0x408000u
+#define SHOW_SPRITES 0x410000u
+#define SHOW_LOGO 0x418000u
+#define SHOW_PLANET 0x419000u
+#define SHOW_ART_SIDE 128u
+#define SHOW_ART_PITCH 256u
+#define SHOW_LOGO_HEIGHT 16u
+#define SHOW_ART_KEY 0xf81fu
+
+uint showArtWords[224];
+
+uint show_art_rgb(int r, int g, int b) {
+    return ((uint)(r >> 3) << 11) | ((uint)(g >> 2) << 5) | (uint)(b >> 3);
+}
+
+int show_art_abs(int n) { return n < 0 ? -n : n; }
+
+uint show_metal_pixel(int x, int y) {
+    // Staggered interlocking panels with a recessed seam and a bright bevel.
+    int column = (x + ((y & 32) >> 1)) & 127;
+    int u = column & 31;
+    int v = y & 31;
+    int ax = show_art_abs(2*u - 31);
+    int ay = show_art_abs(2*v - 31);
+    int bevel = gd_min(31 - gd_max(ax, ay), 52 - ax - ay);
+    int grain = (x*11 + y*13 + ((x ^ y) & 7)*3) & 7;
+    if (bevel < 2) return show_art_rgb(8 + grain, 16 + grain, 28 + grain);
+    if (bevel < 5) {
+        if (u + v < 31) return show_art_rgb(129, 172, 194);
+        return show_art_rgb(31, 59, 79);
+    }
+
+    // Fasteners in opposite corners and short cyan/copper status traces.
+    int bolt = show_art_abs(u - 7) + show_art_abs(v - 7);
+    int second = show_art_abs(u - 24) + show_art_abs(v - 24);
+    if (bolt <= 2 || second <= 2) {
+        if (bolt == 0 || second == 0) return show_art_rgb(221, 237, 233);
+        return show_art_rgb(17, 29, 38);
+    }
+    int stripe = (u + (v >> 1)) & 31;
+    int copper = ((column >> 5) + (y >> 5)) & 3;
+    if (stripe >= 17 && stripe <= 21 && v >= 13 && v <= 15) {
+        if (copper == 0) return show_art_rgb(241, 163 - (v - 13)*32, 59);
+        return show_art_rgb(59, 217 - (v - 13)*38, 220 - (v - 13)*21);
+    }
+    int light = 79 + ((31 - v) >> 1) + 2*grain;
+    if ((u & 7) == 0) light -= 7;
+    if (copper == 0) return show_art_rgb(light + 54, light + 17, light - 11);
+    return show_art_rgb(light - 10, light + 19, light + 35);
+}
+
+uint show_energy_pixel(int x, int y) {
+    // Interleaved circuits. Unlit pixels are a raw RGB565 key so this can
+    // float over depth-tested surfaces without covering them.
+    int u = x & 31;
+    int v = y & 31;
+    int lane = (u + ((v & 16) ? 9 : 0)) & 31;
+    int diag = (u - v) & 31;
+    int gold = ((x ^ y) & 32) != 0;
+    if ((lane < 3 && (v & 15) > 2) || ((v == 15 || v == 16) && u >= 22)) {
+        if (lane == 1 || v == 15)
+            return gold ? show_art_rgb(255, 244, 189) : show_art_rgb(200, 255, 255);
+        return gold ? show_art_rgb(226, 91, 32) : show_art_rgb(14, 139, 209);
+    }
+    if ((diag == 15 && v >= 4 && v <= 13) || (diag == 0 && v >= 19 && v <= 28))
+        return gold ? show_art_rgb(186, 77, 43) : show_art_rgb(36, 142, 163);
+    if (show_art_abs(u - 13) + show_art_abs(v - 8) <= 2)
+        return show_art_rgb(111, 246, 227);
+    if (show_art_abs(u - 15) + show_art_abs(v - 24) <= 1)
+        return show_art_rgb(250, 122, 70);
+    return SHOW_ART_KEY;
+}
+
+uint show_sprite_pixel(int x, int y) {
+    // 32x32 origins, in order: cyan/amber diamond, cyan/orange flare,
+    // cyan/copper ring. The rest of the atlas stays keyed out.
+    int tile = (x >> 5) + (y >> 5)*4;
+    if (tile >= 6) return SHOW_ART_KEY;
+    int dx = show_art_abs(2*(x & 31) - 31);
+    int dy = show_art_abs(2*(y & 31) - 31);
+    int r2 = dx*dx + dy*dy;
+    int lit;
+    if (tile < 2) {
+        int radius = dx + dy;
+        if (radius > 30) return SHOW_ART_KEY;
+        lit = radius < 12 ? 3 : radius < 22 ? 2 : 1;
+        if (radius >= 24 && radius <= 26) lit = 2;
+    } else if (tile < 4) {
+        if (dx > 3 && dy > 3 && r2 > 82 && dx + dy > 14) return SHOW_ART_KEY;
+        lit = r2 < 35 ? 3 : r2 < 126 ? 2 : 1;
+        if (dx == 1 || dy == 1) lit = r2 < 430 ? 3 : 2;
+    } else {
+        if (r2 >= 750 || (r2 <= 354 && dx + dy > 5)) return SHOW_ART_KEY;
+        lit = r2 < 450 || r2 > 650 ? 1 : 2;
+        if (dx <= 3 || dy <= 3) lit = 3;
+    }
+    if (tile & 1) {
+        if (lit == 3) return show_art_rgb(255, 249, 199);
+        if (lit == 2) return show_art_rgb(255, 172, 77);
+        return show_art_rgb(178, 69, 37);
+    }
+    if (lit == 3) return show_art_rgb(221, 255, 255);
+    if (lit == 2) return show_art_rgb(54, 235, 230);
+    return show_art_rgb(20, 112, 161);
+}
+
+// Seven 5-bit rows per character in "ORBITAL FORGE".
+const unsigned char showLogoFont[91] = {
+    14,17,17,17,17,17,14,
+    30,17,17,30,20,18,17,
+    30,17,17,30,17,17,30,
+    31,4,4,4,4,4,31,
+    31,4,4,4,4,4,4,
+    14,17,17,31,17,17,17,
+    16,16,16,16,16,16,31,
+    0,0,0,0,0,0,0,
+    31,16,16,30,16,16,16,
+    14,17,17,17,17,17,14,
+    30,17,17,30,20,18,17,
+    14,17,16,23,17,17,14,
+    31,16,16,30,16,16,31
+};
+
+uint show_logo_pixel(int x, int y) {
+    if (x == 0 || x == 127) return show_art_rgb(34, 76, 98);
+    if (y == 0 || y == 15) {
+        if (x < 18) return show_art_rgb(61, 231, 224);
+        if (x > 107) return show_art_rgb(236, 148, 70);
+        return show_art_rgb(34, 76, 98);
+    }
+    if (x >= 25 && x < 103 && y >= 4 && y <= 10) {
+        int letter = (x - 25) / 6;
+        int bit = (x - 25) % 6;
+        if (bit < 5 && (showLogoFont[letter*7 + y - 4] & (16 >> bit))) {
+            if (letter < 7) return show_art_rgb(187, 255, 250);
+            return show_art_rgb(255, 188, 113);
+        }
+    }
+    int orbit = show_art_abs(2*(x - 12)) + show_art_abs(3*(y - 7));
+    if (orbit >= 9 && orbit <= 12) return show_art_rgb(82, 245, 231);
+    if ((x == 116 || x == 120) && y >= 4 && y <= 10)
+        return show_art_rgb(235, 122 + (y - 4)*13, 62);
+    return show_art_rgb(11 + y/3, 23 + y/2, 39 + y);
+}
+
+int show_art_sqrt(int n) {
+    int result = 0;
+    for (int step = 32; step > 0; step >>= 1) {
+        int candidate = result + step;
+        if (candidate*candidate <= n) result = candidate;
+    }
+    return result;
+}
+
+uint show_planet_pixel(int x, int y) {
+    int dx = x - 63, dy = y - 62;
+    int radius2 = dx*dx + dy*dy;
+    int ringY = 4*dy + dx;
+    int ring2 = dx*dx + ringY*ringY;
+    // The lower half of the inclined rings is in front of the planet.
+    if ((radius2 > 37*37 || ringY >= 0) && ring2 >= 43*43 && ring2 <= 62*62) {
+        int band = show_art_sqrt(ring2);
+        if (band != 48 && band != 55 && band != 56) {
+            int light = gd_min(98, 35 + (62 - dx)/2 + (ringY > 0 ? 10 : 0));
+            if ((band & 3) == 1) light = light * 2/3;
+            if (band == 50 || band == 58) light += 35;
+            return show_art_rgb(52 + light, 22 + 2*light/3, 14 + light/3);
+        }
+    }
+    if (radius2 > 37*37) return SHOW_ART_KEY;
+    int z = show_art_sqrt(37*37 - radius2);
+    int sun = gd_max(0, gd_min(128, 22 + 2*z - 2*dx - 3*dy));
+    // The depth term makes the slanted atmospheric bands wrap around
+    // the sphere; a wavering boundary breaks up each band.
+    int curl = (dx + 3*z + 64) & 31;
+    curl = gd_min(curl, 31 - curl);
+    int latitude = ((dy*6 + dx*2 + 2*z + curl + 288) / 6) & 15;
+    int clouds = latitude == 3 || latitude == 4 || latitude == 12 ? 42 : 7;
+    if (latitude == 5 || latitude == 13) clouds = 24;
+    int noise = (x*31 + y*19 + (x ^ y)*5) & 7;
+    int rim = gd_max(0, 19 - z);
+    int red = 7 + ((sun * (12 + clouds) + 64) >> 7);
+    int green = 23 + ((sun * (88 + clouds) + 64) >> 7) + rim*2 + noise;
+    int blue = 49 + ((sun * (112 + clouds/2) + 64) >> 7) + rim*2 + noise;
+    return show_art_rgb(red, green, blue);
+}
+
+uint show_art_pixel(int asset, int x, int y) {
+    if (asset == 0) return show_metal_pixel(x, y);
+    if (asset == 1) return show_energy_pixel(x, y);
+    if (asset == 2) return show_sprite_pixel(x, y);
+    if (asset == 3) return show_logo_pixel(x, y);
+    return show_planet_pixel(x, y);
+}
+
+int show_upload_art(int asset, uint base, uint height) {
+    uint used = 0;
+    for (uint y = 0; y < height; ++y) {
+        for (uint x = 0; x < SHOW_ART_SIDE; x += 2) {
+            uint low = show_art_pixel(asset, (int)x, (int)y);
+            uint high = show_art_pixel(asset, (int)x + 1, (int)y);
+            showArtWords[used++] = low | (high << 16);
+            if (used == 224u) {
+                if (!gd_upload(base, showArtWords, used*4u)) return 0;
+                base += used*4u;
+                used = 0;
+            }
+        }
+    }
+    return gd_upload(base, showArtWords, used*4u);
+}
+
+int show_load_art() {
+    return show_upload_art(0, SHOW_METAL, SHOW_ART_SIDE) &&
+           show_upload_art(1, SHOW_ENERGY, SHOW_ART_SIDE) &&
+           show_upload_art(2, SHOW_SPRITES, SHOW_ART_SIDE) &&
+           show_upload_art(3, SHOW_LOGO, SHOW_LOGO_HEIGHT) &&
+           show_upload_art(4, SHOW_PLANET, SHOW_ART_SIDE);
+}
+
+#endif

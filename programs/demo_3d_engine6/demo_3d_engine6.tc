@@ -1,0 +1,436 @@
+// demo_3d_engine6.tc - Gouraud-shaded, depth-tested icosahedron.
+// NARM build uses the Nano GPU draw and triangle helpers.
+// Keep floating literals suffixed with f: software double is too slow here.
+//
+// Controls:
+//   Hold W/S: pitch torque; A/D: yaw torque; Q/E: roll torque.
+//   Release: coast. Space: stop all spin. R: restore the initial view/spin.
+// Motion uses seconds, so controls have the same speed at different frame rates.
+
+#include "narm.tch"
+#define GD_MAX_RECORDS 24u
+#define GD_MAX_REFS 4096u
+#include "narm_gpu_draw.tch"
+#include "narm_gpu_triangle.tch"
+
+#define TAU 6.2831853f
+#define MAX_SPEED 2.4f
+#define TORQUE 3.0f
+#define FRAME_MS 16u
+#define MAX_FRAME_MS 100u
+
+float ox[12];
+float oy[12];
+float oz[12];
+
+float bright[12];
+
+int sx[12];
+int sy[12];
+int sz[12];
+
+int f0[20];
+int f1[20];
+int f2[20];
+
+int faceR[20];
+int faceG[20];
+int faceB[20];
+
+float angleX;
+float angleY;
+float angleZ;
+
+float velX;
+float velY;
+float velZ;
+
+int keyPressed;
+#define key(scan, ignored, state) ((state) = narm_ps2_key_down((scan), 0))
+
+void initMesh() {
+
+    ox[0] = -6200.00000000f; oy[0] = 10032.00000000f; oz[0] = 0.00000000f;
+    ox[1] = 6200.00000000f; oy[1] = 10032.00000000f; oz[1] = 0.00000000f;
+    ox[2] = -6200.00000000f; oy[2] = -10032.00000000f; oz[2] = 0.00000000f;
+    ox[3] = 6200.00000000f; oy[3] = -10032.00000000f; oz[3] = 0.00000000f;
+    ox[4] = 0.00000000f; oy[4] = -6200.00000000f; oz[4] = 10032.00000000f;
+    ox[5] = 0.00000000f; oy[5] = 6200.00000000f; oz[5] = 10032.00000000f;
+    ox[6] = 0.00000000f; oy[6] = -6200.00000000f; oz[6] = -10032.00000000f;
+    ox[7] = 0.00000000f; oy[7] = 6200.00000000f; oz[7] = -10032.00000000f;
+    ox[8] = 10032.00000000f; oy[8] = 0.00000000f; oz[8] = -6200.00000000f;
+    ox[9] = 10032.00000000f; oy[9] = 0.00000000f; oz[9] = 6200.00000000f;
+    ox[10] = -10032.00000000f; oy[10] = 0.00000000f; oz[10] = -6200.00000000f;
+    ox[11] = -10032.00000000f; oy[11] = 0.00000000f; oz[11] = 6200.00000000f;
+
+    f0[0] = 0; f1[0] = 11; f2[0] = 5;
+    f0[1] = 0; f1[1] = 5; f2[1] = 1;
+    f0[2] = 0; f1[2] = 1; f2[2] = 7;
+    f0[3] = 0; f1[3] = 7; f2[3] = 10;
+    f0[4] = 0; f1[4] = 10; f2[4] = 11;
+    f0[5] = 1; f1[5] = 5; f2[5] = 9;
+    f0[6] = 5; f1[6] = 11; f2[6] = 4;
+    f0[7] = 11; f1[7] = 10; f2[7] = 2;
+    f0[8] = 10; f1[8] = 7; f2[8] = 6;
+    f0[9] = 7; f1[9] = 1; f2[9] = 8;
+    f0[10] = 3; f1[10] = 9; f2[10] = 4;
+    f0[11] = 3; f1[11] = 4; f2[11] = 2;
+    f0[12] = 3; f1[12] = 2; f2[12] = 6;
+    f0[13] = 3; f1[13] = 6; f2[13] = 8;
+    f0[14] = 3; f1[14] = 8; f2[14] = 9;
+    f0[15] = 4; f1[15] = 9; f2[15] = 5;
+    f0[16] = 2; f1[16] = 4; f2[16] = 11;
+    f0[17] = 6; f1[17] = 2; f2[17] = 10;
+    f0[18] = 8; f1[18] = 6; f2[18] = 7;
+    f0[19] = 9; f1[19] = 8; f2[19] = 1;
+
+    faceR[0] = 7; faceG[0] = 1; faceB[0] = 1;
+    faceR[1] = 7; faceG[1] = 4; faceB[1] = 0;
+    faceR[2] = 7; faceG[2] = 7; faceB[2] = 0;
+    faceR[3] = 2; faceG[3] = 7; faceB[3] = 1;
+    faceR[4] = 0; faceG[4] = 7; faceB[4] = 3;
+    faceR[5] = 0; faceG[5] = 4; faceB[5] = 3;
+    faceR[6] = 1; faceG[6] = 2; faceB[6] = 3;
+    faceR[7] = 3; faceG[7] = 0; faceB[7] = 3;
+    faceR[8] = 7; faceG[8] = 0; faceB[8] = 3;
+    faceR[9] = 7; faceG[9] = 2; faceB[9] = 2;
+    faceR[10] = 7; faceG[10] = 1; faceB[10] = 1;
+    faceR[11] = 7; faceG[11] = 4; faceB[11] = 0;
+    faceR[12] = 7; faceG[12] = 7; faceB[12] = 0;
+    faceR[13] = 2; faceG[13] = 7; faceB[13] = 1;
+    faceR[14] = 0; faceG[14] = 7; faceB[14] = 3;
+    faceR[15] = 0; faceG[15] = 4; faceB[15] = 3;
+    faceR[16] = 1; faceG[16] = 2; faceB[16] = 3;
+    faceR[17] = 3; faceG[17] = 0; faceB[17] = 3;
+    faceR[18] = 7; faceG[18] = 0; faceB[18] = 3;
+    faceR[19] = 7; faceG[19] = 2; faceB[19] = 2;
+}
+
+void resetMotion() {
+    angleX = 0.42f;
+    angleY = 0.75f;
+    angleZ = 0.18f;
+
+    // Radians/second, preserving the original gentle idle spin at 30 FPS.
+    velX = 0.30f;
+    velY = 0.39f;
+    velZ = 0.21f;
+}
+
+void initState() {
+    initMesh();
+    resetMotion();
+}
+
+void handleInput(float dt) {
+    float impulse = TORQUE * dt;
+
+    key(0x2D, keyData, keyPressed); // R
+    if (keyPressed != 0) {
+        resetMotion();
+    }
+
+    key(0x1D, keyData, keyPressed);
+    if (keyPressed != 0) {
+        velX = velX - impulse;
+    }
+
+    key(0x1B, keyData, keyPressed);
+    if (keyPressed != 0) {
+        velX = velX + impulse;
+    }
+
+    key(0x1C, keyData, keyPressed);
+    if (keyPressed != 0) {
+        velY = velY - impulse;
+    }
+
+    key(0x23, keyData, keyPressed);
+    if (keyPressed != 0) {
+        velY = velY + impulse;
+    }
+
+    key(0x15, keyData, keyPressed); // Q
+    if (keyPressed != 0) {
+        velZ = velZ - impulse;
+    }
+    key(0x24, keyData, keyPressed); // E
+    if (keyPressed != 0) {
+        velZ = velZ + impulse;
+    }
+
+    // Stop wins even when torque/reset keys are held at the same time.
+    key(0x29, keyData, keyPressed);
+    if (keyPressed != 0) {
+        velX = 0.0f;
+        velY = 0.0f;
+        velZ = 0.0f;
+    }
+}
+
+void clampVelocity() {
+    if (velX > MAX_SPEED) {
+        velX = MAX_SPEED;
+    }
+    if (velX < -MAX_SPEED) {
+        velX = -MAX_SPEED;
+    }
+
+    if (velY > MAX_SPEED) {
+        velY = MAX_SPEED;
+    }
+    if (velY < -MAX_SPEED) {
+        velY = -MAX_SPEED;
+    }
+
+    if (velZ > MAX_SPEED) {
+        velZ = MAX_SPEED;
+    }
+    if (velZ < -MAX_SPEED) {
+        velZ = -MAX_SPEED;
+    }
+}
+
+void wrapAngles() {
+    if (angleX >= TAU) {
+        angleX = angleX - TAU;
+    }
+    if (angleX < 0.0f) {
+        angleX = angleX + TAU;
+    }
+
+    if (angleY >= TAU) {
+        angleY = angleY - TAU;
+    }
+    if (angleY < 0.0f) {
+        angleY = angleY + TAU;
+    }
+
+    if (angleZ >= TAU) {
+        angleZ = angleZ - TAU;
+    }
+    if (angleZ < 0.0f) {
+        angleZ = angleZ + TAU;
+    }
+}
+
+void updateMotion(float dt) {
+    handleInput(dt);
+    clampVelocity();
+    angleX = angleX + velX * dt;
+    angleY = angleY + velY * dt;
+    angleZ = angleZ + velZ * dt;
+    wrapAngles();
+}
+
+float clamp01(float v) {
+    if (v < 0.0f) {
+        v = 0.0f;
+    }
+    if (v > 1.0f) {
+        v = 1.0f;
+    }
+    return v;
+}
+
+int shadedMaterialColor(int baseR, int baseG, int baseB, float shade) {
+    int r;
+    int g;
+    int b;
+
+    shade = clamp01(shade);
+
+    r = (int)((float)baseR * shade);
+    g = (int)((float)baseG * shade);
+    b = (int)((float)baseB * shade);
+
+    // Keep lit faces visible in RGB332, without turning everything brown.
+    if (shade > 0.20f) {
+        if ((baseR > 0) && (r < 1)) {
+            r = 1;
+        }
+        if ((baseG > 0) && (g < 1)) {
+            g = 1;
+        }
+        if ((baseB > 0) && (b < 1)) {
+            b = 1;
+        }
+    }
+
+    return (r * 32) + (g * 4) + b;
+}
+
+void transformVertexAndNormal(int i,
+                              float sinX, float cosX,
+                              float sinY, float cosY,
+                              float sinZ, float cosZ) {
+    float x;
+    float y;
+    float z;
+
+    float x2;
+    float y2;
+    float z2;
+
+    float x3;
+    float y3;
+    float z3;
+
+    float x4;
+    float y4;
+    float z4;
+
+    float denom;
+    float px;
+    float py;
+    float dot;
+    float intensity;
+
+    x = ox[i];
+    y = oy[i];
+    z = oz[i];
+
+    x2 = (x * cosY) + (z * sinY);
+    y2 = y;
+    z2 = (z * cosY) - (x * sinY);
+
+    x3 = x2;
+    y3 = (y2 * cosX) - (z2 * sinX);
+    z3 = (z2 * cosX) + (y2 * sinX);
+
+    x4 = (x3 * cosZ) - (y3 * sinZ);
+    y4 = (x3 * sinZ) + (y3 * cosZ);
+    z4 = z3;
+
+    // Every vertex lies on the same sphere: rotating the position also
+    // rotates its normal. 1/radius avoids a second transform and normal table.
+    // +Y is up on screen; -Z faces the camera.
+    dot = ((x4 * -0.58f) + (y4 * 0.58f) + (z4 * -0.57f)) * 0.000084794183f;
+
+    if (dot < 0.0f) {
+        dot = 0.0f;
+    }
+
+    // Higher ambient than before so colored faces stay recognizable.
+    intensity = 0.28f + (0.72f * dot);
+    bright[i] = clamp01(intensity);
+
+    denom = z4 + 46000.0f;
+
+    px = 160.0f + ((x4 * 250.0f) / denom);
+    py = 126.0f - ((y4 * 250.0f) / denom);
+
+    sx[i] = (int)px;
+    sy[i] = (int)py;
+
+    // Smaller positive depth means closer.
+    sz[i] = (int)denom;
+}
+
+void transformAll() {
+    float sinX;
+    float cosX;
+    float sinY;
+    float cosY;
+    float sinZ;
+    float cosZ;
+    int i;
+
+    sinX = sin(angleX);
+    cosX = cos(angleX);
+    sinY = sin(angleY);
+    cosY = cos(angleY);
+    sinZ = sin(angleZ);
+    cosZ = cos(angleZ);
+
+    for (i = 0; i < 12; i = i + 1) {
+        transformVertexAndNormal(i, sinX, cosX, sinY, cosY, sinZ, cosZ);
+    }
+}
+
+void drawFaceGouraudZ(int id) {
+    int a;
+    int b;
+    int c;
+
+    int colorA;
+    int colorB;
+    int colorC;
+
+    a = f0[id];
+    b = f1[id];
+    c = f2[id];
+
+    // Faces are wound outward; projection flips Y. Skip back/edge-on faces
+    // before shading, keeping the z buffer for the visible surface.
+    if ((sx[b] - sx[a]) * (sy[c] - sy[a]) -
+        (sy[b] - sy[a]) * (sx[c] - sx[a]) <= 0) {
+        return;
+    }
+
+    colorA = shadedMaterialColor(faceR[id], faceG[id], faceB[id], bright[a]);
+    colorB = shadedMaterialColor(faceR[id], faceG[id], faceB[id], bright[b]);
+    colorC = shadedMaterialColor(faceR[id], faceG[id], faceB[id], bright[c]);
+
+    gpu_draw_triangle(
+        2 * sx[a], 2 * sy[a], (uint)sz[a], gpu_rgb332((uint)colorA),
+        2 * sx[b], 2 * sy[b], (uint)sz[b], gpu_rgb332((uint)colorB),
+        2 * sx[c], 2 * sy[c], (uint)sz[c], gpu_rgb332((uint)colorC), 1
+    );
+}
+
+void drawAllFaces() {
+    int i;
+
+    for (i = 0; i < 20; i = i + 1) {
+        drawFaceGouraudZ(i);
+    }
+}
+
+void renderFrame() {
+    gpu_draw_clear(0);
+    transformAll();
+    drawAllFaces();
+    gpu_draw_present();
+}
+
+// Build the next frame's records on the CPU; no GPU call is made here.
+void buildFrame() {
+    gpu_draw_clear(0);
+    transformAll();
+    drawAllFaces();
+}
+
+// One frame per vertical blank, with no sleep: build and submit (no fence),
+// then the blocking present waits for the GPU and the swap, which paces the
+// loop. The asynchronous try_present path loses a reply byte on the board
+// (under investigation), so this demo does not use it.
+int main() {
+    uint previousMs;
+    uint nowMs;
+    uint elapsedMs;
+    int event;
+
+    initState();
+    previousMs = narm_millis();
+
+    while (1) {
+        event = narm_poll_system_event();
+        if (event == NARM_EVENT_CLOSE_REQUESTED || narm_key_down(NARM_KEY_ESCAPE)) return 0;
+        // Another program may have used the GPU and its heap.
+        if (event == NARM_EVENT_FOCUS_GAINED) gpu_draw_invalidate_assets();
+        if (!narm_has_focus()) { narm_sleep_ms(20); continue; }
+        nowMs = narm_millis();
+        elapsedMs = nowMs - previousMs; // unsigned subtraction handles timer wrap
+        previousMs = nowMs;
+        // A pause/debugger stall must not produce a huge rotation on resume.
+        if (elapsedMs > MAX_FRAME_MS) {
+            elapsedMs = MAX_FRAME_MS;
+        }
+        updateMotion((float)elapsedMs * 0.001f);
+        buildFrame();
+        if (!gpu_draw_present()) return 1;
+    }
+
+    return 0;
+}

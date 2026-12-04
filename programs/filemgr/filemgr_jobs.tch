@@ -1,0 +1,327 @@
+/* FILEMGR clipboard and background jobs: copy, move and recursive delete.
+ *
+ * Cut or Copy remembers one file or folder. Paste puts it in the current
+ * folder. A cut on the same drive is a single rename; everything else runs
+ * as a job in small steps from the main loop, so the screen, audio and the
+ * Cancel button stay responsive. Folders are walked depth first with an
+ * explicit stack of directory paths.
+ */
+#define JOB_DEPTH 12
+#define JOB_COPY 1
+#define JOB_DELETE 2
+
+int fmClipValid = 0;
+int fmClipCut = 0;
+int fmClipDir = 0;
+uint fmClipStorage = 0;
+char fmClipPath[128];
+char fmClipName[48];
+int fmClipLen = 0;
+
+int fmJob = 0;
+int fmJobMove = 0;               /* delete the source after copying */
+uint fmJobSrcStorage = 0;
+uint fmJobDstStorage = 0;
+char fmJobSrc[JOB_DEPTH * 128];  /* directory being read, per level */
+char fmJobDst[JOB_DEPTH * 128];
+int fmJobIndex[JOB_DEPTH];
+int fmJobDepth = 0;
+int fmJobFile = 0;               /* a file copy is in progress */
+char fmJobFileSrc[128];
+char fmJobFileDst[128];
+uint fmJobFileSize = 0;
+uint fmJobFileDone = 0;
+uint fmJobItems = 0;
+uint fmJobBytes = 0;
+int fmJobErrors = 0;
+char fmJobRoot[128];             /* source to delete after a move */
+int fmJobRootDir = 0;
+char fmJobName[48];              /* item shown in the progress dialog */
+int fmJobNameLen = 0;
+char fmJobSelect[48];            /* select this name afterwards */
+int fmJobSelectLen = 0;
+char fmJobBuf[8192];
+
+void fmJobSetName(char name[], int len)
+{
+    if (len > 47) len = 47;
+    for (int i = 0; i < len; ++i) fmJobName[i] = name[i];
+    fmJobNameLen = len;
+}
+
+/* dst = dir + "/" + name; 0 when it doesn't fit. */
+int fmJoin(char dst[], char dir[], char name[], int len)
+{
+    int n = strLenLimit(dir, 128);
+    if (n + 1 + len >= 127) return 0;
+    for (int i = 0; i < n; ++i) dst[i] = dir[i];
+    if (n == 0 || dir[n - 1] != '/') dst[n++] = '/';
+    for (int i = 0; i < len; ++i) dst[n++] = name[i];
+    dst[n] = 0;
+    return 1;
+}
+
+int fmJobPush(char src[], char dst[])
+{
+    if (fmJobDepth >= JOB_DEPTH) return 0;
+    copyBuffer(&fmJobSrc[fmJobDepth * 128], src, 128);
+    copyBuffer(&fmJobDst[fmJobDepth * 128], dst, 128);
+    fmJobIndex[fmJobDepth] = 0;
+    fmJobDepth = fmJobDepth + 1;
+    return 1;
+}
+
+/* ---- Clipboard ------------------------------------------------------------ */
+
+void fmClipboardSet(int cut)
+{
+    if (getSelectedCachedEntry() == 0) { if (selectedEntry >= 0) { statusCode = 30; fmInvalidate(REG_STATUS); } return; }
+    copyBuffer(fmClipPath, selectedPath, 128);
+    copyBuffer(fmClipName, entryName, 48);
+    fmClipLen = entryLen;
+    fmClipDir = entryType == 1;
+    fmClipStorage = activeStorage;
+    fmClipCut = cut;
+    fmClipValid = 1;
+    statusCode = cut ? 51 : 50;
+    fmInvalidate(REG_TOOLBAR | REG_DETAILS | REG_STATUS);
+}
+
+/* "name (2).ext" when the name is taken in the current folder. */
+void fmUniqueName(char out[], char name[], int len, int isDir)
+{
+    for (int i = 0; i < len; ++i) out[i] = name[i];
+    out[len] = 0;
+    if (!fmNameTaken(out, len)) return;
+    int dot = len;
+    if (!isDir) for (int i = len - 1; i > 0; --i) if (name[i] == '.') { dot = i; break; }
+    for (int n = 2; n < 100; ++n) {
+        int base = dot;
+        if (base > 40) base = 40;
+        int k = 0;
+        for (int i = 0; i < base; ++i) out[k++] = name[i];
+        out[k++] = ' '; out[k++] = '(';
+        if (n >= 10) out[k++] = (char)(48 + n / 10);
+        out[k++] = (char)(48 + n % 10);
+        out[k++] = ')';
+        for (int i = dot; i < len && k < 47; ++i) out[k++] = name[i];
+        out[k] = 0;
+        if (!fmNameTaken(out, k)) return;
+    }
+}
+
+void fmJobFinish()
+{
+    int wasMove = fmJobMove;
+    int kind = fmJob;
+    fmJob = 0;
+    fmJobDepth = 0;
+    fmJobFile = 0;
+    if (kind == JOB_DELETE && !wasMove) statusCode = fmJobErrors ? 44 : 42;
+    else if (wasMove) statusCode = fmJobErrors ? 43 : 41;
+    else statusCode = fmJobErrors ? 43 : 40;
+    if (wasMove && !fmJobErrors) fmClipValid = 0;
+    fmPendingSelectLen = 0;
+    if (fmJobSelectLen > 0) fmSetPendingSelect(fmJobSelect, fmJobSelectLen);
+    int code = statusCode;
+    startRefresh();
+    statusCode = code;
+}
+
+void fmJobCancel()
+{
+    if (!fmJob) return;
+    fmJob = 0;
+    fmJobDepth = 0;
+    fmJobFile = 0;
+    int code = 45;
+    fmPendingSelectLen = 0;
+    if (fmJobSelectLen > 0) fmSetPendingSelect(fmJobSelect, fmJobSelectLen);
+    startRefresh();
+    statusCode = code;
+}
+
+int fmJobStartFile(char src[], char dst[], char name[], int len)
+{
+    copyBuffer(fmJobFileSrc, src, 128);
+    copyBuffer(fmJobFileDst, dst, 128);
+    fmJobSetName(name, len);
+    fmJobFileSize = fileSize(fmJobFileSrc, fmJobSrcStorage);
+    fmJobFileDone = 0;
+    if (fileMake(fmJobFileDst, fmJobDstStorage) == 0) { fmJobErrors = fmJobErrors + 1; return 0; }
+    fmJobFile = 1;
+    return 1;
+}
+
+void fmJobStartDelete(char root[], int isDir)
+{
+    fmJob = JOB_DELETE;
+    fmJobDepth = 0;
+    fmJobFile = 0;
+    copyBuffer(fmJobRoot, root, 128);
+    if (!isDir) {
+        if (fileDelete(fmJobRoot, fmJobSrcStorage) == 0) fmJobErrors = fmJobErrors + 1;
+        fmJobFinish();
+        return;
+    }
+    fmJobPush(fmJobRoot, fmJobRoot);
+}
+
+/* Paste the clipboard into the current folder. */
+void fmPaste()
+{
+    if (!fmClipValid) { statusCode = 48; fmInvalidate(REG_STATUS); return; }
+    char dest[128];
+    char name[48];
+    int sameDrive = fmClipStorage == activeStorage;
+    /* A folder can't go inside itself. */
+    if (fmClipDir && sameDrive) {
+        int n = strLenLimit(fmClipPath, 128);
+        int c = strLenLimit(cwd, 96);
+        int i = 0;
+        while (i < n && i < c && fmLower((int)fmClipPath[i]) == fmLower((int)cwd[i])) i = i + 1;
+        if (i == n && (c == n || cwd[n] == '/')) { statusCode = 46; fmInvalidate(REG_STATUS); return; }
+    }
+    /* Cut and pasted back into the same folder: nothing to do. */
+    char parent[128];
+    copyBuffer(parent, fmClipPath, 128);
+    int p = strLenLimit(parent, 128);
+    while (p > 0 && parent[p - 1] != '/') p = p - 1;
+    if (p > 1) p = p - 1;
+    parent[p] = 0;
+    int c = strLenLimit(cwd, 96);
+    int sameFolder = sameDrive && p == c;
+    for (int i = 0; sameFolder && i < c; ++i) if (fmLower((int)parent[i]) != fmLower((int)cwd[i])) sameFolder = 0;
+    if (fmClipCut && sameFolder) { fmClipValid = 0; statusCode = 49; fmInvalidate(REG_STATUS | REG_TOOLBAR); return; }
+    fmUniqueName(name, fmClipName, fmClipLen, fmClipDir);
+    int nameLen = strLenLimit(name, 48);
+    if (!fmJoin(dest, cwd, name, nameLen)) { statusCode = 47; fmInvalidate(REG_STATUS); return; }
+    for (int i = 0; i < nameLen; ++i) fmJobSelect[i] = name[i];
+    fmJobSelectLen = nameLen;
+    fmJobSrcStorage = fmClipStorage;
+    fmJobDstStorage = activeStorage;
+    fmJobItems = 0; fmJobBytes = 0; fmJobErrors = 0;
+    fmJobMove = fmClipCut;
+    fmJobRootDir = fmClipDir;
+    copyBuffer(fmJobRoot, fmClipPath, 128);
+    if (fmClipCut && sameDrive) {
+        /* A move on one drive is a rename. */
+        if (narm_file_rename(fmClipPath, dest, activeStorage) > 0) { fmClipValid = 0; fmJob = JOB_COPY; fmJobFinish(); }
+        else { statusCode = 43; fmInvalidate(REG_STATUS); }
+        return;
+    }
+    fmJob = JOB_COPY;
+    fmJobDepth = 0;
+    fmJobFile = 0;
+    fmJobSetName(fmClipName, fmClipLen);
+    if (fmClipDir) {
+        if (dirMake(dest, activeStorage) == 0 || !fmJobPush(fmClipPath, dest)) { fmJobErrors = 1; fmJobFinish(); return; }
+    } else if (!fmJobStartFile(fmClipPath, dest, fmClipName, fmClipLen)) { fmJobFinish(); return; }
+    fmCancelMouse();
+    fmHot = -1;
+    fmInvalidateAll();
+}
+
+/* Deletes a folder and everything in it, from the confirmation dialog. */
+void fmDeleteTree()
+{
+    if (getSelectedCachedEntry() == 0) return;
+    int pos = fmPositionOf(selectedEntry);
+    int next = pos + 1 < fmEntryCount ? pos + 1 : pos - 1;
+    fmJobSelectLen = 0;
+    if (next >= 0) {
+        int id = fmOrder[next];
+        for (int i = 0; i < fmNameLen[id]; ++i) fmJobSelect[i] = fmNames[id * 48 + i];
+        fmJobSelectLen = fmNameLen[id];
+    }
+    fmJobSrcStorage = activeStorage;
+    fmJobItems = 0; fmJobBytes = 0; fmJobErrors = 0;
+    fmJobMove = 0;
+    fmJobSetName(entryName, entryLen);
+    fmJobStartDelete(selectedPath, 1);
+    fmCancelMouse();
+    fmHot = -1;
+    fmInvalidateAll();
+}
+
+/* ---- Job steps ------------------------------------------------------------- */
+
+void fmJobCopyChunk()
+{
+    uint left = fmJobFileSize - fmJobFileDone;
+    uint chunk = left > 8192u ? 8192u : left;
+    if (chunk > 0u) {
+        uint got = compatRead(fmJobFileSrc, fmJobBuf, fmJobFileDone, chunk, fmJobSrcStorage);
+        if (got != chunk || compatWrite(fmJobFileDst, fmJobBuf, fmJobFileDone, chunk, fmJobDstStorage) != chunk) {
+            fmJobErrors = fmJobErrors + 1;
+            fmJobFile = 0;
+            return;
+        }
+        fmJobFileDone = fmJobFileDone + chunk;
+        fmJobBytes = fmJobBytes + chunk;
+    }
+    if (fmJobFileDone >= fmJobFileSize) { fmJobFile = 0; fmJobItems = fmJobItems + 1; }
+}
+
+void fmJobStep()
+{
+    if (fmJobFile) { fmJobCopyChunk(); return; }
+    if (fmJobDepth == 0) {
+        if (fmJob == JOB_COPY && fmJobMove && fmJobErrors == 0) { fmJobStartDelete(fmJobRoot, fmJobRootDir); return; }
+        fmJobFinish();
+        return;
+    }
+    int top = fmJobDepth - 1;
+    char *src = &fmJobSrc[top * 128];
+    char *dst = &fmJobDst[top * 128];
+    char from[128];
+    char to[128];
+    clearChars(entryName, 48);
+    entryLen = 0;
+    entryType = 0;
+    entryStatus = dirEntry(src, (uint)fmJobIndex[top], entryName, entryLen, entryType, fmJobSrcStorage);
+    if (fmJob == JOB_DELETE) {
+        if (entryStatus == (uint)0) {
+            /* Folder is empty now (or only failures remain). */
+            if (dirDelete(src, fmJobSrcStorage) == 0) {
+                /* Skip it in the parent, or it would be visited forever. */
+                fmJobErrors = fmJobErrors + 1;
+                if (top > 0) fmJobIndex[top - 1] = fmJobIndex[top - 1] + 1;
+            } else fmJobItems = fmJobItems + 1;
+            fmJobDepth = top;
+            return;
+        }
+        if (entryStatus != (uint)1 || !fmJoin(from, src, entryName, entryLen)) {
+            fmJobErrors = fmJobErrors + 1; fmJobIndex[top] = fmJobIndex[top] + 1; return;
+        }
+        fmJobSetName(entryName, entryLen);
+        if (entryType == 1) {
+            if (!fmJobPush(from, from)) { fmJobErrors = fmJobErrors + 1; fmJobIndex[top] = fmJobIndex[top] + 1; }
+        } else if (fileDelete(from, fmJobSrcStorage) == 0) {
+            fmJobErrors = fmJobErrors + 1; fmJobIndex[top] = fmJobIndex[top] + 1;
+        } else fmJobItems = fmJobItems + 1;
+        return;
+    }
+    if (entryStatus == (uint)0) { fmJobDepth = top; fmJobItems = fmJobItems + 1; return; }
+    fmJobIndex[top] = fmJobIndex[top] + 1;
+    if (entryStatus != (uint)1 || !fmJoin(from, src, entryName, entryLen) || !fmJoin(to, dst, entryName, entryLen)) {
+        fmJobErrors = fmJobErrors + 1;
+        return;
+    }
+    if (entryType == 1) {
+        fmJobSetName(entryName, entryLen);
+        if (dirMake(to, fmJobDstStorage) == 0 || !fmJobPush(from, to)) fmJobErrors = fmJobErrors + 1;
+    } else fmJobStartFile(from, to, entryName, entryLen);
+}
+
+/* Runs job steps for about 8 ms per main-loop iteration. */
+void serviceJob()
+{
+    if (!fmJob) return;
+    uint start = millis();
+    for (int n = 0; n < 24 && fmJob; ++n) {
+        fmJobStep();
+        if ((int)(millis() - start) >= 8) break;
+    }
+    if (fmJob) fmInvalidate(REG_OVERLAY);
+}

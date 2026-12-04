@@ -1,3 +1,9 @@
+/* SRAM placement hints are NARM-only; host fixtures compile this file too. */
+#ifndef __NARM__
+#ifndef __prefer_sram
+#define __prefer_sram
+#endif
+#endif
 /* Minecraft 1.0 Material and resident Block registry reproduction.
  * Every ID present in the staged 3x3 world is sourced from Block.java and
  * its subclass. Unported IDs remain explicitly absent. */
@@ -219,12 +225,12 @@ int mc_material_is_opaque(int material)
            mc_materials[material].blocks_movement;
 }
 
-int mc_block_is_opaque(uint id)
+__prefer_sram int mc_block_is_opaque(uint id)
 {
     return id < 256 && mc_blocks[id].present && mc_blocks[id].opaque_cube;
 }
 
-int mc_block_texture(uint id, int side, uint metadata, int x, int y, int z)
+__prefer_sram int mc_block_texture(uint id, int side, uint metadata, int x, int y, int z)
 {
     uint above;
 #ifdef MC10_WORLD_SYSTEMS
@@ -293,7 +299,7 @@ int mc_block_texture(uint id, int side, uint metadata, int x, int y, int z)
     return mc_blocks[id].texture;
 }
 
-void mc_block_bounds_for_state(uint id, uint metadata,
+__prefer_sram void mc_block_bounds_for_state(uint id, uint metadata,
                                float *min_x, float *min_y, float *min_z,
                                float *max_x, float *max_y, float *max_z)
 {

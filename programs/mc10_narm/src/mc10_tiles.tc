@@ -1,0 +1,306 @@
+/* Minecraft 1.0 chest and furnace tile entities in the world:
+ *   TileEntity read/writeToNBT for TileEntityChest and TileEntityFurnace;
+ *   Chunk.getChunkBlockTileEntity creating a missing container tile;
+ *   BlockContainer.onBlockAdded/onBlockRemoval with BlockChest's and
+ *   BlockFurnace's content drops; BlockChest/BlockFurnace.blockActivated
+ *   (InventoryLargeChest, the opaque-block-above rule);
+ *   World.updateEntities for tile entities: TileEntityFurnace.updateEntity
+ *   with BlockFurnace.updateFurnaceBlockState (keepFurnaceInventory), and
+ *   TileEntityChest.updateEntity's lid with its World.rand sound draws;
+ *   Container.canInteractWith (isUseableByPlayer).
+ * The live tiles of a chunk replace its raw TileEntities NBT while the chunk
+ * is resident and are written back when it saves. Other tile entities stay
+ * raw NBT. A full pool (MC_TILE_MAX) keeps the raw NBT, and such a chest or
+ * furnace says so when used. Sounds and particles are not ported; the
+ * blocks' own Random objects are unseeded in 1.0, and their nextGaussian
+ * drop scatter is approximated here. */
+#ifdef MC10_WORLD_EDIT
+struct MCJavaRandom mc_tile_chest_rand,mc_tile_furnace_rand[2];
+float mc_tile_gauss_next[3];int mc_tile_gauss_have[3];
+int mc_tile_keep_furnace; /* BlockFurnace.keepFurnaceInventory */
+int mc_tile_seeded;
+
+void mc_tiles_reset(void)
+{
+    int i;for(i=0;i<MC_TILE_MAX;i=i+1)mc_tiles[i].kind=0;
+    mc_container_tile_a=-1;mc_container_tile_b=-1;mc_tile_keep_furnace=0;
+    if(!mc_tile_seeded)
+    {
+        uint t=narm_micros();
+        mc_java_random_seed_u32(&mc_tile_chest_rand,t*2246822519u+3);
+        mc_java_random_seed_u32(&mc_tile_furnace_rand[0],t*3266489917u+5);
+        mc_java_random_seed_u32(&mc_tile_furnace_rand[1],t*668265263u+7);
+        mc_tile_seeded=1;
+    }
+}
+int mc_tile_find(int x,int y,int z)
+{
+    int i;
+    for(i=0;i<MC_TILE_MAX;i=i+1)if(mc_tiles[i].kind&&mc_tiles[i].x==x&&mc_tiles[i].y==y&&mc_tiles[i].z==z)return i;
+    return -1;
+}
+/* A new, empty TileEntityChest/TileEntityFurnace; -1 when the pool is full. */
+int mc_tile_new(int kind,int x,int y,int z)
+{
+    int i,k,slot=mc_edit_slot(x,z);struct MCTile *t;
+    if(slot<0)return -1;
+    i=mc_tile_find(x,y,z);
+    if(i<0)for(i=0;i<MC_TILE_MAX&&mc_tiles[i].kind;i=i+1){}
+    if(i>=MC_TILE_MAX)return -1;
+    t=&mc_tiles[i];
+    t->kind=kind;t->slot=slot;t->x=x;t->y=y;t->z=z;t->burn=0;t->cook=0;t->item_burn=0;
+    t->users=0;t->ticks=0;t->lid=0;t->prev_lid=0;
+    for(k=0;k<27;k=k+1)mc_inventory_empty(&t->items[k]);
+    return i;
+}
+void mc_tile_dirty(struct MCTile *t){if(t->slot>=0)mc_edit_modified[t->slot]=1;}
+int mc_tile_kind_of(uint block){if(block==54)return MC_TILE_CHEST;if(block==61||block==62)return MC_TILE_FURNACE;return 0;}
+/* World.getBlockTileEntity: create = the container block's own entity when
+ * none exists (Chunk.getChunkBlockTileEntity). */
+int mc_tile_get(int x,int y,int z,int create)
+{
+    int i=mc_tile_find(x,y,z),kind=mc_tile_kind_of(mc_edit_id(x,y,z));
+    if(i>=0&&mc_tiles[i].kind==kind)return i;
+    if(!create||!kind)return -1;
+    return mc_tile_new(kind,x,y,z);
+}
+/* The chunk left the resident window (it was saved first). */
+void mc_tiles_evict(int slot)
+{
+    int i;
+    for(i=0;i<MC_TILE_MAX;i=i+1)if(mc_tiles[i].kind&&mc_tiles[i].slot==slot)
+    {
+        if(i==mc_container_tile_a||i==mc_container_tile_b){mc_container_tile_a=-1;mc_container_tile_b=-1;}
+        mc_tiles[i].kind=0;
+    }
+}
+/* TileEntityChest/TileEntityFurnace.readFromNBT. 1 when the compound became
+ * a live tile; 0 keeps it as raw NBT. */
+int mc_tile_capture(int slot,int element)
+{
+    char id[16];int kind,x=0,y=0,z=0,list,n,i,k,tag,at,value;struct MCItemStack stack;struct MCTile *t;
+    id[0]=0;mc_nbt_get_string_ascii(element,"id",id,16);
+    if(!mc_string_compare(id,"Chest"))kind=MC_TILE_CHEST;
+    else if(!mc_string_compare(id,"Furnace"))kind=MC_TILE_FURNACE;
+    else return 0;
+    if(mc_nbt_get_int(element,"x",&x)<0||mc_nbt_get_int(element,"y",&y)<0||mc_nbt_get_int(element,"z",&z)<0)return 0;
+    if(mc_edit_slot(x,z)!=slot||y<0||y>=MC_WORLD_HEIGHT)return 0;
+    list=mc_nbt_get_list(element,"Items");n=list>=0?mc_nbt_list_tag_count(list):0;
+    /* Slots past what the screen shows would be lost: keep those raw. */
+    for(i=0;i<n;i=i+1)
+    {
+        tag=mc_nbt_list_tag_at(list,i);value=0;
+        if(tag<0||mc_nbt_tags[tag].type!=MC_NBT_COMPOUND||mc_nbt_get_byte(tag,"Slot",&value)<0)return 0;
+        value=kind==MC_TILE_CHEST?value&255:(value>=128?value-256:value);
+        if(kind==MC_TILE_CHEST&&value>=27)return 0; /* chestContents has 36 */
+    }
+    at=mc_inventory_tag_used;
+    k=mc_tile_new(kind,x,y,z);if(k<0)return 0;
+    t=&mc_tiles[k];t->slot=slot;
+    for(i=0;i<n;i=i+1)
+    {
+        tag=mc_nbt_list_tag_at(list,i);value=0;mc_nbt_get_byte(tag,"Slot",&value);
+        value=kind==MC_TILE_CHEST?value&255:(value>=128?value-256:value);
+        if(value<0||value>=(kind==MC_TILE_CHEST?27:3))continue; /* readFromNBT skips them */
+        if(mc_inventory_read_stack(tag,&stack)<0){t->kind=0;mc_inventory_tag_used=at;return 0;}
+        mc_inventory_copy(&t->items[value],&stack);
+    }
+    if(kind==MC_TILE_FURNACE)
+    {
+        mc_nbt_get_short(element,"BurnTime",&t->burn);mc_nbt_get_short(element,"CookTime",&t->cook);
+        t->item_burn=mc_furnace_burn_time(&t->items[1]);
+    }
+    return 1;
+}
+/* Live tiles of a chunk slot that its saved TileEntities list holds. */
+int mc_tile_saved(int i,int slot)
+{
+    struct MCTile *t=&mc_tiles[i];
+    return t->kind&&t->slot==slot&&mc_tile_kind_of(mc_edit_id(t->x,t->y,t->z))==t->kind;
+}
+int mc_tiles_count(int slot){int i,n=0;for(i=0;i<MC_TILE_MAX;i=i+1)if(mc_tile_saved(i,slot))n=n+1;return n;}
+/* TileEntity.writeToNBT, then the chest's or furnace's own fields. */
+void mc_tiles_emit(int slot)
+{
+    int i,k,n,size;struct MCTile *t;struct MCItemStack *s;
+    for(i=0;i<MC_TILE_MAX;i=i+1)
+    {
+        if(!mc_tile_saved(i,slot))continue;
+        t=&mc_tiles[i];size=t->kind==MC_TILE_CHEST?27:3;
+        mc_save_string("id",t->kind==MC_TILE_CHEST?"Chest":"Furnace");
+        mc_save_int("x",t->x);mc_save_int("y",t->y);mc_save_int("z",t->z);
+        if(t->kind==MC_TILE_FURNACE){mc_save_short("BurnTime",t->burn);mc_save_short("CookTime",t->cook);}
+        n=0;for(k=0;k<size;k=k+1)if(t->items[k].count>0)n=n+1;
+        mc_save_list("Items",10,n);
+        for(k=0;k<size;k=k+1)
+        {
+            s=&t->items[k];if(s->count<=0)continue;
+            mc_save_byte("Slot",k);mc_save_stack(s->id,s->count,s->damage,s->tag_offset,s->tag_bytes);mc_save_end();
+        }
+        mc_save_end();
+    }
+}
+
+/* ---------------------------------------------------------- block hooks */
+/* Approximate Random.nextGaussian (polar method, float logarithm). */
+float mc_tile_ln(float v)
+{
+    uint bits=*(uint *)&v;int e=(int)((bits>>23)&255)-127;float m,t,t2;
+    bits=(bits&0x007fffff)|0x3f800000;m=*(float *)&bits;
+    t=(m-1.0f)/(m+1.0f);t2=t*t;
+    return (float)e*.6931472f+2.0f*t*(1.0f+t2*(1.0f/3.0f+t2*(.2f+t2*(1.0f/7.0f+t2/9.0f))));
+}
+float mc_tile_gaussian(struct MCJavaRandom *r,int which)
+{
+    float v1,v2,s,m;
+    if(mc_tile_gauss_have[which]){mc_tile_gauss_have[which]=0;return mc_tile_gauss_next[which];}
+    do{v1=2.0f*mc_java_random_next_float(r)-1.0f;v2=2.0f*mc_java_random_next_float(r)-1.0f;s=v1*v1+v2*v2;}while(s>=1.0f||s==0.0f);
+    m=mc_math_sqrt_float(-2.0f*mc_tile_ln(s)/s);
+    mc_tile_gauss_next[which]=v2*m;mc_tile_gauss_have[which]=1;
+    return v1*m;
+}
+/* BlockChest/BlockFurnace.onBlockRemoval: every stack leaves in clumps of
+ * 10..30 at a random point inside the block. Chests keep item tags. */
+void mc_tile_drop_contents(struct MCTile *t,struct MCJavaRandom *r,int which)
+{
+    int k,n,size=t->kind==MC_TILE_CHEST?27:3,mark;float fx,fy,fz;struct MCItemStack *s;struct MCWorldItem *e;
+    if(!mc_items_seeded)mc_items_seed();
+    for(k=0;k<size;k=k+1)
+    {
+        s=&t->items[k];if(s->count<=0)continue;
+        fx=mc_java_random_next_float(r)*.8f+.1f;fy=mc_java_random_next_float(r)*.8f+.1f;fz=mc_java_random_next_float(r)*.8f+.1f;
+        while(s->count>0)
+        {
+            n=mc_java_random_next_int_bound(r,21)+10;if(n>s->count)n=s->count;
+            s->count=s->count-n;mark=mc_fp_next;
+            e=mc_items_spawn(mc_fp_f32((float)t->x+fx),mc_fp_f32((float)t->y+fy),mc_fp_f32((float)t->z+fz),s->id,n,s->damage,
+                             t->kind==MC_TILE_CHEST?s->tag_offset:0,t->kind==MC_TILE_CHEST?s->tag_bytes:0);
+            mc_items_store(&e->motion[0],mc_fp_f32(mc_tile_gaussian(r,which)*.05f));
+            mc_items_store(&e->motion[1],mc_fp_f32(mc_tile_gaussian(r,which)*.05f+.2f));
+            mc_items_store(&e->motion[2],mc_fp_f32(mc_tile_gaussian(r,which)*.05f));
+            mc_fp_next=mark;
+        }
+        mc_inventory_empty(s);
+    }
+}
+/* onBlockRemoval of a chest or furnace (mc_edit_on_removal). */
+void mc_tile_removed(uint id,int x,int y,int z)
+{
+    int i=mc_tile_find(x,y,z),furnace=id==61||id==62;
+    if(furnace&&mc_tile_keep_furnace)return; /* updateFurnaceBlockState keeps it */
+    if(i<0)return;
+    if(furnace)mc_tile_drop_contents(&mc_tiles[i],&mc_tile_furnace_rand[id==62],1+(id==62));
+    else mc_tile_drop_contents(&mc_tiles[i],&mc_tile_chest_rand,0);
+    if(i==mc_container_tile_a||i==mc_container_tile_b){mc_container_tile_a=-1;mc_container_tile_b=-1;}
+    mc_tiles[i].kind=0; /* BlockContainer: removeBlockTileEntity */
+}
+/* BlockContainer.onBlockAdded: a new tile entity at the block. */
+void mc_tile_added(uint id,int x,int y,int z)
+{
+    if((id==61||id==62)&&mc_tile_keep_furnace&&mc_tile_find(x,y,z)>=0)return;
+    mc_tile_new(mc_tile_kind_of(id),x,y,z);
+}
+/* BlockFurnace.updateFurnaceBlockState */
+void mc_tile_furnace_state(struct MCTile *t,int lit)
+{
+    uint meta=mc_edit_meta(t->x,t->y,t->z);int x=t->x,y=t->y,z=t->z;
+    mc_tile_keep_furnace=1;
+    mc_edit_set_notify(x,y,z,lit?62:61);
+    mc_tile_keep_furnace=0;
+    mc_edit_set_metadata_notify(x,y,z,meta);
+}
+/* BlockChest/BlockFurnace.blockActivated: open its screen at the next frame
+ * boundary. 1 when the click was used. */
+int mc_tile_activate(uint id,int x,int y,int z)
+{
+    int a,other=-1,k;
+    if(id==61||id==62)
+    {
+        a=mc_tile_get(x,y,z,1);
+        if(a<0){mc_edit_say("Too many chests and furnaces nearby");return 1;}
+        mc_container_tile_a=a;mc_container_tile_b=-1;mc_container_rows=3;
+        mc_container_workbench_pending=MC_CONTAINER_FURNACE+1;return 1;
+    }
+    a=mc_tile_get(x,y,z,1);
+    if(a<0){mc_edit_say("Too many chests and furnaces nearby");return 1;}
+    if(mc_edit_normal_cube_default(x,y+1,z,0))return 1;
+    if(mc_edit_id(x-1,y,z)==54&&mc_edit_normal_cube_default(x-1,y+1,z,0))return 1;
+    if(mc_edit_id(x+1,y,z)==54&&mc_edit_normal_cube_default(x+1,y+1,z,0))return 1;
+    if(mc_edit_id(x,y,z-1)==54&&mc_edit_normal_cube_default(x,y+1,z-1,0))return 1;
+    if(mc_edit_id(x,y,z+1)==54&&mc_edit_normal_cube_default(x,y+1,z+1,0))return 1;
+    mc_container_tile_a=a;mc_container_tile_b=-1;
+    /* InventoryLargeChest("Large chest", upper, lower); a placement never
+     * makes more than two chests touch. */
+    if(mc_edit_id(x-1,y,z)==54){k=mc_tile_get(x-1,y,z,1);if(k>=0){mc_container_tile_a=k;other=a;}}
+    else if(mc_edit_id(x+1,y,z)==54){k=mc_tile_get(x+1,y,z,1);if(k>=0)other=k;}
+    else if(mc_edit_id(x,y,z-1)==54){k=mc_tile_get(x,y,z-1,1);if(k>=0){mc_container_tile_a=k;other=a;}}
+    else if(mc_edit_id(x,y,z+1)==54){k=mc_tile_get(x,y,z+1,1);if(k>=0)other=k;}
+    mc_container_tile_b=other;mc_container_rows=other>=0?6:3;
+    mc_container_workbench_pending=MC_CONTAINER_CHEST+1;
+    return 1;
+}
+/* TileEntityChest/TileEntityFurnace.isUseableByPlayer for the open screen. */
+int mc_tile_screen_valid(void)
+{
+    struct MCTile *t;float dx,dy,dz;
+    if(mc_container_kind!=MC_CONTAINER_CHEST&&mc_container_kind!=MC_CONTAINER_FURNACE)return 1;
+    if(mc_container_tile_a<0)return 0;
+    t=&mc_tiles[mc_container_tile_a];
+    if(!t->kind||mc_tile_kind_of(mc_edit_id(t->x,t->y,t->z))!=t->kind)return 0;
+    if(mc_container_tile_b>=0)
+    {
+        t=&mc_tiles[mc_container_tile_b];
+        if(!t->kind||mc_tile_kind_of(mc_edit_id(t->x,t->y,t->z))!=t->kind)return 0;
+    }
+    t=&mc_tiles[mc_container_tile_a];
+    dx=mc_fp_to_f32(mc_fp_sub(0,mc_fp_f32((float)t->x+.5f)));
+    dy=mc_fp_to_f32(mc_fp_sub(1,mc_fp_f32((float)t->y+.5f)));
+    dz=mc_fp_to_f32(mc_fp_sub(2,mc_fp_f32((float)t->z+.5f)));
+    return dx*dx+dy*dy+dz*dz<=64.0f;
+}
+
+/* ------------------------------------------------------------- ticking */
+/* TileEntityChest.updateEntity: the lid follows numUsingPlayers; the
+ * open/close sounds take a World.rand pitch on the chest with no chest to
+ * its north or west. */
+void mc_tile_chest_tick(struct MCTile *t)
+{
+    int lead=mc_edit_id(t->x,t->y,t->z-1)!=54&&mc_edit_id(t->x-1,t->y,t->z)!=54;float old;
+    t->ticks=t->ticks+1;t->prev_lid=t->lid;
+    if(!mc_items_seeded)mc_items_seed();
+    if(t->users>0&&t->lid==0.0f&&lead)mc_items_randf(&mc_world_rand);
+    if((t->users==0&&t->lid>0.0f)||(t->users>0&&t->lid<1.0f))
+    {
+        old=t->lid;
+        if(t->users>0)t->lid=t->lid+.1f;else t->lid=t->lid-.1f;
+        if(t->lid>1.0f)t->lid=1.0f;
+        if(t->lid<.5f&&old>=.5f&&lead)mc_items_randf(&mc_world_rand);
+        if(t->lid<0.0f)t->lid=0.0f;
+    }
+}
+/* World.updateEntities, tile entity part. */
+void mc_tiles_tick(void)
+{
+    int i,result;struct MCTile *t;
+    for(i=0;i<MC_TILE_MAX;i=i+1)
+    {
+        t=&mc_tiles[i];
+        if(t->kind==MC_TILE_CHEST)mc_tile_chest_tick(t);
+        else if(t->kind==MC_TILE_FURNACE)
+        {
+            result=mc_furnace_tick(t);
+            if(result&2)mc_tile_furnace_state(t,t->burn>0);
+            if(result)mc_tile_dirty(t);
+        }
+    }
+}
+/* TileEntityChestRenderer: the lid of the chest drawn at this block. */
+float mc_tile_lid(int x,int y,int z,float partial)
+{
+    int i=mc_tile_find(x,y,z);float lid;
+    if(i<0)return 0.0f;
+    lid=mc_tiles[i].prev_lid+(mc_tiles[i].lid-mc_tiles[i].prev_lid)*partial;
+    lid=1.0f-lid;lid=1.0f-lid*lid*lid;
+    return 0.0f-lid*90.0f; /* rotateAngleX in degrees */
+}
+#endif

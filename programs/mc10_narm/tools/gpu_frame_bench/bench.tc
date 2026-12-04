@@ -1,0 +1,48 @@
+/* Draw a dumped frame twice through the production MC10 GPU backend.
+ * run_bench.py maps the inputs at fixed addresses. Tinted quads take the
+ * renderer's resident-tile path. narm_millis() marks the measured second
+ * frame; narm_micros() marks each quad. */
+#include "narm.tch"
+#define MC10_RGB565_ASSETS 1
+#define MC10_NANO_GPU 1
+#include "src/mc10_types.tc"
+#include "src/mc10_gpu.tc"
+int main(void)
+{
+    uint *base=(uint *)0x5000000;
+    uint n=base[0],i,frame;
+    float *cam=(float *)&base[1];
+    uint *q=&base[19];
+    uint *texp=(uint *)0x5400000;
+    uint *maskp=(uint *)0x5600000;
+    uint *tagp=(uint *)0x5700000;
+    const uint *atlas=(const uint *)0x5a00000;
+    mc_gpu_invalidate_atlas(atlas);
+    for(frame=0;frame<2;frame=frame+1)
+    {
+        narm_millis();
+        for(i=0;i<n;i=i+1)
+        {
+            uint *rec=&q[i*22];
+            const uint *px=(const uint *)texp[i];
+            const uint *mk=rec[21]?(const uint *)maskp[i]:0;
+            uint flags=0x10000u|(rec[20]<<12);
+            if(px==atlas) mc_gpu_world_quad((float *)rec,px,mk,256,256,flags,cam,0xffffffu);
+            else
+            {
+                uint tag=tagp[i]*2u+(rec[21]?1u:0u)+2u;
+                int slot=mc_gpu_tile_find(tag);
+                if(slot<0)
+                {
+                    if(mc_gpu_tile_busy(tag)) mc_gpu_flush();
+                    slot=mc_gpu_tile_store(tag,px,mk);
+                }
+                if(slot>=0) mc_gpu_world_quad((float *)rec,(const uint *)slot,0,16,16,flags|MC_GPU_RESIDENT,cam,0xffffffu);
+            }
+            narm_micros();
+        }
+        mc_gpu_present();
+    }
+    narm_millis();
+    return mc_gpu_error;
+}

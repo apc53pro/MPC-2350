@@ -1,3 +1,9 @@
+/* SRAM placement hints are NARM-only; host fixtures compile this file too. */
+#ifndef __NARM__
+#ifndef __prefer_sram
+#define __prefer_sram
+#endif
+#endif
 /*
  * Minecraft 1.0 NBT and CompressedStreamTools compatibility layer.
  *
@@ -72,6 +78,9 @@ struct MCNBTBits {
 struct MCNBTHuffman {
     uint count[16];
     uint symbol[320];
+    /* Codes of up to 9 bits by their next 9 input bits (LSB first):
+     * (length << 9) | symbol, 0 for a longer code. */
+    unsigned short fast[512];
 };
 
 struct MCNBTTag mc_nbt_tags[MC_NBT_MAX_TAGS];
@@ -84,6 +93,7 @@ uint mc_nbt_chars[MC_NBT_MAX_CHARS];
 #define mc_nbt_file_data ((unsigned char *)&mc_world_workspace[98304])
 #define mc_nbt_bytes ((unsigned char *)&mc_world_workspace[196608])
 #else
+#define MC_WORKSPACE_TOUCH() {}
 unsigned char mc_nbt_bytes[MC_NBT_MAX_BYTES];
 unsigned char mc_nbt_io[MC_NBT_IO_BYTES];
 unsigned char mc_nbt_file_data[MC_NBT_IO_BYTES];
@@ -745,6 +755,7 @@ int mc_nbt_parse_payload(struct MCNBTReader *r, int id, int depth)
 
 int mc_nbt_parse(unsigned char *data, uint size, int *root_out)
 {
+    MC_WORKSPACE_TOUCH();
     struct MCNBTReader r;
     int root;
     mc_nbt_reset();
@@ -905,7 +916,7 @@ uint mc_nbt_crc32(unsigned char *data, uint length)
     return crc ^ 0xffffffff;
 }
 
-uint mc_nbt_bits_get(struct MCNBTBits *b, int count)
+__prefer_sram uint mc_nbt_bits_get(struct MCNBTBits *b, int count)
 {
     uint value;
     while (b->bits < count)
@@ -922,6 +933,8 @@ uint mc_nbt_bits_get(struct MCNBTBits *b, int count)
 
 void mc_nbt_bits_align(struct MCNBTBits *b)
 {
+    /* The fast decoder reads ahead: whole buffered bytes go back. */
+    b->pos = b->pos - (uint)(b->bits >> 3);
     b->hold = 0;
     b->bits = 0;
 }
@@ -949,10 +962,31 @@ int mc_nbt_huffman_build(struct MCNBTHuffman *h, uint *lengths, int count)
     for (len = 1; len < 15; len = len + 1) offsets[len + 1] = offsets[len] + h->count[len];
     for (i = 0; i < count; i = i + 1)
         if (lengths[i] != 0) h->symbol[offsets[lengths[i]]++] = (uint)i;
+    /* Fast table: the canonical code of each symbol, bit-reversed. */
+    {
+        uint code = 0, index = 0, k, c, r, j, step;
+        for (i = 0; i < 512; i = i + 1) h->fast[i] = 0;
+        for (len = 1; len <= 15; len = len + 1)
+        {
+            for (k = 0; k < h->count[len]; k = k + 1)
+            {
+                if (len <= 9)
+                {
+                    c = code + k; r = 0;
+                    for (j = 0; j < (uint)len; j = j + 1) { r = (r << 1) | (c & 1u); c = c >> 1; }
+                    step = 1u << len;
+                    for (j = r; j < 512u; j = j + step)
+                        h->fast[j] = (unsigned short)(((uint)len << 9) | h->symbol[index + k]);
+                }
+            }
+            index = index + h->count[len];
+            code = (code + h->count[len]) << 1;
+        }
+    }
     return MC_NBT_OK;
 }
 
-int mc_nbt_huffman_decode(struct MCNBTBits *b, struct MCNBTHuffman *h)
+__prefer_sram int mc_nbt_huffman_decode(struct MCNBTBits *b, struct MCNBTHuffman *h)
 {
     uint code = 0;
     uint first = 0;
@@ -971,6 +1005,26 @@ int mc_nbt_huffman_decode(struct MCNBTBits *b, struct MCNBTHuffman *h)
     }
     b->error = MC_NBT_ERR_FORMAT;
     return -1;
+}
+
+/* The same symbol as mc_nbt_huffman_decode, by table for codes of up to 9
+ * bits; longer codes and the stream's last bits take the bitwise path. */
+__prefer_sram int mc_nbt_huffman_fast(struct MCNBTBits *b, struct MCNBTHuffman *h)
+{
+    uint e, n;
+    while (b->bits < 9 && b->pos < b->size)
+    {
+        b->hold = b->hold | ((uint)b->data[b->pos++] << b->bits);
+        b->bits = b->bits + 8;
+    }
+    e = h->fast[b->hold & 511u];
+    n = e >> 9;
+    if (n && (int)n <= b->bits)
+    {
+        b->hold = b->hold >> n; b->bits = b->bits - (int)n;
+        return (int)(e & 511u);
+    }
+    return mc_nbt_huffman_decode(b, h);
 }
 
 int mc_nbt_fixed_tables(void)
@@ -1039,7 +1093,7 @@ int mc_nbt_dynamic_tables(struct MCNBTBits *b)
     return MC_NBT_OK;
 }
 
-int mc_nbt_inflate_codes(struct MCNBTBits *b, unsigned char *out, uint capacity, uint *out_pos)
+__prefer_sram int mc_nbt_inflate_codes(struct MCNBTBits *b, unsigned char *out, uint capacity, uint *out_pos)
 {
     uint length_base[29];
     uint length_extra[29];
@@ -1074,31 +1128,32 @@ int mc_nbt_inflate_codes(struct MCNBTBits *b, unsigned char *out, uint capacity,
     dist_extra[17]=7; dist_extra[18]=8; dist_extra[19]=8; dist_extra[20]=9; dist_extra[21]=9;
     dist_extra[22]=10; dist_extra[23]=10; dist_extra[24]=11; dist_extra[25]=11;
     dist_extra[26]=12; dist_extra[27]=12; dist_extra[28]=13; dist_extra[29]=13;
+    uint pos = *out_pos;
     for (;;)
     {
-        symbol = mc_nbt_huffman_decode(b, &mc_nbt_lit_huffman);
-        if (symbol < 0) return MC_NBT_ERR_FORMAT;
+        symbol = mc_nbt_huffman_fast(b, &mc_nbt_lit_huffman);
+        if (symbol < 0) { *out_pos = pos; return MC_NBT_ERR_FORMAT; }
         if (symbol < 256)
         {
-            if (*out_pos >= capacity) return MC_NBT_ERR_CAPACITY;
-            out[(*out_pos)++] = (unsigned char)symbol;
+            if (pos >= capacity) { *out_pos = pos; return MC_NBT_ERR_CAPACITY; }
+            out[pos++] = (unsigned char)symbol;
         }
-        else if (symbol == 256) return MC_NBT_OK;
+        else if (symbol == 256) { *out_pos = pos; return MC_NBT_OK; }
         else
         {
             symbol = symbol - 257;
-            if (symbol < 0 || symbol >= 29) return MC_NBT_ERR_FORMAT;
+            if (symbol < 0 || symbol >= 29) { *out_pos = pos; return MC_NBT_ERR_FORMAT; }
             length = length_base[symbol] + mc_nbt_bits_get(b, (int)length_extra[symbol]);
-            dsymbol = mc_nbt_huffman_decode(b, &mc_nbt_dist_huffman);
-            if (dsymbol < 0 || dsymbol >= 30) return MC_NBT_ERR_FORMAT;
+            dsymbol = mc_nbt_huffman_fast(b, &mc_nbt_dist_huffman);
+            if (dsymbol < 0 || dsymbol >= 30) { *out_pos = pos; return MC_NBT_ERR_FORMAT; }
             distance = dist_base[dsymbol] + mc_nbt_bits_get(b, (int)dist_extra[dsymbol]);
-            if (b->error < 0 || distance == 0 || distance > *out_pos || length > capacity - *out_pos)
-                return MC_NBT_ERR_FORMAT;
-            for (i = 0; i < length; i = i + 1)
+            if (b->error < 0 || distance == 0 || distance > pos || length > capacity - pos)
+            { *out_pos = pos; return MC_NBT_ERR_FORMAT; }
             {
-                out[*out_pos] = out[*out_pos - distance];
-                *out_pos = *out_pos + 1;
+                unsigned char *to = &out[pos], *from = &out[pos - distance];
+                for (i = 0; i < length; i = i + 1) to[i] = from[i];
             }
+            pos = pos + length;
         }
     }
 }
@@ -1129,7 +1184,8 @@ int mc_nbt_inflate_raw(unsigned char *data, uint size, unsigned char *out,
             b.pos = b.pos + 4;
             if (((length ^ inverse) & 0xffff) != 0xffff || length > b.size - b.pos || length > capacity - out_pos)
                 return MC_NBT_ERR_FORMAT;
-            for (i = 0; i < length; i = i + 1) out[out_pos++] = b.data[b.pos++];
+            memcpy(&out[out_pos], &b.data[b.pos], length);
+            out_pos = out_pos + length; b.pos = b.pos + length;
         }
         else
         {
@@ -1156,7 +1212,7 @@ uint mc_nbt_be32(unsigned char *data)
            ((uint)data[2] << 8) | (uint)data[3];
 }
 
-uint mc_nbt_adler32(unsigned char *data, uint size)
+__prefer_sram uint mc_nbt_adler32(unsigned char *data, uint size)
 {
     uint a = 1;
     uint b = 0;
@@ -1166,10 +1222,18 @@ uint mc_nbt_adler32(unsigned char *data, uint size)
     {
         /* With reduced a and b, 4096 maximal bytes keep b below 2^32. */
         end = size - i > 4096 ? i + 4096 : size;
-        for (; i < end; i = i + 1)
         {
-            a = a + data[i];
-            b = b + a;
+            /* Pointer walk, four bytes per step: same sums, fewer instructions. */
+            const unsigned char *p = data + i;
+            uint k = end - i;
+            for (; k >= 4u; k = k - 4u)
+            {
+                a = a + p[0]; b = b + a; a = a + p[1]; b = b + a;
+                a = a + p[2]; b = b + a; a = a + p[3]; b = b + a;
+                p = p + 4;
+            }
+            for (; k; k = k - 1u) { a = a + *p; b = b + a; p = p + 1; }
+            i = end;
         }
         a = a % 65521;
         b = b % 65521;
@@ -1180,6 +1244,7 @@ uint mc_nbt_adler32(unsigned char *data, uint size)
 int mc_nbt_zlib_inflate(unsigned char *data, uint size, unsigned char *out,
                         uint capacity, uint *size_out)
 {
+    MC_WORKSPACE_TOUCH();
     uint header;
     uint cmf;
     uint flg;
@@ -1202,6 +1267,7 @@ int mc_nbt_zlib_inflate(unsigned char *data, uint size, unsigned char *out,
 int mc_nbt_gzip_inflate(unsigned char *data, uint size, unsigned char *out,
                         uint capacity, uint *size_out)
 {
+    MC_WORKSPACE_TOUCH();
     uint pos = 10;
     uint flags;
     uint extra;
@@ -1277,6 +1343,7 @@ int mc_nbt_gzip_store(unsigned char *input, uint length, unsigned char *out,
 
 int mc_nbt_parse_gzip(unsigned char *data, uint size, int *root_out)
 {
+    MC_WORKSPACE_TOUCH();
     uint raw_size;
     int result = mc_nbt_gzip_inflate(data, size, mc_nbt_io, MC_NBT_IO_BYTES, &raw_size);
     if (result < 0) return result;
@@ -1293,6 +1360,7 @@ int mc_nbt_write_gzip(int root, unsigned char *data, uint capacity, uint *size_o
 
 int mc_nbt_load_gzip_file(char *path, uint storage, int *root_out)
 {
+    MC_WORKSPACE_TOUCH();
     uint size;
     uint done = 0;
     uint take;
@@ -1312,6 +1380,7 @@ int mc_nbt_load_gzip_file(char *path, uint storage, int *root_out)
 
 int mc_nbt_load_file(char *path, uint storage, int *root_out)
 {
+    MC_WORKSPACE_TOUCH();
     uint size;
     uint done = 0;
     uint take;

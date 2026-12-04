@@ -1,0 +1,847 @@
+/*
+ * World mutation and block interaction, from Minecraft 1.0:
+ * World.setBlock/setBlockAndMetadata(WithNotify), setBlockMetadata(WithNotify),
+ * Chunk.setBlockID/setBlockIDWithMetadata/setBlockMetadata, Chunk.relightBlock
+ * and the deferred skylight-column pass (func_35839_k), World.updateLightByType,
+ * EntityRenderer.getMouseOver, Minecraft.clickMouse/sendClickBlockToController,
+ * PlayerControllerCreative, PlayerController.sendBlockRemoved, ItemBlock and
+ * ItemSlab.onItemUse, World.canBlockBePlacedAt and the ported block callbacks.
+ *
+ * The resident 3x3 chunk window is the whole loaded world. Light updates that
+ * the source gates with doChunksNearChunkExist(...,16/17) still run here: a
+ * missing chunk reads as light 0 and is never written, which is what the
+ * source's own getSavedLightValue/setLightValue do for absent chunks.
+ *
+ * Block callbacks that need an unported system (entities such as falling sand
+ * and item drops, scheduled ticks, redstone, fluids, tile-entity contents)
+ * are counted in mc_edit_pending and otherwise skipped; placing such blocks
+ * is refused (mc_edit_place_supported) instead of approximated.
+ */
+#if defined(MC10_PLAYER_FOUNDATION) && !defined(MC10_AUTOPROFILE)
+#define MC_EDIT_QUEUE 32768
+/* Survival hooks (mc10_survival.tc). */
+void mc_sv_exhaust(float amount);
+void mc_sv_use_item_click(void);
+int mc_sv_using_item(void);
+void mc_sv_clear_use(void);
+/* Chest and furnace tile entities (mc10_tiles.tc). */
+void mc_tile_removed(uint id,int x,int y,int z);
+void mc_tile_added(uint id,int x,int y,int z);
+int mc_tile_activate(uint id,int x,int y,int z);
+int mc_edit_queue[MC_EDIT_QUEUE];
+int mc_edit_modified[MC_RUNTIME_CHUNKS];   /* Chunk.isModified, for saving */
+int mc_edit_render_slots;                  /* bit per slot: rescan its cells */
+uint mc_edit_columns[MC_RUNTIME_CHUNKS*8]; /* Chunk.updateSkylightColumns */
+int mc_edit_pending;                       /* unported callbacks reached */
+uint mc_edit_count;                        /* completed block changes */
+/* objectMouseOver: valid, block, side and hit vector (binary64 bits). */
+int mc_edit_hit_valid,mc_edit_hit_x,mc_edit_hit_y,mc_edit_hit_z,mc_edit_hit_side;
+struct MCJDouble mc_edit_hit_vec[3];
+int mc_edit_left_counter,mc_edit_right_delay,mc_edit_creative_wait;
+int mc_edit_attack_presses,mc_edit_use_presses;
+char mc_edit_message[64];
+uint mc_edit_message_time;
+
+void mc_render_mark_slots_dirty(int slots);
+void mc_render_note_dirty(int slot,int x0,int y0,int z0,int x1,int y1,int z1);
+
+/* ------------------------------------------------------------------ access */
+int mc_edit_slot(int x,int z)
+{
+    /* mc_runtime_find_chunk leaves the slot it found in mc_runtime_find_last. */
+    if(!mc_runtime_find_chunk(x>>4,z>>4))return -1;
+    return mc_runtime_find_last;
+}
+uint mc_edit_id(int x,int y,int z)
+{uint id=0;mc_runtime_try_get_block(x,y,z,&id);return id;}
+uint mc_edit_meta(int x,int y,int z)
+{uint m=0;mc_runtime_try_get_metadata(x,y,z,&m);return m;}
+int mc_edit_opacity(uint id)
+{return id&&id<256&&mc_blocks[id].present?mc_blocks[id].light_opacity:0;}
+int mc_edit_light_value(uint id)
+{return id&&id<256&&mc_blocks[id].present?mc_blocks[id].light_value:0;}
+/* World.getSavedLightValue */
+int mc_edit_light(int sky,int x,int y,int z)
+{uint v=0;mc_runtime_try_get_saved_light(sky,x,y,z,&v);return (int)v;}
+void mc_edit_touch(int slot)
+{if(slot>=0){mc_edit_render_slots=mc_edit_render_slots|(1<<slot);mc_edit_modified[slot]=1;}}
+/* World.setLightValue: absent chunks and out-of-range heights are ignored. */
+void mc_edit_set_light(int sky,int x,int y,int z,int value)
+{
+    int slot;struct MCResidentChunk *r;
+    if(y<0||y>=MC_WORLD_HEIGHT)return;
+    slot=mc_edit_slot(x,z);if(slot<0)return;r=&mc_runtime_chunks[slot];
+    mc_nibble_array_set(sky?&r->skylight:&r->blocklight,x&15,y,z&15,value);
+    mc_render_note_dirty(slot,x,y,z,x,y,z);
+    mc_edit_touch(slot);
+}
+/* World.getHeightValue: 0 for an absent chunk. */
+int mc_edit_height(int x,int z)
+{uint v=0;if(!mc_runtime_try_get_height(x,z,&v))return 0;return (int)v;}
+int mc_edit_sees_sky(int x,int y,int z)
+{int slot=mc_edit_slot(x,z);return slot>=0&&y>=mc_edit_height(x,z);}
+/* World.isBlockNormalCube and func_41082_b (absent chunk -> default). */
+int mc_edit_normal_cube(int x,int y,int z)
+{uint id=mc_edit_id(x,y,z);return id&&id<256&&mc_blocks[id].present&&mc_material_is_opaque(mc_blocks[id].material)&&mc_blocks[id].normal_block;}
+int mc_edit_normal_cube_default(int x,int y,int z,int fallback)
+{if(mc_edit_slot(x,z)<0)return fallback;return mc_edit_normal_cube(x,y,z);}
+int mc_edit_ground_cover(uint id)
+{return id==0||(id<256&&mc_blocks[id].present&&mc_materials[mc_blocks[id].material].ground_cover);}
+
+/* ---------------------------------------------------------------- lighting */
+int mc_edit_compute_sky(int x,int y,int z,int opacity)
+{
+    int best=0,i,sign,v;
+    if(mc_edit_sees_sky(x,y,z))return 15;
+    if(opacity==0)opacity=1;
+    for(i=0;i<6;i=i+1)
+    {
+        sign=i%2*2-1;
+        v=mc_edit_light(1,x+i/2%3/2*sign,y+(i/2+1)%3/2*sign,z+(i/2+2)%3/2*sign)-opacity;
+        if(v>best)best=v;
+    }
+    return best;
+}
+int mc_edit_compute_block(int x,int y,int z,uint id,int opacity)
+{
+    int best=mc_edit_light_value(id),v;
+    v=mc_edit_light(0,x-1,y,z)-opacity;if(v>best)best=v;
+    v=mc_edit_light(0,x+1,y,z)-opacity;if(v>best)best=v;
+    v=mc_edit_light(0,x,y-1,z)-opacity;if(v>best)best=v;
+    v=mc_edit_light(0,x,y+1,z)-opacity;if(v>best)best=v;
+    v=mc_edit_light(0,x,y,z-1)-opacity;if(v>best)best=v;
+    v=mc_edit_light(0,x,y,z+1)-opacity;if(v>best)best=v;
+    return best;
+}
+int mc_edit_compute(int sky,int x,int y,int z)
+{
+    uint id=mc_edit_id(x,y,z);int opacity=mc_edit_opacity(id);
+    if(opacity==0)opacity=1;
+    return sky?mc_edit_compute_sky(x,y,z,opacity):mc_edit_compute_block(x,y,z,id,opacity);
+}
+int mc_edit_queue_entry(int x,int y,int z,int ox,int oy,int oz,int level)
+{return x-ox+32+((y-oy+32)<<6)+((z-oz+32)<<12)+(level<<18);}
+
+/* World.updateLightByType, the same breadth-limited darken/brighten queue. */
+void mc_edit_update_light(int sky,int ox,int oy,int oz)
+{
+    int head=0,tail=0,old,value,entry,x,y,z,level,current,d,i,sign,nx,ny,nz,opacity;
+    if(mc_edit_slot(ox,oz)<0)return;
+    old=mc_edit_light(sky,ox,oy,oz);
+    value=mc_edit_compute(sky,ox,oy,oz);
+    if(value>old)mc_edit_queue[tail++]=133152;
+    else if(value<old)
+    {
+        mc_edit_queue[tail++]=133152+(old<<18);
+        while(head<tail)
+        {
+            entry=mc_edit_queue[head++];
+            x=(entry&63)-32+ox;y=((entry>>6)&63)-32+oy;z=((entry>>12)&63)-32+oz;level=(entry>>18)&15;
+            if(mc_edit_light(sky,x,y,z)!=level)continue;
+            mc_edit_set_light(sky,x,y,z,0);
+            if(level<=0)continue;
+            d=(x<ox?ox-x:x-ox)+(y<oy?oy-y:y-oy)+(z<oz?oz-z:z-oz);
+            if(d>=17)continue;
+            for(i=0;i<6;i=i+1)
+            {
+                sign=i%2*2-1;
+                nx=x+i/2%3/2*sign;ny=y+(i/2+1)%3/2*sign;nz=z+(i/2+2)%3/2*sign;
+                opacity=mc_edit_opacity(mc_edit_id(nx,ny,nz));if(opacity==0)opacity=1;
+                if(mc_edit_light(sky,nx,ny,nz)==level-opacity&&tail<MC_EDIT_QUEUE)
+                    mc_edit_queue[tail++]=mc_edit_queue_entry(nx,ny,nz,ox,oy,oz,level-opacity);
+            }
+        }
+        head=0;
+    }
+    while(head<tail)
+    {
+        entry=mc_edit_queue[head++];
+        x=(entry&63)-32+ox;y=((entry>>6)&63)-32+oy;z=((entry>>12)&63)-32+oz;
+        current=mc_edit_light(sky,x,y,z);
+        value=mc_edit_compute(sky,x,y,z);
+        if(value==current)continue;
+        mc_edit_set_light(sky,x,y,z,value);
+        if(value<=current)continue;
+        d=(x<ox?ox-x:x-ox)+(y<oy?oy-y:y-oy)+(z<oz?oz-z:z-oz);
+        if(d>=17||tail>=MC_EDIT_QUEUE-6)continue;
+        if(mc_edit_light(sky,x-1,y,z)<value)mc_edit_queue[tail++]=mc_edit_queue_entry(x-1,y,z,ox,oy,oz,0);
+        if(mc_edit_light(sky,x+1,y,z)<value)mc_edit_queue[tail++]=mc_edit_queue_entry(x+1,y,z,ox,oy,oz,0);
+        if(mc_edit_light(sky,x,y-1,z)<value)mc_edit_queue[tail++]=mc_edit_queue_entry(x,y-1,z,ox,oy,oz,0);
+        if(mc_edit_light(sky,x,y+1,z)<value)mc_edit_queue[tail++]=mc_edit_queue_entry(x,y+1,z,ox,oy,oz,0);
+        if(mc_edit_light(sky,x,y,z-1)<value)mc_edit_queue[tail++]=mc_edit_queue_entry(x,y,z-1,ox,oy,oz,0);
+        if(mc_edit_light(sky,x,y,z+1)<value)mc_edit_queue[tail++]=mc_edit_queue_entry(x,y,z+1,ox,oy,oz,0);
+    }
+}
+void mc_edit_update_all_light(int x,int y,int z)
+{mc_edit_update_light(1,x,y,z);mc_edit_update_light(0,x,y,z);}
+
+/* Chunk.updateSkylightNeighborHeight */
+void mc_edit_skylight_neighbor(int x,int z,int low,int high)
+{
+    int y;
+    if(high<=low||mc_edit_slot(x,z)<0)return;
+    for(y=low;y<high;y=y+1)mc_edit_update_light(1,x,y,z);
+    mc_edit_touch(mc_edit_slot(x,z));
+}
+/* Chunk.checkSkylightNeighborHeight */
+void mc_edit_skylight_check(int x,int z,int height)
+{
+    int h=mc_edit_height(x,z);
+    if(h>height)mc_edit_skylight_neighbor(x,z,height,h+1);
+    else if(h<height)mc_edit_skylight_neighbor(x,z,h,height+1);
+}
+
+/* Chunk.relightBlock. World.markBlocksDirtyVertical receives the chunk-local
+ * column (lx,lz) exactly as Minecraft 1.0 passes it. */
+void mc_edit_relight(int slot,int lx,int top,int lz)
+{
+    struct MCResidentChunk *r=&mc_runtime_chunks[slot];
+    char *blocks=r->chunk.blocks;
+    int old=(int)((uint)r->chunk.height_map[lz<<4|lx]&255),height=old,y,level,opacity,low,high;
+    int wx=r->chunk.x_position*16+lx,wz=r->chunk.z_position*16+lz;
+    if(top>old)height=top;
+    while(height>0&&mc_edit_opacity((uint)blocks[lx<<11|lz<<7|(height-1)]&255)==0)height=height-1;
+    if(height==old)return;
+    mc_render_note_dirty(slot,wx,0,wz,wx,MC_WORLD_HEIGHT-1,wz); /* its skylight column */
+    low=height<old?height:old;high=height<old?old:height;
+    for(y=low;y<=high;y=y+1)mc_edit_update_light(1,lx,y,lz);
+    r->chunk.height_map[lz<<4|lx]=(char)height;
+    if(height<old)for(y=height;y<old;y=y+1)mc_nibble_array_set(&r->skylight,lx,y,lz,15);
+    else for(y=old;y<height;y=y+1)mc_nibble_array_set(&r->skylight,lx,y,lz,0);
+    level=15;y=height;
+    while(y>0&&level>0)
+    {
+        y=y-1;
+        opacity=mc_edit_opacity((uint)blocks[lx<<11|lz<<7|y]&255);if(opacity==0)opacity=1;
+        level=level-opacity;if(level<0)level=0;
+        mc_nibble_array_set(&r->skylight,lx,y,lz,level);
+    }
+    low=old;high=height;
+    if(height<old){low=height;high=old;}
+    mc_edit_skylight_neighbor(wx-1,wz,low,high);
+    mc_edit_skylight_neighbor(wx+1,wz,low,high);
+    mc_edit_skylight_neighbor(wx,wz-1,low,high);
+    mc_edit_skylight_neighbor(wx,wz+1,low,high);
+    mc_edit_skylight_neighbor(wx,wz,low,high);
+    mc_edit_touch(slot);
+}
+
+/* Chunk.func_35839_k for every flagged column, run after the change. */
+void mc_edit_skylight_columns(void)
+{
+    int slot,lx,lz,h,x,z,m,v;struct MCResidentChunk *r;
+    for(slot=0;slot<MC_RUNTIME_CHUNKS;slot=slot+1)
+    {
+        r=&mc_runtime_chunks[slot];
+        /* func_35839_k runs only when doChunksNearChunkExist(center, 16):
+         * all eight neighbors resident. The flags wait otherwise. */
+        if(r->state!=1)continue;
+        if(!(mc_runtime_chunk_exists(r->chunk.x_position-1,r->chunk.z_position-1)&&mc_runtime_chunk_exists(r->chunk.x_position,r->chunk.z_position-1)&&
+             mc_runtime_chunk_exists(r->chunk.x_position+1,r->chunk.z_position-1)&&mc_runtime_chunk_exists(r->chunk.x_position-1,r->chunk.z_position)&&
+             mc_runtime_chunk_exists(r->chunk.x_position+1,r->chunk.z_position)&&mc_runtime_chunk_exists(r->chunk.x_position-1,r->chunk.z_position+1)&&
+             mc_runtime_chunk_exists(r->chunk.x_position,r->chunk.z_position+1)&&mc_runtime_chunk_exists(r->chunk.x_position+1,r->chunk.z_position+1)))continue;
+        for(lz=0;lz<16;lz=lz+1)for(lx=0;lx<16;lx=lx+1)
+        {
+            if(!(mc_edit_columns[slot*8+(lx+lz*16)/32]&((uint)1<<((lx+lz*16)&31))))continue;
+            mc_edit_columns[slot*8+(lx+lz*16)/32]=mc_edit_columns[slot*8+(lx+lz*16)/32]&~((uint)1<<((lx+lz*16)&31));
+            if(r->state!=1)continue;
+            h=(int)((uint)r->chunk.height_map[lz<<4|lx]&255);
+            x=r->chunk.x_position*16+lx;z=r->chunk.z_position*16+lz;
+            m=mc_edit_height(x-1,z);
+            v=mc_edit_height(x+1,z);if(v<m)m=v;
+            v=mc_edit_height(x,z-1);if(v<m)m=v;
+            v=mc_edit_height(x,z+1);if(v<m)m=v;
+            mc_edit_skylight_check(x,z,m);
+            mc_edit_skylight_check(x-1,z,h);mc_edit_skylight_check(x+1,z,h);
+            mc_edit_skylight_check(x,z-1,h);mc_edit_skylight_check(x,z+1,h);
+        }
+    }
+}
+
+/* ------------------------------------------------------------ block storage */
+void mc_edit_on_removal(uint id,int x,int y,int z);
+void mc_edit_on_added(uint id,int x,int y,int z);
+void mc_edit_neighbor_changed(int x,int y,int z,uint changed);
+/* Survival mining and item drops (mc10_world_items.tc). */
+int mc_drops_neighbor(int x,int y,int z,uint id);
+void mc_drops_pop(int x,int y,int z,uint id);
+void mc_mine_click(int x,int y,int z);
+void mc_mine_removing(int x,int y,int z);
+void mc_mine_reset(void);
+void mc_mine_update(void);
+void mc_items_reset(void);
+void mc_drops_destroyed_by_player(uint id,uint meta,int x,int y,int z);
+
+/* Chunk.setBlockID (keep_meta=0) and setBlockIDWithMetadata (keep_meta=1). */
+int mc_edit_chunk_set(int slot,int lx,int y,int lz,uint id,uint meta,int with_meta)
+{
+    struct MCResidentChunk *r=&mc_runtime_chunks[slot];
+    int index=lx<<11|lz<<7|y,height=(int)((uint)r->chunk.height_map[lz<<4|lx]&255);
+    uint old=(uint)r->chunk.blocks[index]&255;
+    int x=r->chunk.x_position*16+lx,z=r->chunk.z_position*16+lz;
+    if(old==id&&(!with_meta||mc_nibble_array_get(&r->data,lx,y,lz)==meta))return 0;
+    mc_render_note_dirty(slot,x,y,z,x,y,z);
+    r->chunk.blocks[index]=(char)id;
+    if(old)mc_edit_on_removal(old,x,y,z);
+    mc_nibble_array_set(&r->data,lx,y,lz,with_meta?(int)meta:0);
+    if(mc_edit_opacity(id)!=0){if(y>=height)mc_edit_relight(slot,lx,y+1,lz);}
+    else if(y==height-1)mc_edit_relight(slot,lx,y,lz);
+    mc_edit_columns[slot*8+(lx+lz*16)/32]=mc_edit_columns[slot*8+(lx+lz*16)/32]|((uint)1<<((lx+lz*16)&31));
+    if(with_meta)mc_nibble_array_set(&r->data,lx,y,lz,(int)meta);
+    mc_edit_touch(slot);
+    if(id)mc_edit_on_added(id,x,y,z);
+    return 1;
+}
+int mc_edit_set(int x,int y,int z,uint id,uint meta,int with_meta)
+{
+    int slot,changed;
+    if(x< -30000000||z< -30000000||x>=30000000||z>=30000000||y<0||y>=MC_WORLD_HEIGHT)return 0;
+    slot=mc_edit_slot(x,z);if(slot<0)return 0;
+    changed=mc_edit_chunk_set(slot,x&15,y,z&15,id,meta,with_meta);
+    mc_edit_update_all_light(x,y,z);
+    if(changed)mc_edit_count=mc_edit_count+1;
+    return changed;
+}
+/* World.notifyBlockChange: render update plus the six neighbor callbacks. */
+void mc_edit_notify(int x,int y,int z,uint id)
+{
+    mc_edit_touch(mc_edit_slot(x,z));
+    mc_edit_neighbor_changed(x-1,y,z,id);mc_edit_neighbor_changed(x+1,y,z,id);
+    mc_edit_neighbor_changed(x,y-1,z,id);mc_edit_neighbor_changed(x,y+1,z,id);
+    mc_edit_neighbor_changed(x,y,z-1,id);mc_edit_neighbor_changed(x,y,z+1,id);
+}
+int mc_edit_set_notify(int x,int y,int z,uint id)
+{if(!mc_edit_set(x,y,z,id,0,0))return 0;mc_edit_notify(x,y,z,id);return 1;}
+int mc_edit_set_meta_notify_block(int x,int y,int z,uint id,uint meta)
+{if(!mc_edit_set(x,y,z,id,meta,1))return 0;mc_edit_notify(x,y,z,id);return 1;}
+/* World.setBlockMetadata (no notification); Chunk marks itself modified. */
+int mc_edit_set_metadata(int x,int y,int z,uint meta)
+{
+    int slot;struct MCResidentChunk *r;
+    if(y<0||y>=MC_WORLD_HEIGHT)return 0;
+    slot=mc_edit_slot(x,z);if(slot<0)return 0;r=&mc_runtime_chunks[slot];
+    mc_edit_modified[slot]=1;
+    if(mc_nibble_array_get(&r->data,x&15,y,z&15)==meta)return 0;
+    mc_nibble_array_set(&r->data,x&15,y,z&15,(int)meta);
+    mc_render_note_dirty(slot,x,y,z,x,y,z);
+    mc_edit_touch(slot);
+    return 1;
+}
+/* World.setBlockMetadataWithNotify. requiresSelfNotify blocks (none of the
+ * blocks ported here) would call notifyBlockChange instead. */
+void mc_edit_set_metadata_notify(int x,int y,int z,uint meta)
+{
+    uint id;
+    if(!mc_edit_set_metadata(x,y,z,meta))return;
+    id=mc_edit_id(x,y,z);
+    mc_edit_touch(mc_edit_slot(x,z));
+    mc_edit_neighbor_changed(x-1,y,z,id);mc_edit_neighbor_changed(x+1,y,z,id);
+    mc_edit_neighbor_changed(x,y-1,z,id);mc_edit_neighbor_changed(x,y+1,z,id);
+    mc_edit_neighbor_changed(x,y,z-1,id);mc_edit_neighbor_changed(x,y,z+1,id);
+}
+/* World.checkChunksExist over a block box, for the resident window. */
+int mc_edit_chunks_exist(int x0,int y0,int z0,int x1,int y1,int z1)
+{
+    int cx,cz;
+    if(y1<0||y0>=MC_WORLD_HEIGHT)return 0;
+    for(cx=mc_region_floor_div(x0,16);cx<=mc_region_floor_div(x1,16);cx=cx+1)
+        for(cz=mc_region_floor_div(z0,16);cz<=mc_region_floor_div(z1,16);cz=cz+1)
+            if(!mc_runtime_chunk_exists(cx,cz))return 0;
+    return 1;
+}
+
+/* ------------------------------------------------------------ block callbacks */
+/* BlockLog/BlockLeaves.onBlockRemoval: flag nearby leaves for a decay check. */
+void mc_edit_flag_leaves(int x,int y,int z,int radius,int only_unflagged)
+{
+    int dx,dy,dz;uint m;
+    if(!mc_edit_chunks_exist(x-radius-1,y-radius-1,z-radius-1,x+radius+1,y+radius+1,z+radius+1))return;
+    for(dx=-radius;dx<=radius;dx=dx+1)for(dy=-radius;dy<=radius;dy=dy+1)for(dz=-radius;dz<=radius;dz=dz+1)
+        if(mc_edit_id(x+dx,y+dy,z+dz)==18)
+        {
+            m=mc_edit_meta(x+dx,y+dy,z+dz);
+            if(!only_unflagged||!(m&8))mc_edit_set_metadata(x+dx,y+dy,z+dz,m|8);
+        }
+}
+int mc_edit_opaque_lookup(uint id){return mc_block_is_opaque(id);}
+/* BlockFurnace/BlockDispenser default direction from neighboring opaque cubes. */
+void mc_edit_default_direction(int x,int y,int z)
+{
+    uint n=mc_edit_id(x,y,z-1),s=mc_edit_id(x,y,z+1),w=mc_edit_id(x-1,y,z),e=mc_edit_id(x+1,y,z);uint d=3;
+    if(mc_edit_opaque_lookup(n)&&!mc_edit_opaque_lookup(s))d=3;
+    if(mc_edit_opaque_lookup(s)&&!mc_edit_opaque_lookup(n))d=2;
+    if(mc_edit_opaque_lookup(w)&&!mc_edit_opaque_lookup(e))d=5;
+    if(mc_edit_opaque_lookup(e)&&!mc_edit_opaque_lookup(w))d=4;
+    mc_edit_set_metadata_notify(x,y,z,d);
+}
+/* BlockChest.unifyAdjacentChests */
+void mc_edit_unify_chests(int x,int y,int z)
+{
+    uint a=mc_edit_id(x,y,z-1),b=mc_edit_id(x,y,z+1),c=mc_edit_id(x-1,y,z),d=mc_edit_id(x+1,y,z),p,q,meta;uint result=3;
+    if(a!=54&&b!=54)
+    {
+        if(c!=54&&d!=54)
+        {
+            result=3;
+            if(mc_edit_opaque_lookup(a)&&!mc_edit_opaque_lookup(b))result=3;
+            if(mc_edit_opaque_lookup(b)&&!mc_edit_opaque_lookup(a))result=2;
+            if(mc_edit_opaque_lookup(c)&&!mc_edit_opaque_lookup(d))result=5;
+            if(mc_edit_opaque_lookup(d)&&!mc_edit_opaque_lookup(c))result=4;
+        }
+        else
+        {
+            p=mc_edit_id(c==54?x-1:x+1,y,z-1);q=mc_edit_id(c==54?x-1:x+1,y,z+1);
+            result=3;meta=c==54?mc_edit_meta(x-1,y,z):mc_edit_meta(x+1,y,z);
+            if(meta==2)result=2;
+            if((mc_edit_opaque_lookup(a)||mc_edit_opaque_lookup(p))&&!mc_edit_opaque_lookup(b)&&!mc_edit_opaque_lookup(q))result=3;
+            if((mc_edit_opaque_lookup(b)||mc_edit_opaque_lookup(q))&&!mc_edit_opaque_lookup(a)&&!mc_edit_opaque_lookup(p))result=2;
+        }
+    }
+    else
+    {
+        p=mc_edit_id(x-1,y,a==54?z-1:z+1);q=mc_edit_id(x+1,y,a==54?z-1:z+1);
+        result=5;meta=a==54?mc_edit_meta(x,y,z-1):mc_edit_meta(x,y,z+1);
+        if(meta==4)result=4;
+        if((mc_edit_opaque_lookup(c)||mc_edit_opaque_lookup(p))&&!mc_edit_opaque_lookup(d)&&!mc_edit_opaque_lookup(q))result=5;
+        if((mc_edit_opaque_lookup(d)||mc_edit_opaque_lookup(q))&&!mc_edit_opaque_lookup(c)&&!mc_edit_opaque_lookup(p))result=4;
+    }
+    mc_edit_set_metadata_notify(x,y,z,result);
+}
+/* BlockTorch.func_31032_h: support below. */
+int mc_edit_torch_floor(int x,int y,int z)
+{uint id;if(mc_edit_normal_cube_default(x,y,z,1))return 1;id=mc_edit_id(x,y,z);return id==85||id==113;}
+int mc_edit_torch_can_place(int x,int y,int z)
+{
+    return mc_edit_normal_cube_default(x-1,y,z,1)||mc_edit_normal_cube_default(x+1,y,z,1)||
+           mc_edit_normal_cube_default(x,y,z-1,1)||mc_edit_normal_cube_default(x,y,z+1,1)||
+           mc_edit_torch_floor(x,y-1,z);
+}
+
+/* onBlockRemoval. Dispenser, jukebox and other container contents,
+ * redstone and piston state are pending. */
+void mc_edit_on_removal(uint id,int x,int y,int z)
+{
+    if(id==54||id==61||id==62){mc_tile_removed(id,x,y,z);return;}
+    if(id==17){mc_edit_flag_leaves(x,y,z,4,1);return;}
+    if(id==18){mc_edit_flag_leaves(x,y,z,1,0);return;}
+    if(id==53||id==67||id==108||id==109||id==114)return; /* model blocks are plain */
+    if(id==23||id==34||id==36||id==55||id==69||id==70||id==72||
+       id==75||id==76||id==77||id==84||id==117||id==19)mc_edit_pending=mc_edit_pending+1;
+}
+/* onBlockAdded for the ported placements; others are pending. */
+void mc_edit_on_added(uint id,int x,int y,int z)
+{
+    uint a,b,c,d;
+    if(id==61||id==62||id==23){mc_edit_default_direction(x,y,z);if(id!=23)mc_tile_added(id,x,y,z);return;}
+    if(id==54)
+    {
+        mc_tile_added(id,x,y,z);
+        mc_edit_unify_chests(x,y,z);
+        a=mc_edit_id(x,y,z-1);b=mc_edit_id(x,y,z+1);c=mc_edit_id(x-1,y,z);d=mc_edit_id(x+1,y,z);
+        if(a==54)mc_edit_unify_chests(x,y,z-1);
+        if(b==54)mc_edit_unify_chests(x,y,z+1);
+        if(c==54)mc_edit_unify_chests(x-1,y,z);
+        if(d==54)mc_edit_unify_chests(x+1,y,z);
+        return;
+    }
+    if(id==50)
+    {
+        if(mc_edit_normal_cube_default(x-1,y,z,1))mc_edit_set_metadata_notify(x,y,z,1);
+        else if(mc_edit_normal_cube_default(x+1,y,z,1))mc_edit_set_metadata_notify(x,y,z,2);
+        else if(mc_edit_normal_cube_default(x,y,z-1,1))mc_edit_set_metadata_notify(x,y,z,3);
+        else if(mc_edit_normal_cube_default(x,y,z+1,1))mc_edit_set_metadata_notify(x,y,z,4);
+        else if(mc_edit_torch_floor(x,y-1,z))mc_edit_set_metadata_notify(x,y,z,5);
+        /* BlockTorch.dropTorchIfCantStay */
+        if(!mc_edit_torch_can_place(x,y,z)&&mc_edit_id(x,y,z)==50)mc_drops_pop(x,y,z,50);
+        return;
+    }
+    if(id==86||id==91)
+    {
+        if(mc_edit_id(x,y-1,z)==80&&mc_edit_id(x,y-2,z)==80)mc_edit_pending=mc_edit_pending+1; /* snow golem */
+        return;
+    }
+    if(id==8||id==9||id==10||id==11||id==12||id==13||id==19||id==27||id==28||id==29||id==33||id==46||
+       id==51||id==55||id==66||id==70||id==72||id==75||id==76||id==93||id==94||id==119||id==122)
+        mc_edit_pending=mc_edit_pending+1;
+}
+/* onNeighborBlockChange. Only blocks whose reaction is a no-op for this
+ * change are silent; every reacting block is counted as pending. */
+void mc_edit_neighbor_changed(int x,int y,int z,uint changed)
+{
+    uint id=mc_edit_id(x,y,z);
+    if(id==0)return;
+    if(mc_drops_neighbor(x,y,z,id))return;
+    if(id==6||id==8||id==9||id==10||id==11||id==12||id==13||id==26||id==27||id==28||id==29||id==31||id==32||
+       id==33||id==37||id==38||id==39||id==40||id==46||id==50||id==51||id==55||id==59||id==60||id==63||id==64||
+       id==65||id==66||id==68||id==69||id==70||id==71||id==72||id==75||id==76||id==77||id==78||id==81||id==83||
+       id==90||id==92||id==93||id==94||id==96||id==104||id==105||id==106||id==111||id==115||id==122||id==25||id==23||id==54)
+        mc_edit_pending=mc_edit_pending+1;
+}
+
+/* ------------------------------------------------------------- placement */
+/* Placement metadata: ItemBlock.getPlacedBlockMetadata and its subclasses. */
+uint mc_edit_placed_meta(int id,int damage)
+{
+    if(id==35||id==17||id==98||id==44||id==6||id==31||id==106)return (uint)damage&15;
+    if(id==18)return (uint)(damage|4)&15;
+    if(id==29||id==33)return 7;
+    return 0;
+}
+/* Blocks whose placement, onBlockAdded and onBlockPlaced(By) are fully
+ * ported. Others (doors, beds, rails, redstone, fluids, pistons, TNT, sand,
+ * gravel, reeds, cactus, lily pads...) are refused with a message. */
+int mc_edit_place_supported(int id)
+{
+    if(id<=0||id>=256||!mc_blocks[id].present)return 0;
+    if(id==1||id==2||id==3||id==4||id==5||id==7||id==14||id==15||id==16||id==17||id==18||id==20||
+       id==21||id==22||id==24||id==30||id==35||id==41||id==42||id==43||id==44||id==45||id==47||id==48||
+       id==49||id==56||id==57||id==58||id==79||id==80||id==82||id==84||id==87||id==88||id==89||id==97||
+       id==98||id==99||id==100||id==101||id==102||id==103||id==110||id==112||id==121||id==25||id==85||id==113)return 1;
+    if(id==50||id==65||id==53||id==67||id==108||id==109||id==114||id==61||id==23||id==86||id==91||id==54)return 1;
+    if(id==37||id==38||id==6||id==31||id==32||id==39||id==40||id==78)return 1;
+    return 0;
+}
+/* canPlaceBlockAt (and canPlaceBlockOnSide, which defaults to it). */
+int mc_edit_can_place_at(int id,int x,int y,int z,int side)
+{
+    uint below;
+    if(id==50)return mc_edit_torch_can_place(x,y,z);
+    if(id==65)return mc_edit_normal_cube(x-1,y,z)||mc_edit_normal_cube(x+1,y,z)||mc_edit_normal_cube(x,y,z-1)||mc_edit_normal_cube(x,y,z+1);
+    if(id==86||id==91)return mc_edit_ground_cover(mc_edit_id(x,y,z))&&mc_edit_normal_cube(x,y-1,z);
+    if(id==78)
+    {
+        below=mc_edit_id(x,y-1,z);
+        return below!=0&&mc_block_is_opaque(below)&&mc_materials[mc_blocks[below].material].solid;
+    }
+    if(!mc_edit_ground_cover(mc_edit_id(x,y,z)))return 0;
+    below=mc_edit_id(x,y-1,z);
+    if(id==37||id==38||id==6||id==31)return below==2||below==3||below==60;
+    if(id==32)return below==12;
+    if(id==39||id==40)return mc_block_is_opaque(below);
+    if(id==54)
+    {
+        int count=0;
+        if(mc_edit_id(x-1,y,z)==54)count=count+1;
+        if(mc_edit_id(x+1,y,z)==54)count=count+1;
+        if(mc_edit_id(x,y,z-1)==54)count=count+1;
+        if(mc_edit_id(x,y,z+1)==54)count=count+1;
+        if(count>1)return 0;
+        if(mc_edit_id(x-1,y,z)==54&&(mc_edit_id(x-2,y,z)==54||mc_edit_id(x-1,y,z-1)==54||mc_edit_id(x-1,y,z+1)==54))return 0;
+        if(mc_edit_id(x+1,y,z)==54&&(mc_edit_id(x+2,y,z)==54||mc_edit_id(x+1,y,z-1)==54||mc_edit_id(x+1,y,z+1)==54))return 0;
+        if(mc_edit_id(x,y,z-1)==54&&(mc_edit_id(x-1,y,z-1)==54||mc_edit_id(x+1,y,z-1)==54||mc_edit_id(x,y,z-2)==54))return 0;
+        if(mc_edit_id(x,y,z+1)==54&&(mc_edit_id(x-1,y,z+1)==54||mc_edit_id(x+1,y,z+1)==54||mc_edit_id(x,y,z+2)==54))return 0;
+    }
+    return 1;
+}
+/* World.checkIfAABBIsClear for the only living entity, the player. */
+int mc_edit_clear_of_player(int id,uint meta,int x,int y,int z)
+{
+    int mark=mc_fp_next,count;
+    mc_collision_count=0;mc_collision_error=0;
+    mc_collision_shape(&mc_player.box,(uint)id,meta,x,y,z);
+    count=mc_collision_count;mc_collision_count=0;mc_fp_next=mark;
+    return count==0;
+}
+/* World.canBlockBePlacedAt */
+int mc_edit_can_be_placed(int id,uint meta,int x,int y,int z,int side)
+{
+    uint here=mc_edit_id(x,y,z);
+    if(!mc_edit_clear_of_player(id,meta,x,y,z))return 0;
+    if(here==8||here==9||here==10||here==11||here==51||here==78||here==106)here=0;
+    return id>0&&here==0&&mc_edit_can_place_at(id,x,y,z,side);
+}
+/* MathHelper.floor_double(yaw*4/360 + offset) & 3 */
+int mc_edit_facing(float offset)
+{
+    int a,mark=mc_fp_next;
+    a=mc_fp_floor(mc_fp_add(mc_fp_f32(mc_player.yaw*4.0f/360.0f),mc_fp_f32(offset)))&3;
+    mc_fp_next=mark;return a;
+}
+void mc_edit_on_placed(int id,int x,int y,int z,int side)
+{
+    uint m;
+    if(id==50)
+    {
+        m=mc_edit_meta(x,y,z);
+        if(side==1&&mc_edit_torch_floor(x,y-1,z))m=5;
+        if(side==2&&mc_edit_normal_cube_default(x,y,z+1,1))m=4;
+        if(side==3&&mc_edit_normal_cube_default(x,y,z-1,1))m=3;
+        if(side==4&&mc_edit_normal_cube_default(x+1,y,z,1))m=2;
+        if(side==5&&mc_edit_normal_cube_default(x-1,y,z,1))m=1;
+        mc_edit_set_metadata_notify(x,y,z,m);
+    }
+    else if(id==65)
+    {
+        m=mc_edit_meta(x,y,z);
+        if((m==0||side==2)&&mc_edit_normal_cube(x,y,z+1))m=2;
+        if((m==0||side==3)&&mc_edit_normal_cube(x,y,z-1))m=3;
+        if((m==0||side==4)&&mc_edit_normal_cube(x+1,y,z))m=4;
+        if((m==0||side==5)&&mc_edit_normal_cube(x-1,y,z))m=5;
+        mc_edit_set_metadata_notify(x,y,z,m);
+    }
+}
+void mc_edit_on_placed_by(int id,int x,int y,int z)
+{
+    int f;uint d=0,n,s,w,e;
+    if(id==53||id==67||id==108||id==109||id==114)
+    {
+        f=mc_edit_facing(.5f);
+        if(f==0)mc_edit_set_metadata_notify(x,y,z,2);
+        if(f==1)mc_edit_set_metadata_notify(x,y,z,1);
+        if(f==2)mc_edit_set_metadata_notify(x,y,z,3);
+        if(f==3)mc_edit_set_metadata_notify(x,y,z,0);
+    }
+    else if(id==61||id==23)
+    {
+        f=mc_edit_facing(.5f);
+        if(f==0)mc_edit_set_metadata_notify(x,y,z,2);
+        if(f==1)mc_edit_set_metadata_notify(x,y,z,5);
+        if(f==2)mc_edit_set_metadata_notify(x,y,z,3);
+        if(f==3)mc_edit_set_metadata_notify(x,y,z,4);
+    }
+    else if(id==86||id==91)mc_edit_set_metadata_notify(x,y,z,(uint)mc_edit_facing(2.5f));
+    else if(id==54)
+    {
+        n=mc_edit_id(x,y,z-1);s=mc_edit_id(x,y,z+1);w=mc_edit_id(x-1,y,z);e=mc_edit_id(x+1,y,z);
+        f=mc_edit_facing(.5f);
+        if(f==0)d=2;if(f==1)d=5;if(f==2)d=3;if(f==3)d=4;
+        if(n!=54&&s!=54&&w!=54&&e!=54)mc_edit_set_metadata_notify(x,y,z,d);
+        else
+        {
+            if((n==54||s==54)&&(d==4||d==5))
+            {if(n==54)mc_edit_set_metadata_notify(x,y,z-1,d);else mc_edit_set_metadata_notify(x,y,z+1,d);mc_edit_set_metadata_notify(x,y,z,d);}
+            if((w==54||e==54)&&(d==2||d==3))
+            {if(w==54)mc_edit_set_metadata_notify(x-1,y,z,d);else mc_edit_set_metadata_notify(x+1,y,z,d);mc_edit_set_metadata_notify(x,y,z,d);}
+        }
+    }
+}
+void mc_edit_say(char *text)
+{
+    int i;for(i=0;i<63&&text[i];i=i+1)mc_edit_message[i]=text[i];mc_edit_message[i]=0;
+    mc_edit_message_time=narm_millis();
+}
+/* Blocks whose right-click opens a GUI or toggles state (blockActivated). In
+ * the source the click is consumed: nothing is placed against them. */
+int mc_edit_activates(uint id,uint meta)
+{
+    if(id==23||id==25||id==26||id==54||id==58||id==61||id==62||id==64||id==69||id==71||id==77||id==92||
+       id==93||id==94||id==96||id==107||id==116||id==117||id==118||id==122)return 1;
+    if(id==84)return meta>0;     /* jukebox only with a record */
+    return 0;
+}
+/* ItemBlock/ItemSlab.onItemUse. Returns 1 when the use was handled. */
+int mc_edit_item_use(struct MCItemStack *stack,int x,int y,int z,int side)
+{
+    int id=stack->id;uint meta,here=mc_edit_id(x,y,z);
+    if(id<=0||id>=256)
+    {
+        /* Item.onItemUse is false for food, milk and potions (eaten via
+         * onItemRightClick instead). */
+        if(id>0&&!mc_item_use_action(id))mc_edit_say("Item use not ported yet");
+        return 0;
+    }
+    if(stack->count==0)return 0;
+    if(id==44&&side==1&&here==44&&mc_edit_meta(x,y,z)==(uint)stack->damage)
+    {
+        if(mc_edit_set_meta_notify_block(x,y,z,43,mc_edit_meta(x,y,z)))stack->count=stack->count-1;
+        return 1;
+    }
+    if(here==78)side=0;
+    else if(here!=106)
+    {
+        if(side==0)y=y-1;if(side==1)y=y+1;if(side==2)z=z-1;
+        if(side==3)z=z+1;if(side==4)x=x-1;if(side==5)x=x+1;
+    }
+    if(!mc_edit_place_supported(id)){mc_edit_say("Placing this block is not ported yet");return 0;}
+    if(y==MC_WORLD_HEIGHT-1&&mc_materials[mc_blocks[id].material].solid)return 0;
+    meta=mc_edit_placed_meta(id,stack->damage);
+    if(!mc_edit_can_be_placed(id,meta,x,y,z,side))return 0;
+    if(mc_edit_set_meta_notify_block(x,y,z,(uint)id,meta))
+    {
+        if(mc_edit_id(x,y,z)==(uint)id){mc_edit_on_placed(id,x,y,z,side);mc_edit_on_placed_by(id,x,y,z);}
+        stack->count=stack->count-1;
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------- picking and clicks */
+float mc_edit_reach(void){return mc_inventory_creative?5.0f:4.0f;}
+/* EntityRenderer.getMouseOver block part: EntityLiving.rayTrace with
+ * getPosition(1)/getLook(1) and World.rayTraceBlocks. */
+void mc_edit_pick(void)
+{
+    int start[3],end[3],hit[3],i,mark=mc_fp_next;float yaw=mc_player.yaw,pitch=mc_player.pitch;
+    float a=mc_math_cos(0.0f-yaw*.017453292f-3.1415927f),b=mc_math_sin(0.0f-yaw*.017453292f-3.1415927f);
+    float c=0.0f-mc_math_cos(0.0f-pitch*.017453292f),d=mc_math_sin(0.0f-pitch*.017453292f);
+    int reach=mc_fp_f32(mc_edit_reach());
+    mc_edit_hit_valid=0;
+    for(i=0;i<3;i=i+1)start[i]=mc_fp_bits(mc_fp_values[i].lo,mc_fp_values[i].hi);
+    end[0]=mc_fp_add(start[0],mc_fp_mul(mc_fp_f32(b*c),reach));
+    end[1]=mc_fp_add(start[1],mc_fp_mul(mc_fp_f32(d),reach));
+    end[2]=mc_fp_add(start[2],mc_fp_mul(mc_fp_f32(a*c),reach));
+    mc_tp_ray_side=-1;
+    if(mc_tp_ray(start,end,hit)&&mc_tp_ray_side>=0&&!mc_fp_error)
+    {
+        mc_edit_hit_valid=1;mc_edit_hit_x=mc_tp_ray_block[0];mc_edit_hit_y=mc_tp_ray_block[1];
+        mc_edit_hit_z=mc_tp_ray_block[2];mc_edit_hit_side=mc_tp_ray_side;
+        for(i=0;i<3;i=i+1){mc_edit_hit_vec[i].lo=mc_fp_values[hit[i]].lo;mc_edit_hit_vec[i].hi=mc_fp_values[hit[i]].hi;}
+    }
+    mc_third_status=0;mc_fp_next=mark;
+}
+/* PlayerController.sendBlockRemoved (creative: no harvest). */
+int mc_edit_remove_block(int x,int y,int z)
+{
+    uint id=mc_edit_id(x,y,z),meta=mc_edit_meta(x,y,z);int removed;
+    if(!id)return 0;
+    removed=mc_edit_set_notify(x,y,z,0);
+    if(removed)mc_drops_destroyed_by_player(id,meta,x,y,z);
+    return removed;
+}
+/* Minecraft.clickMouse */
+void mc_edit_click(int button)
+{
+    struct MCItemStack *stack=mc_inventory_current();int count,id,damage;
+    if(button==0&&mc_edit_left_counter>0)return;
+    if(button==0)mc_viewmodel_swing();
+    if(button==1)mc_edit_right_delay=4;
+    if(!mc_edit_hit_valid)
+    {
+        if(button==0&&!mc_inventory_creative)mc_edit_left_counter=10;
+        if(button==1)mc_sv_use_item_click(); /* sendUseItem */
+        return;
+    }
+    if(button==0)
+    {
+        if(mc_inventory_creative)
+        {
+            /* PlayerControllerCreative.clickBlock: World.onBlockHit only
+             * extinguishes fire, which needs the fire port; then remove. */
+            mc_edit_remove_block(mc_edit_hit_x,mc_edit_hit_y,mc_edit_hit_z);
+            mc_edit_creative_wait=5;
+        }
+        else mc_mine_click(mc_edit_hit_x,mc_edit_hit_y,mc_edit_hit_z);
+        return;
+    }
+    if(mc_edit_activates(mc_edit_id(mc_edit_hit_x,mc_edit_hit_y,mc_edit_hit_z),mc_edit_meta(mc_edit_hit_x,mc_edit_hit_y,mc_edit_hit_z)))
+    {
+        /* BlockWorkbench.blockActivated: displayWorkbenchGUI, then the
+         * accepted sendPlaceBlock swings the arm. */
+        uint target=mc_edit_id(mc_edit_hit_x,mc_edit_hit_y,mc_edit_hit_z);
+        if(target==58){mc_container_workbench_pending=MC_CONTAINER_WORKBENCH+1;mc_viewmodel_swing();}
+        else if(target==54||target==61||target==62){mc_tile_activate(target,mc_edit_hit_x,mc_edit_hit_y,mc_edit_hit_z);mc_viewmodel_swing();}
+        else mc_edit_say("Using this block is not ported yet");
+        return;
+    }
+    if(!stack->id)return;
+    count=stack->count;id=stack->id;damage=stack->damage;
+    if(mc_edit_item_use(stack,mc_edit_hit_x,mc_edit_hit_y,mc_edit_hit_z,mc_edit_hit_side))
+    {
+        mc_viewmodel_swing();
+        if(mc_inventory_creative){stack->count=count;stack->damage=damage;stack->id=id;}
+        else if(stack->count==0)mc_inventory_empty(stack);
+        if(stack->count!=count)mc_inventory_changed=1;
+        return;
+    }
+    if(mc_inventory_creative){stack->count=count;stack->damage=damage;stack->id=id;}
+    else if(stack->count==0){mc_inventory_empty(stack);return;}
+    mc_sv_use_item_click(); /* nothing was placed: sendUseItem */
+}
+/* One game tick of Minecraft.runTick's input part, in source order. */
+void mc_edit_tick(int attack_held,int use_held)
+{
+    if(!mc_inventory_creative)mc_mine_update();
+    if(mc_edit_right_delay>0)mc_edit_right_delay=mc_edit_right_delay-1;
+    if(mc_edit_left_counter>0)mc_edit_left_counter=mc_edit_left_counter-1;
+    if(mc_sv_using_item())
+    {
+        /* Using an item: releasing Use stops it; clicks are discarded. */
+        if(!use_held)mc_sv_clear_use(); /* onStoppedUsingItem: food has no callback */
+        mc_edit_attack_presses=0;mc_edit_use_presses=0;
+    }
+    else
+    {
+        while(mc_edit_attack_presses>0){mc_edit_attack_presses=mc_edit_attack_presses-1;mc_edit_click(0);}
+        while(mc_edit_use_presses>0){mc_edit_use_presses=mc_edit_use_presses-1;mc_edit_click(1);}
+    }
+    if(use_held&&mc_edit_right_delay==0&&!mc_sv_using_item())mc_edit_click(1);
+    /* sendClickBlockToController(0, attack held) */
+    if(!attack_held)mc_edit_left_counter=0;
+    if(mc_edit_left_counter<=0)
+    {
+        if(attack_held&&mc_edit_hit_valid)
+        {
+            if(mc_inventory_creative)
+            {
+                mc_edit_creative_wait=mc_edit_creative_wait-1;
+                if(mc_edit_creative_wait<=0)
+                {mc_edit_creative_wait=5;mc_edit_remove_block(mc_edit_hit_x,mc_edit_hit_y,mc_edit_hit_z);}
+            }
+            else mc_mine_removing(mc_edit_hit_x,mc_edit_hit_y,mc_edit_hit_z);
+            mc_viewmodel_swing();
+        }
+        else if(!mc_inventory_creative)mc_mine_reset();
+    }
+    mc_edit_skylight_columns();
+}
+/* --------------------------------------------------------------- drawing */
+/* RenderGlobal.drawSelectionBox: the block's selection bounds expanded by
+ * 0.002 and outlined in black. Presentation adaptation: the GPU has no
+ * depth-tested 3D lines or alpha, so each face carries four opaque strips
+ * about two pixels wide, depth-tested with the world. */
+uint mc_edit_black[8];
+void mc_edit_strip(int axis,float plane,float u0,float u1,float v0,float v1)
+{
+    float p[12];int i,a=(axis+1)%3,b=(axis+2)%3;
+    for(i=0;i<4;i=i+1)
+    {
+        p[i*3+axis]=plane;
+        p[i*3+a]=(i==1||i==2)?u1:u0;
+        p[i*3+b]=i>=2?v1:v0;
+    }
+    fillQuad3DTexZ(p[0],p[1],p[2],0,0,p[3],p[4],p[5],2,0,p[6],p[7],p[8],2,2,p[9],p[10],p[11],0,2,
+                   mc_edit_black,2,2,0,mc_render_camera);
+}
+void mc_edit_draw_selection(void)
+{
+    float lo[3],hi[3],w,dx,dy,dz,d;uint id,meta;int axis,a,b,side;
+    if(!mc_edit_hit_valid)return;
+    id=mc_edit_id(mc_edit_hit_x,mc_edit_hit_y,mc_edit_hit_z);if(!id)return;
+    meta=mc_edit_meta(mc_edit_hit_x,mc_edit_hit_y,mc_edit_hit_z);
+    mc_block_bounds_at(id,meta,mc_edit_hit_x,mc_edit_hit_y,mc_edit_hit_z,&lo[0],&lo[1],&lo[2],&hi[0],&hi[1],&hi[2]);
+    lo[0]=lo[0]+(float)(mc_edit_hit_x-mc_render_origin_x)-.002f;hi[0]=hi[0]+(float)(mc_edit_hit_x-mc_render_origin_x)+.002f;
+    lo[1]=lo[1]+(float)mc_edit_hit_y-.002f;hi[1]=hi[1]+(float)mc_edit_hit_y+.002f;
+    lo[2]=lo[2]+(float)(mc_edit_hit_z-mc_render_origin_z)-.002f;hi[2]=hi[2]+(float)(mc_edit_hit_z-mc_render_origin_z)+.002f;
+    dx=(lo[0]+hi[0])*.5f-mc_render_view_x;dy=(lo[1]+hi[1])*.5f-mc_render_view_y;dz=(lo[2]+hi[2])*.5f-mc_render_view_z;
+    d=narm_sqrtf(dx*dx+dy*dy+dz*dz);w=.003f+.006f*d;
+    for(axis=0;axis<3;axis=axis+1)for(side=0;side<2;side=side+1)
+    {
+        float plane=side?hi[axis]:lo[axis];a=(axis+1)%3;b=(axis+2)%3;
+        mc_edit_strip(axis,plane,lo[a],lo[a]+w,lo[b],hi[b]);
+        mc_edit_strip(axis,plane,hi[a]-w,hi[a],lo[b],hi[b]);
+        mc_edit_strip(axis,plane,lo[a],hi[a],lo[b],lo[b]+w);
+        mc_edit_strip(axis,plane,lo[a],hi[a],hi[b]-w,hi[b]);
+    }
+}
+void mc_edit_draw_message(void)
+{
+    if(!mc_edit_message[0])return;
+    if((uint)(narm_millis()-mc_edit_message_time)>3000){mc_edit_message[0]=0;return;}
+    mc_menu_draw_string(mc_edit_message,2,186,0xffffff);
+}
+
+/* Called at a frame boundary: rescan every slot a change touched. */
+int mc_edit_take_render(void)
+{
+    int slots=mc_edit_render_slots;mc_edit_render_slots=0;
+    return slots;
+}
+void mc_edit_reset(void)
+{
+    int i;
+    /* mc_edit_columns belong to each slot's chunk (set by generation,
+     * cleared when a saved chunk loads). */
+    mc_edit_render_slots=0;mc_edit_pending=0;mc_edit_count=0;mc_edit_hit_valid=0;
+    mc_edit_left_counter=0;mc_edit_right_delay=0;mc_edit_creative_wait=0;
+    mc_edit_attack_presses=0;mc_edit_use_presses=0;mc_edit_message[0]=0;
+}
+#endif

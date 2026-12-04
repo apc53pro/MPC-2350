@@ -1,0 +1,73 @@
+#ifndef CS_CONFIG_FILE_TCH
+#define CS_CONFIG_FILE_TCH
+
+// cs_config_file.tch - DRIVE LAB's settings file, car_sim.cfg in the
+// program's folder: read once at start, written when the menu closes and at
+// exit, and only when something changed. The text is cs_config.tch's.
+//
+// A save writes car_sim.new whole, then deletes car_sim.cfg and renames the
+// new file to it. So a power cut leaves the old file, or only the new one:
+// then the start reads that, if it is whole (the game ends every file with a
+// line end; a save cut part-way does not).
+
+char csConfigText[CS_CONFIG_CAP];
+char csConfigSaved[CS_CONFIG_CAP];      // what the file holds (or the defaults, without one)
+int csConfigSavedLength;
+char csConfigPath[128], csConfigNewPath[128];
+unsigned csConfigStorage;
+int csConfigPathOk;
+
+void cs_config_remember() {
+    csConfigSavedLength = cs_config_write(&csConfigSaved[0]);
+}
+
+// Reads the file at path, if there is one. Returns 1 when it did. whole: only
+// a file that ends with a line end (car_sim.new may have been cut).
+int cs_config_load_file(const char *path, int whole) {
+    unsigned size = 0;
+    if (narm_file_size(path, csConfigStorage, &size) < 0) return 0;
+    if (size > CS_CONFIG_CAP) size = CS_CONFIG_CAP;
+    int got = narm_file_read(path, &csConfigText[0], 0u, size, csConfigStorage);
+    if (got <= 0) return 0;
+    if (whole && csConfigText[got - 1] != '\n') return 0;
+    cs_config_read(&csConfigText[0], got);
+    return 1;
+}
+
+void cs_config_load() {
+    csConfigPathOk = cs_program_file("car_sim.cfg", &csConfigPath[0], &csConfigStorage) &&
+                     cs_program_file("car_sim.new", &csConfigNewPath[0], &csConfigStorage);
+    if (csConfigPathOk) {
+        if (narm_file_exists(&csConfigPath[0], csConfigStorage) == 1) cs_config_load_file(&csConfigPath[0], 0);
+        else if (cs_config_load_file(&csConfigNewPath[0], 1))
+            narm_file_rename(&csConfigNewPath[0], &csConfigPath[0], csConfigStorage);
+    }
+    cs_config_remember();
+}
+
+int cs_config_replace(int length) {
+    if (!csConfigPathOk) return 0;
+    if (narm_file_create(&csConfigNewPath[0], csConfigStorage) != 1) return 0;
+    if (narm_file_write(&csConfigNewPath[0], &csConfigText[0], 0u, (unsigned)length, csConfigStorage) != length) return 0;
+    if (narm_file_exists(&csConfigPath[0], csConfigStorage) == 1 &&
+        narm_file_delete(&csConfigPath[0], csConfigStorage) != 1) return 0;
+    return narm_file_rename(&csConfigNewPath[0], &csConfigPath[0], csConfigStorage) == 1;
+}
+
+// Saves the settings if they changed. Returns 1 when the file holds them, 0
+// (and shows the notice) when the write failed: the next save tries again.
+int cs_config_save() {
+    int length = cs_config_write(&csConfigText[0]);
+    int same = length == csConfigSavedLength;
+    for (int i = 0; same && i < length; ++i) same = csConfigText[i] == csConfigSaved[i];
+    if (same) return 1;
+    if (!cs_config_replace(length)) {
+        csSaveNoticeUntil = (narm_millis() + 8000u) | 1u;
+        return 0;
+    }
+    cs_config_remember();
+    csSaveNoticeUntil = 0;
+    return 1;
+}
+
+#endif

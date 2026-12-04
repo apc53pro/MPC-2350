@@ -22,13 +22,28 @@
 #define MC_STREAM_ERR_ACCESS -47
 #define MC_STREAM_ERR_BLOCK -48
 #define MC_STREAM_ERR_ASSET -49
-#define MC_STREAM_STAGE_BYTES 82176
+/* The chunk arrays use the first 82176 bytes; saving also writes a whole
+ * region record (arrays plus tags and entity extras) from here in one call. */
+#define MC_STREAM_STAGE_BYTES 102400
 
 void mc_render_rebuild_begin(void);
+void mc_render_rebuild_begin_stream(void);
 void mc_render_rebuild_cancel(void);
 int mc_render_rebuild_step(void);
 int mc_render_rebuild_block_error(void);
+void mc_render_forget_cache(void);
 
+#ifdef MC10_WORLD_EDIT
+void mc_save_evict(int slot);
+void mc_save_capture_chunk(int slot,int level);
+void mc_save_capture_empty(int slot);
+int mc_pop_generate(int cx,int cz,char *blocks,char *metadata,char *sky,char *blocklight,char *height);
+void mc_pop_bind(struct MCResidentChunk *r,char *blocks,char *metadata,char *sky,char *blocklight,char *height,int cx,int cz);
+void mc_pop_mark_generated(int slot);
+void mc_pop_after_load(int cx,int cz);
+int mc_edit_take_render(void);
+void mc_render_mark_slots_dirty(int slots);
+#endif
 char mc_stream_staging[MC_STREAM_STAGE_BYTES];
 struct MCResidentChunk mc_stream_staged;
 int mc_stream_status;
@@ -60,7 +75,8 @@ int mc_stream_ready(void)
 /* New-world reset invalidates compilation, not resident coordinate tags. */
 void mc_stream_reset(void)
 {
-    mc_render_rebuild_cancel();
+    mc_region_headers_reset(); /* a new world's region files */
+    mc_render_rebuild_cancel();mc_render_forget_cache();
     mc_stream_status=MC_STREAM_IDLE;mc_stream_dirty=1;mc_runtime_access_ok=0;
     mc_stream_target_x=mc_runtime_center_x;mc_stream_target_z=mc_runtime_center_z;
     mc_stream_failed_x=0;mc_stream_failed_z=0;mc_stream_commits=0;mc_stream_generation=0;
@@ -122,18 +138,14 @@ void mc_stream_recount(void)
  * frame submissions and suspended collision/render access. */
 void mc_stream_commit(int slot)
 {
-    int i;struct MCResidentChunk *r=&mc_runtime_chunks[slot];
+    struct MCResidentChunk *r=&mc_runtime_chunks[slot];
     struct MCChunk *s=&mc_stream_staged.chunk;
     r->state=0;
-    for(i=0;i<MC_CHUNK_BLOCK_COUNT;i=i+1)
-        mc_runtime_blocks[slot*MC_CHUNK_BLOCK_COUNT+i]=mc_stream_staging[i];
-    for(i=0;i<MC_CHUNK_NIBBLE_BYTES;i=i+1)
-    {
-        mc_runtime_metadata[slot*MC_CHUNK_NIBBLE_BYTES+i]=mc_stream_staging[32768+i];
-        mc_runtime_skylight[slot*MC_CHUNK_NIBBLE_BYTES+i]=mc_stream_staging[49152+i];
-        mc_runtime_blocklight[slot*MC_CHUNK_NIBBLE_BYTES+i]=mc_stream_staging[65536+i];
-    }
-    for(i=0;i<256;i=i+1)mc_runtime_heightmap[slot*256+i]=mc_stream_staging[81920+i];
+    memcpy(&mc_runtime_blocks[slot*MC_CHUNK_BLOCK_COUNT],&mc_stream_staging[0],MC_CHUNK_BLOCK_COUNT);
+    memcpy(&mc_runtime_metadata[slot*MC_CHUNK_NIBBLE_BYTES],&mc_stream_staging[32768],MC_CHUNK_NIBBLE_BYTES);
+    memcpy(&mc_runtime_skylight[slot*MC_CHUNK_NIBBLE_BYTES],&mc_stream_staging[49152],MC_CHUNK_NIBBLE_BYTES);
+    memcpy(&mc_runtime_blocklight[slot*MC_CHUNK_NIBBLE_BYTES],&mc_stream_staging[65536],MC_CHUNK_NIBBLE_BYTES);
+    memcpy(&mc_runtime_heightmap[slot*256],&mc_stream_staging[81920],256);
     mc_nibble_array_bind(&r->data,&mc_runtime_metadata[slot*MC_CHUNK_NIBBLE_BYTES],7);
     mc_nibble_array_bind(&r->skylight,&mc_runtime_skylight[slot*MC_CHUNK_NIBBLE_BYTES],7);
     mc_nibble_array_bind(&r->blocklight,&mc_runtime_blocklight[slot*MC_CHUNK_NIBBLE_BYTES],7);
@@ -157,7 +169,7 @@ void mc_stream_commit(int slot)
  * bounded and never draw/clear/present over the last completed game image. */
 int mc_stream_step(void)
 {
-    int dx,dz,distance,slot,i,x=0,z=0,found=0,result;
+    int dx,dz,distance,slot,i,x=0,z=0,found=0,result,generated=0;
     struct MCResidentChunk *r;
     if(mc_stream_status<0)return mc_stream_status;
     if(mc_stream_status==MC_STREAM_IDLE)return mc_stream_ready()?1:0;
@@ -181,23 +193,45 @@ int mc_stream_step(void)
             mc_stream_failed_x=x;mc_stream_failed_z=z;
             if(slot<0){mc_stream_status=MC_STREAM_ERR_STATE;return mc_stream_status;}
             mc_stream_staged.state=0;
+#ifdef MC10_WORLD_EDIT
+            /* ChunkProvider.unloadChunk saves the chunk leaving the window. */
+            mc_save_evict(slot);
+#endif
             result=mc_region_load_chunk(mc_runtime_world.info,x,z,
                 &mc_stream_staged.chunk,&mc_stream_staged.data,&mc_stream_staged.skylight,
                 &mc_stream_staged.blocklight,&mc_stream_staging[0],&mc_stream_staging[32768],
                 &mc_stream_staging[49152],&mc_stream_staging[65536],&mc_stream_staging[81920]);
+#ifdef MC10_WORLD_EDIT
+            generated=0;
+            if(result==MC_REGION_ERR_MISSING&&mc_pop_generate(x,z,&mc_stream_staging[0],&mc_stream_staging[32768],
+                &mc_stream_staging[49152],&mc_stream_staging[65536],&mc_stream_staging[81920]))
+            {
+                mc_pop_bind(&mc_stream_staged,&mc_stream_staging[0],&mc_stream_staging[32768],
+                    &mc_stream_staging[49152],&mc_stream_staging[65536],&mc_stream_staging[81920],x,z);
+                result=MC_REGION_OK;generated=1;
+            }
+#endif
             if(result!=MC_REGION_OK){mc_stream_status=result;return mc_stream_status;}
             /* Existing loader binds requested coords even when original NBT
              * needed relocation; never publish a mismatched coordinate tag. */
             if(!mc_chunk_is_at_location(&mc_stream_staged.chunk,x,z))
             {mc_stream_status=MC_STREAM_ERR_STATE;return mc_stream_status;}
-            mc_stream_commit(slot);return 0;
+            mc_stream_commit(slot);
+#ifdef MC10_WORLD_EDIT
+            if(generated){mc_save_capture_empty(slot);mc_pop_mark_generated(slot);}
+            else mc_save_capture_chunk(slot,mc_region_level);
+            /* Chunk.populateChunk; touched resident slots are rescanned. */
+            mc_pop_after_load(x,z);
+            mc_render_mark_slots_dirty(mc_edit_take_render());
+#endif
+            return 0;
         }
         mc_runtime_center_x=mc_stream_target_x;mc_runtime_center_z=mc_stream_target_z;
 #ifdef MC10_WORLD_SYSTEMS
         mc_block_colors_begin(mc_stream_target_x,mc_stream_target_z);
         mc_stream_status=MC_STREAM_COLORS;return 0;
 #else
-        mc_render_rebuild_begin();mc_stream_status=MC_STREAM_REBUILDING;return 0;
+        mc_render_rebuild_begin_stream();mc_stream_status=MC_STREAM_REBUILDING;return 0;
 #endif
     }
 #ifdef MC10_WORLD_SYSTEMS
@@ -206,7 +240,7 @@ int mc_stream_step(void)
         result=mc_block_colors_pump();
         if(result<0){mc_stream_status=MC_STREAM_ERR_ASSET;return mc_stream_status;}
         if(!result)return 0;
-        mc_render_rebuild_begin();mc_stream_status=MC_STREAM_REBUILDING;return 0;
+        mc_render_rebuild_begin_stream();mc_stream_status=MC_STREAM_REBUILDING;return 0;
     }
 #endif
     if(!mc_render_rebuild_step())return 0;

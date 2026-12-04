@@ -1,0 +1,218 @@
+// cs_drivetrain.tch - DRIVE LAB's engine as its own spinning mass, and the
+// invisible clutch between it and the gearbox. Included by cs_physics.tch;
+// works on the current car csC.
+//
+// The engine speed csEngineRpm is a state with inertia CS_ENGINE_INERTIA. It
+// changes through combustion (cs_engine_torque, only while firing), friction
+// and compression (cs_engine_friction) and the clutch. The engine never
+// turns backwards.
+//
+// The clutch either slips, passing at most its capacity in the direction of
+// the slip, or locks the engine to the gearbox input. Locked, the engine
+// rides with the driven wheels and its inertia is reflected to them through
+// the ratio. cs_clutch_update opens and closes it for the driver (the game
+// has no clutch pedal): it opens when an idling engine would be dragged down
+// off the throttle, or when the driven wheels are held with W pressed, and
+// closes at a fixed rate when W is pressed. A dead engine's clutch is closed,
+// so the starter drives the car and the car turns the engine (push starts).
+//
+// Spec: docs/superpowers/specs/2026-12-02-drive-lab-manual-gearbox-design.md
+
+// Friction, compression and pumping of the engine at rpm, as a torque that
+// opposes rotation (N m, with rpm's sign). Below CS_BREAKAWAY_RPM, and
+// turning backwards, it is a steep viscous term reaching CS_ENGINE_BREAKAWAY:
+// a stopped engine turns only slowly under load, in either direction. The
+// starter, geared down, turns it forwards past that compression.
+CS_HOT float cs_breakaway(float rpm) {
+    return csC->inStarter && rpm >= 0.0f ? CS_ENGINE_FRICTION : CS_ENGINE_BREAKAWAY;
+}
+
+CS_HOT float cs_engine_friction(float rpm) {
+    if (rpm < CS_BREAKAWAY_RPM) return cs_breakaway(rpm) * rpm / CS_BREAKAWAY_RPM;
+    return CS_ENGINE_FRICTION + rpm * 0.0045f;
+}
+
+// The starter motor's torque at the engine while it cranks: falls linearly
+// from its stall torque at 0 rpm to 0 at its free speed, never negative (a
+// one-way drive), and no more than the stall torque turning backwards.
+CS_HOT float cs_starter_torque(float rpm) {
+    if (!csC->inStarter) return 0.0f;
+    return CS_STARTER_STALL_TORQUE * cs_clampf(1.0f - rpm / CS_STARTER_FREE_RPM, 0.0f, 1.0f);
+}
+
+// The engine key (E) of car c, once a frame: down is its state, pressed its
+// press edge, dt the frame's time. A press switches the ignition on, or a
+// running engine off, at once. With the ignition on and the engine dead it
+// waits: let go within CS_KEY_HOLD s it was a tap, which switches the
+// ignition off; held longer it cranks until the engine fires or it is let
+// go. Every press does one of these only, and a stall leaves the ignition on.
+#define CS_KEY_HOLD 0.3f
+#define CS_KEY_IDLE 0     // up, or down since before this car was driven
+#define CS_KEY_WAIT 1     // tap or hold?
+#define CS_KEY_CRANK 2    // the starter runs
+#define CS_KEY_DONE 3     // this press has done its work
+
+// Ends a press in progress: the car is left or reset, or the game pauses.
+void cs_engine_key_cancel(struct CsCar *c) {
+    c->keyPhase = CS_KEY_IDLE;
+    c->inStarter = 0;
+}
+
+void cs_engine_key(struct CsCar *c, int down, int pressed, float dt) {
+    if (pressed) {
+        c->keyPhase = CS_KEY_DONE;
+        if (!c->ignition) c->ignition = 1;
+        else if (c->firing) c->ignition = 0;
+        else { c->keyPhase = CS_KEY_WAIT; c->keyTime = 0.0f; }
+        if (!c->ignition) c->firing = 0;
+    }
+    if (c->keyPhase == CS_KEY_WAIT) {
+        if (c->firing) c->keyPhase = CS_KEY_DONE;
+        else if (!down) c->ignition = 0;
+        else if (c->keyTime >= CS_KEY_HOLD) c->keyPhase = CS_KEY_CRANK;
+        c->keyTime += dt;
+    }
+    if (c->keyPhase == CS_KEY_CRANK && c->firing) c->keyPhase = CS_KEY_DONE;
+    if (!down) c->keyPhase = CS_KEY_IDLE;
+    c->inStarter = c->keyPhase == CS_KEY_CRANK;
+}
+
+// The throttle the engine sees while firing: the driver's, or more from the
+// idle governor, which holds CS_IDLE_RPM.
+CS_HOT float cs_governed_throttle(float rpm) {
+    float governor = cs_clampf((CS_IDLE_RPM - rpm) * (1.0f / 200.0f), 0.0f, 1.0f);
+    return cs_maxf(csThrottle, governor);
+}
+
+// The invisible clutch: sets the current car's clutch capacity for this step
+// from the gear, the engine, the pedals and the gearbox input speed (rpm).
+CS_HOT void cs_clutch_update(float dt, float gearboxRpm) {
+    struct CsCar *c = csC;
+    if (c->gear == CS_GEAR_N) {
+        // The next gear, unless it is picked while moving, pulls away.
+        c->clutchCap = 0.0f;
+        c->clutchLocked = 0;
+        c->clutchRate = CS_CLUTCH_PULL_AWAY;
+        c->clutchOpened = 1;
+        return;
+    }
+    if (!c->firing) {
+        // A dead engine is joined to the gearbox at full capacity.
+        c->clutchCap = 1.0f;
+        c->clutchOpened = 0;
+        return;
+    }
+    int w = c->inThrottle > 0.0f;
+    if ((c->inHandbrake || c->brake > 0.5f) && gearboxRpm < CS_IDLE_RPM) {
+        // The driven wheels are held: open, with W pressed the engine revs.
+        c->clutchCap = 0.0f;
+        c->clutchLocked = 0;
+        c->clutchOpened = 1;
+        return;
+    }
+    // Fully closed and locked: a gear change is over (clutchRate), even if a
+    // hard stop makes the clutch slip again.
+    if (c->clutchLocked && c->clutchCap >= 1.0f) c->clutchRate = CS_CLUTCH_PULL_AWAY;
+    int pullingAway = c->clutchRate == CS_CLUTCH_PULL_AWAY;
+    if (!w && (c->clutchLocked || pullingAway) && gearboxRpm < CS_IDLE_RPM + 100.0f) {
+        // Off the throttle, the gearbox would drag the engine below idle:
+        // locked, or W released while pulling away. (A gear just selected
+        // while moving closes the clutch regardless.)
+        c->clutchCap = 0.0f;
+        c->clutchLocked = 0;
+        c->clutchOpened = 1;
+        return;
+    }
+    if (c->clutchOpened && (w || gearboxRpm > CS_IDLE_RPM + 300.0f)) {
+        c->clutchRate = CS_CLUTCH_PULL_AWAY;
+        c->clutchOpened = 0;
+    }
+    if (!c->clutchOpened) c->clutchCap = cs_minf(1.0f, c->clutchCap + c->clutchRate * dt);
+}
+
+// Updates whether the current car's engine fires (with hysteresis).
+CS_HOT void cs_engine_firing() {
+    if (!csC->ignition) csC->firing = 0;
+    else if (csEngineRpm >= CS_FIRE_RPM) csC->firing = 1;
+    else if (csEngineRpm < CS_FIRE_RPM - 20.0f) csC->firing = 0;
+}
+
+// One step of the current car's engine and clutch. gearboxRpm is the gearbox
+// input's speed from the driven wheels (signed). Returns what cs_car_step
+// applies to the driven axle: the drive torque, the engine inertia reflected
+// through the ratio (locked only), and a viscous damping (N m per rad/s of
+// the axle) that the wheels integrate implicitly: the stopped engine's
+// compression while it is locked to them.
+CS_HOT void cs_drivetrain_step(float dt, float gearboxRpm, float *axleTorque, float *reflectedInertia, float *axleDamping) {
+    struct CsCar *c = csC;
+    float ratio = cs_gear_ratio(c);
+    *axleTorque = 0.0f;
+    *reflectedInertia = 0.0f;
+    *axleDamping = 0.0f;
+    cs_clutch_update(dt, gearboxRpm);
+    // Progressive: the torque grows with the square of the capacity, so the
+    // engine revs up before the clutch bites while it closes.
+    // It is sized for the engine, weak or strong.
+    float capT = c->clutchCap * c->clutchCap * CS_CLUTCH_MAX_TORQUE * c->torqueScale;
+    if (ratio != 0.0f && c->clutchLocked) {
+        // Locked: the engine turns with the gearbox input.
+        float te = c->firing ? cs_engine_torque(gearboxRpm, cs_governed_throttle(gearboxRpm)) * c->tcCut : 0.0f;
+        float tf = 0.0f, damp = 0.0f;
+        te += cs_starter_torque(gearboxRpm);
+        if (gearboxRpm < CS_BREAKAWAY_RPM) damp = cs_breakaway(gearboxRpm) / CS_BREAKAWAY_RPM * CS_RPM_PER_RADS;
+        else tf = cs_engine_friction(gearboxRpm);
+        float alpha = (gearboxRpm - c->gearboxRpm) / (dt * CS_RPM_PER_RADS);
+        float need = te - tf - CS_ENGINE_INERTIA * alpha;
+        c->clutchTorque = cs_clampf(need, -capT, capT);
+        if (gearboxRpm < CS_BREAKAWAY_RPM || cs_absf(need) <= capT) {
+            *axleTorque = (te - tf) * ratio * CS_DRIVELINE_EFF;
+            *reflectedInertia = CS_ENGINE_INERTIA * ratio * ratio;
+            *axleDamping = damp * ratio * ratio * CS_DRIVELINE_EFF;
+            c->engineRpm = cs_maxf(gearboxRpm, 0.0f);
+            c->engineTorque = te - tf;
+            c->gearboxRpm = gearboxRpm;
+            cs_engine_firing();
+            return;
+        }
+        c->clutchLocked = 0;          // holding it needs more than the capacity: it slips
+    }
+    // Free (neutral or open) or slipping.
+    float rpm = c->engineRpm;
+    float te = c->firing ? cs_engine_torque(rpm, cs_governed_throttle(rpm)) * c->tcCut : 0.0f;
+    te += cs_starter_torque(rpm);
+    float tf = cs_engine_friction(rpm);
+    float tc = 0.0f;
+    float k = dt * CS_RPM_PER_RADS / CS_ENGINE_INERTIA;   // rpm per N m this step
+    if (ratio != 0.0f && capT > 0.0f) {
+        // The clutch torque that would bring both sides to one speed in this
+        // step: the engine, and the driven wheels' inertia seen through the
+        // ratio, against what the road does to the wheels. That is the part
+        // of the last step's speed change which the clutch did not cause:
+        // nearly all of it when the tyres grip and the wheels carry the car,
+        // little when they spin. Beyond the capacity, the clutch passes the
+        // capacity; it cannot overshoot.
+        float wheels = CS_WHEEL_INERTIA * (c->drive == CS_DRIVE_AWD ? 4.0f : 2.0f);
+        float kg = dt * CS_RPM_PER_RADS * ratio * ratio * CS_DRIVELINE_EFF / wheels;  // gearbox rpm per N m
+        float road = gearboxRpm - c->gearboxRpm - kg * c->clutchTorque;
+        float sync = ((te - tf) * k - road - (gearboxRpm - rpm)) / (k + kg);
+        // Traction control also limits what the slipping clutch passes
+        // while the engine drives.
+        float capDrive = capT * c->tcCut;
+        tc = cs_clampf(sync, -capT, capDrive);
+        // Locking joins the two speeds at once: only when they are close, or
+        // the engine's speed would jump.
+        if (cs_absf(gearboxRpm - rpm) < CS_CLUTCH_LOCK_RPM || (rpm <= 0.0f && gearboxRpm <= 0.0f))
+            if (tc == sync) c->clutchLocked = 1;
+        c->clutchTorque = tc;
+        rpm += (te - tf - tc) * k;
+        *axleTorque = tc * ratio * CS_DRIVELINE_EFF;
+    } else {
+        c->clutchTorque = 0.0f;
+        rpm += (te - tf) * k;
+    }
+    if (rpm < 0.0f) rpm = 0.0f;
+    c->engineRpm = rpm;
+    c->engineTorque = te - tf;
+    c->gearboxRpm = gearboxRpm;
+    cs_engine_firing();
+}

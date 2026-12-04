@@ -11,6 +11,9 @@ typedef unsigned int uint;
 #include "mc10_nbt.tc"
 #include "mc10_items.tc"
 #include "mc10_inventory.tc"
+#include "mc10_recipes_table.tc"
+#include "mc10_recipes.tc"
+#include "mc10_container.tc"
 #include "probe_vectors.tc"
 
 #define MC_RUNTIME_CHUNKS 9
@@ -43,6 +46,8 @@ int mc_runtime_chunk_exists(int x,int z){return mc_runtime_find_chunk(x,z)!=0;}
 int mc_runtime_verify_access(void){return 1;}
 void mc_render_rebuild_cancel(void){}
 void mc_render_rebuild_begin(void){}
+void mc_render_rebuild_begin_stream(void){}
+void mc_render_forget_cache(void){}
 int mc_render_rebuild_step(void){return 1;}
 int mc_render_rebuild_block_error(void){return 0;}
 int mc_region_load_chunk(struct MCWorldInfo *world,int x,int z,
@@ -93,20 +98,21 @@ int main(void)
  mc_nbt_reset();
  if(!probe_retained_tag()||mc_nbt_tag_used!=0)return 106;
  if(mc_inventory_armor_value()!=2)return 107;
- if(mc_inventory_click(0,1)!=1||mc_inventory_carried.count!=6||mc_inventory_slots[0].count!=6)return 108;
- if(mc_inventory_can_close()!=0||mc_inventory_error!=-4)return 109;
- if(mc_inventory_click(2,1)!=1||mc_inventory_slots[2].count!=1||mc_inventory_carried.count!=5)return 110;
- if(mc_inventory_click(36,0)!=0||mc_inventory_carried.count!=5||mc_inventory_slots[36].id!=317)return 111;
- if(mc_inventory_click(0,0)!=1||mc_inventory_slots[0].count!=11||mc_inventory_carried.count!=0)return 112;
- if(mc_inventory_click(39,0)!=1||mc_inventory_carried.id!=298||mc_inventory_slots[39].count!=0)return 113;
- if(mc_inventory_click(36,0)!=0||mc_inventory_carried.id!=298)return 114;
- if(mc_inventory_click(39,0)!=1||mc_inventory_carried.count!=0||mc_inventory_slots[39].id!=298)return 115;
+ /* ContainerPlayer slots: hotbar 0..8 = 36..44, main = 9..35, helmet..boots = 5..8. */
+ mc_container_click(36,1,0);if(mc_inventory_carried.count!=6||mc_inventory_slots[0].count!=6)return 108;
+ if(mc_container_can_close()!=0||mc_inventory_error!=-4)return 109;
+ mc_container_click(38,1,0);if(mc_inventory_slots[2].count!=1||mc_inventory_carried.count!=5)return 110;
+ mc_container_click(8,0,0);if(mc_inventory_carried.count!=5||mc_inventory_slots[36].id!=317)return 111;
+ mc_container_click(36,0,0);if(mc_inventory_slots[0].count!=11||mc_inventory_carried.count!=0)return 112;
+ mc_container_click(5,0,0);if(mc_inventory_carried.id!=298||mc_inventory_slots[39].count!=0)return 113;
+ mc_container_click(8,0,0);if(mc_inventory_carried.id!=298||mc_inventory_slots[36].id!=317)return 114;
+ mc_container_click(5,0,0);if(mc_inventory_carried.count!=0||mc_inventory_slots[39].id!=298)return 115;
  mc_inventory_slots[0].count=60;mc_inventory_empty(&mc_inventory_slots[2]);
- if(mc_inventory_quick_transfer(9)!=1||mc_inventory_slots[0].count!=64||
+ mc_container_click(9,0,1);if(mc_inventory_slots[0].count!=64||
     mc_inventory_slots[1].count!=28||mc_inventory_slots[9].count!=0)return 116;
- if(mc_inventory_quick_transfer(39)!=1||mc_inventory_slots[9].id!=298||
+ mc_container_click(5,0,1);if(mc_inventory_slots[9].id!=298||
     mc_inventory_slots[39].count!=0||mc_inventory_armor_value()!=1)return 117;
- if(!mc_inventory_can_close())return 118;
+ if(!mc_container_can_close())return 118;
  /* The item at slot0 retained its owned private tag through all operations. */
  if(!probe_retained_tag())return 119;
 

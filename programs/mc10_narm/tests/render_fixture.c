@@ -26,7 +26,7 @@ struct MCPlayerState {
  struct MCJDouble motion_x;struct MCJDouble motion_y;struct MCJDouble motion_z;uint yaw_bits;uint pitch_bits;
  int block_x;int block_y;int block_z;
 };
-struct MCSettings {float gamma_setting;int fancy_graphics;};
+struct MCSettings {float gamma_setting;int fancy_graphics;int render_distance;};
 struct MCPhysicalPlayer {int ticks;};
 struct MCResidentChunk {int state;struct MCChunk chunk;struct MCNibbleArray data;struct MCNibbleArray skylight;struct MCNibbleArray blocklight;};
 #define MC_RUNTIME_CHUNKS 9

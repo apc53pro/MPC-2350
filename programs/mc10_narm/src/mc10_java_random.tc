@@ -1,10 +1,21 @@
 /*
  * Java Random compatibility without NARMCC 64-bit integers.
  *
- * The 48-bit state is stored as four little-endian base-4096 limbs. The Java
- * multiplier 0x5DEECE66D is [0x66d, 0xece, 0x5de, 0x000] in that base.
- * Each schoolbook accumulation stays below 2^32.
+ * The 48-bit state is d0 (low 32 bits) and d1 (high 16 bits); d2 and d3 are
+ * unused. One step, s = s * 0x5DEECE66D + 0xB mod 2^48, is one 32x32->64
+ * product (UMULL) and two 32-bit multiply-adds for the high half.
  */
+#ifndef __NARM__
+#ifndef __prefer_sram
+#define __prefer_sram
+#endif
+#endif
+/* 32x32 -> 64-bit unsigned product from four 16x16 products: plain 32-bit
+ * C, which NARMCC's optimizing backend keeps in registers. */
+#ifndef MC_UMUL64
+#define MC_UMUL64(a,b,lo,hi)     { uint a0_=(a)&0xffffu,a1_=(a)>>16,b0_=(b)&0xffffu,b1_=(b)>>16;       uint p00_=a0_*b0_,p01_=a0_*b1_,p10_=a1_*b0_,p11_=a1_*b1_;       uint mid_=(p00_>>16)+(p01_&0xffffu)+(p10_&0xffffu);       lo=(p00_&0xffffu)|(mid_<<16); hi=p11_+(p01_>>16)+(p10_>>16)+(mid_>>16); }
+#endif
+
 
 struct MCJavaRandom {
     uint d0;
@@ -18,11 +29,10 @@ struct MCJavaRandom mc_random_test_state;
 void mc_java_random_seed_parts(struct MCJavaRandom *random, uint seed_low32,
                                uint seed_high16)
 {
-    random->d0 = (seed_low32 & 0xfff) ^ 0x66d;
-    random->d1 = ((seed_low32 >> 12) & 0xfff) ^ 0xece;
-    random->d2 = (((seed_low32 >> 24) & 0xff) |
-                  ((seed_high16 & 0xf) << 8)) ^ 0x5de;
-    random->d3 = (seed_high16 >> 4) & 0xfff;
+    random->d0 = seed_low32 ^ 0xdeece66d;
+    random->d1 = (seed_high16 ^ 0x5) & 0xffff;
+    random->d2 = 0;
+    random->d3 = 0;
 }
 
 void mc_java_random_seed_u32(struct MCJavaRandom *random, uint seed)
@@ -35,54 +45,24 @@ void mc_java_random_seed_u64(struct MCJavaRandom *random, struct MCU64 *seed)
     mc_java_random_seed_parts(random, seed->lo, seed->hi & 0xffff);
 }
 
-void mc_java_random_advance(struct MCJavaRandom *random)
+__prefer_sram void mc_java_random_advance(struct MCJavaRandom *random)
 {
-    uint a0 = random->d0;
-    uint a1 = random->d1;
-    uint a2 = random->d2;
-    uint a3 = random->d3;
-    uint carry;
-    uint sum;
-    uint o0;
-    uint o1;
-    uint o2;
-    uint o3;
-
-    sum = a0 * 0x66d + 11;
-    o0 = sum & 0xfff;
-    carry = sum >> 12;
-
-    sum = carry + a0 * 0xece + a1 * 0x66d;
-    o1 = sum & 0xfff;
-    carry = sum >> 12;
-
-    sum = carry + a0 * 0x5de + a1 * 0xece + a2 * 0x66d;
-    o2 = sum & 0xfff;
-    carry = sum >> 12;
-
-    sum = carry + a1 * 0x5de + a2 * 0xece + a3 * 0x66d;
-    o3 = sum & 0xfff;
-
-    random->d0 = o0;
-    random->d1 = o1;
-    random->d2 = o2;
-    random->d3 = o3;
+    uint lo = random->d0, hi = random->d1, pl, ph, nl;
+    MC_UMUL64(lo, 0xdeece66du, pl, ph);
+    nl = pl + 11;
+    random->d1 = (ph + lo * 5 + hi * 0xdeece66du + (nl < pl)) & 0xffff;
+    random->d0 = nl;
 }
 
-uint mc_java_random_next_bits(struct MCJavaRandom *random, int bits)
+__prefer_sram uint mc_java_random_next_bits(struct MCJavaRandom *random, int bits)
 {
     int shift;
-    uint low24;
-    uint high24;
 
     if (bits < 1 || bits > 32) return 0;
     mc_java_random_advance(random);
-
-    low24 = random->d0 | (random->d1 << 12);
-    high24 = random->d2 | (random->d3 << 12);
     shift = 48 - bits;
-    if (shift >= 24) return high24 >> (shift - 24);
-    return (low24 >> shift) | (high24 << (24 - shift));
+    if (shift >= 32) return random->d1 >> (shift - 32);
+    return (random->d0 >> shift) | (random->d1 << (32 - shift));
 }
 
 uint mc_java_random_next_u32(struct MCJavaRandom *random)
@@ -100,7 +80,7 @@ void mc_java_random_next_long(struct MCJavaRandom *random, struct MCU64 *result)
     result->hi = high;
 }
 
-int mc_java_random_next_int_bound(struct MCJavaRandom *random, int bound)
+__prefer_sram int mc_java_random_next_int_bound(struct MCJavaRandom *random, int bound)
 {
     uint bits;
     uint value;

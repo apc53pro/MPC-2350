@@ -1,0 +1,2523 @@
+#include "narm.tch"
+#include "narm_gpu_draw.tch"
+
+void compatKey(uint scanCode, uint *data, uint *pressed)
+{
+    uint extended = (uint)0;
+
+    /* PS/2 Set-2 cursor keys are E0-prefixed.  Treating these codes as
+       ordinary keys aliases them to keypad 4/6/8/2 instead. */
+    if (scanCode == (uint)0x6B) extended = (uint)1;
+    if (scanCode == (uint)0x74) extended = (uint)1;
+    if (scanCode == (uint)0x75) extended = (uint)1;
+    if (scanCode == (uint)0x72) extended = (uint)1;
+
+    *data = scanCode;
+    *pressed = (uint)narm_ps2_key_down(scanCode, extended);
+}
+
+#define key(scanCode, data, pressed) compatKey((scanCode), &(data), &(pressed))
+
+uint fontTable[1280];
+int keyHeld[128];
+
+char lbl0[] = "SIN";
+char lbl1[] = "COS";
+char lbl2[] = "TAN";
+char lbl3[] = "SQRT";
+char lbl4[] = "LN";
+char lbl5[] = "EXP";
+char lbl6[] = "7";
+char lbl7[] = "8";
+char lbl8[] = "9";
+char lbl9[] = "/";
+char lbl10[] = "INV";
+char lbl11[] = "AC";
+char lbl12[] = "4";
+char lbl13[] = "5";
+char lbl14[] = "6";
+char lbl15[] = "*";
+char lbl16[] = "POW";
+char lbl17[] = "+/-";
+char lbl18[] = "1";
+char lbl19[] = "2";
+char lbl20[] = "3";
+char lbl21[] = "-";
+char lbl22[] = "PI";
+char lbl23[] = "ANS";
+char lbl24[] = "0";
+char lbl25[] = ".";
+char lbl26[] = "BS";
+char lbl27[] = "+";
+char lbl28[] = "=";
+char lbl29[] = "EXIT";
+
+char title[] = "SCIENTIFIC CALCULATOR 640";
+char radText[] = "RAD";
+char errText[] = "ERROR";
+char graphText[] = "GRAPH";
+char graphKeyText[] = "G GRAPH";
+char graphHelp1[] = "1-4 SLOT E EDIT BS CLR";
+char graphHelp2[] = "N GRID ARROWS +/- G EXIT";
+char editText[] = "EDIT";
+char slot0Text[] = "Y1:";
+char slot1Text[] = "Y2:";
+char slot2Text[] = "Y3:";
+char slot3Text[] = "Y4:";
+char y0Expr[64] = "SIN(X)";
+char y1Expr[64] = "COS(X)";
+char y2Expr[64] = "";
+char y3Expr[64] = "";
+char entry[32];
+char tmp[32];
+char labelTmp[16];
+char progOp[256];
+float progVal[256];
+float evalStack[32];
+int graphYCache[2400];
+char graphValidCache[2400];
+int graphNextYCache[2400];
+char graphNextValidCache[2400];
+
+float PI = 3.14159265;
+float ans = 0.0;
+float acc = 0.0;
+float res = 0.0;
+int op = 0;
+int sel = 0;
+int oldSel = 0;
+int quit = 0;
+int newEntry = 1;
+int entryLen = 1;
+int err = 0;
+int shiftDown = 0;
+int keyData = 0;
+int keyPressed = 0;
+int graphMode = 0;
+int graphFunc = 0;
+int graphOk = 0;
+int selectedExpr = 0;
+int editGraphExpr = 0;
+int y0Len = 6;
+int y1Len = 6;
+int y2Len = 0;
+int y3Len = 0;
+int parseSlot = 0;
+int parsePos = 0;
+int parseErr = 0;
+int graphGrid = 1;
+int graphCompiled = 0;
+int graphCacheValid = 0;
+int graphReuseX = 0;
+int graphReuseY = 0;
+int compBase = 0;
+int compLen = 0;
+int progLen[4];
+int progOk[4];
+int progFast[4];
+float parseX = 0.0;
+float graphXCenter = 0.0;
+float graphYCenter = 0.0;
+float graphXScale = 0.05;
+float graphYScale = 0.05;
+float graphCacheXCenter = 0.0;
+float graphCacheYCenter = 0.0;
+float graphCacheXScale = 0.0;
+float graphCacheYScale = 0.0;
+
+int strlen(char s[])
+{
+    int n = 0;
+    while (s[n] != 0) n = n + 1;
+    return n;
+}
+
+char *buttonLabel(int i)
+{
+    if (i == 0) return lbl0;
+    if (i == 1) return lbl1;
+    if (i == 2) return lbl2;
+    if (i == 3) return lbl3;
+    if (i == 4) return lbl4;
+    if (i == 5) return lbl5;
+    if (i == 6) return lbl6;
+    if (i == 7) return lbl7;
+    if (i == 8) return lbl8;
+    if (i == 9) return lbl9;
+    if (i == 10) return lbl10;
+    if (i == 11) return lbl11;
+    if (i == 12) return lbl12;
+    if (i == 13) return lbl13;
+    if (i == 14) return lbl14;
+    if (i == 15) return lbl15;
+    if (i == 16) return lbl16;
+    if (i == 17) return lbl17;
+    if (i == 18) return lbl18;
+    if (i == 19) return lbl19;
+    if (i == 20) return lbl20;
+    if (i == 21) return lbl21;
+    if (i == 22) return lbl22;
+    if (i == 23) return lbl23;
+    if (i == 24) return lbl24;
+    if (i == 25) return lbl25;
+    if (i == 26) return lbl26;
+    if (i == 27) return lbl27;
+    if (i == 28) return lbl28;
+    return lbl29;
+}
+
+char *graphName()
+{
+    if (graphFunc == 0) return lbl0;
+    if (graphFunc == 1) return lbl1;
+    if (graphFunc == 2) return lbl2;
+    if (graphFunc == 3) return lbl3;
+    if (graphFunc == 4) return lbl4;
+    if (graphFunc == 5) return lbl5;
+    return lbl10;
+}
+
+char *exprText(int slot)
+{
+    if (slot == 0) return y0Expr;
+    if (slot == 1) return y1Expr;
+    if (slot == 2) return y2Expr;
+    return y3Expr;
+}
+
+char *slotText(int slot)
+{
+    if (slot == 0) return slot0Text;
+    if (slot == 1) return slot1Text;
+    if (slot == 2) return slot2Text;
+    return slot3Text;
+}
+
+int exprLen(int slot)
+{
+    if (slot == 0) return y0Len;
+    if (slot == 1) return y1Len;
+    if (slot == 2) return y2Len;
+    return y3Len;
+}
+
+void setExprLen(int slot, int len)
+{
+    if (slot == 0) y0Len = len;
+    else if (slot == 1) y1Len = len;
+    else if (slot == 2) y2Len = len;
+    else y3Len = len;
+}
+
+char exprCharAt(int slot, int pos)
+{
+    if (slot == 0) return y0Expr[pos];
+    if (slot == 1) return y1Expr[pos];
+    if (slot == 2) return y2Expr[pos];
+    return y3Expr[pos];
+}
+
+void exprSetChar(int slot, int pos, char c)
+{
+    if (slot == 0) y0Expr[pos] = c;
+    else if (slot == 1) y1Expr[pos] = c;
+    else if (slot == 2) y2Expr[pos] = c;
+    else y3Expr[pos] = c;
+}
+
+uint exprColor(int slot)
+{
+    if (slot == 0) return 224;
+    if (slot == 1) return 28;
+    if (slot == 2) return 3;
+    return 109;
+}
+
+int glyphRow(int ch, int row)
+{
+    if (ch >= 97) {
+        if (ch <= 122) ch = ch - 32;
+    }
+    if (ch == 32) return 0;
+    if (ch == 48) { if (row==0) return 14; if (row==1) return 17; if (row==2) return 19; if (row==3) return 21; if (row==4) return 25; if (row==5) return 17; return 14; }
+    if (ch == 49) { if (row==0) return 4; if (row==1) return 12; if (row==2) return 4; if (row==3) return 4; if (row==4) return 4; if (row==5) return 4; return 14; }
+    if (ch == 50) { if (row==0) return 14; if (row==1) return 17; if (row==2) return 1; if (row==3) return 2; if (row==4) return 4; if (row==5) return 8; return 31; }
+    if (ch == 51) { if (row==0) return 30; if (row==1) return 1; if (row==2) return 1; if (row==3) return 14; if (row==4) return 1; if (row==5) return 1; return 30; }
+    if (ch == 52) { if (row==0) return 2; if (row==1) return 6; if (row==2) return 10; if (row==3) return 18; if (row==4) return 31; if (row==5) return 2; return 2; }
+    if (ch == 53) { if (row==0) return 31; if (row==1) return 16; if (row==2) return 16; if (row==3) return 30; if (row==4) return 1; if (row==5) return 1; return 30; }
+    if (ch == 54) { if (row==0) return 6; if (row==1) return 8; if (row==2) return 16; if (row==3) return 30; if (row==4) return 17; if (row==5) return 17; return 14; }
+    if (ch == 55) { if (row==0) return 31; if (row==1) return 1; if (row==2) return 2; if (row==3) return 4; if (row==4) return 8; if (row==5) return 8; return 8; }
+    if (ch == 56) { if (row==0) return 14; if (row==1) return 17; if (row==2) return 17; if (row==3) return 14; if (row==4) return 17; if (row==5) return 17; return 14; }
+    if (ch == 57) { if (row==0) return 14; if (row==1) return 17; if (row==2) return 17; if (row==3) return 15; if (row==4) return 1; if (row==5) return 2; return 12; }
+    if (ch == 65) { if (row==0) return 14; if (row==1) return 17; if (row==2) return 17; if (row==3) return 31; if (row==4) return 17; if (row==5) return 17; return 17; }
+    if (ch == 66) { if (row==0) return 30; if (row==1) return 17; if (row==2) return 17; if (row==3) return 30; if (row==4) return 17; if (row==5) return 17; return 30; }
+    if (ch == 67) { if (row==0) return 14; if (row==1) return 17; if (row==2) return 16; if (row==3) return 16; if (row==4) return 16; if (row==5) return 17; return 14; }
+    if (ch == 68) { if (row==0) return 30; if (row==1) return 17; if (row==2) return 17; if (row==3) return 17; if (row==4) return 17; if (row==5) return 17; return 30; }
+    if (ch == 69) { if (row==0) return 31; if (row==1) return 16; if (row==2) return 16; if (row==3) return 30; if (row==4) return 16; if (row==5) return 16; return 31; }
+    if (ch == 70) { if (row==0) return 31; if (row==1) return 16; if (row==2) return 16; if (row==3) return 30; if (row==4) return 16; if (row==5) return 16; return 16; }
+    if (ch == 71) { if (row==0) return 14; if (row==1) return 17; if (row==2) return 16; if (row==3) return 23; if (row==4) return 17; if (row==5) return 17; return 15; }
+    if (ch == 72) { if (row==0) return 17; if (row==1) return 17; if (row==2) return 17; if (row==3) return 31; if (row==4) return 17; if (row==5) return 17; return 17; }
+    if (ch == 73) { if (row==0) return 14; if (row==1) return 4; if (row==2) return 4; if (row==3) return 4; if (row==4) return 4; if (row==5) return 4; return 14; }
+    if (ch == 74) { if (row==0) return 7; if (row==1) return 2; if (row==2) return 2; if (row==3) return 2; if (row==4) return 18; if (row==5) return 18; return 12; }
+    if (ch == 75) { if (row==0) return 17; if (row==1) return 18; if (row==2) return 20; if (row==3) return 24; if (row==4) return 20; if (row==5) return 18; return 17; }
+    if (ch == 76) { if (row==0) return 16; if (row==1) return 16; if (row==2) return 16; if (row==3) return 16; if (row==4) return 16; if (row==5) return 16; return 31; }
+    if (ch == 77) { if (row==0) return 17; if (row==1) return 27; if (row==2) return 21; if (row==3) return 21; if (row==4) return 17; if (row==5) return 17; return 17; }
+    if (ch == 78) { if (row==0) return 17; if (row==1) return 25; if (row==2) return 21; if (row==3) return 19; if (row==4) return 17; if (row==5) return 17; return 17; }
+    if (ch == 79) { if (row==0) return 14; if (row==1) return 17; if (row==2) return 17; if (row==3) return 17; if (row==4) return 17; if (row==5) return 17; return 14; }
+    if (ch == 80) { if (row==0) return 30; if (row==1) return 17; if (row==2) return 17; if (row==3) return 30; if (row==4) return 16; if (row==5) return 16; return 16; }
+    if (ch == 81) { if (row==0) return 14; if (row==1) return 17; if (row==2) return 17; if (row==3) return 17; if (row==4) return 21; if (row==5) return 18; return 13; }
+    if (ch == 82) { if (row==0) return 30; if (row==1) return 17; if (row==2) return 17; if (row==3) return 30; if (row==4) return 20; if (row==5) return 18; return 17; }
+    if (ch == 83) { if (row==0) return 15; if (row==1) return 16; if (row==2) return 16; if (row==3) return 14; if (row==4) return 1; if (row==5) return 1; return 30; }
+    if (ch == 84) { if (row==0) return 31; if (row==1) return 4; if (row==2) return 4; if (row==3) return 4; if (row==4) return 4; if (row==5) return 4; return 4; }
+    if (ch == 85) { if (row==0) return 17; if (row==1) return 17; if (row==2) return 17; if (row==3) return 17; if (row==4) return 17; if (row==5) return 17; return 14; }
+    if (ch == 86) { if (row==0) return 17; if (row==1) return 17; if (row==2) return 17; if (row==3) return 17; if (row==4) return 17; if (row==5) return 10; return 4; }
+    if (ch == 87) { if (row==0) return 17; if (row==1) return 17; if (row==2) return 17; if (row==3) return 21; if (row==4) return 21; if (row==5) return 21; return 10; }
+    if (ch == 88) { if (row==0) return 17; if (row==1) return 17; if (row==2) return 10; if (row==3) return 4; if (row==4) return 10; if (row==5) return 17; return 17; }
+    if (ch == 89) { if (row==0) return 17; if (row==1) return 17; if (row==2) return 10; if (row==3) return 4; if (row==4) return 4; if (row==5) return 4; return 4; }
+    if (ch == 90) { if (row==0) return 31; if (row==1) return 1; if (row==2) return 2; if (row==3) return 4; if (row==4) return 8; if (row==5) return 16; return 31; }
+    if (ch == 40) { if (row==0) return 2; if (row==1) return 4; if (row==2) return 8; if (row==3) return 8; if (row==4) return 8; if (row==5) return 4; return 2; }
+    if (ch == 41) { if (row==0) return 8; if (row==1) return 4; if (row==2) return 2; if (row==3) return 2; if (row==4) return 2; if (row==5) return 4; return 8; }
+    if (ch == 42) { if (row==1) return 21; if (row==2) return 14; if (row==3) return 31; if (row==4) return 14; if (row==5) return 21; return 0; }
+    if (ch == 43) { if (row==1) return 4; if (row==2) return 4; if (row==3) return 31; if (row==4) return 4; if (row==5) return 4; return 0; }
+    if (ch == 45) { if (row==3) return 31; return 0; }
+    if (ch == 46) { if (row==6) return 4; return 0; }
+    if (ch == 47) { if (row==0) return 1; if (row==1) return 1; if (row==2) return 2; if (row==3) return 4; if (row==4) return 8; if (row==5) return 16; return 16; }
+    if (ch == 58) { if (row==2) return 4; if (row==5) return 4; return 0; }
+    if (ch == 61) { if (row==2) return 31; if (row==4) return 31; return 0; }
+    if (ch == 94) { if (row==0) return 4; if (row==1) return 10; if (row==2) return 17; return 0; }
+    return 31;
+}
+
+uint calcPaletteIndex(uint color)
+{
+    if (color == 0) return 1;
+    if (color == 255) return 0;
+    if (color == 219) return 15;
+    if (color == 65) return 6;
+    if (color == 73) return 14;
+    if (color == 224) return 4;
+    if (color == 28) return 9;
+    if (color == 3) return 12;
+    if (color == 109) return 14;
+    if (color == 252) return 8;
+    return color & 15;
+}
+
+uint calcPalette[16] = {255,0,2,16,224,128,97,236,252,28,9,159,7,227,73,146};
+
+void calc_rect(int x0, int y0, int x1, int y1, uint index)
+{
+    gpu_draw_rect(x0, y0, x1, y1, gpu_rgb332(calcPalette[index & 15u]));
+}
+
+void clearScreen640(uint color)
+{
+    gpu_draw_clear(gpu_rgb332(calcPalette[calcPaletteIndex(color)]));
+}
+
+void present640()
+{
+    gpu_draw_present();
+}
+
+void fillRect640(int x0, int y0, int x1, int y1, uint color)
+{
+    calc_rect(x0 * 2, y0 * 2, x1 * 2 + 1, y1 * 2 + 1, calcPaletteIndex(color));
+}
+
+void putPixel640(int pixelIndex, uint color)
+{
+    int x = pixelIndex % 320;
+    int y = pixelIndex / 320;
+    calc_rect(x * 2, y * 2, x * 2 + 1, y * 2 + 1, calcPaletteIndex(color));
+}
+
+void buildFont()
+{
+    int ch;
+    int row;
+    int col;
+    int bitIndex;
+    int pat;
+    int base;
+    int srcRow;
+    int srcCol;
+    int word;
+    int bit;
+    ch = 0;
+    while (ch < 256) {
+        base = ch * 5;
+        fontTable[base] = 0u;
+        fontTable[base + 1] = 0u;
+        fontTable[base + 2] = 0u;
+        fontTable[base + 3] = 0u;
+        fontTable[base + 4] = 0u;
+        row = 0;
+        while (row < 14) {
+            srcRow = row / 2;
+            pat = glyphRow(ch, srcRow);
+            col = 0;
+            while (col < 10) {
+                srcCol = col / 2;
+                if ((pat & (16 >> srcCol)) != 0) {
+                    bitIndex = row * 10 + col;
+                    word = bitIndex / 32;
+                    bit = bitIndex % 32;
+                    fontTable[base + word] = fontTable[base + word] | (1u << (31 - bit));
+                }
+                col = col + 1;
+            }
+            row = row + 1;
+        }
+        ch = ch + 1;
+    }
+}
+
+void drawGlyph(int x, int y, int ch, uint color)
+{
+    int base = (ch & 255) * 5;
+    gpu_draw_mask(x * 2, y * 2, 10, 14, &fontTable[base], 1, gpu_rgb332(calcPalette[calcPaletteIndex(color)]));
+}
+
+void drawText(int x, int y, char s[], uint color)
+{
+    int i = 0;
+    while (s[i] != 0) {
+        if (s[i] != 32) drawGlyph(x + i * 6, y, s[i], color);
+        i = i + 1;
+    }
+}
+
+void drawTextLimit(int x, int y, char s[], int maxChars, uint color)
+{
+    int i = 0;
+    while (s[i] != 0 && i < maxChars) {
+        if (s[i] != 32) drawGlyph(x + i * 6, y, s[i], color);
+        i = i + 1;
+    }
+}
+
+void drawRect(int x0, int y0, int x1, int y1, uint color)
+{
+    fillRect640(x0, y0, x1, y0, color);
+    fillRect640(x1, y0, x1, y1, color);
+    fillRect640(x0, y1, x1, y1, color);
+    fillRect640(x0, y0, x0, y1, color);
+}
+
+void drawButton(int x, int y, int w, int h, char s[], uint fillColor, uint borderColor, uint textColor)
+{
+    int tx = x + (w - strlen(s) * 6) / 2;
+    int ty = y + (h - 7) / 2;
+    fillRect640(x, y, x + w - 1, y + h - 1, fillColor);
+    drawRect(x, y, x + w - 1, y + h - 1, borderColor);
+    drawText(tx, ty, s, textColor);
+}
+
+void invalidateGraphCache()
+{
+    graphCacheValid = 0;
+}
+
+void resetGraphView()
+{
+    graphXCenter = 0.0;
+    graphYCenter = 0.0;
+    graphXScale = 0.025;
+    graphYScale = 0.025;
+    invalidateGraphCache();
+}
+
+char parseChar()
+{
+    return exprCharAt(parseSlot, parsePos);
+}
+
+void skipParseSpaces()
+{
+    while (parseChar() == 32) parsePos = parsePos + 1;
+}
+
+int parseMatch1(char a)
+{
+    skipParseSpaces();
+    if (parseChar() == a) {
+        parsePos = parsePos + 1;
+        return 1;
+    }
+    return 0;
+}
+
+int parseName1(char a)
+{
+    skipParseSpaces();
+    if (exprCharAt(parseSlot, parsePos) == a) {
+        parsePos = parsePos + 1;
+        return 1;
+    }
+    return 0;
+}
+
+int parseName2(char a, char b)
+{
+    skipParseSpaces();
+    if (exprCharAt(parseSlot, parsePos) == a && exprCharAt(parseSlot, parsePos + 1) == b) {
+        parsePos = parsePos + 2;
+        return 1;
+    }
+    return 0;
+}
+
+int parseName3(char a, char b, char c)
+{
+    skipParseSpaces();
+    if (exprCharAt(parseSlot, parsePos) == a && exprCharAt(parseSlot, parsePos + 1) == b && exprCharAt(parseSlot, parsePos + 2) == c) {
+        parsePos = parsePos + 3;
+        return 1;
+    }
+    return 0;
+}
+
+int parseName4(char a, char b, char c, char d)
+{
+    skipParseSpaces();
+    if (exprCharAt(parseSlot, parsePos) == a && exprCharAt(parseSlot, parsePos + 1) == b && exprCharAt(parseSlot, parsePos + 2) == c && exprCharAt(parseSlot, parsePos + 3) == d) {
+        parsePos = parsePos + 4;
+        return 1;
+    }
+    return 0;
+}
+
+int startsPrimary(char c)
+{
+    if (c == '(') return 1;
+    if (c == '.') return 1;
+    if (c >= '0' && c <= '9') return 1;
+    if (c >= 'A' && c <= 'Z') return 1;
+    return 0;
+}
+
+float parseFunctionArg()
+{
+    float v;
+    if (parseMatch1('(') != 0) {
+        v = parseExpression();
+        if (parseMatch1(')') == 0) parseErr = 1;
+        return v;
+    }
+    return parseExpression();
+}
+
+float parseNumber()
+{
+    float v = 0.0;
+    float scale = 0.1;
+    while (parseChar() >= '0' && parseChar() <= '9') {
+        v = v * 10.0 + (float)(parseChar() - '0');
+        parsePos = parsePos + 1;
+    }
+    if (parseChar() == '.') {
+        parsePos = parsePos + 1;
+        while (parseChar() >= '0' && parseChar() <= '9') {
+            v = v + scale * (float)(parseChar() - '0');
+            scale = scale * 0.1;
+            parsePos = parsePos + 1;
+        }
+    }
+    return v;
+}
+
+float exprLn(float lx)
+{
+    int lk;
+    int lj;
+    float lz;
+    float lz2;
+    float lterm;
+    float lsum;
+    err = 0;
+    if (lx <= 0.0) {
+        err = 1;
+        return 0.0;
+    }
+    lk = 0;
+    while (lx > 1.5) {
+        lx = lx / 2.0;
+        lk = lk + 1;
+    }
+    while (lx < 0.75) {
+        lx = lx * 2.0;
+        lk = lk - 1;
+    }
+    lz = (lx - 1.0) / (lx + 1.0);
+    lz2 = lz * lz;
+    lterm = lz;
+    lsum = lz;
+    lj = 3;
+    while (lj <= 19) {
+        lterm = lterm * lz2;
+        lsum = lsum + lterm / (float)lj;
+        lj = lj + 2;
+    }
+    return 2.0 * lsum + (float)lk * 0.69314718;
+}
+
+float exprExp(float ex)
+{
+    int ek;
+    int ej;
+    float eterm;
+    float esum;
+    err = 0;
+    if (ex > 20.0 || ex < -20.0) {
+        err = 1;
+        return 0.0;
+    }
+    ek = 0;
+    while (ex > 0.69314718) {
+        ex = ex - 0.69314718;
+        ek = ek + 1;
+    }
+    while (ex < -0.69314718) {
+        ex = ex + 0.69314718;
+        ek = ek - 1;
+    }
+    eterm = 1.0;
+    esum = 1.0;
+    ej = 1;
+    while (ej <= 18) {
+        eterm = eterm * ex / (float)ej;
+        esum = esum + eterm;
+        ej = ej + 1;
+    }
+    while (ek > 0) {
+        esum = esum * 2.0;
+        ek = ek - 1;
+    }
+    while (ek < 0) {
+        esum = esum / 2.0;
+        ek = ek + 1;
+    }
+    return esum;
+}
+
+float parsePowValue(float base, float exponent)
+{
+    float lx;
+    float ex;
+    float p;
+    float diff;
+    int expInt;
+    int count;
+    if (base == 0.0) {
+        if (exponent == 0.0) return 1.0;
+        if (exponent > 0.0) return 0.0;
+        parseErr = 1;
+        return 0.0;
+    }
+    expInt = (int)exponent;
+    diff = exponent - (float)expInt;
+    if (diff < 0.0) diff = 0.0 - diff;
+    count = expInt;
+    if (count < 0) count = 0 - count;
+    if (diff < 0.0001 && count <= 64) {
+        p = 1.0;
+        while (count > 0) {
+            p = p * base;
+            count = count - 1;
+        }
+        if (expInt < 0) {
+            if (p == 0.0) {
+                parseErr = 1;
+                return 0.0;
+            }
+            p = 1.0 / p;
+        }
+        return p;
+    }
+    if (base < 0.0) {
+        parseErr = 1;
+        return 0.0;
+    }
+    lx = exprLn(base);
+    if (err != 0) {
+        parseErr = 1;
+        return 0.0;
+    }
+    ex = exprExp(exponent * lx);
+    if (err != 0) parseErr = 1;
+    return ex;
+}
+
+float parsePrimary()
+{
+    float v;
+    float a;
+    float den;
+    int i;
+    skipParseSpaces();
+    if (parseMatch1('(') != 0) {
+        v = parseExpression();
+        if (parseMatch1(')') == 0) parseErr = 1;
+        return v;
+    }
+    if ((parseChar() >= '0' && parseChar() <= '9') || parseChar() == '.') return parseNumber();
+    if (parseName3('S','I','N') != 0) return sin(parseFunctionArg());
+    if (parseName3('C','O','S') != 0) return cos(parseFunctionArg());
+    if (parseName3('T','A','N') != 0) {
+        a = parseFunctionArg();
+        den = cos(a);
+        if (den > -0.000001 && den < 0.000001) {
+            parseErr = 1;
+            return 0.0;
+        }
+        return sin(a) / den;
+    }
+    if (parseName4('S','Q','R','T') != 0) {
+        v = parseFunctionArg();
+        if (v < 0.0) {
+            parseErr = 1;
+            return 0.0;
+        }
+        if (v == 0.0) return 0.0;
+        res = v;
+        if (res < 1.0) res = 1.0;
+        i = 0;
+        while (i < 14) {
+            res = (res + v / res) / 2.0;
+            i = i + 1;
+        }
+        return res;
+    }
+    if (parseName2('L','N') != 0) {
+        v = calcLn(parseFunctionArg());
+        if (err != 0) parseErr = 1;
+        return v;
+    }
+    if (parseName3('E','X','P') != 0) {
+        v = calcExp(parseFunctionArg());
+        if (err != 0) parseErr = 1;
+        return v;
+    }
+    if (parseName3('I','N','V') != 0) {
+        v = parseFunctionArg();
+        if (v == 0.0) {
+            parseErr = 1;
+            return 0.0;
+        }
+        return 1.0 / v;
+    }
+    if (parseName3('A','N','S') != 0) return ans;
+    if (parseName2('P','I') != 0) return PI;
+    if (parseName1('X') != 0) return parseX;
+    parseErr = 1;
+    return 0.0;
+}
+
+float parseFactor()
+{
+    float v;
+    float e;
+    skipParseSpaces();
+    if (parseMatch1('+') != 0) return parseFactor();
+    if (parseMatch1('-') != 0) return 0.0 - parseFactor();
+    v = parsePrimary();
+    skipParseSpaces();
+    if (parseMatch1('^') != 0) {
+        e = parseFactor();
+        return parsePowValue(v, e);
+    }
+    return v;
+}
+
+float parseTerm()
+{
+    float v = parseFactor();
+    float rhs;
+    char c;
+    while (parseErr == 0) {
+        skipParseSpaces();
+        if (parseMatch1('*') != 0) {
+            v = v * parseFactor();
+        } else if (parseMatch1('/') != 0) {
+            rhs = parseFactor();
+            if (rhs == 0.0) {
+                parseErr = 1;
+                return 0.0;
+            }
+            v = v / rhs;
+        } else {
+            c = parseChar();
+            if (startsPrimary(c) != 0) v = v * parseFactor();
+            else return v;
+        }
+    }
+    return v;
+}
+
+float parseExpression()
+{
+    float v = parseTerm();
+    while (parseErr == 0) {
+        skipParseSpaces();
+        if (parseMatch1('+') != 0) v = v + parseTerm();
+        else if (parseMatch1('-') != 0) v = v - parseTerm();
+        else return v;
+    }
+    return v;
+}
+
+float parseExpr(int minPrec)
+{
+    float v;
+    float rhs;
+    float a;
+    float den;
+    int i;
+    int prec;
+    int op;
+    char c;
+
+    skipParseSpaces();
+    if (parseMatch1('+') != 0) {
+        v = parseExpr(3);
+    } else if (parseMatch1('-') != 0) {
+        v = 0.0 - parseExpr(3);
+    } else if (parseMatch1('(') != 0) {
+        v = parseExpr(0);
+        if (parseMatch1(')') == 0) parseErr = 1;
+    } else if ((parseChar() >= '0' && parseChar() <= '9') || parseChar() == '.') {
+        v = parseNumber();
+    } else if (parseName3('S','I','N') != 0) {
+        if (parseMatch1('(') != 0) {
+            a = parseExpr(0);
+            if (parseMatch1(')') == 0) parseErr = 1;
+        } else a = parseExpr(3);
+        v = sin(a);
+    } else if (parseName3('C','O','S') != 0) {
+        if (parseMatch1('(') != 0) {
+            a = parseExpr(0);
+            if (parseMatch1(')') == 0) parseErr = 1;
+        } else a = parseExpr(3);
+        v = cos(a);
+    } else if (parseName3('T','A','N') != 0) {
+        if (parseMatch1('(') != 0) {
+            a = parseExpr(0);
+            if (parseMatch1(')') == 0) parseErr = 1;
+        } else a = parseExpr(3);
+        den = cos(a);
+        if (den > -0.000001 && den < 0.000001) {
+            parseErr = 1;
+            return 0.0;
+        }
+        v = sin(a) / den;
+    } else if (parseName4('S','Q','R','T') != 0) {
+        if (parseMatch1('(') != 0) {
+            a = parseExpr(0);
+            if (parseMatch1(')') == 0) parseErr = 1;
+        } else a = parseExpr(3);
+        if (a < 0.0) {
+            parseErr = 1;
+            return 0.0;
+        }
+        if (a == 0.0) v = 0.0;
+        else {
+            res = a;
+            if (res < 1.0) res = 1.0;
+            i = 0;
+            while (i < 14) {
+                res = (res + a / res) / 2.0;
+                i = i + 1;
+            }
+            v = res;
+        }
+    } else if (parseName2('L','N') != 0) {
+        if (parseMatch1('(') != 0) {
+            a = parseExpr(0);
+            if (parseMatch1(')') == 0) parseErr = 1;
+        } else a = parseExpr(3);
+        v = exprLn(a);
+        if (err != 0) parseErr = 1;
+    } else if (parseName3('E','X','P') != 0) {
+        if (parseMatch1('(') != 0) {
+            a = parseExpr(0);
+            if (parseMatch1(')') == 0) parseErr = 1;
+        } else a = parseExpr(3);
+        v = exprExp(a);
+        if (err != 0) parseErr = 1;
+    } else if (parseName3('I','N','V') != 0) {
+        if (parseMatch1('(') != 0) {
+            a = parseExpr(0);
+            if (parseMatch1(')') == 0) parseErr = 1;
+        } else a = parseExpr(3);
+        if (a == 0.0) {
+            parseErr = 1;
+            return 0.0;
+        }
+        v = 1.0 / a;
+    } else if (parseName3('A','N','S') != 0) {
+        v = ans;
+    } else if (parseName2('P','I') != 0) {
+        v = PI;
+    } else if (parseName1('X') != 0) {
+        v = parseX;
+    } else {
+        parseErr = 1;
+        return 0.0;
+    }
+
+    while (parseErr == 0) {
+        skipParseSpaces();
+        c = parseChar();
+        op = 0;
+        prec = 0;
+        if (c == '+') {
+            op = 1;
+            prec = 1;
+        } else if (c == '-') {
+            op = 2;
+            prec = 1;
+        } else if (c == '*') {
+            op = 3;
+            prec = 2;
+        } else if (c == '/') {
+            op = 4;
+            prec = 2;
+        } else if (c == '^') {
+            op = 5;
+            prec = 3;
+        } else if (startsPrimary(c) != 0) {
+            op = 3;
+            prec = 2;
+        } else return v;
+
+        if (prec < minPrec) return v;
+        if (op != 3 || c == '*') parsePos = parsePos + 1;
+
+        if (op == 5) rhs = parseExpr(3);
+        else rhs = parseExpr(prec + 1);
+
+        if (op == 1) v = v + rhs;
+        else if (op == 2) v = v - rhs;
+        else if (op == 3) v = v * rhs;
+        else if (op == 4) {
+            if (rhs == 0.0) {
+                parseErr = 1;
+                return 0.0;
+            }
+            v = v / rhs;
+        } else v = parsePowValue(v, rhs);
+    }
+    return v;
+}
+
+float evalExprSlot(int slot, float x)
+{
+    float v;
+    parseSlot = slot;
+    parsePos = 0;
+    parseX = x;
+    parseErr = 0;
+    err = 0;
+    v = parseExpr(0);
+    skipParseSpaces();
+    if (parseChar() != 0) parseErr = 1;
+    graphOk = 1;
+    if (parseErr != 0) graphOk = 0;
+    return v;
+}
+
+void emitProgOp(int code)
+{
+    if (compLen >= 63) {
+        parseErr = 1;
+        return;
+    }
+    progOp[compBase + compLen] = (char)code;
+    progVal[compBase + compLen] = 0.0;
+    compLen = compLen + 1;
+}
+
+void emitProgConst(float v)
+{
+    if (compLen >= 63) {
+        parseErr = 1;
+        return;
+    }
+    progOp[compBase + compLen] = (char)1;
+    progVal[compBase + compLen] = v;
+    compLen = compLen + 1;
+}
+
+void compileExprRpn(int minPrec)
+{
+    float a;
+    int prec;
+    int op;
+    char c;
+
+    skipParseSpaces();
+    if (parseMatch1('+') != 0) {
+        compileExprRpn(3);
+    } else if (parseMatch1('-') != 0) {
+        compileExprRpn(3);
+        emitProgOp(15);
+    } else if (parseMatch1('(') != 0) {
+        compileExprRpn(0);
+        if (parseMatch1(')') == 0) parseErr = 1;
+    } else if ((parseChar() >= '0' && parseChar() <= '9') || parseChar() == '.') {
+        a = parseNumber();
+        emitProgConst(a);
+    } else if (parseName3('S','I','N') != 0) {
+        if (parseMatch1('(') != 0) {
+            compileExprRpn(0);
+            if (parseMatch1(')') == 0) parseErr = 1;
+        } else compileExprRpn(3);
+        emitProgOp(20);
+    } else if (parseName3('C','O','S') != 0) {
+        if (parseMatch1('(') != 0) {
+            compileExprRpn(0);
+            if (parseMatch1(')') == 0) parseErr = 1;
+        } else compileExprRpn(3);
+        emitProgOp(21);
+    } else if (parseName3('T','A','N') != 0) {
+        if (parseMatch1('(') != 0) {
+            compileExprRpn(0);
+            if (parseMatch1(')') == 0) parseErr = 1;
+        } else compileExprRpn(3);
+        emitProgOp(22);
+    } else if (parseName4('S','Q','R','T') != 0) {
+        if (parseMatch1('(') != 0) {
+            compileExprRpn(0);
+            if (parseMatch1(')') == 0) parseErr = 1;
+        } else compileExprRpn(3);
+        emitProgOp(23);
+    } else if (parseName2('L','N') != 0) {
+        if (parseMatch1('(') != 0) {
+            compileExprRpn(0);
+            if (parseMatch1(')') == 0) parseErr = 1;
+        } else compileExprRpn(3);
+        emitProgOp(24);
+    } else if (parseName3('E','X','P') != 0) {
+        if (parseMatch1('(') != 0) {
+            compileExprRpn(0);
+            if (parseMatch1(')') == 0) parseErr = 1;
+        } else compileExprRpn(3);
+        emitProgOp(25);
+    } else if (parseName3('I','N','V') != 0) {
+        if (parseMatch1('(') != 0) {
+            compileExprRpn(0);
+            if (parseMatch1(')') == 0) parseErr = 1;
+        } else compileExprRpn(3);
+        emitProgOp(26);
+    } else if (parseName3('A','N','S') != 0) {
+        emitProgOp(3);
+    } else if (parseName2('P','I') != 0) {
+        emitProgOp(4);
+    } else if (parseName1('X') != 0) {
+        emitProgOp(2);
+    } else {
+        parseErr = 1;
+        return;
+    }
+
+    while (parseErr == 0) {
+        skipParseSpaces();
+        c = parseChar();
+        op = 0;
+        prec = 0;
+        if (c == '+') {
+            op = 10;
+            prec = 1;
+        } else if (c == '-') {
+            op = 11;
+            prec = 1;
+        } else if (c == '*') {
+            op = 12;
+            prec = 2;
+        } else if (c == '/') {
+            op = 13;
+            prec = 2;
+        } else if (c == '^') {
+            op = 14;
+            prec = 3;
+        } else if (startsPrimary(c) != 0) {
+            op = 12;
+            prec = 2;
+        } else return;
+
+        if (prec < minPrec) return;
+        if (op != 12 || c == '*') parsePos = parsePos + 1;
+
+        if (op == 14) compileExprRpn(3);
+        else compileExprRpn(prec + 1);
+        emitProgOp(op);
+    }
+}
+
+void detectProgFast(int slot)
+{
+    int base = slot * 64;
+    progFast[slot] = 0;
+    if (progLen[slot] == 1) {
+        if ((int)progOp[base] == 2) progFast[slot] = 1;
+        return;
+    }
+    if (progLen[slot] == 2) {
+        if ((int)progOp[base] == 2) {
+            if ((int)progOp[base + 1] == 15) progFast[slot] = 2;
+            else if ((int)progOp[base + 1] == 20) progFast[slot] = 3;
+            else if ((int)progOp[base + 1] == 21) progFast[slot] = 4;
+        }
+        return;
+    }
+    if (progLen[slot] == 3) {
+        if ((int)progOp[base] == 2 && (int)progOp[base + 1] == 2 && (int)progOp[base + 2] == 12) {
+            progFast[slot] = 5;
+            return;
+        }
+        if ((int)progOp[base] == 2 && (int)progOp[base + 1] == 1 && progVal[base + 1] == 2.0 && (int)progOp[base + 2] == 14) {
+            progFast[slot] = 5;
+        }
+    }
+}
+
+void compileExprSlot(int slot)
+{
+    parseSlot = slot;
+    parsePos = 0;
+    parseErr = 0;
+    err = 0;
+    compBase = slot * 64;
+    compLen = 0;
+    progLen[slot] = 0;
+    progOk[slot] = 0;
+    progFast[slot] = 0;
+    if (exprLen(slot) <= 0) return;
+    compileExprRpn(0);
+    skipParseSpaces();
+    if (parseChar() != 0) parseErr = 1;
+    if (parseErr == 0 && compLen > 0) {
+        progLen[slot] = compLen;
+        progOk[slot] = 1;
+        detectProgFast(slot);
+    }
+}
+
+void compileGraphExprs()
+{
+    compileExprSlot(0);
+    compileExprSlot(1);
+    compileExprSlot(2);
+    compileExprSlot(3);
+    graphCompiled = 1;
+}
+
+float evalCompiledSlot(int slot, float x)
+{
+    int base = slot * 64;
+    int len = progLen[slot];
+    int fast = progFast[slot];
+    int i = 0;
+    int sp = 0;
+    int code;
+    float a;
+    float b;
+    float den;
+    int j;
+    graphOk = 1;
+    if (fast == 1) return x;
+    if (fast == 2) return 0.0 - x;
+    if (fast == 3) return sin(x);
+    if (fast == 4) return cos(x);
+    if (fast == 5) return x * x;
+    parseErr = 0;
+    err = 0;
+    while (i < len) {
+        code = (int)progOp[base + i];
+        if (code == 1) {
+            if (sp >= 31) {
+                graphOk = 0;
+                return 0.0;
+            }
+            evalStack[sp] = progVal[base + i];
+            sp = sp + 1;
+        } else if (code == 2) {
+            if (sp >= 31) {
+                graphOk = 0;
+                return 0.0;
+            }
+            evalStack[sp] = x;
+            sp = sp + 1;
+        } else if (code == 3) {
+            if (sp >= 31) {
+                graphOk = 0;
+                return 0.0;
+            }
+            evalStack[sp] = ans;
+            sp = sp + 1;
+        } else if (code == 4) {
+            if (sp >= 31) {
+                graphOk = 0;
+                return 0.0;
+            }
+            evalStack[sp] = PI;
+            sp = sp + 1;
+        } else if (code >= 10 && code <= 14) {
+            if (sp < 2) {
+                graphOk = 0;
+                return 0.0;
+            }
+            b = evalStack[sp - 1];
+            a = evalStack[sp - 2];
+            sp = sp - 1;
+            if (code == 10) evalStack[sp - 1] = a + b;
+            else if (code == 11) evalStack[sp - 1] = a - b;
+            else if (code == 12) evalStack[sp - 1] = a * b;
+            else if (code == 13) {
+                if (b == 0.0) {
+                    graphOk = 0;
+                    return 0.0;
+                }
+                evalStack[sp - 1] = a / b;
+            } else {
+                evalStack[sp - 1] = parsePowValue(a, b);
+                if (parseErr != 0) {
+                    graphOk = 0;
+                    return 0.0;
+                }
+            }
+        } else {
+            if (sp < 1) {
+                graphOk = 0;
+                return 0.0;
+            }
+            a = evalStack[sp - 1];
+            if (code == 15) evalStack[sp - 1] = 0.0 - a;
+            else if (code == 20) evalStack[sp - 1] = sin(a);
+            else if (code == 21) evalStack[sp - 1] = cos(a);
+            else if (code == 22) {
+                den = cos(a);
+                if (den > -0.000001 && den < 0.000001) {
+                    graphOk = 0;
+                    return 0.0;
+                }
+                evalStack[sp - 1] = sin(a) / den;
+            } else if (code == 23) {
+                if (a < 0.0) {
+                    graphOk = 0;
+                    return 0.0;
+                }
+                if (a == 0.0) evalStack[sp - 1] = 0.0;
+                else {
+                    res = a;
+                    if (res < 1.0) res = 1.0;
+                    j = 0;
+                    while (j < 10) {
+                        res = (res + a / res) / 2.0;
+                        j = j + 1;
+                    }
+                    evalStack[sp - 1] = res;
+                }
+            } else if (code == 24) {
+                evalStack[sp - 1] = exprLn(a);
+                if (err != 0) {
+                    graphOk = 0;
+                    return 0.0;
+                }
+            } else if (code == 25) {
+                evalStack[sp - 1] = exprExp(a);
+                if (err != 0) {
+                    graphOk = 0;
+                    return 0.0;
+                }
+            } else if (code == 26) {
+                if (a == 0.0) {
+                    graphOk = 0;
+                    return 0.0;
+                }
+                evalStack[sp - 1] = 1.0 / a;
+            } else {
+                graphOk = 0;
+                return 0.0;
+            }
+        }
+        i = i + 1;
+    }
+    if (sp != 1) {
+        graphOk = 0;
+        return 0.0;
+    }
+    return evalStack[0];
+}
+
+void plotVertical(int x, int y0, int y1, uint color)
+{
+    int t;
+    if (y0 > y1) {
+        t = y0;
+        y0 = y1;
+        y1 = t;
+    }
+    if (y0 < 23) y0 = 23;
+    if (y1 > 184) y1 = 184;
+    if (y0 <= y1) fillRect640(x, y0, x, y1, color);
+}
+
+void drawExprLine(int slot, int y)
+{
+    uint color = exprColor(slot);
+    if (slot == selectedExpr) {
+        fillRect640(10, y - 1, 309, y + 7, 219);
+        drawRect(10, y - 1, 309, y + 7, 0);
+    }
+    drawText(13, y, slotText(slot), color);
+    drawTextLimit(34, y, exprText(slot), 43, color);
+    if (slot == selectedExpr && editGraphExpr != 0) drawText(292, y, editText, 28);
+}
+
+float gridStepForScale(float scale)
+{
+    float range = scale * 300.0;
+    if (range > 80.0) return 20.0;
+    if (range > 40.0) return 10.0;
+    if (range > 20.0) return 5.0;
+    if (range > 10.0) return 2.0;
+    if (range > 4.0) return 1.0;
+    if (range > 2.0) return 0.5;
+    if (range > 1.0) return 0.25;
+    return 0.1;
+}
+
+int gridFirstIndex(float value, float step)
+{
+    int idx = (int)(value / step);
+    if (value < 0.0) {
+        if ((float)idx * step > value) idx = idx - 1;
+    }
+    return idx;
+}
+
+void formatGraphLabel(float v)
+{
+    int n = 0;
+    int whole;
+    int i;
+    int d;
+    float absV;
+    float rem;
+    absV = v;
+    if (absV < 0.0) {
+        tmp[n] = '-';
+        n = n + 1;
+        absV = 0.0 - absV;
+    }
+    whole = (int)absV;
+    if (whole == 0) {
+        tmp[n] = '0';
+        n = n + 1;
+    } else {
+        i = 0;
+        while (whole > 0 && i < 10) {
+            d = whole % 10;
+            labelTmp[i] = (char)('0' + d);
+            whole = whole / 10;
+            i = i + 1;
+        }
+        while (i > 0) {
+            i = i - 1;
+            tmp[n] = labelTmp[i];
+            n = n + 1;
+        }
+    }
+    rem = absV - (float)((int)absV);
+    if (rem > 0.05 && n < 10) {
+        tmp[n] = '.';
+        n = n + 1;
+        rem = rem * 10.0;
+        d = (int)rem;
+        tmp[n] = (char)('0' + d);
+        n = n + 1;
+    }
+    tmp[n] = 0;
+}
+
+void drawGlyph640(int x, int y, int ch, uint color)
+{
+    int base = (ch & 255) * 5;
+    gpu_draw_mask(x, y, 10, 14, &fontTable[base], 1, gpu_rgb332(calcPalette[calcPaletteIndex(color)]));
+}
+
+void drawText640(int x, int y, char s[], uint color)
+{
+    int i = 0;
+    while (s[i] != 0) {
+        if (s[i] != 32) drawGlyph640(x + i * 12, y, s[i], color);
+        i = i + 1;
+    }
+}
+
+void drawTextLimit640(int x, int y, char s[], int maxChars, uint color)
+{
+    int i = 0;
+    while (s[i] != 0 && i < maxChars) {
+        if (s[i] != 32) drawGlyph640(x + i * 12, y, s[i], color);
+        i = i + 1;
+    }
+}
+
+void drawGraphBorder(int x0, int y0, int x1, int y1, uint color)
+{
+    uint c = calcPaletteIndex(color);
+    calc_rect(x0, y0, x1, y0, c);
+    calc_rect(x1, y0, x1, y1, c);
+    calc_rect(x0, y1, x1, y1, c);
+    calc_rect(x0, y0, x0, y1, c);
+}
+
+void drawExprLine640(int slot, int y)
+{
+    uint color = exprColor(slot);
+    if (slot == selectedExpr) {
+        calc_rect(20, y - 3, 619, y + 16, 15);
+        drawGraphBorder(20, y - 3, 619, y + 16, 0);
+    }
+    drawText640(26, y, slotText(slot), color);
+    drawTextLimit640(68, y, exprText(slot), 44, color);
+    if (slot == selectedExpr && editGraphExpr != 0) drawText640(552, y, editText, 28);
+}
+
+void graphPoint640(int x, int y, uint color)
+{
+    if (x >= 20 && x <= 619 && y >= 45 && y <= 356) {
+        calc_rect(x, y, x, y, calcPaletteIndex(color));
+    }
+}
+
+void graphColumn640(int x, int y0, int y1, uint color)
+{
+    int t;
+    if (x < 20 || x > 619) return;
+    if (y0 > y1) {
+        t = y0;
+        y0 = y1;
+        y1 = t;
+    }
+    if (y0 < 45) y0 = 45;
+    if (y1 > 356) y1 = 356;
+    if (y0 <= y1) calc_rect(x, y0, x, y1, calcPaletteIndex(color));
+}
+
+void graphSegment640(int x0, int y0, int x1, int y1, uint color)
+{
+    int x;
+    int dx;
+    int dy;
+    int y;
+    int lastY;
+    if (x1 < x0) {
+        x = x0;
+        x0 = x1;
+        x1 = x;
+        x = y0;
+        y0 = y1;
+        y1 = x;
+    }
+    dx = x1 - x0;
+    if (dx <= 0) {
+        graphPoint640(x0, y0, color);
+        return;
+    }
+    dy = y1 - y0;
+    if (dx == 1) {
+        if (dy < 2 && dy > -2) graphPoint640(x1, y1, color);
+        else graphColumn640(x1, y0, y1, color);
+        return;
+    }
+    x = x0 + 1;
+    lastY = y0;
+    while (x <= x1) {
+        y = y0 + dy * (x - x0) / dx;
+        if (y - lastY < 2 && lastY - y < 2) graphPoint640(x, y, color);
+        else graphColumn640(x, lastY, y, color);
+        lastY = y;
+        x = x + 1;
+    }
+}
+
+float gridStepForScale640(float scale)
+{
+    float range = scale * 600.0;
+    if (range > 80.0) return 20.0;
+    if (range > 40.0) return 10.0;
+    if (range > 20.0) return 5.0;
+    if (range > 10.0) return 2.0;
+    if (range > 4.0) return 1.0;
+    if (range > 2.0) return 0.5;
+    if (range > 1.0) return 0.25;
+    return 0.1;
+}
+
+void drawGridAndMarkers640(int pxAxis, int pyAxis)
+{
+    int i;
+    int start;
+    int px;
+    int py;
+    int labelY;
+    int labelX;
+    int last;
+    float minVal;
+    float maxVal;
+    float step;
+    float tick;
+    uint gridColor = 15;
+
+    step = gridStepForScale640(graphXScale);
+    minVal = graphXCenter + (float)(20 - 320) * graphXScale;
+    maxVal = graphXCenter + (float)(619 - 320) * graphXScale;
+    start = gridFirstIndex(minVal, step);
+    last = gridFirstIndex(maxVal, step) + 1;
+    i = start;
+    while (i <= last) {
+        tick = (float)i * step;
+        px = 320 + (int)((tick - graphXCenter) / graphXScale);
+        if (px >= 20 && px <= 619) {
+            calc_rect(px, 45, px, 356, gridColor);
+            formatGraphLabel(tick);
+            labelY = pyAxis + 6;
+            if (labelY < 50 || labelY > 336) labelY = 336;
+            drawText640(px - 18, labelY, tmp, 0);
+        }
+        i = i + 1;
+    }
+
+    step = gridStepForScale640(graphYScale);
+    minVal = graphYCenter + (float)(200 - 356) * graphYScale;
+    maxVal = graphYCenter + (float)(200 - 45) * graphYScale;
+    start = gridFirstIndex(minVal, step);
+    last = gridFirstIndex(maxVal, step) + 1;
+    i = start;
+    while (i <= last) {
+        tick = (float)i * step;
+        py = 200 - (int)((tick - graphYCenter) / graphYScale);
+        if (py >= 45 && py <= 356) {
+            calc_rect(20, py, 619, py, gridColor);
+            formatGraphLabel(tick);
+            labelX = pxAxis + 8;
+            if (labelX < 24 || labelX > 560) labelX = 24;
+            drawText640(labelX, py - 7, tmp, 0);
+        }
+        i = i + 1;
+    }
+}
+
+void drawGridAndMarkers(int pxAxis, int pyAxis)
+{
+    int i;
+    int start;
+    int px;
+    int py;
+    int labelY;
+    int labelX;
+    int last;
+    float minVal;
+    float maxVal;
+    float step;
+    float tick;
+    uint gridColor = 219;
+
+    step = gridStepForScale(graphXScale);
+    minVal = graphXCenter + (float)(11 - 160) * graphXScale;
+    maxVal = graphXCenter + (float)(308 - 160) * graphXScale;
+    start = gridFirstIndex(minVal, step);
+    last = gridFirstIndex(maxVal, step) + 1;
+    i = start;
+    while (i <= last) {
+        tick = (float)i * step;
+        px = 160 + (int)((tick - graphXCenter) / graphXScale);
+        if (px >= 11 && px <= 308) {
+            fillRect640(px, 24, px, 183, gridColor);
+            formatGraphLabel(tick);
+            labelY = pyAxis + 3;
+            if (labelY < 27 || labelY > 174) labelY = 174;
+            drawText(px - 8, labelY, tmp, 0);
+        }
+        i = i + 1;
+    }
+
+    step = gridStepForScale(graphYScale);
+    minVal = graphYCenter + (float)(110 - 183) * graphYScale;
+    maxVal = graphYCenter + (float)(110 - 24) * graphYScale;
+    start = gridFirstIndex(minVal, step);
+    last = gridFirstIndex(maxVal, step) + 1;
+    i = start;
+    while (i <= last) {
+        tick = (float)i * step;
+        py = 110 - (int)((tick - graphYCenter) / graphYScale);
+        if (py >= 24 && py <= 183) {
+            fillRect640(11, py, 308, py, gridColor);
+            formatGraphLabel(tick);
+            labelX = pxAxis + 4;
+            if (labelX < 14 || labelX > 260) labelX = 14;
+            drawText(labelX, py - 3, tmp, 0);
+        }
+        i = i + 1;
+    }
+}
+
+int graphCacheBase(int slot)
+{
+    return slot * 600;
+}
+
+void clearGraphNextSlot(int slot)
+{
+    int i = graphCacheBase(slot);
+    int last = i + 600;
+    while (i < last) {
+        graphNextValidCache[i] = 0;
+        i = i + 1;
+    }
+}
+
+int graphRoundedOffset(float v)
+{
+    if (v >= 0.0) return (int)(v + 0.5);
+    return (int)(v - 0.5);
+}
+
+int graphCacheCanReuse()
+{
+    float off;
+    float rounded;
+    if (graphCacheValid == 0) return 0;
+    if (graphXScale != graphCacheXScale) return 0;
+    if (graphYScale != graphCacheYScale) return 0;
+
+    off = (graphXCenter - graphCacheXCenter) / graphXScale;
+    graphReuseX = graphRoundedOffset(off);
+    rounded = (float)graphReuseX;
+    if (off < rounded - 0.01 || off > rounded + 0.01) return 0;
+    if (graphReuseX < -599 || graphReuseX > 599) return 0;
+
+    off = (graphYCenter - graphCacheYCenter) / graphYScale;
+    graphReuseY = graphRoundedOffset(off);
+    rounded = (float)graphReuseY;
+    if (off < rounded - 0.01 || off > rounded + 0.01) return 0;
+    if (graphReuseY < -311 || graphReuseY > 311) return 0;
+    return 1;
+}
+
+void publishGraphCache()
+{
+    int i = 0;
+    while (i < 2400) {
+        graphYCache[i] = graphNextYCache[i];
+        graphValidCache[i] = graphNextValidCache[i];
+        i = i + 1;
+    }
+    graphCacheXCenter = graphXCenter;
+    graphCacheYCenter = graphYCenter;
+    graphCacheXScale = graphXScale;
+    graphCacheYScale = graphYScale;
+    graphCacheValid = 1;
+}
+
+void drawGraph()
+{
+    int gx;
+    int slot;
+    int pxAxis;
+    int pyAxis;
+    int py;
+    int prevY;
+    int prevX;
+    int havePrev;
+    int gxStep;
+    int useCache;
+    int cacheBase;
+    int cacheIndex;
+    int sourceGx;
+    int sourceIndex;
+    int cacheHit;
+    int needCache;
+    float x;
+    float dx;
+    float y;
+    uint curveColor;
+
+    clearScreen640(255);
+    calc_rect(6, 6, 633, 35, 0);
+    drawText640(16, 12, graphText, 0);
+    if (editGraphExpr != 0) drawText640(100, 12, editText, 28);
+    drawGraphBorder(20, 45, 619, 356, 0);
+    drawExprLine640(0, 370);
+    drawExprLine640(1, 390);
+    drawExprLine640(2, 410);
+    drawExprLine640(3, 430);
+    drawText640(24, 462, graphHelp1, 0);
+    drawText640(344, 462, graphHelp2, 0);
+
+    pxAxis = 320 - (int)(graphXCenter / graphXScale);
+    pyAxis = 200 + (int)(graphYCenter / graphYScale);
+    if (graphGrid != 0 && editGraphExpr == 0) drawGridAndMarkers640(pxAxis, pyAxis);
+
+    if (editGraphExpr == 0) {
+        if (graphCompiled == 0) compileGraphExprs();
+        needCache = 0;
+        slot = 0;
+        while (slot < 4) {
+            if (exprLen(slot) > 0 && progOk[slot] != 0 && progFast[slot] == 0) needCache = 1;
+            slot = slot + 1;
+        }
+        if (needCache != 0) useCache = graphCacheCanReuse();
+        else useCache = 0;
+        slot = 0;
+        while (slot < 4) {
+            cacheBase = graphCacheBase(slot);
+            if (exprLen(slot) > 0 && progOk[slot] != 0) {
+                gx = 20;
+                gxStep = 1;
+                x = graphXCenter + (float)(gx - 320) * graphXScale;
+                dx = graphXScale * (float)gxStep;
+                havePrev = 0;
+                prevX = 0;
+                prevY = 0;
+                curveColor = exprColor(slot);
+                while (gx <= 619) {
+                    cacheIndex = cacheBase + gx - 20;
+                    graphNextValidCache[cacheIndex] = 0;
+                    cacheHit = 0;
+                    if (useCache != 0 && progFast[slot] == 0) {
+                        sourceGx = gx + graphReuseX;
+                        if (sourceGx >= 20 && sourceGx <= 619) {
+                            sourceIndex = cacheBase + sourceGx - 20;
+                            if (graphValidCache[sourceIndex] != 0) {
+                                py = graphYCache[sourceIndex] + graphReuseY;
+                                if (py >= 45 && py <= 356) {
+                                    graphNextYCache[cacheIndex] = py;
+                                    graphNextValidCache[cacheIndex] = 1;
+                                    cacheHit = 1;
+                                }
+                            }
+                        }
+                    }
+                    if (cacheHit == 0) {
+                        y = evalCompiledSlot(slot, x);
+                        if (graphOk != 0) {
+                            if (y > -1000.0 && y < 1000.0) {
+                                py = 200 - (int)((y - graphYCenter) / graphYScale);
+                                if (py >= 45 && py <= 356) {
+                                    graphNextYCache[cacheIndex] = py;
+                                    graphNextValidCache[cacheIndex] = 1;
+                                }
+                            }
+                        }
+                    }
+                    if (graphNextValidCache[cacheIndex] != 0) {
+                        py = graphNextYCache[cacheIndex];
+                        if (havePrev != 0) {
+                            if (py - prevY < 160 && prevY - py < 160) graphSegment640(prevX, prevY, gx, py, curveColor);
+                            else graphPoint640(gx, py, curveColor);
+                        } else graphPoint640(gx, py, curveColor);
+                        prevX = gx;
+                        prevY = py;
+                        havePrev = 1;
+                    } else havePrev = 0;
+                    gx = gx + gxStep;
+                    x = x + dx;
+                }
+            } else clearGraphNextSlot(slot);
+            slot = slot + 1;
+        }
+        if (needCache != 0) publishGraphCache();
+        else invalidateGraphCache();
+    }
+    if (pxAxis >= 20 && pxAxis <= 619) calc_rect(pxAxis, 45, pxAxis, 356, 1);
+    if (pyAxis >= 45 && pyAxis <= 356) calc_rect(20, pyAxis, 619, pyAxis, 1);
+    present640();
+}
+
+void setEntryText(char s[])
+{
+    int i = 0;
+    while (i < 31 && s[i] != 0) {
+        entry[i] = s[i];
+        i = i + 1;
+    }
+    entry[i] = 0;
+    entryLen = i;
+}
+
+float entryValue()
+{
+    int i = 0;
+    int neg = 0;
+    float v = 0.0;
+    float scale = 0.1;
+    if (entry[0] == '-') {
+        neg = 1;
+        i = 1;
+    }
+    while (entry[i] >= '0' && entry[i] <= '9') {
+        v = v * 10.0 + (float)(entry[i] - '0');
+        i = i + 1;
+    }
+    if (entry[i] == '.') {
+        i = i + 1;
+        while (entry[i] >= '0' && entry[i] <= '9') {
+            v = v + scale * (float)(entry[i] - '0');
+            scale = scale * 0.1;
+            i = i + 1;
+        }
+    }
+    if (neg != 0) v = 0.0 - v;
+    return v;
+}
+
+void formatEntry(float v)
+{
+    int neg = 0;
+    int whole;
+    int n = 0;
+    int i;
+    int d;
+    float rem;
+    if (v < 0.0) {
+        neg = 1;
+        v = 0.0 - v;
+    }
+    whole = (int)v;
+    if (neg != 0) {
+        entry[n] = '-';
+        n = n + 1;
+    }
+    if (whole == 0) {
+        entry[n] = '0';
+        n = n + 1;
+    } else {
+        i = 0;
+        while (whole > 0 && i < 16) {
+            d = whole % 10;
+            tmp[i] = (char)('0' + d);
+            whole = whole / 10;
+            i = i + 1;
+        }
+        while (i > 0) {
+            i = i - 1;
+            entry[n] = tmp[i];
+            n = n + 1;
+        }
+    }
+    rem = v - (float)((int)v);
+    if (rem > 0.000001) {
+        entry[n] = '.';
+        n = n + 1;
+        i = 0;
+        while (i < 6 && n < 30) {
+            rem = rem * 10.0;
+            d = (int)rem;
+            entry[n] = (char)('0' + d);
+            n = n + 1;
+            rem = rem - (float)d;
+            i = i + 1;
+        }
+    }
+    entry[n] = 0;
+    entryLen = n;
+}
+
+void setResult(float v)
+{
+    ans = v;
+    formatEntry(v);
+    newEntry = 1;
+}
+
+void setError()
+{
+    setEntryText(errText);
+    newEntry = 1;
+    op = 0;
+    err = 1;
+}
+
+float calcLn(float lx)
+{
+    int lk;
+    int lj;
+    float lz;
+    float lz2;
+    float lterm;
+    float lsum;
+    err = 0;
+    if (lx <= 0.0) {
+        err = 1;
+        return 0.0;
+    }
+    lk = 0;
+    while (lx > 1.5) {
+        lx = lx / 2.0;
+        lk = lk + 1;
+    }
+    while (lx < 0.75) {
+        lx = lx * 2.0;
+        lk = lk - 1;
+    }
+    lz = (lx - 1.0) / (lx + 1.0);
+    lz2 = lz * lz;
+    lterm = lz;
+    lsum = lz;
+    lj = 3;
+    while (lj <= 19) {
+        lterm = lterm * lz2;
+        lsum = lsum + lterm / (float)lj;
+        lj = lj + 2;
+    }
+    return 2.0 * lsum + (float)lk * 0.69314718;
+}
+
+float calcExp(float ex)
+{
+    int ek;
+    int ej;
+    float eterm;
+    float esum;
+    err = 0;
+    if (ex > 20.0 || ex < -20.0) {
+        err = 1;
+        return 0.0;
+    }
+    ek = 0;
+    while (ex > 0.69314718) {
+        ex = ex - 0.69314718;
+        ek = ek + 1;
+    }
+    while (ex < -0.69314718) {
+        ex = ex + 0.69314718;
+        ek = ek - 1;
+    }
+    eterm = 1.0;
+    esum = 1.0;
+    ej = 1;
+    while (ej <= 18) {
+        eterm = eterm * ex / (float)ej;
+        esum = esum + eterm;
+        ej = ej + 1;
+    }
+    while (ek > 0) {
+        esum = esum * 2.0;
+        ek = ek - 1;
+    }
+    while (ek < 0) {
+        esum = esum / 2.0;
+        ek = ek + 1;
+    }
+    return esum;
+}
+
+void applyPending(float y)
+{
+    if (op == 1) {
+        acc = acc + y;
+        return;
+    }
+    if (op == 2) {
+        acc = acc - y;
+        return;
+    }
+    if (op == 3) {
+        acc = acc * y;
+        return;
+    }
+    if (op == 4) {
+        if (y == 0.0) {
+            setError();
+            return;
+        }
+        acc = acc / y;
+        return;
+    }
+    if (op == 5) {
+        if (acc == 0.0) {
+            if (y == 0.0) acc = 1.0;
+            else if (y > 0.0) acc = 0.0;
+            else setError();
+            return;
+        }
+        if (acc < 0.0) {
+            setError();
+            return;
+        }
+        res = calcLn(acc);
+        if (err != 0) {
+            setError();
+            return;
+        }
+        acc = calcExp(y * res);
+        if (err != 0) setError();
+    }
+}
+
+void setBinary(int nextOp)
+{
+    float x = entryValue();
+    err = 0;
+    if (op == 0) acc = x;
+    else applyPending(x);
+    if (err != 0) return;
+    op = nextOp;
+    formatEntry(acc);
+    newEntry = 1;
+}
+
+void doEquals()
+{
+    float x = entryValue();
+    err = 0;
+    if (op == 0) {
+        setResult(x);
+        return;
+    }
+    applyPending(x);
+    if (err != 0) return;
+    x = acc;
+    op = 0;
+    setResult(x);
+}
+
+void appendDigit(int d)
+{
+    if (newEntry != 0) {
+        entryLen = 0;
+        entry[0] = 0;
+        newEntry = 0;
+    }
+    if (entryLen < 18) {
+        entry[entryLen] = (char)('0' + d);
+        entryLen = entryLen + 1;
+        entry[entryLen] = 0;
+    }
+}
+
+void appendDot()
+{
+    int i;
+    int have = 0;
+    if (newEntry != 0) {
+        setEntryText(lbl24);
+        newEntry = 0;
+    }
+    i = 0;
+    while (i < entryLen) {
+        if (entry[i] == '.') have = 1;
+        i = i + 1;
+    }
+    if (have == 0 && entryLen < 18) {
+        entry[entryLen] = '.';
+        entryLen = entryLen + 1;
+        entry[entryLen] = 0;
+    }
+}
+
+void backspace()
+{
+    if (newEntry != 0) {
+        setEntryText(lbl24);
+        newEntry = 0;
+        return;
+    }
+    if (entryLen > 1) {
+        entryLen = entryLen - 1;
+        entry[entryLen] = 0;
+    } else setEntryText(lbl24);
+}
+
+void changeSign()
+{
+    setResult(0.0 - entryValue());
+}
+
+void clearAll()
+{
+    setEntryText(lbl24);
+    acc = 0.0;
+    op = 0;
+    newEntry = 1;
+}
+
+void doUnary(int act)
+{
+    float x = entryValue();
+    float den;
+    float ad;
+    int i;
+    if (act == 0) {
+        setResult(sin(x));
+        return;
+    }
+    if (act == 1) {
+        setResult(cos(x));
+        return;
+    }
+    if (act == 2) {
+        den = cos(x);
+        ad = den;
+        if (ad < 0.0) ad = 0.0 - ad;
+        if (ad < 0.000001) setError();
+        else setResult(sin(x) / den);
+        return;
+    }
+    if (act == 3) {
+        if (x < 0.0) {
+            setError();
+            return;
+        }
+        if (x == 0.0) {
+            setResult(0.0);
+            return;
+        }
+        res = x;
+        if (res < 1.0) res = 1.0;
+        i = 0;
+        while (i < 14) {
+            res = (res + x / res) / 2.0;
+            i = i + 1;
+        }
+        setResult(res);
+        return;
+    }
+    if (act == 4) {
+        res = calcLn(x);
+        if (err != 0) setError();
+        else setResult(res);
+        return;
+    }
+    if (act == 5) {
+        res = calcExp(x);
+        if (err != 0) setError();
+        else setResult(res);
+        return;
+    }
+    if (act == 10) {
+        if (x == 0.0) setError();
+        else setResult(1.0 / x);
+    }
+}
+
+void pressAction(int act)
+{
+    if (act >= 0 && act <= 5) {
+        doUnary(act);
+        return;
+    }
+    if (act == 6) { appendDigit(7); return; }
+    if (act == 7) { appendDigit(8); return; }
+    if (act == 8) { appendDigit(9); return; }
+    if (act == 9) { setBinary(4); return; }
+    if (act == 10) { doUnary(10); return; }
+    if (act == 11) { clearAll(); return; }
+    if (act == 12) { appendDigit(4); return; }
+    if (act == 13) { appendDigit(5); return; }
+    if (act == 14) { appendDigit(6); return; }
+    if (act == 15) { setBinary(3); return; }
+    if (act == 16) { setBinary(5); return; }
+    if (act == 17) { changeSign(); return; }
+    if (act == 18) { appendDigit(1); return; }
+    if (act == 19) { appendDigit(2); return; }
+    if (act == 20) { appendDigit(3); return; }
+    if (act == 21) { setBinary(2); return; }
+    if (act == 22) { setResult(PI); return; }
+    if (act == 23) { setResult(ans); return; }
+    if (act == 24) { appendDigit(0); return; }
+    if (act == 25) { appendDot(); return; }
+    if (act == 26) { backspace(); return; }
+    if (act == 27) { setBinary(1); return; }
+    if (act == 28) { doEquals(); return; }
+    if (act == 29) quit = 1;
+}
+
+void enterGraphMode()
+{
+    if (sel >= 0 && sel <= 5) graphFunc = sel;
+    if (sel == 10) graphFunc = 6;
+    resetGraphView();
+    graphMode = 1;
+    drawGraph();
+}
+
+int keyPulse(int idx)
+{
+    if (keyPressed != 0) {
+        if (keyHeld[idx] == 0) {
+            keyHeld[idx] = 1;
+            return 1;
+        }
+        return 0;
+    }
+    keyHeld[idx] = 0;
+    return 0;
+}
+
+void updateShift()
+{
+    int down = 0;
+    key(0x12, keyData, keyPressed);
+    if (keyPressed != 0) down = 1;
+    key(0x59, keyData, keyPressed);
+    if (keyPressed != 0) down = 1;
+    shiftDown = down;
+}
+
+int shiftedDigit(int d)
+{
+    if (d == 1) return 33;
+    if (d == 2) return 64;
+    if (d == 3) return 35;
+    if (d == 4) return 36;
+    if (d == 5) return 37;
+    if (d == 6) return 94;
+    if (d == 7) return 38;
+    if (d == 8) return 42;
+    if (d == 9) return 40;
+    if (d == 0) return 41;
+    return 48 + d;
+}
+
+int readTypedChar()
+{
+    updateShift();
+    key(0x1C, keyData, keyPressed); if (keyPulse(28) != 0) return 65;
+    key(0x32, keyData, keyPressed); if (keyPulse(50) != 0) return 66;
+    key(0x21, keyData, keyPressed); if (keyPulse(33) != 0) return 67;
+    key(0x23, keyData, keyPressed); if (keyPulse(35) != 0) return 68;
+    key(0x24, keyData, keyPressed); if (keyPulse(36) != 0) return 69;
+    key(0x2B, keyData, keyPressed); if (keyPulse(43) != 0) return 70;
+    key(0x34, keyData, keyPressed); if (keyPulse(52) != 0) return 71;
+    key(0x33, keyData, keyPressed); if (keyPulse(51) != 0) return 72;
+    key(0x43, keyData, keyPressed); if (keyPulse(67) != 0) return 73;
+    key(0x3B, keyData, keyPressed); if (keyPulse(59) != 0) return 74;
+    key(0x42, keyData, keyPressed); if (keyPulse(66) != 0) return 75;
+    key(0x4B, keyData, keyPressed); if (keyPulse(75) != 0) return 76;
+    key(0x3A, keyData, keyPressed); if (keyPulse(58) != 0) return 77;
+    key(0x31, keyData, keyPressed); if (keyPulse(49) != 0) return 78;
+    key(0x44, keyData, keyPressed); if (keyPulse(68) != 0) return 79;
+    key(0x4D, keyData, keyPressed); if (keyPulse(77) != 0) return 80;
+    key(0x15, keyData, keyPressed); if (keyPulse(21) != 0) return 81;
+    key(0x2D, keyData, keyPressed); if (keyPulse(45) != 0) return 82;
+    key(0x1B, keyData, keyPressed); if (keyPulse(27) != 0) return 83;
+    key(0x2C, keyData, keyPressed); if (keyPulse(44) != 0) return 84;
+    key(0x3C, keyData, keyPressed); if (keyPulse(60) != 0) return 85;
+    key(0x2A, keyData, keyPressed); if (keyPulse(42) != 0) return 86;
+    key(0x1D, keyData, keyPressed); if (keyPulse(29) != 0) return 87;
+    key(0x22, keyData, keyPressed); if (keyPulse(34) != 0) return 88;
+    key(0x35, keyData, keyPressed); if (keyPulse(53) != 0) return 89;
+    key(0x1A, keyData, keyPressed); if (keyPulse(26) != 0) return 90;
+
+    key(0x45, keyData, keyPressed); if (keyPulse(69) != 0) { if (shiftDown != 0) return shiftedDigit(0); return 48; }
+    key(0x16, keyData, keyPressed); if (keyPulse(22) != 0) { if (shiftDown != 0) return shiftedDigit(1); return 49; }
+    key(0x1E, keyData, keyPressed); if (keyPulse(30) != 0) { if (shiftDown != 0) return shiftedDigit(2); return 50; }
+    key(0x26, keyData, keyPressed); if (keyPulse(38) != 0) { if (shiftDown != 0) return shiftedDigit(3); return 51; }
+    key(0x25, keyData, keyPressed); if (keyPulse(37) != 0) { if (shiftDown != 0) return shiftedDigit(4); return 52; }
+    key(0x2E, keyData, keyPressed); if (keyPulse(46) != 0) { if (shiftDown != 0) return shiftedDigit(5); return 53; }
+    key(0x36, keyData, keyPressed); if (keyPulse(54) != 0) { if (shiftDown != 0) return shiftedDigit(6); return 54; }
+    key(0x3D, keyData, keyPressed); if (keyPulse(61) != 0) { if (shiftDown != 0) return shiftedDigit(7); return 55; }
+    key(0x3E, keyData, keyPressed); if (keyPulse(62) != 0) { if (shiftDown != 0) return shiftedDigit(8); return 56; }
+    key(0x46, keyData, keyPressed); if (keyPulse(70) != 0) { if (shiftDown != 0) return shiftedDigit(9); return 57; }
+
+    key(0x4E, keyData, keyPressed); if (keyPulse(78) != 0) { if (shiftDown != 0) return 95; return 45; }
+    key(0x55, keyData, keyPressed); if (keyPulse(85) != 0) { if (shiftDown != 0) return 43; return 61; }
+    key(0x49, keyData, keyPressed); if (keyPulse(73) != 0) { if (shiftDown != 0) return 62; return 46; }
+    key(0x4A, keyData, keyPressed); if (keyPulse(74) != 0) { if (shiftDown != 0) return 63; return 47; }
+    return 0;
+}
+
+int readKey()
+{
+    unsigned eventKey = 0;
+    unsigned eventAction = 0;
+    unsigned eventModifiers = 0;
+    unsigned eventCharacter = 0;
+    int available;
+
+    /* Consume queued press/repeat events.  Unlike instantaneous key-state
+       polling, this cannot lose a short cursor-key press between frames. */
+    available = narm_next_key_event(&eventKey, &eventAction,
+                                    &eventModifiers, &eventCharacter);
+    while (available > 0) {
+        if (eventAction == NARM_KEY_ACTION_PRESS ||
+            eventAction == NARM_KEY_ACTION_REPEAT) {
+            if (eventKey == NARM_KEY_LEFT) return 130;
+            if (eventKey == NARM_KEY_RIGHT) return 131;
+            if (eventKey == NARM_KEY_UP) return 132;
+            if (eventKey == NARM_KEY_DOWN) return 133;
+            if (eventKey == NARM_KEY_ENTER) return 13;
+            if (eventKey == NARM_KEY_BACKSPACE) return 8;
+
+            if (eventCharacter >= 97 && eventCharacter <= 122)
+                eventCharacter = eventCharacter - 32;
+            if (eventCharacter != 0) return (int)eventCharacter;
+        }
+        available = narm_next_key_event(&eventKey, &eventAction,
+                                        &eventModifiers, &eventCharacter);
+    }
+    return 0;
+}
+
+void handleKey(int k)
+{
+    if (k == 130) {
+        sel = sel - 1;
+        if (sel < 0) sel = 29;
+        return;
+    }
+    if (k == 131) {
+        sel = sel + 1;
+        if (sel > 29) sel = 0;
+        return;
+    }
+    if (k == 132) {
+        sel = sel - 6;
+        if (sel < 0) sel = sel + 30;
+        return;
+    }
+    if (k == 133) {
+        sel = sel + 6;
+        if (sel > 29) sel = sel - 30;
+        return;
+    }
+    if (k == 13) { pressAction(sel); return; }
+    if (k >= 48 && k <= 57) { appendDigit(k - 48); return; }
+    if (k == 46) { appendDot(); return; }
+    if (k == 8) { backspace(); return; }
+    if (k == 43) { pressAction(27); return; }
+    if (k == 45) { pressAction(21); return; }
+    if (k == 42) { pressAction(15); return; }
+    if (k == 47) { pressAction(9); return; }
+    if (k == 61) { pressAction(28); return; }
+    if (k == 71) { enterGraphMode(); return; }
+    if (k == 83) { pressAction(0); return; }
+    if (k == 79) { pressAction(1); return; }
+    if (k == 84) { pressAction(2); return; }
+    if (k == 81) { pressAction(3); return; }
+    if (k == 76) { pressAction(4); return; }
+    if (k == 69) { pressAction(5); return; }
+    if (k == 73) { pressAction(10); return; }
+    if (k == 80) { pressAction(22); return; }
+    if (k == 65) { pressAction(23); return; }
+    if (k == 67) { pressAction(11); return; }
+    if (k == 88) pressAction(29);
+}
+
+int isExprKey(int k)
+{
+    if (k >= 65 && k <= 90) return 1;
+    if (k >= 48 && k <= 57) return 1;
+    if (k == 40 || k == 41) return 1;
+    if (k == 42 || k == 43 || k == 45 || k == 47 || k == 94) return 1;
+    if (k == 46) return 1;
+    return 0;
+}
+
+void appendExprKey(int k)
+{
+    int len = exprLen(selectedExpr);
+    if (len >= 63) return;
+    exprSetChar(selectedExpr, len, (char)k);
+    len = len + 1;
+    exprSetChar(selectedExpr, len, 0);
+    setExprLen(selectedExpr, len);
+    graphCompiled = 0;
+    invalidateGraphCache();
+}
+
+void deleteExprChar()
+{
+    int len = exprLen(selectedExpr);
+    if (len <= 0) return;
+    len = len - 1;
+    exprSetChar(selectedExpr, len, 0);
+    setExprLen(selectedExpr, len);
+    graphCompiled = 0;
+    invalidateGraphCache();
+}
+
+void clearExprSlot()
+{
+    exprSetChar(selectedExpr, 0, 0);
+    setExprLen(selectedExpr, 0);
+    graphCompiled = 0;
+    invalidateGraphCache();
+}
+
+void handleGraphKey(int k)
+{
+    if (editGraphExpr != 0) {
+        if (k == 13) {
+            editGraphExpr = 0;
+            drawGraph();
+            return;
+        }
+        if (k == 8) {
+            deleteExprChar();
+            drawGraph();
+            return;
+        }
+        if (isExprKey(k) != 0) {
+            appendExprKey(k);
+            drawGraph();
+        }
+        return;
+    }
+
+    if (k == 71 || k == 88) {
+        graphMode = 0;
+        drawUI();
+        return;
+    }
+    if (k >= 49 && k <= 52) {
+        selectedExpr = k - 49;
+        drawGraph();
+        return;
+    }
+    if (k == 69 || k == 13) {
+        editGraphExpr = 1;
+        drawGraph();
+        return;
+    }
+    if (k == 8) {
+        clearExprSlot();
+        drawGraph();
+        return;
+    }
+    if (k == 78) {
+        if (graphGrid != 0) graphGrid = 0;
+        else graphGrid = 1;
+        drawGraph();
+        return;
+    }
+    if (k == 130) {
+        graphXCenter = graphXCenter - graphXScale * 64.0;
+        drawGraph();
+        return;
+    }
+    if (k == 131) {
+        graphXCenter = graphXCenter + graphXScale * 64.0;
+        drawGraph();
+        return;
+    }
+    if (k == 132) {
+        graphYCenter = graphYCenter + graphYScale * 64.0;
+        drawGraph();
+        return;
+    }
+    if (k == 133) {
+        graphYCenter = graphYCenter - graphYScale * 64.0;
+        drawGraph();
+        return;
+    }
+    if (k == 43) {
+        graphXScale = graphXScale * 0.75;
+        graphYScale = graphYScale * 0.75;
+        invalidateGraphCache();
+        drawGraph();
+        return;
+    }
+    if (k == 45) {
+        graphXScale = graphXScale * 1.333333;
+        graphYScale = graphYScale * 1.333333;
+        invalidateGraphCache();
+        drawGraph();
+        return;
+    }
+    if (k == 67) {
+        resetGraphView();
+        drawGraph();
+        return;
+    }
+}
+
+void drawDisplay()
+{
+    fillRect640(4, 22, 270, 58, 0);
+    drawText(10, 38, entry, 255);
+}
+
+void drawUI()
+{
+    int i;
+    int x;
+    int y;
+    clearScreen640(0);
+    fillRect640(3, 3, 316, 17, 65);
+    drawText(8, 8, title, 255);
+    drawRect(3, 21, 316, 59, 255);
+    drawText(276, 26, radText, 28);
+    drawText(218, 26, graphKeyText, 109);
+    drawDisplay();
+    i = 0;
+    while (i < 30) {
+        x = 3 + (i % 6) * 53;
+        y = 65 + (i / 6) * 34;
+        drawButton(x, y, 50, 30, buttonLabel(i), 73, 255, 255);
+        i = i + 1;
+    }
+    drawRect(3, 65, 52, 94, 28);
+    present640();
+}
+
+void updateUI()
+{
+    int x;
+    int y;
+    x = 3 + (oldSel % 6) * 53;
+    y = 65 + (oldSel / 6) * 34;
+    drawRect(x, y, x + 49, y + 29, 255);
+    x = 3 + (sel % 6) * 53;
+    y = 65 + (sel / 6) * 34;
+    drawRect(x, y, x + 49, y + 29, 28);
+    drawDisplay();
+    present640();
+}
+
+int main()
+{
+    int k;
+    int i;
+    int systemEvent;
+    i = 0;
+    while (i < 128) {
+        keyHeld[i] = 0;
+        i = i + 1;
+    }
+    buildFont();
+    setEntryText(lbl24);
+    drawUI();
+    while (quit == 0) {
+        systemEvent = narm_poll_system_event();
+        while (systemEvent != NARM_EVENT_NONE) {
+            if (systemEvent == NARM_EVENT_CLOSE_REQUESTED) return 0;
+            if (systemEvent == NARM_EVENT_FOCUS_GAINED) {
+                gpu_draw_invalidate_assets();
+                if (graphMode != 0) drawGraph();
+                else drawUI();
+            }
+            systemEvent = narm_poll_system_event();
+        }
+        k = readKey();
+        if (k != 0) {
+            if (graphMode != 0) handleGraphKey(k);
+            else {
+                oldSel = sel;
+                handleKey(k);
+                if (quit == 0 && graphMode == 0) updateUI();
+            }
+        }
+    }
+    clearScreen640(0);
+    drawText(86, 112, title, 255);
+    drawText(104, 128, errText, 28);
+    present640();
+    return 516;
+}

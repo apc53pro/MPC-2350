@@ -1,6 +1,245 @@
 /* IEEE-754 binary64 adapter, native on NARM and portable integer oracle on host.
  * Player and AABB values are never narrowed
  * to float. A tick-local register pool replaces expression temporaries. */
+/* IEEE-754 binary64 arithmetic in 32-bit integer operations.
+ *
+ * Exact Java double semantics (round to nearest even, gradual underflow,
+ * signed zeros, infinities; any NaN result is the canonical quiet NaN)
+ * without the firmware's binary64 service, whose every operation is an SVC
+ * exception, a pointer check and a coprocessor round trip. Results are left
+ * in mc_sd_lo/mc_sd_hi. Verified bit for bit against hardware binary64 on
+ * the host (tools/softdouble_check). */
+#ifndef __NARM__
+#ifndef __prefer_sram
+#define __prefer_sram
+#endif
+static unsigned mc_sd_clz(unsigned x){return x?(unsigned)__builtin_clz(x):32u;}
+#else
+#define mc_sd_clz(x) narm_clz32(x)
+#endif
+/* 32x32 -> 64-bit unsigned product from four 16x16 products: plain 32-bit
+ * C, which NARMCC's optimizing backend keeps in registers. */
+#ifndef MC_UMUL64
+#define MC_UMUL64(a,b,lo,hi)     { uint a0_=(a)&0xffffu,a1_=(a)>>16,b0_=(b)&0xffffu,b1_=(b)>>16;       uint p00_=a0_*b0_,p01_=a0_*b1_,p10_=a1_*b0_,p11_=a1_*b1_;       uint mid_=(p00_>>16)+(p01_&0xffffu)+(p10_&0xffffu);       lo=(p00_&0xffffu)|(mid_<<16); hi=p11_+(p01_>>16)+(p10_>>16)+(mid_>>16); }
+#endif
+
+uint mc_sd_lo,mc_sd_hi;
+
+#define MC_SD_NAN_HI 0x7ff80000u
+
+/* Round to nearest even and pack sign s, exponent E and significand mh:ml
+ * whose bit 63 has weight 2^(E-1023) (E may be < 1: gradual underflow). */
+__prefer_sram void mc_sd_pack(uint s,int E,uint mh,uint ml)
+{
+    uint sticky,round,qlo,qhi;int sh;
+    if(E<1)
+    {
+        sh=1-E;E=1;
+        if(sh>=64){sticky=(mh|ml)!=0;mh=0;ml=sticky;}
+        else if(sh>=32)
+        {
+            sticky=ml!=0;
+            if(sh>32)sticky=sticky||(mh<<(64-sh))!=0;
+            ml=sh==32?mh:mh>>(sh-32);mh=0;ml=ml|sticky;
+        }
+        else
+        {
+            sticky=(ml<<(32-sh))!=0;
+            ml=(ml>>sh)|(mh<<(32-sh));mh=mh>>sh;ml=ml|sticky;
+        }
+    }
+    round=(ml>>10)&1u;sticky=(ml&0x3ffu)!=0;
+    qlo=(ml>>11)|(mh<<21);qhi=mh>>11;
+    if(round&&(sticky||(qlo&1u))){qlo=qlo+1;if(qlo==0)qhi=qhi+1;}
+    if(qhi>>21){qlo=(qlo>>1)|(qhi<<31);qhi=qhi>>1;E=E+1;}
+    if(E>=2047){mc_sd_hi=(s<<31)|0x7ff00000u;mc_sd_lo=0;return;}
+    mc_sd_hi=(s<<31)|((qhi>>20)&1u?(uint)E<<20:0u)|(qhi&0xfffffu);mc_sd_lo=qlo;
+}
+/* Unpack a finite nonzero value: significand normalized to bit 63. */
+int mc_sd_exp;uint mc_sd_mh,mc_sd_ml;
+__prefer_sram void mc_sd_unpack(uint lo,uint hi)
+{
+    int E=(int)((hi>>20)&0x7ffu);uint mh=((hi&0xfffffu)<<11)|(lo>>21),ml=lo<<11,c;
+    if(E)mh=mh|0x80000000u;
+    else
+    {
+        E=1;
+        if(mh){c=mc_sd_clz(mh);if(c){mh=(mh<<c)|(ml>>(32-c));ml=ml<<c;}E=E-(int)c;}
+        else{c=mc_sd_clz(ml);mh=ml<<c;ml=0;E=E-32-(int)c;}
+    }
+    mc_sd_exp=E;mc_sd_mh=mh;mc_sd_ml=ml;
+}
+#define mc_sd_is_zero(lo,hi) ((((hi)&0x7fffffffu)|(lo))==0)
+#define mc_sd_is_special(hi) (((hi)&0x7ff00000u)==0x7ff00000u)
+#define mc_sd_is_nan(lo,hi) (mc_sd_is_special(hi)&&((((hi)&0xfffffu)|(lo))!=0))
+
+__prefer_sram void mc_sd_add(uint alo,uint ahi,uint blo,uint bhi)
+{
+    uint as=ahi>>31,bs=bhi>>31,amh,aml,bmh,bml,t,sticky,c;int ae,be,d;
+    if(mc_sd_is_special(ahi)||mc_sd_is_special(bhi))
+    {
+        if(mc_sd_is_nan(alo,ahi)||mc_sd_is_nan(blo,bhi)||
+           (mc_sd_is_special(ahi)&&mc_sd_is_special(bhi)&&as!=bs)){mc_sd_hi=MC_SD_NAN_HI;mc_sd_lo=0;return;}
+        if(mc_sd_is_special(ahi)){mc_sd_hi=ahi;mc_sd_lo=alo;}else{mc_sd_hi=bhi;mc_sd_lo=blo;}
+        return;
+    }
+    if(mc_sd_is_zero(alo,ahi))
+    {
+        if(mc_sd_is_zero(blo,bhi)){mc_sd_hi=(as&bs)<<31;mc_sd_lo=0;}
+        else{mc_sd_hi=bhi;mc_sd_lo=blo;}
+        return;
+    }
+    if(mc_sd_is_zero(blo,bhi)){mc_sd_hi=ahi;mc_sd_lo=alo;return;}
+    /* |a| >= |b| (magnitude order is the bit order). */
+    if((bhi&0x7fffffffu)>(ahi&0x7fffffffu)||((bhi&0x7fffffffu)==(ahi&0x7fffffffu)&&blo>alo))
+    {t=alo;alo=blo;blo=t;t=ahi;ahi=bhi;bhi=t;t=as;as=bs;bs=t;}
+    mc_sd_unpack(alo,ahi);ae=mc_sd_exp;amh=mc_sd_mh;aml=mc_sd_ml;
+    mc_sd_unpack(blo,bhi);be=mc_sd_exp;bmh=mc_sd_mh;bml=mc_sd_ml;
+    /* One bit of headroom for a carry: both significands to bit 62. */
+    aml=(aml>>1)|(amh<<31);amh=amh>>1;
+    sticky=bml&1u;bml=(bml>>1)|(bmh<<31);bmh=bmh>>1;bml=bml|sticky;
+    d=ae-be;
+    if(d>=64){sticky=(bmh|bml)!=0;bmh=0;bml=sticky;}
+    else if(d>=32)
+    {
+        sticky=bml!=0;
+        if(d>32)sticky=sticky||(bmh<<(64-d))!=0;
+        bml=d==32?bmh:bmh>>(d-32);bmh=0;bml=bml|sticky;
+    }
+    else if(d>0)
+    {
+        sticky=(bml<<(32-d))!=0;
+        bml=(bml>>d)|(bmh<<(32-d));bmh=bmh>>d;bml=bml|sticky;
+    }
+    if(as==bs)
+    {
+        t=aml+bml;c=t<aml;aml=t;amh=amh+bmh+c;
+        if(amh&0x80000000u){ae=ae+1;}
+        else{amh=(amh<<1)|(aml>>31);aml=aml<<1;}
+    }
+    else
+    {
+        c=aml<bml;aml=aml-bml;amh=amh-bmh-c;
+        if((amh|aml)==0){mc_sd_hi=0;mc_sd_lo=0;return;}
+        if(amh){c=mc_sd_clz(amh);if(c){amh=(amh<<c)|(aml>>(32-c));aml=aml<<c;}}
+        else{c=32+mc_sd_clz(aml);amh=aml<<(c-32);aml=0;}
+        ae=ae-(int)c+1;
+    }
+    mc_sd_pack(as,ae,amh,aml);
+}
+__prefer_sram void mc_sd_mul(uint alo,uint ahi,uint blo,uint bhi)
+{
+    uint s=(ahi^bhi)>>31,ah,al,bh,bl,p0l,p0h,p1l,p1h,p2l,p2h,p3l,p3h,w1,w2,w3,c,t,sticky,mh,ml;int ae,be,E;
+    if(mc_sd_is_special(ahi)||mc_sd_is_special(bhi))
+    {
+        if(mc_sd_is_nan(alo,ahi)||mc_sd_is_nan(blo,bhi)||mc_sd_is_zero(alo,ahi)||mc_sd_is_zero(blo,bhi))
+        {mc_sd_hi=MC_SD_NAN_HI;mc_sd_lo=0;return;}
+        mc_sd_hi=(s<<31)|0x7ff00000u;mc_sd_lo=0;return;
+    }
+    if(mc_sd_is_zero(alo,ahi)||mc_sd_is_zero(blo,bhi)){mc_sd_hi=s<<31;mc_sd_lo=0;return;}
+    mc_sd_unpack(alo,ahi);ae=mc_sd_exp;ah=mc_sd_mh>>11;al=(mc_sd_ml>>11)|(mc_sd_mh<<21);
+    mc_sd_unpack(blo,bhi);be=mc_sd_exp;bh=mc_sd_mh>>11;bl=(mc_sd_ml>>11)|(mc_sd_mh<<21);
+    /* 53 x 53 -> 106-bit product in w3:w2:w1:p0l. */
+    MC_UMUL64(al,bl,p0l,p0h);MC_UMUL64(al,bh,p1l,p1h);
+    MC_UMUL64(ah,bl,p2l,p2h);MC_UMUL64(ah,bh,p3l,p3h);
+    w1=p0h+p1l;c=w1<p0h;
+    t=w1+p2l;c=c+(t<w1);w1=t;
+    w2=p1h+c;c=w2<p1h;
+    t=w2+p2h;c=c+(t<w2);w2=t;
+    t=w2+p3l;c=c+(t<w2);w2=t;
+    w3=p3h+c;
+    /* Top bit is 105 or 104: take 64 bits from it, the rest is sticky. */
+    if(w3&0x200u)
+    {
+        mh=(w3<<22)|(w2>>10);ml=(w2<<22)|(w1>>10);sticky=(w1&0x3ffu)|p0l;E=ae+be-1022;
+    }
+    else
+    {
+        mh=(w3<<23)|(w2>>9);ml=(w2<<23)|(w1>>9);sticky=(w1&0x1ffu)|p0l;E=ae+be-1023;
+    }
+    if(sticky)ml=ml|1u;
+    mc_sd_pack(s,E,mh,ml);
+}
+__prefer_sram void mc_sd_div(uint alo,uint ahi,uint blo,uint bhi)
+{
+    uint s=(ahi^bhi)>>31,ah,al,bh,bl,qh=0,ql=0,c,mh,ml;int ae,be,i;
+    if(mc_sd_is_special(ahi)||mc_sd_is_special(bhi))
+    {
+        if(mc_sd_is_nan(alo,ahi)||mc_sd_is_nan(blo,bhi)||(mc_sd_is_special(ahi)&&mc_sd_is_special(bhi)))
+        {mc_sd_hi=MC_SD_NAN_HI;mc_sd_lo=0;return;}
+        if(mc_sd_is_special(ahi)){mc_sd_hi=(s<<31)|0x7ff00000u;mc_sd_lo=0;return;}
+        mc_sd_hi=s<<31;mc_sd_lo=0;return;
+    }
+    if(mc_sd_is_zero(blo,bhi))
+    {
+        if(mc_sd_is_zero(alo,ahi)){mc_sd_hi=MC_SD_NAN_HI;mc_sd_lo=0;return;}
+        mc_sd_hi=(s<<31)|0x7ff00000u;mc_sd_lo=0;return;
+    }
+    if(mc_sd_is_zero(alo,ahi)){mc_sd_hi=s<<31;mc_sd_lo=0;return;}
+    /* Division by a normal power of two is exact unless it leaves the
+     * normal range: just the exponent changes (subnormals take the loop). */
+    if(!blo&&!(bhi&0xfffffu)&&(bhi&0x7ff00000u)&&(ahi&0x7ff00000u))
+    {
+        int e=(int)((ahi>>20)&0x7ffu)-((int)((bhi>>20)&0x7ffu)-1023);
+        if(e>=1&&e<=2046){mc_sd_hi=(s<<31)|((uint)e<<20)|(ahi&0xfffffu);mc_sd_lo=alo;return;}
+    }
+    mc_sd_unpack(alo,ahi);ae=mc_sd_exp;ah=mc_sd_mh>>11;al=(mc_sd_ml>>11)|(mc_sd_mh<<21);
+    mc_sd_unpack(blo,bhi);be=mc_sd_exp;bh=mc_sd_mh>>11;bl=(mc_sd_ml>>11)|(mc_sd_mh<<21);
+    /* a/b in [1,2) after one shift: 56 quotient bits, remainder sticky. */
+    if(ah<bh||(ah==bh&&al<bl)){ah=(ah<<1)|(al>>31);al=al<<1;ae=ae-1;}
+    for(i=0;i<56;i=i+1)
+    {
+        qh=(qh<<1)|(ql>>31);ql=ql<<1;
+        if(ah>bh||(ah==bh&&al>=bl)){c=al<bl;al=al-bl;ah=ah-bh-c;ql=ql|1u;}
+        ah=(ah<<1)|(al>>31);al=al<<1;
+    }
+    /* q has 56 bits, its top at bit 55: move it to bit 63. */
+    mh=(qh<<8)|(ql>>24);ml=ql<<8;
+    if(ah|al)ml=ml|1u;
+    mc_sd_pack(s,ae-be+1023,mh,ml);
+}
+/* int to binary64: exact. */
+void mc_sd_from_i32(int x)
+{
+    uint s=x<0,m=s?0-(uint)x:(uint)x,c;
+    if(!m){mc_sd_hi=0;mc_sd_lo=0;return;}
+    c=mc_sd_clz(m);m=c==31?0:m<<(c+1); /* drop the leading one */
+    mc_sd_hi=(s<<31)|((uint)(1023+31-c)<<20)|(m>>12);mc_sd_lo=m<<20;
+}
+/* binary32 to binary64: exact. */
+void mc_sd_from_f32(uint bits)
+{
+    uint s=bits>>31,e=(bits>>23)&255u,m=bits&0x7fffffu,c;
+    if(e==255){mc_sd_hi=(s<<31)|0x7ff00000u|(m>>3);mc_sd_lo=m<<29;if(m)mc_sd_hi=mc_sd_hi|0x80000u;return;}
+    if(e==0)
+    {
+        if(!m){mc_sd_hi=s<<31;mc_sd_lo=0;return;}
+        c=mc_sd_clz(m)-8; /* bits to the hidden position (bit 23) */
+        m=(m<<c)&0x7fffffu;e=1-c;
+    }
+    mc_sd_hi=(s<<31)|((uint)((int)e-127+1023)<<20)|(m>>3);mc_sd_lo=m<<29;
+}
+/* binary64 to binary32: round to nearest even. */
+uint mc_sd_to_f32(uint lo,uint hi)
+{
+    uint s=hi>>31,mh,ml,q,round,sticky;int e,sh;
+    if(mc_sd_is_special(hi))return mc_sd_is_nan(lo,hi)?0x7fc00000u:(s<<31)|0x7f800000u;
+    if(mc_sd_is_zero(lo,hi))return s<<31;
+    mc_sd_unpack(lo,hi);e=mc_sd_exp-1023+127;mh=mc_sd_mh;ml=mc_sd_ml;
+    if(e<1)
+    {
+        sh=1-e;e=1;
+        if(sh>=32){ml=mh|ml;mh=0;}
+        else{sticky=ml!=0;ml=(mh<<(32-sh))|sticky;mh=mh>>sh;}
+    }
+    /* 24 bits from bit 31 of mh; round at bit 7. */
+    q=mh>>8;round=(mh>>7)&1u;sticky=(mh&0x7fu)|ml;
+    if(round&&(sticky||(q&1u)))q=q+1;
+    if(q>>24){q=q>>1;e=e+1;}
+    if(e>=255)return (s<<31)|0x7f800000u;
+    return (s<<31)|((q>>23)&1u?(uint)e<<23:0u)|(q&0x7fffffu);
+}
+
 #define MC_FP_COUNT 16384
 #define MC_FP_TEMP_START 256
 struct MCJDouble mc_fp_values[MC_FP_COUNT];
@@ -92,90 +331,22 @@ int mc_fp_native_result(double value)
 #endif
 int mc_fp_add(int a,int b)
 {
-#ifdef __NARM__
-    uint as=mc_fp_values[a].hi>>31,bs=mc_fp_values[b].hi>>31;
-    if(mc_fp_zero(a))return mc_fp_zero(b)?mc_fp_bits(0,(as&bs)<<31):b;
-    if(mc_fp_zero(b))return a;
-    return mc_fp_native_result(mc_fp_native_value(a)+mc_fp_native_value(b));
-#else
-
-    struct MCU64 av;struct MCU64 bv;struct MCU64 result;
-    int ae,be;uint as=mc_fp_values[a].hi>>31,bs=mc_fp_values[b].hi>>31;
-    uint borrow;int swap;
-    if (mc_fp_zero(a)) return mc_fp_zero(b)?mc_fp_bits(0,(as&bs)<<31):b;
-    if (mc_fp_zero(b)) return a;
-    ae=mc_fp_mant(a,&av);be=mc_fp_mant(b,&bv);
-    if (ae<be || (ae==be && (av.hi<bv.hi || (av.hi==bv.hi && av.lo<bv.lo))))
-    {swap=a;a=b;b=swap;as=mc_fp_values[a].hi>>31;bs=mc_fp_values[b].hi>>31;ae=mc_fp_mant(a,&av);be=mc_fp_mant(b,&bv);}
-    mc_u64_shift_left(&av,&av,3);mc_u64_shift_left(&bv,&bv,3);
-    mc_fp_shr_jam(&bv,ae-be);
-    if (as==bs) mc_u64_add(&result,&av,&bv);
-    else {borrow=av.lo<bv.lo;result.lo=av.lo-bv.lo;result.hi=av.hi-bv.hi-borrow;}
-    if (result.lo==0 && result.hi==0) as=0;
-    return mc_fp_pack(as,ae,&result);
-
-#endif
+    /* Exact binary64 in integer arithmetic (mc_sd_add), also on NARM. */
+    mc_sd_add(mc_fp_values[a].lo,mc_fp_values[a].hi,mc_fp_values[b].lo,mc_fp_values[b].hi);
+    return mc_fp_bits(mc_sd_lo,mc_sd_hi);
 }
 int mc_fp_sub(int a,int b) { return mc_fp_add(a,mc_fp_neg(b)); }
 int mc_fp_mul(int a,int b)
 {
-#ifdef __NARM__
-    uint sign=(mc_fp_values[a].hi^mc_fp_values[b].hi)>>31;
-    if(mc_fp_zero(a)||mc_fp_zero(b))return mc_fp_bits(0,sign<<31);
-    return mc_fp_native_result(mc_fp_native_value(a)*mc_fp_native_value(b));
-#else
-
-    struct MCU64 av;struct MCU64 bv;struct MCU64 sig;
-    uint words[4]={0,0,0,0};uint aa[2];uint bb[2];uint lo,hi,old,c;
-    int ae,be,i,j,k,shift,bit;
-    uint sign=(mc_fp_values[a].hi^mc_fp_values[b].hi)>>31;
-    if (mc_fp_zero(a)||mc_fp_zero(b)) return mc_fp_bits(0,sign<<31);
-    ae=mc_fp_mant(a,&av);be=mc_fp_mant(b,&bv);
-    aa[0]=av.lo;aa[1]=av.hi;bb[0]=bv.lo;bb[1]=bv.hi;
-    for(i=0;i<2;i=i+1) for(j=0;j<2;j=j+1)
-    {
-        k=i+j;mc_u32_multiply_full(aa[i],bb[j],&lo,&hi);
-        old=words[k];words[k]=old+lo;c=words[k]<old;k=k+1;
-        old=words[k];words[k]=old+hi;lo=words[k]<old;
-        old=words[k];words[k]=old+c;c=lo || words[k]<old;
-        k=k+1;
-        while(c && k<4) {old=words[k];words[k]=old+1;c=words[k]==0;k=k+1;}
-    }
-    shift=(words[3]&0x200)?50:49;
-    sig.lo=(words[1]>>(shift-32))|(words[2]<<(64-shift));
-    sig.hi=(words[2]>>(shift-32))|(words[3]<<(64-shift));
-    if (words[0]!=0 || (words[1]<<(64-shift))!=0) sig.lo=sig.lo|1;
-    return mc_fp_pack(sign,ae+be+(shift==50?1:0),&sig);
-
-#endif
+    mc_sd_mul(mc_fp_values[a].lo,mc_fp_values[a].hi,mc_fp_values[b].lo,mc_fp_values[b].hi);
+    return mc_fp_bits(mc_sd_lo,mc_sd_hi);
 }
 int mc_fp_div(int a,int b)
 {
-#ifdef __NARM__
     uint sign=(mc_fp_values[a].hi^mc_fp_values[b].hi)>>31;
     if(mc_fp_zero(b)){mc_fp_error=2;return mc_fp_bits(0,(sign<<31)|0x7ff00000);}
-    if(mc_fp_zero(a))return mc_fp_bits(0,sign<<31);
-    return mc_fp_native_result(mc_fp_native_value(a)/mc_fp_native_value(b));
-#else
-
-    struct MCU64 av;struct MCU64 bv;struct MCU64 q;uint borrow;int ae,be,i;
-    uint sign=(mc_fp_values[a].hi^mc_fp_values[b].hi)>>31;
-    if(mc_fp_zero(b)) {mc_fp_error=2;return mc_fp_bits(0,(sign<<31)|0x7ff00000);}
-    if(mc_fp_zero(a)) return mc_fp_bits(0,sign<<31);
-    ae=mc_fp_mant(a,&av);be=mc_fp_mant(b,&bv);
-    if(av.hi<bv.hi || (av.hi==bv.hi && av.lo<bv.lo)) {mc_u64_shift_left(&av,&av,1);ae=ae-1;}
-    q.lo=0;q.hi=0;
-    for(i=0;i<56;i=i+1)
-    {
-        mc_u64_shift_left(&q,&q,1);
-        if(av.hi>bv.hi || (av.hi==bv.hi && av.lo>=bv.lo))
-        {borrow=av.lo<bv.lo;av.lo=av.lo-bv.lo;av.hi=av.hi-bv.hi-borrow;q.lo=q.lo|1;}
-        mc_u64_shift_left(&av,&av,1);
-    }
-    if(av.lo!=0||av.hi!=0) q.lo=q.lo|1;
-    return mc_fp_pack(sign,ae-be,&q);
-
-#endif
+    mc_sd_div(mc_fp_values[a].lo,mc_fp_values[a].hi,mc_fp_values[b].lo,mc_fp_values[b].hi);
+    return mc_fp_bits(mc_sd_lo,mc_sd_hi);
 }
 int mc_fp_sqrt(int a)
 {
@@ -208,54 +379,17 @@ int mc_fp_sqrt(int a)
 }
 int mc_fp_i32(int x)
 {
-#ifdef __NARM__
     if(x==0)return 16;
-    return mc_fp_native_result((double)x);
-#else
-
-    struct MCU64 v;uint sign=x<0;uint magnitude=sign?0-(uint)x:(uint)x;int e=0;
-    if(magnitude==0) return 16;
-    v.lo=magnitude;v.hi=0;
-    while(v.hi<0x800000) {mc_u64_shift_left(&v,&v,1);e=e-1;}
-    return mc_fp_pack(sign,e+55,&v);
-
-#endif
+    mc_sd_from_i32(x);return mc_fp_bits(mc_sd_lo,mc_sd_hi);
 }
 int mc_fp_f32(float value)
 {
-#ifdef __NARM__
-    return mc_fp_native_result((double)value);
-#else
-
-    uint bits=*((uint *)&value);int e=(int)((bits>>23)&255)-127;
-    struct MCU64 v;
-    if((bits&0x7fffffff)==0) return mc_fp_bits(0,bits&0x80000000);
-    v.lo=bits&0x7fffff;v.hi=0;
-    if(e!=-127) v.lo=v.lo|0x800000;
-    else {e=-126;while(v.lo<0x800000){v.lo=v.lo<<1;e=e-1;}}
-    mc_u64_shift_left(&v,&v,32);
-    return mc_fp_pack(bits>>31,e,&v);
-
-#endif
+    mc_sd_from_f32(*((uint *)&value));return mc_fp_bits(mc_sd_lo,mc_sd_hi);
 }
 float mc_fp_to_f32(int a)
 {
-#ifdef __NARM__
-    return (float)mc_fp_native_value(a);
-#else
-
-    struct MCU64 v;int e;uint bits,rounding;
-    if(mc_fp_zero(a)) {bits=mc_fp_values[a].hi&0x80000000;return *((float *)&bits);}
-    e=mc_fp_mant(a,&v);mc_u64_shift_left(&v,&v,3);mc_fp_shr_jam(&v,29);
-    if(e<-126) {mc_fp_shr_jam(&v,-126-e);e=-126;}
-    rounding=v.lo&7;bits=v.lo>>3;
-    if(rounding>4 || (rounding==4 && (bits&1))) bits=bits+1;
-    if(bits>=0x1000000) {bits=bits>>1;e=e+1;}
-    bits=(mc_fp_values[a].hi&0x80000000)|(bits&0x7fffff)|
-        ((uint)(e>127?255:(e==-126 && bits<0x800000?0:e+127))<<23);
+    uint bits=mc_sd_to_f32(mc_fp_values[a].lo,mc_fp_values[a].hi);
     return *((float *)&bits);
-
-#endif
 }
 int mc_fp_floor(int a) { return mc_java_double_floor_i32(&mc_fp_values[a]); }
 int mc_fp_trunc(int a)

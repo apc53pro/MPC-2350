@@ -1,0 +1,4280 @@
+// demo_3d_engine9_gpu.tc - NARM port of the interactive 3D world for the Nano GPU.
+// Build with programs/build_demo_3d_engine9.ps1 from the firmware checkout.
+// Requires NARM API 1.19 and a Nano GPU bitstream with SKIP and depth DISCARD.
+// Keep floating literals suffixed with f: software double is too slow here.
+//
+// Controls:
+//   Player: W/A/S/D move; Shift runs; Space jumps; arrows look; V changes view.
+//           E uses a nearby aimed-at sphere or car. The model is third-person only.
+//   Sphere: W/S pitch; A/D yaw; Q/E roll; Left/Right LOD; F shading.
+//           Space stops; R resets; Esc exits.
+//   Car: W/S accelerate/reverse; A/D steer; arrows orbit camera; E exits.
+// Motion uses seconds, so controls have the same speed at different frame rates.
+
+#include "narm.tch"
+#include "demo_3d_engine9_gpu.tch"
+
+// NARM deliberately exposes normalized HID key IDs instead of the VM's old
+// PS/2 Set-2 key numbers. Keep the engine body identical by translating its
+// legacy constants at this one compatibility boundary.
+unsigned narmLegacyKey(unsigned scanCode) {
+    switch (scanCode) {
+        case 0x12: return NARM_KEY_LEFT_SHIFT;
+        case 0x15: return NARM_KEY_Q;
+        case 0x1B: return NARM_KEY_S;
+        case 0x1C: return NARM_KEY_A;
+        case 0x1D: return NARM_KEY_W;
+        case 0x23: return NARM_KEY_D;
+        case 0x24: return NARM_KEY_E;
+        case 0x29: return NARM_KEY_SPACE;
+        case 0x2A: return NARM_KEY_V;
+        case 0x2B: return NARM_KEY_F;
+        case 0x2D: return NARM_KEY_R;
+        case 0x59: return NARM_KEY_RIGHT_SHIFT;
+        case 0x6B: return NARM_KEY_LEFT;
+        case 0x72: return NARM_KEY_DOWN;
+        case 0x74: return NARM_KEY_RIGHT;
+        case 0x75: return NARM_KEY_UP;
+        case 0x76: return NARM_KEY_ESCAPE;
+    }
+    return 0;
+}
+
+#define key(scanCode, keyDataOut, keyPressedOut) \
+    ((keyPressedOut) = narm_key_down(narmLegacyKey(scanCode)))
+#define millis() narm_millis()
+
+// narm.tch maps sin/cos to the firmware's native float services.
+#define NARM_PI 3.14159265358979323846f
+#define NARM_HALF_PI 1.57079632679489661923f
+#define NARM_TWO_PI 6.28318530717958647692f
+
+#define TAU 6.2831853f
+#define MAX_SPEED 2.4f
+#define TORQUE 3.0f
+#define FRAME_MS 16u
+#define MAX_FRAME_MS 100u
+#define MAX_WORLD_OBJECTS 8
+#define MESH_SPHERE 0
+#define MESH_BASEPLATE 1
+#define MESH_TOWN 2
+#define MESH_CAR 3
+#define CULL_NEGATIVE_AREA DEMO_CULL_NEGATIVE
+#define SPHERE_INV_RADIUS 0.84794183f
+#define SPHERE_RADIUS 1.179326f
+#define MAX_SPHERE_LEVEL 3
+#define MAX_SPHERE_VERTICES 642
+#define MAX_SPHERE_FACES 1280
+#define EDGE_HASH_SIZE 1024
+#define EDGE_HASH_MASK 1023
+#define SHADING_UNLIT 0
+#define SHADING_FLAT 1
+#define SHADING_GOURAUD 2
+#define SKY_COLOR 0x7B
+#define BASEPLATE_HALF_SIZE 90.0f
+#define BASEPLATE_GRID_TILES 180.0f
+#define CONTROL_PLAYER 0
+#define CONTROL_SPHERE 1
+#define CONTROL_CAR 2
+#define INTERACTION_NONE 0
+#define INTERACTION_SPHERE 1
+#define INTERACTION_CAR 2
+#define PLAYER_EYE_HEIGHT 1.7f
+#define PLAYER_BODY_HEIGHT 1.8f
+#define PLAYER_RADIUS 0.30f
+#define PLAYER_SPEED 2.5f
+#define PLAYER_RUN_SPEED 5.0f
+#define PLAYER_JUMP_SPEED 5.5f
+#define PLAYER_GRAVITY -9.8f
+#define PLAYER_LOOK_SPEED 1.7f
+#define PLAYER_MAX_PITCH 1.35f
+#define PLAYER_EDGE_MARGIN 0.25f
+#define PLAYER_CAMERA_FIRST_PERSON 0
+#define PLAYER_CAMERA_THIRD_PERSON 1
+#define PLAYER_THIRD_CAMERA_DISTANCE 5.2f
+#define PLAYER_THIRD_CAMERA_TARGET_Y 1.10f
+#define PLAYER_WALK_FRAME_COUNT 4
+#define PLAYER_JUMP_FRAME_COUNT 4
+#define PLAYER_ANIMATION_IDLE 0
+#define PLAYER_ANIMATION_WALK 1
+#define PLAYER_ANIMATION_JUMP 2
+#define PLAYER_WALK_FRAME_RATE 7.0f
+#define PLAYER_JUMP_FRAME_RATE 5.0f
+#define INTERACTION_DISTANCE 4.0f
+#define TOWN_CENTER_Z 45.0f
+#define TOWN_HALF_SIZE 27.0f
+#define TOWN_ROAD_HALF_WIDTH 4.5f
+#define TOWN_ROAD_Y 0.05f
+#define TOWN_SIDEWALK_Y 0.25f
+#define TOWN_PANEL_OFFSET 0.04f
+#define TOWN_BUILDING_COUNT 12
+#define TOWN_SECTOR_COUNT 4
+#define TOWN_GROUND_REGION_COUNT 9
+#define TOWN_DRAW_ITEM_CAPACITY 21
+#define RENDER_FRUSTUM_PLANE_COUNT 6
+#define TOWN_ASPHALT_COLOR 0x49
+#define TOWN_LINE_COLOR 0xFC
+#define TOWN_SIDEWALK_COLOR 0xB6
+#define TOWN_CURB_COLOR 0x92
+#define TOWN_WINDOW_COLOR 0x2A
+#define TOWN_DOOR_COLOR 0x64
+#define TOWN_RENDER_BOUND_RADIUS 39.5f
+#define TOWN_SIDEWALK_BOUND_RADIUS 16.0f
+#define TOWN_ROAD_SEGMENT_BOUND_RADIUS 12.2f
+#define TOWN_INTERSECTION_BOUND_RADIUS 6.4f
+#define CAR_HALF_WIDTH 0.90f
+#define CAR_HALF_LENGTH 1.75f
+#define CAR_HEIGHT 1.45f
+#define CAR_COLLISION_RADIUS 1.95f
+#define CAR_INTERACTION_RADIUS 1.55f
+#define CAR_ACCELERATION 6.0f
+#define CAR_REVERSE_ACCELERATION 4.0f
+#define CAR_BRAKE_ACCELERATION 10.0f
+#define CAR_LOCKED_BRAKE_ACCELERATION 6.0f
+#define CAR_BRAKE_SLIP_START_SPEED 10.0f
+#define CAR_BRAKE_SLIP_BUILD_RATE 8.0f
+#define CAR_BRAKE_SLIP_RECOVERY_RATE 2.5f
+#define CAR_BRAKE_SLIP_STEER_LOSS 0.88f
+#define CAR_BRAKE_SLIP_WHEEL_LOCK 0.94f
+#define CAR_COAST_DRAG 2.2f
+#define CAR_MAX_FORWARD_SPEED 30.0f
+#define CAR_MAX_REVERSE_SPEED -4.0f
+#define CAR_FRONT_AXLE_Z 1.08f
+#define CAR_REAR_AXLE_Z -1.08f
+#define CAR_HALF_TRACK 0.94f
+#define CAR_WHEELBASE (CAR_FRONT_AXLE_Z - CAR_REAR_AXLE_Z)
+#define CAR_TRACK_WIDTH (CAR_HALF_TRACK * 2.0f)
+#define CAR_WHEEL_DIAMETER 0.72f
+#define CAR_WHEEL_RADIUS (CAR_WHEEL_DIAMETER * 0.5f)
+#define CAR_WHEEL_WIDTH 0.22f
+#define CAR_MAX_STEER_ANGLE 0.56f
+#define CAR_STEER_INPUT_RATE 1.40f
+#define CAR_STEER_RETURN_RATE 1.80f
+#define CAR_CAMERA_DISTANCE 5.0f
+#define CAR_CAMERA_TARGET_HEIGHT 0.70f
+#define CAR_CAMERA_DEFAULT_PITCH 0.40f
+#define CAR_CAMERA_MIN_PITCH 0.14f
+#define CAR_CAMERA_MAX_PITCH 0.85f
+#define CAR_CAMERA_ORBIT_SPEED 1.35f
+#define CAR_CAMERA_PITCH_SPEED 0.85f
+#define WHEEL_OCTAGON_VERTICES 8
+#define CAR_WHEEL_COUNT 4
+#define CAR_WHEEL_FRONT_LEFT 0
+#define CAR_WHEEL_FRONT_RIGHT 1
+#define CAR_WHEEL_REAR_LEFT 2
+#define CAR_WHEEL_REAR_RIGHT 3
+#define CAR_PHYSICS_SUBSTEPS 3
+#define CAR_SUSPENSION_MOUNT_Y 0.78f
+#define CAR_SUSPENSION_REST_LENGTH 0.42f
+#define CAR_SUSPENSION_MIN_LENGTH 0.20f
+#define CAR_SUSPENSION_MAX_LENGTH 0.68f
+#define CAR_SUSPENSION_SPRING 30.0f
+#define CAR_SUSPENSION_DAMPING 5.0f
+#define CAR_SUSPENSION_MAX_SPEED 4.0f
+#define CAR_SUSPENSION_MAX_FORCE 12.0f
+#define CAR_BODY_MASS 1.0f
+#define CAR_BODY_GRAVITY -9.8f
+#define CAR_PITCH_INERTIA 1.65f
+#define CAR_ROLL_INERTIA 1.20f
+#define CAR_ANGULAR_DAMPING 2.4f
+#define CAR_MAX_ANGULAR_SPEED 2.5f
+#define CAR_BODY_CONTACT_ANGLE_GAIN 0.35f
+#define CAR_MAX_TIRE_LATERAL_ACCELERATION 20.0f
+#define CAR_MAX_BODY_LATERAL_ACCELERATION 8.0f
+#define CAR_REST_LINEAR_EPSILON 0.012f
+#define CAR_REST_ANGULAR_EPSILON 0.012f
+#define CAR_REST_ANGLE_EPSILON 0.003f
+#define CAR_CENTER_OF_MASS_HEIGHT 0.62f
+#define CAR_BODY_BOTTOM_Y 0.18f
+#define CAR_BODY_TOP_Y 0.92f
+#define CAR_WHEEL_WELL_CENTER_Y 0.44f
+#define CAR_WHEEL_WELL_RADIUS 0.52f
+#define CAR_MAX_BODY_TILT 0.34f
+#define CAR_MAX_CLIMB_HEIGHT 0.31f
+#define CAR_RENDER_BOUND_RADIUS 2.8f
+
+// Projection uses the original logical coordinates, scaled to 640x480 by the backend.
+// These are the four view-plane slopes, with slightly oversized sphere-plane
+// factors to make the coarse culling conservative at screen edges.
+#define VIEW_LEFT_SLOPE 0.640f
+#define VIEW_RIGHT_SLOPE 0.636f
+#define VIEW_TOP_SLOPE 0.504f
+#define VIEW_BOTTOM_SLOPE 0.452f
+#define VIEW_HORIZONTAL_RADIUS_SCALE 1.21f
+#define VIEW_VERTICAL_RADIUS_SCALE 1.15f
+
+struct WorldObject {
+    int active;
+    int meshId;
+
+    float x;
+    float y;
+    float z;
+
+    float angleX;
+    float angleY;
+    float angleZ;
+
+    float scale;
+
+    float angularVelocityX;
+    float angularVelocityY;
+    float angularVelocityZ;
+};
+
+struct Camera3D {
+    float x;
+    float y;
+    float z;
+
+    float angleX;
+    float angleY;
+    float angleZ;
+
+    float focalX;
+    float focalY;
+    float centerX;
+    float centerY;
+    float nearZ;
+    float farZ;
+};
+
+struct DirectionalLight {
+    float x;
+    float y;
+    float z;
+    float ambient;
+    float diffuse;
+};
+
+float ox[MAX_SPHERE_VERTICES];
+float oy[MAX_SPHERE_VERTICES];
+float oz[MAX_SPHERE_VERTICES];
+
+float bright[MAX_SPHERE_VERTICES];
+
+int f0[MAX_SPHERE_FACES];
+int f1[MAX_SPHERE_FACES];
+int f2[MAX_SPHERE_FACES];
+
+float faceNormalX[MAX_SPHERE_FACES];
+float faceNormalY[MAX_SPHERE_FACES];
+float faceNormalZ[MAX_SPHERE_FACES];
+int faceColorIsland[MAX_SPHERE_FACES];
+
+int sphereIslandR[20];
+int sphereIslandG[20];
+int sphereIslandB[20];
+
+int edgeHashKey[EDGE_HASH_SIZE];
+int edgeHashMidpoint[EDGE_HASH_SIZE];
+
+int sphereVertexCount;
+int sphereFaceCount;
+int sphereSubdivisionLevel;
+int sphereShadingMode;
+float sphereLocalLightX;
+float sphereLocalLightY;
+float sphereLocalLightZ;
+
+struct WorldObject worldObjects[MAX_WORLD_OBJECTS];
+int worldObjectCount;
+int controlledObject;
+int baseplateObject;
+int townObject;
+int carObject;
+
+float townBuildingX[TOWN_BUILDING_COUNT];
+float townBuildingZ[TOWN_BUILDING_COUNT];
+float townBuildingHalfX[TOWN_BUILDING_COUNT];
+float townBuildingHalfZ[TOWN_BUILDING_COUNT];
+float townBuildingHeight[TOWN_BUILDING_COUNT];
+float townBuildingRenderRadius[TOWN_BUILDING_COUNT];
+int townBuildingR[TOWN_BUILDING_COUNT];
+int townBuildingG[TOWN_BUILDING_COUNT];
+int townBuildingB[TOWN_BUILDING_COUNT];
+
+// Four three-building sector bounds provide a cheap first visibility tier.
+// Ground regions are kept separately so every opaque town item can share one
+// camera-distance ordering after exact frustum rejection.
+float townSectorX0[TOWN_SECTOR_COUNT];
+float townSectorY0[TOWN_SECTOR_COUNT];
+float townSectorZ0[TOWN_SECTOR_COUNT];
+float townSectorX1[TOWN_SECTOR_COUNT];
+float townSectorY1[TOWN_SECTOR_COUNT];
+float townSectorZ1[TOWN_SECTOR_COUNT];
+float townGroundX0[TOWN_GROUND_REGION_COUNT];
+float townGroundY0[TOWN_GROUND_REGION_COUNT];
+float townGroundZ0[TOWN_GROUND_REGION_COUNT];
+float townGroundX1[TOWN_GROUND_REGION_COUNT];
+float townGroundY1[TOWN_GROUND_REGION_COUNT];
+float townGroundZ1[TOWN_GROUND_REGION_COUNT];
+int townDrawItemOrder[TOWN_DRAW_ITEM_CAPACITY];
+float townDrawItemDistance[TOWN_DRAW_ITEM_CAPACITY];
+
+// Frustum planes transformed into the current object's local coordinates.
+// Each plane is ax + by + cz + d >= 0 for points inside the view.
+float renderFrustumPlaneX[RENDER_FRUSTUM_PLANE_COUNT];
+float renderFrustumPlaneY[RENDER_FRUSTUM_PLANE_COUNT];
+float renderFrustumPlaneZ[RENDER_FRUSTUM_PLANE_COUNT];
+float renderFrustumPlaneD[RENDER_FRUSTUM_PLANE_COUNT];
+
+struct Camera3D worldCamera;
+struct DirectionalLight worldLight;
+
+// Reusable affine matrices. Rows are packed as 3x4 floats.
+float rotationScratch[9];
+float objectWorldMatrix[12];
+float cameraViewMatrix[12];
+
+// Native renderer transform: 3x4 model-view plus six projection values.
+float renderTransform[18];
+
+// Cached camera-to-world basis. +Z is forward and +Y is up.
+float cameraRightX;
+float cameraRightY;
+float cameraRightZ;
+float cameraUpX;
+float cameraUpY;
+float cameraUpZ;
+float cameraForwardX;
+float cameraForwardY;
+float cameraForwardZ;
+float cameraWalkForwardX;
+float cameraWalkForwardZ;
+int cameraBasisDirty;
+
+// Camera position transformed into town-local space once per visible town.
+// This lets simple buildings reject their back-facing walls before issuing
+// native draw opcodes.
+float townRenderCameraX;
+float townRenderCameraY;
+float townRenderCameraZ;
+
+int controlMode;
+int interactionAvailable;
+int interactionKeyWasDown;
+int escapeKeyWasDown;
+int objectEBlocked;
+int sphereLodDownWasDown;
+int sphereLodUpWasDown;
+int sphereShadingKeyWasDown;
+int jumpKeyWasDown;
+int cameraModeKeyWasDown;
+float playerVerticalVelocity;
+int playerGrounded;
+float playerX;
+float playerFeetY;
+float playerZ;
+float playerFacingYaw;
+int playerCameraMode;
+int playerMoving;
+float playerMoveSpeedScale;
+int playerAnimationState;
+float playerAnimationCursor;
+float playerPoseLeftArmX;
+float playerPoseRightArmX;
+float playerPoseLeftLegX;
+float playerPoseRightLegX;
+float playerPoseLeftArmZ;
+float playerPoseRightArmZ;
+float playerPoseBodyBob;
+float playerRenderSinYaw;
+float playerRenderCosYaw;
+
+// Four-pose block-character clips. The cursor advances in fractional frame
+// units and the sampled pose is linearly interpolated every update.
+float playerWalkLeftArmX[PLAYER_WALK_FRAME_COUNT] = {-0.62f, 0.0f, 0.62f, 0.0f};
+float playerWalkRightArmX[PLAYER_WALK_FRAME_COUNT] = {0.62f, 0.0f, -0.62f, 0.0f};
+float playerWalkLeftLegX[PLAYER_WALK_FRAME_COUNT] = {0.62f, 0.0f, -0.62f, 0.0f};
+float playerWalkRightLegX[PLAYER_WALK_FRAME_COUNT] = {-0.62f, 0.0f, 0.62f, 0.0f};
+float playerWalkBodyBob[PLAYER_WALK_FRAME_COUNT] = {0.0f, 0.045f, 0.0f, 0.045f};
+
+float playerJumpLeftArmX[PLAYER_JUMP_FRAME_COUNT] = {-0.20f, -0.45f, -0.30f, 0.15f};
+float playerJumpRightArmX[PLAYER_JUMP_FRAME_COUNT] = {-0.20f, -0.45f, -0.30f, 0.15f};
+float playerJumpLeftLegX[PLAYER_JUMP_FRAME_COUNT] = {0.12f, 0.25f, 0.12f, -0.12f};
+float playerJumpRightLegX[PLAYER_JUMP_FRAME_COUNT] = {-0.12f, -0.25f, -0.12f, 0.12f};
+float playerJumpLeftArmZ[PLAYER_JUMP_FRAME_COUNT] = {-0.18f, -0.72f, -0.92f, -0.35f};
+float playerJumpRightArmZ[PLAYER_JUMP_FRAME_COUNT] = {0.18f, 0.72f, 0.92f, 0.35f};
+float playerJumpBodyBob[PLAYER_JUMP_FRAME_COUNT] = {0.0f, 0.05f, 0.08f, 0.0f};
+float carSpeed;
+float carSteeringAngle;
+float carFrontLeftSteerAngle;
+float carFrontRightSteerAngle;
+float carWheelSpinFrontLeft;
+float carWheelSpinFrontRight;
+float carWheelSpinRearLeft;
+float carWheelSpinRearRight;
+float carCameraYawOffset;
+float carCameraPitch;
+float carBodyVerticalVelocity;
+float carPitchVelocity;
+float carRollVelocity;
+float carLastLongitudinalAcceleration;
+float carLastLateralAcceleration;
+float carBrakeSlip;
+int carGroundedWheelCount;
+float carSuspensionLength[CAR_WHEEL_COUNT];
+float carSuspensionCompression[CAR_WHEEL_COUNT];
+float carWheelGroundY[CAR_WHEEL_COUNT];
+int carWheelGrounded[CAR_WHEEL_COUNT];
+
+float wheelOctagonY[WHEEL_OCTAGON_VERTICES];
+float wheelOctagonZ[WHEEL_OCTAGON_VERTICES];
+float wheelRingLeftX[WHEEL_OCTAGON_VERTICES];
+float wheelRingLeftY[WHEEL_OCTAGON_VERTICES];
+float wheelRingLeftZ[WHEEL_OCTAGON_VERTICES];
+float wheelRingRightX[WHEEL_OCTAGON_VERTICES];
+float wheelRingRightY[WHEEL_OCTAGON_VERTICES];
+float wheelRingRightZ[WHEEL_OCTAGON_VERTICES];
+float wheelHubX[WHEEL_OCTAGON_VERTICES];
+float wheelHubY[WHEEL_OCTAGON_VERTICES];
+float wheelHubZ[WHEEL_OCTAGON_VERTICES];
+float wheelPreparedSteerSin;
+float wheelPreparedSteerCos;
+
+int keyData;
+int keyPressed;
+
+uint fpsLastMs;
+uint fpsFrameCount;
+uint fpsValue;
+
+// One one-unit grid cell: medium-gray north/west edges, white interior.
+// Four low-byte-first RGB332 texels are packed into each uint word.
+uint baseplateTexture[64] = {
+    0x92929292u, 0x92929292u, 0x92929292u, 0x92929292u,
+    0xFFFFFF92u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+    0xFFFFFF92u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+    0xFFFFFF92u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+    0xFFFFFF92u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+    0xFFFFFF92u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+    0xFFFFFF92u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+    0xFFFFFF92u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+    0xFFFFFF92u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+    0xFFFFFF92u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+    0xFFFFFF92u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+    0xFFFFFF92u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+    0xFFFFFF92u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+    0xFFFFFF92u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+    0xFFFFFF92u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
+    0xFFFFFF92u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu
+};
+
+float vectorLength3(float x, float y, float z);
+
+void setTownBuilding(int id, float x, float z, float halfX, float halfZ,
+                     float height, int r, int g, int b) {
+    townBuildingX[id] = x;
+    townBuildingZ[id] = z;
+    townBuildingHalfX[id] = halfX;
+    townBuildingHalfZ[id] = halfZ;
+    townBuildingHeight[id] = height;
+    townBuildingRenderRadius[id] =
+        vectorLength3(halfX + TOWN_PANEL_OFFSET,
+                      height * 0.5f,
+                      halfZ + TOWN_PANEL_OFFSET);
+    townBuildingR[id] = r;
+    townBuildingG[id] = g;
+    townBuildingB[id] = b;
+}
+
+void initTown() {
+    int i;
+    int sector;
+    int first;
+    float x0;
+    float y0;
+    float z0;
+    float x1;
+    float y1;
+    float z1;
+
+    // Three simple buildings in each quadrant around the crossed roads.
+    setTownBuilding(0, -10.0f, -10.0f, 4.0f, 4.0f, 6.0f, 5, 2, 1);
+    setTownBuilding(1, -20.0f, -10.0f, 3.0f, 4.0f, 8.0f, 6, 4, 1);
+    setTownBuilding(2, -14.0f, -20.0f, 8.0f, 3.0f, 5.0f, 5, 4, 2);
+
+    setTownBuilding(3, 10.0f, -10.0f, 4.0f, 4.0f, 7.0f, 3, 4, 1);
+    setTownBuilding(4, 20.0f, -10.0f, 3.0f, 4.0f, 5.5f, 2, 4, 2);
+    setTownBuilding(5, 14.0f, -20.0f, 8.0f, 3.0f, 8.5f, 3, 4, 2);
+
+    setTownBuilding(6, -10.0f, 10.0f, 4.0f, 4.0f, 5.0f, 2, 3, 2);
+    setTownBuilding(7, -20.0f, 10.0f, 3.0f, 4.0f, 7.5f, 4, 2, 2);
+    setTownBuilding(8, -14.0f, 20.0f, 8.0f, 3.0f, 6.5f, 5, 2, 2);
+
+    setTownBuilding(9, 10.0f, 10.0f, 4.0f, 4.0f, 8.0f, 5, 3, 1);
+    setTownBuilding(10, 20.0f, 10.0f, 3.0f, 4.0f, 6.0f, 6, 5, 2);
+    setTownBuilding(11, 14.0f, 20.0f, 8.0f, 3.0f, 5.5f, 4, 4, 2);
+
+    // Exact bounds for the nine non-overlapping ground regions.
+    townGroundX0[0] = -TOWN_HALF_SIZE; townGroundZ0[0] = -TOWN_HALF_SIZE;
+    townGroundX1[0] = -TOWN_ROAD_HALF_WIDTH; townGroundZ1[0] = -TOWN_ROAD_HALF_WIDTH;
+    townGroundX0[1] = TOWN_ROAD_HALF_WIDTH; townGroundZ0[1] = -TOWN_HALF_SIZE;
+    townGroundX1[1] = TOWN_HALF_SIZE; townGroundZ1[1] = -TOWN_ROAD_HALF_WIDTH;
+    townGroundX0[2] = -TOWN_HALF_SIZE; townGroundZ0[2] = TOWN_ROAD_HALF_WIDTH;
+    townGroundX1[2] = -TOWN_ROAD_HALF_WIDTH; townGroundZ1[2] = TOWN_HALF_SIZE;
+    townGroundX0[3] = TOWN_ROAD_HALF_WIDTH; townGroundZ0[3] = TOWN_ROAD_HALF_WIDTH;
+    townGroundX1[3] = TOWN_HALF_SIZE; townGroundZ1[3] = TOWN_HALF_SIZE;
+    for (i = 0; i < 4; i = i + 1) {
+        townGroundY0[i] = 0.0f;
+        townGroundY1[i] = TOWN_SIDEWALK_Y;
+    }
+
+    townGroundX0[4] = -TOWN_ROAD_HALF_WIDTH; townGroundZ0[4] = -TOWN_HALF_SIZE;
+    townGroundX1[4] = TOWN_ROAD_HALF_WIDTH; townGroundZ1[4] = -TOWN_ROAD_HALF_WIDTH;
+    townGroundX0[5] = -TOWN_ROAD_HALF_WIDTH; townGroundZ0[5] = TOWN_ROAD_HALF_WIDTH;
+    townGroundX1[5] = TOWN_ROAD_HALF_WIDTH; townGroundZ1[5] = TOWN_HALF_SIZE;
+    townGroundX0[6] = -TOWN_HALF_SIZE; townGroundZ0[6] = -TOWN_ROAD_HALF_WIDTH;
+    townGroundX1[6] = -TOWN_ROAD_HALF_WIDTH; townGroundZ1[6] = TOWN_ROAD_HALF_WIDTH;
+    townGroundX0[7] = TOWN_ROAD_HALF_WIDTH; townGroundZ0[7] = -TOWN_ROAD_HALF_WIDTH;
+    townGroundX1[7] = TOWN_HALF_SIZE; townGroundZ1[7] = TOWN_ROAD_HALF_WIDTH;
+    townGroundX0[8] = -TOWN_ROAD_HALF_WIDTH; townGroundZ0[8] = -TOWN_ROAD_HALF_WIDTH;
+    townGroundX1[8] = TOWN_ROAD_HALF_WIDTH; townGroundZ1[8] = TOWN_ROAD_HALF_WIDTH;
+    for (i = 4; i < TOWN_GROUND_REGION_COUNT; i = i + 1) {
+        townGroundY0[i] = TOWN_ROAD_Y;
+        townGroundY1[i] = TOWN_ROAD_Y;
+    }
+
+    // Each sector is the exact union AABB of its three buildings, including
+    // the small facade-panel offsets.
+    for (sector = 0; sector < TOWN_SECTOR_COUNT; sector = sector + 1) {
+        first = sector * 3;
+        townSectorX0[sector] = townBuildingX[first] - townBuildingHalfX[first] - TOWN_PANEL_OFFSET;
+        townSectorY0[sector] = TOWN_SIDEWALK_Y;
+        townSectorZ0[sector] = townBuildingZ[first] - townBuildingHalfZ[first] - TOWN_PANEL_OFFSET;
+        townSectorX1[sector] = townBuildingX[first] + townBuildingHalfX[first] + TOWN_PANEL_OFFSET;
+        townSectorY1[sector] = TOWN_SIDEWALK_Y + townBuildingHeight[first];
+        townSectorZ1[sector] = townBuildingZ[first] + townBuildingHalfZ[first] + TOWN_PANEL_OFFSET;
+        for (i = first + 1; i < first + 3; i = i + 1) {
+            x0 = townBuildingX[i] - townBuildingHalfX[i] - TOWN_PANEL_OFFSET;
+            y0 = TOWN_SIDEWALK_Y;
+            z0 = townBuildingZ[i] - townBuildingHalfZ[i] - TOWN_PANEL_OFFSET;
+            x1 = townBuildingX[i] + townBuildingHalfX[i] + TOWN_PANEL_OFFSET;
+            y1 = TOWN_SIDEWALK_Y + townBuildingHeight[i];
+            z1 = townBuildingZ[i] + townBuildingHalfZ[i] + TOWN_PANEL_OFFSET;
+            if (x0 < townSectorX0[sector]) townSectorX0[sector] = x0;
+            if (y0 < townSectorY0[sector]) townSectorY0[sector] = y0;
+            if (z0 < townSectorZ0[sector]) townSectorZ0[sector] = z0;
+            if (x1 > townSectorX1[sector]) townSectorX1[sector] = x1;
+            if (y1 > townSectorY1[sector]) townSectorY1[sector] = y1;
+            if (z1 > townSectorZ1[sector]) townSectorZ1[sector] = z1;
+        }
+    }
+}
+
+float vectorLength3(float x, float y, float z) {
+    float ax = x;
+    float ay = y;
+    float az = z;
+    float largest;
+    float lengthSquared;
+    float guess;
+    int i;
+
+    if (ax < 0.0f) ax = -ax;
+    if (ay < 0.0f) ay = -ay;
+    if (az < 0.0f) az = -az;
+
+    largest = ax;
+    if (ay > largest) largest = ay;
+    if (az > largest) largest = az;
+    if (largest == 0.0f) return 0.0f;
+
+    lengthSquared = (x * x) + (y * y) + (z * z);
+    guess = largest * 1.5f;
+    for (i = 0; i < 4; i = i + 1) {
+        guess = 0.5f * (guess + (lengthSquared / guess));
+    }
+    return guess;
+}
+
+void initSpherePalette() {
+    sphereIslandR[0] = 7; sphereIslandG[0] = 1; sphereIslandB[0] = 1;
+    sphereIslandR[1] = 7; sphereIslandG[1] = 4; sphereIslandB[1] = 0;
+    sphereIslandR[2] = 7; sphereIslandG[2] = 7; sphereIslandB[2] = 0;
+    sphereIslandR[3] = 2; sphereIslandG[3] = 7; sphereIslandB[3] = 1;
+    sphereIslandR[4] = 0; sphereIslandG[4] = 7; sphereIslandB[4] = 3;
+    sphereIslandR[5] = 0; sphereIslandG[5] = 4; sphereIslandB[5] = 3;
+    sphereIslandR[6] = 1; sphereIslandG[6] = 2; sphereIslandB[6] = 3;
+    sphereIslandR[7] = 3; sphereIslandG[7] = 0; sphereIslandB[7] = 3;
+    sphereIslandR[8] = 7; sphereIslandG[8] = 0; sphereIslandB[8] = 3;
+    sphereIslandR[9] = 7; sphereIslandG[9] = 2; sphereIslandB[9] = 2;
+    sphereIslandR[10] = 7; sphereIslandG[10] = 1; sphereIslandB[10] = 1;
+    sphereIslandR[11] = 7; sphereIslandG[11] = 4; sphereIslandB[11] = 0;
+    sphereIslandR[12] = 7; sphereIslandG[12] = 7; sphereIslandB[12] = 0;
+    sphereIslandR[13] = 2; sphereIslandG[13] = 7; sphereIslandB[13] = 1;
+    sphereIslandR[14] = 0; sphereIslandG[14] = 7; sphereIslandB[14] = 3;
+    sphereIslandR[15] = 0; sphereIslandG[15] = 4; sphereIslandB[15] = 3;
+    sphereIslandR[16] = 1; sphereIslandG[16] = 2; sphereIslandB[16] = 3;
+    sphereIslandR[17] = 3; sphereIslandG[17] = 0; sphereIslandB[17] = 3;
+    sphereIslandR[18] = 7; sphereIslandG[18] = 0; sphereIslandB[18] = 3;
+    sphereIslandR[19] = 7; sphereIslandG[19] = 2; sphereIslandB[19] = 2;
+}
+
+void initCarMesh() {
+    // Unit octagon in the wheel's Y/Z plane. Rolling rotates this ring around
+    // its X axle; steering then rotates the complete wheel around local Y.
+    wheelOctagonY[0] = 1.0f;         wheelOctagonZ[0] = 0.0f;
+    wheelOctagonY[1] = 0.70710678f;  wheelOctagonZ[1] = 0.70710678f;
+    wheelOctagonY[2] = 0.0f;         wheelOctagonZ[2] = 1.0f;
+    wheelOctagonY[3] = -0.70710678f; wheelOctagonZ[3] = 0.70710678f;
+    wheelOctagonY[4] = -1.0f;        wheelOctagonZ[4] = 0.0f;
+    wheelOctagonY[5] = -0.70710678f; wheelOctagonZ[5] = -0.70710678f;
+    wheelOctagonY[6] = 0.0f;         wheelOctagonZ[6] = -1.0f;
+    wheelOctagonY[7] = 0.70710678f;  wheelOctagonZ[7] = -0.70710678f;
+}
+
+void initSphereBase() {
+    int i;
+
+    ox[0] = -0.62000000f; oy[0] = 1.00320000f; oz[0] = 0.00000000f;
+    ox[1] = 0.62000000f; oy[1] = 1.00320000f; oz[1] = 0.00000000f;
+    ox[2] = -0.62000000f; oy[2] = -1.00320000f; oz[2] = 0.00000000f;
+    ox[3] = 0.62000000f; oy[3] = -1.00320000f; oz[3] = 0.00000000f;
+    ox[4] = 0.00000000f; oy[4] = -0.62000000f; oz[4] = 1.00320000f;
+    ox[5] = 0.00000000f; oy[5] = 0.62000000f; oz[5] = 1.00320000f;
+    ox[6] = 0.00000000f; oy[6] = -0.62000000f; oz[6] = -1.00320000f;
+    ox[7] = 0.00000000f; oy[7] = 0.62000000f; oz[7] = -1.00320000f;
+    ox[8] = 1.00320000f; oy[8] = 0.00000000f; oz[8] = -0.62000000f;
+    ox[9] = 1.00320000f; oy[9] = 0.00000000f; oz[9] = 0.62000000f;
+    ox[10] = -1.00320000f; oy[10] = 0.00000000f; oz[10] = -0.62000000f;
+    ox[11] = -1.00320000f; oy[11] = 0.00000000f; oz[11] = 0.62000000f;
+
+    f0[0] = 0; f1[0] = 11; f2[0] = 5;
+    f0[1] = 0; f1[1] = 5; f2[1] = 1;
+    f0[2] = 0; f1[2] = 1; f2[2] = 7;
+    f0[3] = 0; f1[3] = 7; f2[3] = 10;
+    f0[4] = 0; f1[4] = 10; f2[4] = 11;
+    f0[5] = 1; f1[5] = 5; f2[5] = 9;
+    f0[6] = 5; f1[6] = 11; f2[6] = 4;
+    f0[7] = 11; f1[7] = 10; f2[7] = 2;
+    f0[8] = 10; f1[8] = 7; f2[8] = 6;
+    f0[9] = 7; f1[9] = 1; f2[9] = 8;
+    f0[10] = 3; f1[10] = 9; f2[10] = 4;
+    f0[11] = 3; f1[11] = 4; f2[11] = 2;
+    f0[12] = 3; f1[12] = 2; f2[12] = 6;
+    f0[13] = 3; f1[13] = 6; f2[13] = 8;
+    f0[14] = 3; f1[14] = 8; f2[14] = 9;
+    f0[15] = 4; f1[15] = 9; f2[15] = 5;
+    f0[16] = 2; f1[16] = 4; f2[16] = 11;
+    f0[17] = 6; f1[17] = 2; f2[17] = 10;
+    f0[18] = 8; f1[18] = 6; f2[18] = 7;
+    f0[19] = 9; f1[19] = 8; f2[19] = 1;
+
+    for (i = 0; i < 20; i = i + 1) {
+        faceColorIsland[i] = i;
+    }
+
+    sphereVertexCount = 12;
+    sphereFaceCount = 20;
+}
+
+void clearEdgeHash() {
+    int i;
+    for (i = 0; i < EDGE_HASH_SIZE; i = i + 1) {
+        edgeHashKey[i] = 0;
+    }
+}
+
+int sphereMidpoint(int first, int second) {
+    int low;
+    int high;
+    int keyValue;
+    int slot;
+    int midpoint;
+    float x;
+    float y;
+    float z;
+    float length;
+    float scale;
+
+    low = first;
+    high = second;
+    if (low > high) {
+        low = second;
+        high = first;
+    }
+
+    keyValue = (low * MAX_SPHERE_VERTICES) + high + 1;
+    slot = (keyValue * 37) & EDGE_HASH_MASK;
+    while (edgeHashKey[slot] != 0) {
+        if (edgeHashKey[slot] == keyValue) {
+            return edgeHashMidpoint[slot];
+        }
+        slot = (slot + 1) & EDGE_HASH_MASK;
+    }
+
+    midpoint = sphereVertexCount;
+    sphereVertexCount = sphereVertexCount + 1;
+
+    x = (ox[first] + ox[second]) * 0.5f;
+    y = (oy[first] + oy[second]) * 0.5f;
+    z = (oz[first] + oz[second]) * 0.5f;
+    length = vectorLength3(x, y, z);
+    scale = SPHERE_RADIUS / length;
+
+    ox[midpoint] = x * scale;
+    oy[midpoint] = y * scale;
+    oz[midpoint] = z * scale;
+    edgeHashKey[slot] = keyValue;
+    edgeHashMidpoint[slot] = midpoint;
+    return midpoint;
+}
+
+void subdivideSphereOnce() {
+    int oldFaceCount = sphereFaceCount;
+    int i;
+    int a;
+    int b;
+    int c;
+    int ab;
+    int bc;
+    int ca;
+    int out;
+    int colorIsland;
+
+    clearEdgeHash();
+
+    // Expand backward so the output can safely reuse the face arrays in place.
+    for (i = oldFaceCount - 1; i >= 0; i = i - 1) {
+        a = f0[i];
+        b = f1[i];
+        c = f2[i];
+        colorIsland = faceColorIsland[i];
+        ab = sphereMidpoint(a, b);
+        bc = sphereMidpoint(b, c);
+        ca = sphereMidpoint(c, a);
+        out = i * 4;
+
+        f0[out] = a;       f1[out] = ab;      f2[out] = ca;
+        f0[out + 1] = b;   f1[out + 1] = bc;  f2[out + 1] = ab;
+        f0[out + 2] = c;   f1[out + 2] = ca;  f2[out + 2] = bc;
+        f0[out + 3] = ab;  f1[out + 3] = bc;  f2[out + 3] = ca;
+        faceColorIsland[out] = colorIsland;
+        faceColorIsland[out + 1] = colorIsland;
+        faceColorIsland[out + 2] = colorIsland;
+        faceColorIsland[out + 3] = colorIsland;
+    }
+
+    sphereFaceCount = oldFaceCount * 4;
+}
+
+void rebuildSphereFaceNormals() {
+    int i;
+    int a;
+    int b;
+    int c;
+    float abX;
+    float abY;
+    float abZ;
+    float acX;
+    float acY;
+    float acZ;
+    float normalX;
+    float normalY;
+    float normalZ;
+    float length;
+
+    for (i = 0; i < sphereFaceCount; i = i + 1) {
+        a = f0[i];
+        b = f1[i];
+        c = f2[i];
+        abX = ox[b] - ox[a];
+        abY = oy[b] - oy[a];
+        abZ = oz[b] - oz[a];
+        acX = ox[c] - ox[a];
+        acY = oy[c] - oy[a];
+        acZ = oz[c] - oz[a];
+
+        normalX = (abY * acZ) - (abZ * acY);
+        normalY = (abZ * acX) - (abX * acZ);
+        normalZ = (abX * acY) - (abY * acX);
+        length = vectorLength3(normalX, normalY, normalZ);
+        faceNormalX[i] = normalX / length;
+        faceNormalY[i] = normalY / length;
+        faceNormalZ[i] = normalZ / length;
+    }
+}
+
+void generateSphere(int targetLevel) {
+    int level;
+
+    if (targetLevel < 0) targetLevel = 0;
+    if (targetLevel > MAX_SPHERE_LEVEL) targetLevel = MAX_SPHERE_LEVEL;
+
+    initSphereBase();
+    for (level = 0; level < targetLevel; level = level + 1) {
+        subdivideSphereOnce();
+    }
+    sphereSubdivisionLevel = targetLevel;
+    rebuildSphereFaceNormals();
+}
+
+void initMesh() {
+    initSpherePalette();
+    initCarMesh();
+    sphereShadingMode = SHADING_GOURAUD;
+    generateSphere(0);
+}
+
+int addWorldObject(int meshId) {
+    int id;
+
+    if (worldObjectCount >= MAX_WORLD_OBJECTS) {
+        return -1;
+    }
+
+    id = worldObjectCount;
+    worldObjectCount = worldObjectCount + 1;
+
+    worldObjects[id].active = 1;
+    worldObjects[id].meshId = meshId;
+    worldObjects[id].x = 0.0f;
+    worldObjects[id].y = 0.0f;
+    worldObjects[id].z = 0.0f;
+    worldObjects[id].angleX = 0.0f;
+    worldObjects[id].angleY = 0.0f;
+    worldObjects[id].angleZ = 0.0f;
+    worldObjects[id].scale = 1.0f;
+    worldObjects[id].angularVelocityX = 0.0f;
+    worldObjects[id].angularVelocityY = 0.0f;
+    worldObjects[id].angularVelocityZ = 0.0f;
+
+    return id;
+}
+
+void ensureCameraBasis();
+void buildCameraViewMatrix();
+void buildRotationMatrix(float angleX, float angleY, float angleZ,
+                         float *matrix);
+void buildCarRotationMatrix(float angleX, float angleY, float angleZ,
+                            float *matrix);
+float wrapPositiveAngle(float angle);
+
+void resetPlayerState() {
+    playerX = 0.0f;
+    playerFeetY = 0.0f;
+    playerZ = -4.6f;
+    playerFacingYaw = 0.0f;
+    playerCameraMode = PLAYER_CAMERA_FIRST_PERSON;
+    playerMoving = 0;
+    playerMoveSpeedScale = 1.0f;
+    playerAnimationState = PLAYER_ANIMATION_IDLE;
+    playerAnimationCursor = 0.0f;
+    playerPoseLeftArmX = 0.0f;
+    playerPoseRightArmX = 0.0f;
+    playerPoseLeftLegX = 0.0f;
+    playerPoseRightLegX = 0.0f;
+    playerPoseLeftArmZ = 0.0f;
+    playerPoseRightArmZ = 0.0f;
+    playerPoseBodyBob = 0.0f;
+
+    worldCamera.x = playerX;
+    worldCamera.y = playerFeetY + PLAYER_EYE_HEIGHT;
+    worldCamera.z = playerZ;
+    worldCamera.angleX = 0.0f;
+    worldCamera.angleY = 0.0f;
+    worldCamera.angleZ = 0.0f;
+    worldCamera.focalX = 250.0f;
+    worldCamera.focalY = 250.0f;
+    worldCamera.centerX = 160.0f;
+    worldCamera.centerY = 126.0f;
+    worldCamera.nearZ = DEMO_NEAR_Z;
+    worldCamera.farZ = DEMO_FAR_Z;
+
+    cameraBasisDirty = 1;
+    playerVerticalVelocity = 0.0f;
+    playerGrounded = 1;
+    jumpKeyWasDown = 0;
+    cameraModeKeyWasDown = 0;
+}
+
+void resetSphereState() {
+    worldObjects[controlledObject].x = 0.0f;
+    worldObjects[controlledObject].y = 1.3f;
+    worldObjects[controlledObject].z = 0.0f;
+    worldObjects[controlledObject].angleX = 0.42f;
+    worldObjects[controlledObject].angleY = 0.75f;
+    worldObjects[controlledObject].angleZ = 0.18f;
+    worldObjects[controlledObject].scale = 1.0f;
+
+    // Radians/second, preserving the original gentle idle spin.
+    worldObjects[controlledObject].angularVelocityX = 0.30f;
+    worldObjects[controlledObject].angularVelocityY = 0.39f;
+    worldObjects[controlledObject].angularVelocityZ = 0.21f;
+}
+
+void resetBaseplateState() {
+    worldObjects[baseplateObject].active = 1;
+    worldObjects[baseplateObject].x = 0.0f;
+    worldObjects[baseplateObject].y = 0.0f;
+    worldObjects[baseplateObject].z = 0.0f;
+    worldObjects[baseplateObject].angleX = 0.0f;
+    worldObjects[baseplateObject].angleY = 0.0f;
+    worldObjects[baseplateObject].angleZ = 0.0f;
+    worldObjects[baseplateObject].scale = 1.0f;
+    worldObjects[baseplateObject].angularVelocityX = 0.0f;
+    worldObjects[baseplateObject].angularVelocityY = 0.0f;
+    worldObjects[baseplateObject].angularVelocityZ = 0.0f;
+}
+
+void resetTownState() {
+    worldObjects[townObject].active = 1;
+    worldObjects[townObject].x = 0.0f;
+    worldObjects[townObject].y = 0.0f;
+    worldObjects[townObject].z = TOWN_CENTER_Z;
+    worldObjects[townObject].angleX = 0.0f;
+    worldObjects[townObject].angleY = 0.0f;
+    worldObjects[townObject].angleZ = 0.0f;
+    worldObjects[townObject].scale = 1.0f;
+    worldObjects[townObject].angularVelocityX = 0.0f;
+    worldObjects[townObject].angularVelocityY = 0.0f;
+    worldObjects[townObject].angularVelocityZ = 0.0f;
+}
+
+void resetCarState() {
+    float staticCompression = -(CAR_BODY_MASS * CAR_BODY_GRAVITY) /
+                              (CAR_SUSPENSION_SPRING * 4.0f);
+    float initialLength = CAR_SUSPENSION_REST_LENGTH - staticCompression;
+    int i;
+
+    worldObjects[carObject].active = 1;
+    worldObjects[carObject].x = 2.1f;
+    worldObjects[carObject].y = TOWN_ROAD_Y + CAR_WHEEL_RADIUS +
+                                initialLength - CAR_SUSPENSION_MOUNT_Y;
+    worldObjects[carObject].z = TOWN_CENTER_Z - 17.0f;
+    worldObjects[carObject].angleX = 0.0f;
+    worldObjects[carObject].angleY = 0.0f;
+    worldObjects[carObject].angleZ = 0.0f;
+    worldObjects[carObject].scale = 1.0f;
+    worldObjects[carObject].angularVelocityX = 0.0f;
+    worldObjects[carObject].angularVelocityY = 0.0f;
+    worldObjects[carObject].angularVelocityZ = 0.0f;
+    carSpeed = 0.0f;
+    carSteeringAngle = 0.0f;
+    carFrontLeftSteerAngle = 0.0f;
+    carFrontRightSteerAngle = 0.0f;
+    carWheelSpinFrontLeft = 0.0f;
+    carWheelSpinFrontRight = 0.0f;
+    carWheelSpinRearLeft = 0.0f;
+    carWheelSpinRearRight = 0.0f;
+    carCameraYawOffset = 0.0f;
+    carCameraPitch = CAR_CAMERA_DEFAULT_PITCH;
+    carBodyVerticalVelocity = 0.0f;
+    carPitchVelocity = 0.0f;
+    carRollVelocity = 0.0f;
+    carLastLongitudinalAcceleration = 0.0f;
+    carLastLateralAcceleration = 0.0f;
+    carBrakeSlip = 0.0f;
+    carGroundedWheelCount = CAR_WHEEL_COUNT;
+    for (i = 0; i < CAR_WHEEL_COUNT; i = i + 1) {
+        carSuspensionLength[i] = initialLength;
+        carSuspensionCompression[i] = staticCompression;
+        carWheelGroundY[i] = TOWN_ROAD_Y;
+        carWheelGrounded[i] = 1;
+    }
+}
+
+void resetWorld() {
+    resetPlayerState();
+    resetSphereState();
+    resetBaseplateState();
+    resetTownState();
+    resetCarState();
+
+    controlMode = CONTROL_PLAYER;
+    interactionAvailable = 0;
+    interactionKeyWasDown = 0;
+    escapeKeyWasDown = 0;
+    objectEBlocked = 0;
+    sphereLodDownWasDown = 0;
+    sphereLodUpWasDown = 0;
+    sphereShadingKeyWasDown = 0;
+    jumpKeyWasDown = 0;
+}
+
+void initWorld() {
+    worldObjectCount = 0;
+    controlledObject = addWorldObject(MESH_SPHERE);
+    baseplateObject = addWorldObject(MESH_BASEPLATE);
+    townObject = addWorldObject(MESH_TOWN);
+    carObject = addWorldObject(MESH_CAR);
+
+    // World-space direction toward the upper-left/front light source.
+    worldLight.x = -0.58f;
+    worldLight.y = 0.58f;
+    worldLight.z = -0.57f;
+    worldLight.ambient = 0.28f;
+    worldLight.diffuse = 0.72f;
+
+    resetWorld();
+}
+
+void initState() {
+    initMesh();
+    initTown();
+    initWorld();
+}
+
+void handleSphereRotationInput(float dt, int eDown, int spaceDown) {
+    float impulse = TORQUE * dt;
+
+    key(0x2D, keyData, keyPressed); // R
+    if (keyPressed != 0) {
+        resetSphereState();
+    }
+
+    key(0x1D, keyData, keyPressed);
+    if (keyPressed != 0) {
+        worldObjects[controlledObject].angularVelocityX =
+            worldObjects[controlledObject].angularVelocityX - impulse;
+    }
+
+    key(0x1B, keyData, keyPressed);
+    if (keyPressed != 0) {
+        worldObjects[controlledObject].angularVelocityX =
+            worldObjects[controlledObject].angularVelocityX + impulse;
+    }
+
+    key(0x1C, keyData, keyPressed);
+    if (keyPressed != 0) {
+        worldObjects[controlledObject].angularVelocityY =
+            worldObjects[controlledObject].angularVelocityY - impulse;
+    }
+
+    key(0x23, keyData, keyPressed);
+    if (keyPressed != 0) {
+        worldObjects[controlledObject].angularVelocityY =
+            worldObjects[controlledObject].angularVelocityY + impulse;
+    }
+
+    key(0x15, keyData, keyPressed); // Q
+    if (keyPressed != 0) {
+        worldObjects[controlledObject].angularVelocityZ =
+            worldObjects[controlledObject].angularVelocityZ - impulse;
+    }
+    if (eDown != 0) { // E is already polled for the mode switch.
+        worldObjects[controlledObject].angularVelocityZ =
+            worldObjects[controlledObject].angularVelocityZ + impulse;
+    }
+
+    // Stop wins even when torque/reset keys are held at the same time.
+    if (spaceDown != 0) {
+        worldObjects[controlledObject].angularVelocityX = 0.0f;
+        worldObjects[controlledObject].angularVelocityY = 0.0f;
+        worldObjects[controlledObject].angularVelocityZ = 0.0f;
+    }
+}
+
+void handleSphereSettingsInput() {
+    int lodDown;
+    int lodUp;
+    int shadingKey;
+
+    key(0x6B, keyData, keyPressed); // Left arrow
+    lodDown = keyPressed;
+    key(0x74, keyData, keyPressed); // Right arrow
+    lodUp = keyPressed;
+    key(0x2B, keyData, keyPressed); // F
+    shadingKey = keyPressed;
+
+    if ((lodDown != 0) && (sphereLodDownWasDown == 0) && (lodUp == 0)) {
+        if (sphereSubdivisionLevel > 0) {
+            generateSphere(sphereSubdivisionLevel - 1);
+        }
+    }
+    if ((lodUp != 0) && (sphereLodUpWasDown == 0) && (lodDown == 0)) {
+        if (sphereSubdivisionLevel < MAX_SPHERE_LEVEL) {
+            generateSphere(sphereSubdivisionLevel + 1);
+        }
+    }
+    if ((shadingKey != 0) && (sphereShadingKeyWasDown == 0)) {
+        if (sphereShadingMode == SHADING_GOURAUD) {
+            sphereShadingMode = SHADING_FLAT;
+        } else if (sphereShadingMode == SHADING_FLAT) {
+            sphereShadingMode = SHADING_UNLIT;
+        } else {
+            sphereShadingMode = SHADING_GOURAUD;
+        }
+    }
+
+    sphereLodDownWasDown = lodDown;
+    sphereLodUpWasDown = lodUp;
+    sphereShadingKeyWasDown = shadingKey;
+}
+
+float playerGroundHeightAt(float x, float z) {
+    float localX;
+    float localZ;
+    float absX;
+    float absZ;
+
+    if (worldObjects[townObject].active == 0) return 0.0f;
+
+    localX = x - worldObjects[townObject].x;
+    localZ = z - worldObjects[townObject].z;
+    absX = localX;
+    absZ = localZ;
+    if (absX < 0.0f) absX = -absX;
+    if (absZ < 0.0f) absZ = -absZ;
+
+    if ((absX <= TOWN_HALF_SIZE) && (absZ <= TOWN_HALF_SIZE)) {
+        if ((absX > TOWN_ROAD_HALF_WIDTH) &&
+            (absZ > TOWN_ROAD_HALF_WIDTH)) {
+            return worldObjects[townObject].y + TOWN_SIDEWALK_Y;
+        }
+        return worldObjects[townObject].y + TOWN_ROAD_Y;
+    }
+    return 0.0f;
+}
+
+int circleHitsRect(float x, float z, float radius,
+                   float x0, float z0, float x1, float z1) {
+    float nearestX = x;
+    float nearestZ = z;
+    float dx;
+    float dz;
+
+    if (nearestX < x0) nearestX = x0;
+    if (nearestX > x1) nearestX = x1;
+    if (nearestZ < z0) nearestZ = z0;
+    if (nearestZ > z1) nearestZ = z1;
+    dx = x - nearestX;
+    dz = z - nearestZ;
+    return ((dx * dx) + (dz * dz)) < (radius * radius);
+}
+
+int carCollidesAt(float x, float z) {
+    float localX;
+    float localZ;
+    float sphereRadius;
+    float dx;
+    float dz;
+    int i;
+
+    if ((x > BASEPLATE_HALF_SIZE - CAR_COLLISION_RADIUS) ||
+        (x < -BASEPLATE_HALF_SIZE + CAR_COLLISION_RADIUS) ||
+        (z > BASEPLATE_HALF_SIZE - CAR_COLLISION_RADIUS) ||
+        (z < -BASEPLATE_HALF_SIZE + CAR_COLLISION_RADIUS)) {
+        return 1;
+    }
+
+    if ((worldObjects[controlledObject].active != 0) &&
+        (worldObjects[controlledObject].scale > 0.0f)) {
+        sphereRadius = SPHERE_RADIUS * worldObjects[controlledObject].scale;
+        dx = x - worldObjects[controlledObject].x;
+        dz = z - worldObjects[controlledObject].z;
+        sphereRadius = sphereRadius + CAR_COLLISION_RADIUS;
+        if (((dx * dx) + (dz * dz)) < (sphereRadius * sphereRadius)) {
+            return 1;
+        }
+    }
+
+    if (worldObjects[townObject].active != 0) {
+        localX = x - worldObjects[townObject].x;
+        localZ = z - worldObjects[townObject].z;
+
+        // Buildings collide with the chassis. Sidewalks are deliberately not
+        // tested here: their height is handled independently at each tire.
+        for (i = 0; i < TOWN_BUILDING_COUNT; i = i + 1) {
+            if (circleHitsRect(localX, localZ, CAR_COLLISION_RADIUS,
+                               townBuildingX[i] - townBuildingHalfX[i],
+                               townBuildingZ[i] - townBuildingHalfZ[i],
+                               townBuildingX[i] + townBuildingHalfX[i],
+                               townBuildingZ[i] + townBuildingHalfZ[i]) != 0) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+float carWheelLocalX(int wheel) {
+    if ((wheel == CAR_WHEEL_FRONT_LEFT) ||
+        (wheel == CAR_WHEEL_REAR_LEFT)) return -CAR_HALF_TRACK;
+    return CAR_HALF_TRACK;
+}
+
+float carWheelLocalZ(int wheel) {
+    if ((wheel == CAR_WHEEL_FRONT_LEFT) ||
+        (wheel == CAR_WHEEL_FRONT_RIGHT)) return CAR_FRONT_AXLE_Z;
+    return CAR_REAR_AXLE_Z;
+}
+
+float carWheelGroundHeight(int wheel, float carX, float carZ, float yaw) {
+    float localX = carWheelLocalX(wheel);
+    float localZ = carWheelLocalZ(wheel);
+    float sinYaw = sin(yaw);
+    float cosYaw = cos(yaw);
+    float wheelX = carX + (localX * cosYaw) + (localZ * sinYaw);
+    float wheelZ = carZ + (localZ * cosYaw) - (localX * sinYaw);
+    return playerGroundHeightAt(wheelX, wheelZ);
+}
+
+int carWheelTerrainBlocked(float carX, float carZ, float yaw) {
+    float candidateGround;
+    int i;
+
+    for (i = 0; i < CAR_WHEEL_COUNT; i = i + 1) {
+        candidateGround = carWheelGroundHeight(i, carX, carZ, yaw);
+        if (candidateGround - carWheelGroundY[i] > CAR_MAX_CLIMB_HEIGHT) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int playerCollidesAt(float x, float feetY, float z) {
+    float topY;
+    float sphereRadius;
+    float collisionRadius;
+    float dx;
+    float dz;
+    float localX;
+    float localZ;
+    float sinYaw;
+    float cosYaw;
+    float townBaseY;
+    float buildingBaseY;
+    int i;
+
+    if ((x > BASEPLATE_HALF_SIZE - PLAYER_EDGE_MARGIN) ||
+        (x < -BASEPLATE_HALF_SIZE + PLAYER_EDGE_MARGIN) ||
+        (z > BASEPLATE_HALF_SIZE - PLAYER_EDGE_MARGIN) ||
+        (z < -BASEPLATE_HALF_SIZE + PLAYER_EDGE_MARGIN)) {
+        return 1;
+    }
+
+    topY = feetY + PLAYER_BODY_HEIGHT;
+
+    // Treat the sphere as a vertical capsule obstacle for stable walking
+    // collision while retaining its true vertical extent.
+    if ((worldObjects[controlledObject].active != 0) &&
+        (worldObjects[controlledObject].scale > 0.0f)) {
+        sphereRadius = SPHERE_RADIUS * worldObjects[controlledObject].scale;
+        if ((feetY < worldObjects[controlledObject].y + sphereRadius) &&
+            (topY > worldObjects[controlledObject].y - sphereRadius)) {
+            dx = x - worldObjects[controlledObject].x;
+            dz = z - worldObjects[controlledObject].z;
+            collisionRadius = sphereRadius + PLAYER_RADIUS;
+            if (((dx * dx) + (dz * dz)) < (collisionRadius * collisionRadius)) {
+                return 1;
+            }
+        }
+    }
+
+    // Transform the player into car-local space so the collision follows the
+    // sedan's narrow, elongated footprint as it turns.
+    if (worldObjects[carObject].active != 0) {
+        if ((feetY < worldObjects[carObject].y + CAR_HEIGHT) &&
+            (topY > worldObjects[carObject].y)) {
+            dx = x - worldObjects[carObject].x;
+            dz = z - worldObjects[carObject].z;
+            sinYaw = sin(worldObjects[carObject].angleY);
+            cosYaw = cos(worldObjects[carObject].angleY);
+            localX = (dx * cosYaw) - (dz * sinYaw);
+            localZ = (dx * sinYaw) + (dz * cosYaw);
+            if ((localX > -CAR_HALF_WIDTH - PLAYER_RADIUS) &&
+                (localX < CAR_HALF_WIDTH + PLAYER_RADIUS) &&
+                (localZ > -CAR_HALF_LENGTH - PLAYER_RADIUS) &&
+                (localZ < CAR_HALF_LENGTH + PLAYER_RADIUS)) {
+                return 1;
+            }
+        }
+    }
+
+    if (worldObjects[townObject].active != 0) {
+        localX = x - worldObjects[townObject].x;
+        localZ = z - worldObjects[townObject].z;
+        townBaseY = worldObjects[townObject].y;
+        buildingBaseY = townBaseY + TOWN_SIDEWALK_Y;
+
+        for (i = 0; i < TOWN_BUILDING_COUNT; i = i + 1) {
+            if ((feetY < buildingBaseY + townBuildingHeight[i]) &&
+                (topY > buildingBaseY) &&
+                (localX > townBuildingX[i] - townBuildingHalfX[i] - PLAYER_RADIUS) &&
+                (localX < townBuildingX[i] + townBuildingHalfX[i] + PLAYER_RADIUS) &&
+                (localZ > townBuildingZ[i] - townBuildingHalfZ[i] - PLAYER_RADIUS) &&
+                (localZ < townBuildingZ[i] + townBuildingHalfZ[i] + PLAYER_RADIUS)) {
+                return 1;
+            }
+        }
+    }
+
+    return 0;
+}
+
+float samplePlayerPose(float *frames, int count, int loop) {
+    int frame0 = (int)playerAnimationCursor;
+    int frame1 = frame0 + 1;
+    float amount = playerAnimationCursor - (float)frame0;
+
+    if (frame0 >= count) frame0 = count - 1;
+    if (frame1 >= count) {
+        if (loop != 0) frame1 = 0;
+        else frame1 = count - 1;
+    }
+    return frames[frame0] + ((frames[frame1] - frames[frame0]) * amount);
+}
+
+void updatePlayerAnimation(float dt) {
+    if (playerGrounded == 0) {
+        if (playerAnimationState != PLAYER_ANIMATION_JUMP) {
+            playerAnimationState = PLAYER_ANIMATION_JUMP;
+            playerAnimationCursor = 0.0f;
+        } else {
+            playerAnimationCursor = playerAnimationCursor +
+                                    (dt * PLAYER_JUMP_FRAME_RATE);
+            if (playerAnimationCursor > (float)(PLAYER_JUMP_FRAME_COUNT - 1)) {
+                playerAnimationCursor = (float)(PLAYER_JUMP_FRAME_COUNT - 1);
+            }
+        }
+        playerPoseLeftArmX = samplePlayerPose(&playerJumpLeftArmX[0],
+                                             PLAYER_JUMP_FRAME_COUNT, 0);
+        playerPoseRightArmX = samplePlayerPose(&playerJumpRightArmX[0],
+                                              PLAYER_JUMP_FRAME_COUNT, 0);
+        playerPoseLeftLegX = samplePlayerPose(&playerJumpLeftLegX[0],
+                                             PLAYER_JUMP_FRAME_COUNT, 0);
+        playerPoseRightLegX = samplePlayerPose(&playerJumpRightLegX[0],
+                                              PLAYER_JUMP_FRAME_COUNT, 0);
+        playerPoseLeftArmZ = samplePlayerPose(&playerJumpLeftArmZ[0],
+                                             PLAYER_JUMP_FRAME_COUNT, 0);
+        playerPoseRightArmZ = samplePlayerPose(&playerJumpRightArmZ[0],
+                                              PLAYER_JUMP_FRAME_COUNT, 0);
+        playerPoseBodyBob = samplePlayerPose(&playerJumpBodyBob[0],
+                                            PLAYER_JUMP_FRAME_COUNT, 0);
+        return;
+    }
+
+    if (playerMoving != 0) {
+        if (playerAnimationState != PLAYER_ANIMATION_WALK) {
+            playerAnimationState = PLAYER_ANIMATION_WALK;
+            playerAnimationCursor = 0.0f;
+        } else {
+            playerAnimationCursor = playerAnimationCursor +
+                                    (dt * PLAYER_WALK_FRAME_RATE *
+                                     playerMoveSpeedScale);
+            while (playerAnimationCursor >= (float)PLAYER_WALK_FRAME_COUNT) {
+                playerAnimationCursor = playerAnimationCursor -
+                                        (float)PLAYER_WALK_FRAME_COUNT;
+            }
+        }
+        playerPoseLeftArmX = samplePlayerPose(&playerWalkLeftArmX[0],
+                                             PLAYER_WALK_FRAME_COUNT, 1);
+        playerPoseRightArmX = samplePlayerPose(&playerWalkRightArmX[0],
+                                              PLAYER_WALK_FRAME_COUNT, 1);
+        playerPoseLeftLegX = samplePlayerPose(&playerWalkLeftLegX[0],
+                                             PLAYER_WALK_FRAME_COUNT, 1);
+        playerPoseRightLegX = samplePlayerPose(&playerWalkRightLegX[0],
+                                              PLAYER_WALK_FRAME_COUNT, 1);
+        playerPoseLeftArmZ = 0.0f;
+        playerPoseRightArmZ = 0.0f;
+        playerPoseBodyBob = samplePlayerPose(&playerWalkBodyBob[0],
+                                            PLAYER_WALK_FRAME_COUNT, 1);
+        return;
+    }
+
+    playerAnimationState = PLAYER_ANIMATION_IDLE;
+    playerAnimationCursor = 0.0f;
+    playerPoseLeftArmX = 0.0f;
+    playerPoseRightArmX = 0.0f;
+    playerPoseLeftLegX = 0.0f;
+    playerPoseRightLegX = 0.0f;
+    playerPoseLeftArmZ = 0.0f;
+    playerPoseRightArmZ = 0.0f;
+    playerPoseBodyBob = 0.0f;
+}
+
+void updatePlayerCamera() {
+    float horizontalDistance;
+
+    if (playerCameraMode == PLAYER_CAMERA_THIRD_PERSON) {
+        horizontalDistance = cos(worldCamera.angleX) *
+                             PLAYER_THIRD_CAMERA_DISTANCE;
+        worldCamera.x = playerX -
+                        (sin(worldCamera.angleY) * horizontalDistance);
+        worldCamera.y = playerFeetY + PLAYER_THIRD_CAMERA_TARGET_Y -
+                        (sin(worldCamera.angleX) *
+                         PLAYER_THIRD_CAMERA_DISTANCE);
+        worldCamera.z = playerZ -
+                        (cos(worldCamera.angleY) * horizontalDistance);
+    } else {
+        worldCamera.x = playerX;
+        worldCamera.y = playerFeetY + PLAYER_EYE_HEIGHT;
+        worldCamera.z = playerZ;
+    }
+}
+
+void updatePlayerFacing(float forwardInput, float strafeInput) {
+    float offset = 0.0f;
+
+    if (forwardInput > 0.0f) {
+        if (strafeInput > 0.0f) offset = NARM_PI * 0.25f;
+        else if (strafeInput < 0.0f) offset = -NARM_PI * 0.25f;
+    } else if (forwardInput < 0.0f) {
+        if (strafeInput > 0.0f) offset = NARM_PI * 0.75f;
+        else if (strafeInput < 0.0f) offset = -NARM_PI * 0.75f;
+        else offset = NARM_PI;
+    } else if (strafeInput > 0.0f) {
+        offset = NARM_HALF_PI;
+    } else if (strafeInput < 0.0f) {
+        offset = -NARM_HALF_PI;
+    }
+    playerFacingYaw = worldCamera.angleY + offset;
+    while (playerFacingYaw >= NARM_TWO_PI) playerFacingYaw = playerFacingYaw - NARM_TWO_PI;
+    while (playerFacingYaw < 0.0f) playerFacingYaw = playerFacingYaw + NARM_TWO_PI;
+}
+
+void movePlayerAtSpeed(float forwardInput, float strafeInput, float dt, float speed) {
+    float moveScale;
+    float distance;
+    float deltaX;
+    float deltaZ;
+    float candidate;
+    float feetY;
+
+    ensureCameraBasis();
+
+    moveScale = 1.0f;
+    if ((forwardInput != 0.0f) && (strafeInput != 0.0f)) {
+        moveScale = 0.70710678f;
+    }
+    distance = speed * dt * moveScale;
+    deltaX = ((cameraWalkForwardX * forwardInput) +
+              (cameraRightX * strafeInput)) * distance;
+    deltaZ = ((cameraWalkForwardZ * forwardInput) +
+              (cameraRightZ * strafeInput)) * distance;
+    feetY = playerFeetY;
+
+    // Resolve axes separately so the player's round footprint slides along
+    // walls instead of stopping all movement on a diagonal impact.
+    candidate = playerX + deltaX;
+    if (playerCollidesAt(candidate, feetY, playerZ) == 0) {
+        playerX = candidate;
+    }
+    candidate = playerZ + deltaZ;
+    if (playerCollidesAt(playerX, feetY, candidate) == 0) {
+        playerZ = candidate;
+    }
+}
+
+void movePlayer(float forwardInput, float strafeInput, float dt) {
+    movePlayerAtSpeed(forwardInput, strafeInput, dt, PLAYER_SPEED);
+}
+
+void updatePlayerPhysics(float dt) {
+    float groundY = playerGroundHeightAt(playerX, playerZ);
+    float currentFeetY = playerFeetY;
+
+    if (playerGrounded != 0) {
+        if (currentFeetY < groundY) {
+            playerFeetY = groundY;
+            currentFeetY = groundY;
+        } else if (currentFeetY > groundY + 0.01f) {
+            playerGrounded = 0;
+        } else {
+            playerFeetY = groundY;
+        }
+    }
+
+    if ((playerGrounded == 0) || (playerVerticalVelocity != 0.0f)) {
+        playerVerticalVelocity = playerVerticalVelocity + (PLAYER_GRAVITY * dt);
+        playerFeetY = playerFeetY + (playerVerticalVelocity * dt);
+
+        if (playerFeetY <= groundY) {
+            playerFeetY = groundY;
+            playerVerticalVelocity = 0.0f;
+            playerGrounded = 1;
+        }
+    }
+}
+
+void handlePlayerInput(float dt, int spaceDown) {
+    float forwardInput = 0.0f;
+    float strafeInput = 0.0f;
+    float lookStep = PLAYER_LOOK_SPEED * dt;
+    float moveSpeed = PLAYER_SPEED;
+    int lookChanged = 0;
+    int runDown = 0;
+    int cameraModeDown;
+
+    key(0x2A, keyData, keyPressed); // V
+    cameraModeDown = keyPressed;
+    if ((cameraModeDown != 0) && (cameraModeKeyWasDown == 0)) {
+        if (playerCameraMode == PLAYER_CAMERA_FIRST_PERSON) {
+            playerCameraMode = PLAYER_CAMERA_THIRD_PERSON;
+        } else {
+            playerCameraMode = PLAYER_CAMERA_FIRST_PERSON;
+        }
+        updatePlayerCamera();
+    }
+    cameraModeKeyWasDown = cameraModeDown;
+
+    key(0x75, keyData, keyPressed); // Up arrow
+    if (keyPressed != 0) {
+        worldCamera.angleX = worldCamera.angleX + lookStep;
+        lookChanged = 1;
+    }
+    key(0x72, keyData, keyPressed); // Down arrow
+    if (keyPressed != 0) {
+        worldCamera.angleX = worldCamera.angleX - lookStep;
+        lookChanged = 1;
+    }
+    key(0x6B, keyData, keyPressed); // Left arrow
+    if (keyPressed != 0) {
+        worldCamera.angleY = worldCamera.angleY - lookStep;
+        lookChanged = 1;
+    }
+    key(0x74, keyData, keyPressed); // Right arrow
+    if (keyPressed != 0) {
+        worldCamera.angleY = worldCamera.angleY + lookStep;
+        lookChanged = 1;
+    }
+
+    if (worldCamera.angleX > PLAYER_MAX_PITCH) {
+        worldCamera.angleX = PLAYER_MAX_PITCH;
+    }
+    if (worldCamera.angleX < -PLAYER_MAX_PITCH) {
+        worldCamera.angleX = -PLAYER_MAX_PITCH;
+    }
+    if (worldCamera.angleY >= TAU) {
+        worldCamera.angleY = worldCamera.angleY - TAU;
+    }
+    if (worldCamera.angleY < 0.0f) {
+        worldCamera.angleY = worldCamera.angleY + TAU;
+    }
+    if (lookChanged != 0) {
+        cameraBasisDirty = 1;
+    }
+
+    key(0x1D, keyData, keyPressed); // W
+    if (keyPressed != 0) forwardInput = forwardInput + 1.0f;
+    key(0x1B, keyData, keyPressed); // S
+    if (keyPressed != 0) forwardInput = forwardInput - 1.0f;
+    key(0x1C, keyData, keyPressed); // A
+    if (keyPressed != 0) strafeInput = strafeInput - 1.0f;
+    key(0x23, keyData, keyPressed); // D
+    if (keyPressed != 0) strafeInput = strafeInput + 1.0f;
+
+    key(0x12, keyData, keyPressed); // Left Shift
+    if (keyPressed != 0) runDown = 1;
+    key(0x59, keyData, keyPressed); // Right Shift
+    if (keyPressed != 0) runDown = 1;
+    if (runDown != 0) moveSpeed = PLAYER_RUN_SPEED;
+
+    playerMoving = ((forwardInput != 0.0f) || (strafeInput != 0.0f));
+    playerMoveSpeedScale = moveSpeed / PLAYER_SPEED;
+    if (playerMoving != 0) updatePlayerFacing(forwardInput, strafeInput);
+
+    if ((spaceDown != 0) && (jumpKeyWasDown == 0) && (playerGrounded != 0)) {
+        playerVerticalVelocity = PLAYER_JUMP_SPEED;
+        playerGrounded = 0;
+    }
+
+    movePlayerAtSpeed(forwardInput, strafeInput, dt, moveSpeed);
+}
+
+int rayHitsWorldPoint(float x, float y, float z, float radius) {
+    float originX;
+    float originY;
+    float originZ;
+    float toX;
+    float toY;
+    float toZ;
+    float rayDistance;
+    float closestX;
+    float closestY;
+    float closestZ;
+
+    ensureCameraBasis();
+    originX = worldCamera.x;
+    originY = worldCamera.y;
+    originZ = worldCamera.z;
+    if ((controlMode == CONTROL_PLAYER) &&
+        (playerCameraMode == PLAYER_CAMERA_THIRD_PERSON)) {
+        originX = playerX;
+        originY = playerFeetY + PLAYER_EYE_HEIGHT;
+        originZ = playerZ;
+    }
+    toX = x - originX;
+    toY = y - originY;
+    toZ = z - originZ;
+
+    rayDistance = (toX * cameraForwardX) +
+                  (toY * cameraForwardY) +
+                  (toZ * cameraForwardZ);
+    if (rayDistance < 0.0f) rayDistance = 0.0f;
+    if (rayDistance > INTERACTION_DISTANCE) rayDistance = INTERACTION_DISTANCE;
+
+    closestX = toX - (cameraForwardX * rayDistance);
+    closestY = toY - (cameraForwardY * rayDistance);
+    closestZ = toZ - (cameraForwardZ * rayDistance);
+
+    return ((closestX * closestX) +
+            (closestY * closestY) +
+            (closestZ * closestZ)) <= (radius * radius);
+}
+
+int rayHitsControlledObject() {
+    float radius;
+
+    if ((worldObjects[controlledObject].active == 0) ||
+        (worldObjects[controlledObject].scale <= 0.0f)) {
+        return 0;
+    }
+    radius = SPHERE_RADIUS * worldObjects[controlledObject].scale;
+    return rayHitsWorldPoint(worldObjects[controlledObject].x,
+                             worldObjects[controlledObject].y,
+                             worldObjects[controlledObject].z, radius);
+}
+
+int rayHitsCar() {
+    if (worldObjects[carObject].active == 0) return 0;
+    return rayHitsWorldPoint(worldObjects[carObject].x,
+                             worldObjects[carObject].y + 0.70f,
+                             worldObjects[carObject].z,
+                             CAR_INTERACTION_RADIUS);
+}
+
+int findPlayerInteraction() {
+    float originX;
+    float originY;
+    float originZ;
+    float sphereDx;
+    float sphereDy;
+    float sphereDz;
+    float carDx;
+    float carDy;
+    float carDz;
+    float sphereDistanceSquared;
+    float carDistanceSquared;
+    int sphereHit = rayHitsControlledObject();
+    int carHit = rayHitsCar();
+
+    if ((sphereHit == 0) && (carHit == 0)) return INTERACTION_NONE;
+    if (sphereHit == 0) return INTERACTION_CAR;
+    if (carHit == 0) return INTERACTION_SPHERE;
+
+    originX = worldCamera.x;
+    originY = worldCamera.y;
+    originZ = worldCamera.z;
+    if ((controlMode == CONTROL_PLAYER) &&
+        (playerCameraMode == PLAYER_CAMERA_THIRD_PERSON)) {
+        originX = playerX;
+        originY = playerFeetY + PLAYER_EYE_HEIGHT;
+        originZ = playerZ;
+    }
+
+    sphereDx = worldObjects[controlledObject].x - originX;
+    sphereDy = worldObjects[controlledObject].y - originY;
+    sphereDz = worldObjects[controlledObject].z - originZ;
+    carDx = worldObjects[carObject].x - originX;
+    carDy = (worldObjects[carObject].y + 0.70f) - originY;
+    carDz = worldObjects[carObject].z - originZ;
+    sphereDistanceSquared = (sphereDx * sphereDx) + (sphereDy * sphereDy) +
+                            (sphereDz * sphereDz);
+    carDistanceSquared = (carDx * carDx) + (carDy * carDy) +
+                         (carDz * carDz);
+    if (carDistanceSquared < sphereDistanceSquared) return INTERACTION_CAR;
+    return INTERACTION_SPHERE;
+}
+
+float wrapPositiveAngle(float angle) {
+    if (angle >= TAU) angle = angle - TAU;
+    if (angle < 0.0f) angle = angle + TAU;
+    return angle;
+}
+
+float approximateAtanUnit(float value) {
+    // Accurate enough for the 0..0.86 range produced by the car's maximum
+    // steering lock, without adding a software transcendental operation.
+    return value / (1.0f + (0.28f * value * value));
+}
+
+void updateCarAckermannAngles() {
+    float steerMagnitude = carSteeringAngle;
+    float tangentMagnitude;
+    float rearAxleRadius;
+    float halfTrack = CAR_TRACK_WIDTH * 0.5f;
+    float innerAngle;
+    float outerAngle;
+
+    if (steerMagnitude < 0.0f) steerMagnitude = -steerMagnitude;
+    if (steerMagnitude < 0.0005f) {
+        carFrontLeftSteerAngle = 0.0f;
+        carFrontRightSteerAngle = 0.0f;
+        return;
+    }
+
+    tangentMagnitude = sin(steerMagnitude) / cos(steerMagnitude);
+    rearAxleRadius = CAR_WHEELBASE / tangentMagnitude;
+    innerAngle = approximateAtanUnit(
+        CAR_WHEELBASE / (rearAxleRadius - halfTrack));
+    outerAngle = approximateAtanUnit(
+        CAR_WHEELBASE / (rearAxleRadius + halfTrack));
+
+    if (carSteeringAngle > 0.0f) {
+        // Positive yaw turns right, making the right wheel the inner wheel.
+        carFrontLeftSteerAngle = outerAngle;
+        carFrontRightSteerAngle = innerAngle;
+    } else {
+        carFrontLeftSteerAngle = -innerAngle;
+        carFrontRightSteerAngle = -outerAngle;
+    }
+}
+
+void updateCarSteering(float dt, float steeringInput) {
+    float returnStep;
+
+    if (steeringInput > 0.0f) {
+        carSteeringAngle = carSteeringAngle + (CAR_STEER_INPUT_RATE * dt);
+    } else if (steeringInput < 0.0f) {
+        carSteeringAngle = carSteeringAngle - (CAR_STEER_INPUT_RATE * dt);
+    } else {
+        returnStep = CAR_STEER_RETURN_RATE * dt;
+        if (carSteeringAngle > returnStep) {
+            carSteeringAngle = carSteeringAngle - returnStep;
+        } else if (carSteeringAngle < -returnStep) {
+            carSteeringAngle = carSteeringAngle + returnStep;
+        } else {
+            carSteeringAngle = 0.0f;
+        }
+    }
+
+    if (carSteeringAngle > CAR_MAX_STEER_ANGLE) {
+        carSteeringAngle = CAR_MAX_STEER_ANGLE;
+    }
+    if (carSteeringAngle < -CAR_MAX_STEER_ANGLE) {
+        carSteeringAngle = -CAR_MAX_STEER_ANGLE;
+    }
+    updateCarAckermannAngles();
+}
+
+void advanceCarWheelSpins(float rearAxleDistance,
+                          float rearAxleRadius, int turningRight) {
+    float halfTrack = CAR_TRACK_WIDTH * 0.5f;
+    float rearInnerRadius;
+    float rearOuterRadius;
+    float frontInnerRadius;
+    float frontOuterRadius;
+    float rearInnerDistance;
+    float rearOuterDistance;
+    float frontInnerDistance;
+    float frontOuterDistance;
+    float frontLeftDistance;
+    float frontRightDistance;
+    float rearLeftDistance;
+    float rearRightDistance;
+
+    if ((rearAxleDistance < 0.000001f) &&
+        (rearAxleDistance > -0.000001f)) return;
+
+    if (rearAxleRadius <= 0.0f) {
+        frontLeftDistance = rearAxleDistance;
+        frontRightDistance = rearAxleDistance;
+        rearLeftDistance = rearAxleDistance;
+        rearRightDistance = rearAxleDistance;
+    } else {
+        rearInnerRadius = rearAxleRadius - halfTrack;
+        rearOuterRadius = rearAxleRadius + halfTrack;
+        frontInnerRadius = vectorLength3(rearInnerRadius, CAR_WHEELBASE, 0.0f);
+        frontOuterRadius = vectorLength3(rearOuterRadius, CAR_WHEELBASE, 0.0f);
+        rearInnerDistance = rearAxleDistance *
+                            (rearInnerRadius / rearAxleRadius);
+        rearOuterDistance = rearAxleDistance *
+                            (rearOuterRadius / rearAxleRadius);
+        frontInnerDistance = rearAxleDistance *
+                             (frontInnerRadius / rearAxleRadius);
+        frontOuterDistance = rearAxleDistance *
+                             (frontOuterRadius / rearAxleRadius);
+
+        if (turningRight != 0) {
+            frontLeftDistance = frontOuterDistance;
+            frontRightDistance = frontInnerDistance;
+            rearLeftDistance = rearOuterDistance;
+            rearRightDistance = rearInnerDistance;
+        } else {
+            frontLeftDistance = frontInnerDistance;
+            frontRightDistance = frontOuterDistance;
+            rearLeftDistance = rearInnerDistance;
+            rearRightDistance = rearOuterDistance;
+        }
+    }
+
+    carWheelSpinFrontLeft = wrapPositiveAngle(carWheelSpinFrontLeft +
+        (frontLeftDistance / CAR_WHEEL_RADIUS));
+    carWheelSpinFrontRight = wrapPositiveAngle(carWheelSpinFrontRight +
+        (frontRightDistance / CAR_WHEEL_RADIUS));
+    carWheelSpinRearLeft = wrapPositiveAngle(carWheelSpinRearLeft +
+        (rearLeftDistance / CAR_WHEEL_RADIUS));
+    carWheelSpinRearRight = wrapPositiveAngle(carWheelSpinRearRight +
+        (rearRightDistance / CAR_WHEEL_RADIUS));
+}
+
+void resolveCarBodyGroundCollisionPrepared() {
+    float localX;
+    float localZ;
+    float pointX;
+    float pointY;
+    float pointZ;
+    float groundY;
+    float penetration;
+    float deepestPenetration = 0.0f;
+    float deepestLocalX = 0.0f;
+    float deepestLocalZ = 0.0f;
+    float oldPitch;
+    float oldRoll;
+    float pitchCorrection;
+    float rollCorrection;
+    int i;
+
+    for (i = 0; i < CAR_WHEEL_COUNT; i = i + 1) {
+        localX = carWheelLocalX(i) * 0.76f;
+        localZ = carWheelLocalZ(i) * 1.34f;
+        pointX = worldObjects[carObject].x +
+                 (rotationScratch[0] * localX) +
+                 (rotationScratch[1] * CAR_BODY_BOTTOM_Y) +
+                 (rotationScratch[2] * localZ);
+        pointY = worldObjects[carObject].y +
+                 (rotationScratch[3] * localX) +
+                 (rotationScratch[4] * CAR_BODY_BOTTOM_Y) +
+                 (rotationScratch[5] * localZ);
+        pointZ = worldObjects[carObject].z +
+                 (rotationScratch[6] * localX) +
+                 (rotationScratch[7] * CAR_BODY_BOTTOM_Y) +
+                 (rotationScratch[8] * localZ);
+        groundY = playerGroundHeightAt(pointX, pointZ);
+        penetration = groundY + 0.02f - pointY;
+        if (penetration > deepestPenetration) {
+            deepestPenetration = penetration;
+            deepestLocalX = localX;
+            deepestLocalZ = localZ;
+        }
+    }
+
+    if (deepestPenetration > 0.0f) {
+        oldPitch = worldObjects[carObject].angleX;
+        oldRoll = worldObjects[carObject].angleZ;
+        worldObjects[carObject].y = worldObjects[carObject].y +
+                                    deepestPenetration;
+        if (carBodyVerticalVelocity < 0.0f) {
+            carBodyVerticalVelocity = carBodyVerticalVelocity * -0.12f;
+        }
+
+        // A corner of the chassis touching the ground must also push the
+        // attitude away from that corner.  A translation-only correction can
+        // suspend a tilted body above its tires and leave it balanced at the
+        // hard angle limit.
+        pitchCorrection = -deepestLocalZ * deepestPenetration *
+                          CAR_BODY_CONTACT_ANGLE_GAIN;
+        if ((oldPitch * pitchCorrection) < 0.0f) {
+            worldObjects[carObject].angleX = oldPitch + pitchCorrection;
+            if ((oldPitch * worldObjects[carObject].angleX) < 0.0f) {
+                worldObjects[carObject].angleX = 0.0f;
+            }
+        }
+        rollCorrection = deepestLocalX * deepestPenetration *
+                         CAR_BODY_CONTACT_ANGLE_GAIN;
+        if ((oldRoll * rollCorrection) < 0.0f) {
+            worldObjects[carObject].angleZ = oldRoll + rollCorrection;
+            if ((oldRoll * worldObjects[carObject].angleZ) < 0.0f) {
+                worldObjects[carObject].angleZ = 0.0f;
+            }
+        }
+
+        if ((oldPitch * carPitchVelocity) > 0.0f) carPitchVelocity = 0.0f;
+        else carPitchVelocity = carPitchVelocity * 0.65f;
+        if ((oldRoll * carRollVelocity) > 0.0f) carRollVelocity = 0.0f;
+        else carRollVelocity = carRollVelocity * 0.65f;
+    }
+}
+
+void resolveCarBodyGroundCollision() {
+    buildCarRotationMatrix(worldObjects[carObject].angleX,
+                           worldObjects[carObject].angleY,
+                           worldObjects[carObject].angleZ,
+                           &rotationScratch[0]);
+    resolveCarBodyGroundCollisionPrepared();
+}
+
+void updateCarSuspensionPhysics(float dt) {
+    float totalVerticalForce = CAR_BODY_MASS * CAR_BODY_GRAVITY;
+    float pitchTorque = 0.0f;
+    float rollTorque = 0.0f;
+    float localX;
+    float localZ;
+    float wheelX;
+    float wheelZ;
+    float groundY;
+    float mountWorldY;
+    float rawLength;
+    float length;
+    float compression;
+    float compressionRate;
+    float force;
+    float supportFraction;
+    float angularDamping;
+    int i;
+
+    buildCarRotationMatrix(worldObjects[carObject].angleX,
+                           worldObjects[carObject].angleY,
+                           worldObjects[carObject].angleZ,
+                           &rotationScratch[0]);
+    carGroundedWheelCount = 0;
+    for (i = 0; i < CAR_WHEEL_COUNT; i = i + 1) {
+        localX = carWheelLocalX(i);
+        localZ = carWheelLocalZ(i);
+        wheelX = worldObjects[carObject].x +
+                 (rotationScratch[0] * localX) +
+                 (rotationScratch[1] * CAR_SUSPENSION_MOUNT_Y) +
+                 (rotationScratch[2] * localZ);
+        wheelZ = worldObjects[carObject].z +
+                 (rotationScratch[6] * localX) +
+                 (rotationScratch[7] * CAR_SUSPENSION_MOUNT_Y) +
+                 (rotationScratch[8] * localZ);
+        groundY = playerGroundHeightAt(wheelX, wheelZ);
+        mountWorldY = worldObjects[carObject].y +
+                      (rotationScratch[3] * localX) +
+                      (rotationScratch[4] * CAR_SUSPENSION_MOUNT_Y) +
+                      (rotationScratch[5] * localZ);
+        rawLength = mountWorldY - groundY - CAR_WHEEL_RADIUS;
+        carWheelGroundY[i] = groundY;
+
+        if (rawLength <= CAR_SUSPENSION_MAX_LENGTH) {
+            length = rawLength;
+            if (length < CAR_SUSPENSION_MIN_LENGTH) {
+                length = CAR_SUSPENSION_MIN_LENGTH;
+            }
+            compression = CAR_SUSPENSION_REST_LENGTH - length;
+
+            // Damper speed comes from actual chassis motion at this mount.
+            // Differencing against an airborne wheel's stored full-droop
+            // value created enormous false impulses when a tire recontacted.
+            compressionRate = -carBodyVerticalVelocity +
+                              (localZ * carPitchVelocity) -
+                              (localX * carRollVelocity);
+            if (compressionRate > CAR_SUSPENSION_MAX_SPEED) {
+                compressionRate = CAR_SUSPENSION_MAX_SPEED;
+            }
+            if (compressionRate < -CAR_SUSPENSION_MAX_SPEED) {
+                compressionRate = -CAR_SUSPENSION_MAX_SPEED;
+            }
+            force = (CAR_SUSPENSION_SPRING * compression) +
+                    (CAR_SUSPENSION_DAMPING * compressionRate);
+            if (force < 0.0f) force = 0.0f;
+            if (force > CAR_SUSPENSION_MAX_FORCE) {
+                force = CAR_SUSPENSION_MAX_FORCE;
+            }
+            carWheelGrounded[i] = 1;
+            carGroundedWheelCount = carGroundedWheelCount + 1;
+            totalVerticalForce = totalVerticalForce + force;
+            pitchTorque = pitchTorque - (localZ * force);
+            rollTorque = rollTorque + (localX * force);
+        } else {
+            length = CAR_SUSPENSION_MAX_LENGTH;
+            compression = CAR_SUSPENSION_REST_LENGTH - length;
+            carWheelGrounded[i] = 0;
+        }
+        carSuspensionLength[i] = length;
+        carSuspensionCompression[i] = compression;
+    }
+
+    // Longitudinal and lateral tire forces act at ground height.  They can
+    // pitch or roll the body only in proportion to the tires supporting it.
+    supportFraction = (float)carGroundedWheelCount / (float)CAR_WHEEL_COUNT;
+    pitchTorque = pitchTorque - (CAR_CENTER_OF_MASS_HEIGHT * CAR_BODY_MASS *
+                                 carLastLongitudinalAcceleration *
+                                 supportFraction);
+    rollTorque = rollTorque + (CAR_CENTER_OF_MASS_HEIGHT * CAR_BODY_MASS *
+                               carLastLateralAcceleration *
+                               supportFraction);
+
+    carBodyVerticalVelocity = carBodyVerticalVelocity +
+        ((totalVerticalForce / CAR_BODY_MASS) * dt);
+    worldObjects[carObject].y = worldObjects[carObject].y +
+        (carBodyVerticalVelocity * dt);
+    carPitchVelocity = carPitchVelocity +
+        ((pitchTorque / CAR_PITCH_INERTIA) * dt);
+    carRollVelocity = carRollVelocity +
+        ((rollTorque / CAR_ROLL_INERTIA) * dt);
+    angularDamping = 1.0f - (CAR_ANGULAR_DAMPING * dt);
+    if (angularDamping < 0.0f) angularDamping = 0.0f;
+    carPitchVelocity = carPitchVelocity * angularDamping;
+    carRollVelocity = carRollVelocity * angularDamping;
+    if (carPitchVelocity > CAR_MAX_ANGULAR_SPEED) {
+        carPitchVelocity = CAR_MAX_ANGULAR_SPEED;
+    }
+    if (carPitchVelocity < -CAR_MAX_ANGULAR_SPEED) {
+        carPitchVelocity = -CAR_MAX_ANGULAR_SPEED;
+    }
+    if (carRollVelocity > CAR_MAX_ANGULAR_SPEED) {
+        carRollVelocity = CAR_MAX_ANGULAR_SPEED;
+    }
+    if (carRollVelocity < -CAR_MAX_ANGULAR_SPEED) {
+        carRollVelocity = -CAR_MAX_ANGULAR_SPEED;
+    }
+    worldObjects[carObject].angleX = worldObjects[carObject].angleX +
+                                     (carPitchVelocity * dt);
+    worldObjects[carObject].angleZ = worldObjects[carObject].angleZ +
+                                     (carRollVelocity * dt);
+
+    if (worldObjects[carObject].angleX > CAR_MAX_BODY_TILT) {
+        worldObjects[carObject].angleX = CAR_MAX_BODY_TILT;
+        if (carPitchVelocity > 0.0f) carPitchVelocity = 0.0f;
+    }
+    if (worldObjects[carObject].angleX < -CAR_MAX_BODY_TILT) {
+        worldObjects[carObject].angleX = -CAR_MAX_BODY_TILT;
+        if (carPitchVelocity < 0.0f) carPitchVelocity = 0.0f;
+    }
+    if (worldObjects[carObject].angleZ > CAR_MAX_BODY_TILT) {
+        worldObjects[carObject].angleZ = CAR_MAX_BODY_TILT;
+        if (carRollVelocity > 0.0f) carRollVelocity = 0.0f;
+    }
+    if (worldObjects[carObject].angleZ < -CAR_MAX_BODY_TILT) {
+        worldObjects[carObject].angleZ = -CAR_MAX_BODY_TILT;
+        if (carRollVelocity < 0.0f) carRollVelocity = 0.0f;
+    }
+    // The angles changed above, so the chassis contact solver must see the
+    // new orientation rather than the matrix from the start of the substep.
+    buildCarRotationMatrix(worldObjects[carObject].angleX,
+                           worldObjects[carObject].angleY,
+                           worldObjects[carObject].angleZ,
+                           &rotationScratch[0]);
+    resolveCarBodyGroundCollisionPrepared();
+}
+
+void updateCarPlanarPhysics(float dt, float throttleInput) {
+    float oldSpeed = carSpeed;
+    float traction = (float)carGroundedWheelCount / (float)CAR_WHEEL_COUNT;
+    float averageSpeed;
+    float travelDistance;
+    float oldYaw;
+    float candidateYaw;
+    float sinOldYaw;
+    float cosOldYaw;
+    float sinNewYaw;
+    float cosNewYaw;
+    float rearX;
+    float rearZ;
+    float centerOffset = CAR_WHEELBASE * 0.5f;
+    float tangentSteer;
+    float signedTurnRadius;
+    float turnRadiusMagnitude;
+    float yawDelta;
+    float turnCenterX;
+    float turnCenterZ;
+    float candidateRearX;
+    float candidateRearZ;
+    float candidateX;
+    float candidateZ;
+    float frontContact;
+    float lateralAcceleration;
+    float lateralAccelerationLimit;
+    float maximumYawDelta;
+    float absoluteAverageSpeed;
+    float brakeSlipTarget = 0.0f;
+    float brakeAcceleration;
+    float steeringGrip;
+    float wheelRollingFraction;
+    int turningRight;
+
+    if ((throttleInput < 0.0f) &&
+        (oldSpeed > CAR_BRAKE_SLIP_START_SPEED)) {
+        brakeSlipTarget =
+            (oldSpeed - CAR_BRAKE_SLIP_START_SPEED) /
+            (CAR_MAX_FORWARD_SPEED - CAR_BRAKE_SLIP_START_SPEED);
+        if (brakeSlipTarget > 1.0f) brakeSlipTarget = 1.0f;
+        if (carBrakeSlip < brakeSlipTarget) {
+            carBrakeSlip = carBrakeSlip +
+                           (CAR_BRAKE_SLIP_BUILD_RATE * dt);
+            if (carBrakeSlip > brakeSlipTarget) {
+                carBrakeSlip = brakeSlipTarget;
+            }
+        } else if (carBrakeSlip > brakeSlipTarget) {
+            carBrakeSlip = carBrakeSlip -
+                           (CAR_BRAKE_SLIP_RECOVERY_RATE * dt);
+            if (carBrakeSlip < brakeSlipTarget) {
+                carBrakeSlip = brakeSlipTarget;
+            }
+        }
+    } else {
+        carBrakeSlip = carBrakeSlip -
+                       (CAR_BRAKE_SLIP_RECOVERY_RATE * dt);
+        if (carBrakeSlip < 0.0f) carBrakeSlip = 0.0f;
+    }
+
+    if (throttleInput > 0.0f) {
+        if (carSpeed < 0.0f) {
+            carSpeed = carSpeed + (CAR_BRAKE_ACCELERATION * traction * dt);
+            if (carSpeed > 0.0f) carSpeed = 0.0f;
+        } else {
+            carSpeed = carSpeed + (CAR_ACCELERATION * traction * dt);
+        }
+    } else if (throttleInput < 0.0f) {
+        if (carSpeed > 0.0f) {
+            brakeAcceleration = CAR_BRAKE_ACCELERATION -
+                ((CAR_BRAKE_ACCELERATION - CAR_LOCKED_BRAKE_ACCELERATION) *
+                 carBrakeSlip);
+            carSpeed = carSpeed - (brakeAcceleration * traction * dt);
+            if (carSpeed < 0.0f) carSpeed = 0.0f;
+        } else {
+            carSpeed = carSpeed - (CAR_REVERSE_ACCELERATION * traction * dt);
+        }
+    } else if (carSpeed > 0.0f) {
+        carSpeed = carSpeed - (CAR_COAST_DRAG * dt);
+        if (carSpeed < 0.0f) carSpeed = 0.0f;
+    } else if (carSpeed < 0.0f) {
+        carSpeed = carSpeed + (CAR_COAST_DRAG * dt);
+        if (carSpeed > 0.0f) carSpeed = 0.0f;
+    }
+    if (carSpeed > CAR_MAX_FORWARD_SPEED) carSpeed = CAR_MAX_FORWARD_SPEED;
+    if (carSpeed < CAR_MAX_REVERSE_SPEED) carSpeed = CAR_MAX_REVERSE_SPEED;
+
+    averageSpeed = (oldSpeed + carSpeed) * 0.5f;
+    travelDistance = averageSpeed * dt;
+    carLastLongitudinalAcceleration = (carSpeed - oldSpeed) / dt;
+    oldYaw = worldObjects[carObject].angleY;
+    sinOldYaw = sin(oldYaw);
+    cosOldYaw = cos(oldYaw);
+    rearX = worldObjects[carObject].x - (sinOldYaw * centerOffset);
+    rearZ = worldObjects[carObject].z - (cosOldYaw * centerOffset);
+    candidateYaw = oldYaw;
+    candidateX = worldObjects[carObject].x;
+    candidateZ = worldObjects[carObject].z;
+    turnRadiusMagnitude = 0.0f;
+    signedTurnRadius = 0.0f;
+    turningRight = 0;
+    frontContact = ((float)carWheelGrounded[CAR_WHEEL_FRONT_LEFT] +
+                    (float)carWheelGrounded[CAR_WHEEL_FRONT_RIGHT]) * 0.5f;
+    steeringGrip = 1.0f - (carBrakeSlip * CAR_BRAKE_SLIP_STEER_LOSS);
+    if (steeringGrip < 0.05f) steeringGrip = 0.05f;
+    frontContact = frontContact * steeringGrip;
+    lateralAccelerationLimit = CAR_MAX_TIRE_LATERAL_ACCELERATION *
+                               steeringGrip;
+
+    if (((carSteeringAngle > 0.0005f) ||
+         (carSteeringAngle < -0.0005f)) && (frontContact > 0.0f)) {
+        tangentSteer = (sin(carSteeringAngle) / cos(carSteeringAngle)) *
+                       frontContact;
+        signedTurnRadius = CAR_WHEELBASE / tangentSteer;
+        yawDelta = travelDistance / signedTurnRadius;
+
+        // Ackermann geometry supplies the requested radius, but real tires
+        // cannot provide unlimited lateral grip.  At high speed the car now
+        // understeers instead of creating several g of body-roll force and
+        // lifting three tires off the ground.
+        lateralAcceleration = (averageSpeed * averageSpeed) /
+                              signedTurnRadius;
+        if ((lateralAcceleration > lateralAccelerationLimit) ||
+            (lateralAcceleration < -lateralAccelerationLimit)) {
+            absoluteAverageSpeed = averageSpeed;
+            if (absoluteAverageSpeed < 0.0f) {
+                absoluteAverageSpeed = -absoluteAverageSpeed;
+            }
+            if (absoluteAverageSpeed > 0.0005f) {
+                maximumYawDelta =
+                    (lateralAccelerationLimit * dt) /
+                                  absoluteAverageSpeed;
+                if (yawDelta > maximumYawDelta) yawDelta = maximumYawDelta;
+                if (yawDelta < -maximumYawDelta) yawDelta = -maximumYawDelta;
+                signedTurnRadius = travelDistance / yawDelta;
+            }
+            if (lateralAcceleration > 0.0f) {
+                lateralAcceleration = lateralAccelerationLimit;
+            } else {
+                lateralAcceleration = -lateralAccelerationLimit;
+            }
+        }
+        candidateYaw = wrapPositiveAngle(oldYaw + yawDelta);
+        sinNewYaw = sin(candidateYaw);
+        cosNewYaw = cos(candidateYaw);
+        turnCenterX = rearX + (cosOldYaw * signedTurnRadius);
+        turnCenterZ = rearZ - (sinOldYaw * signedTurnRadius);
+        candidateRearX = turnCenterX - (cosNewYaw * signedTurnRadius);
+        candidateRearZ = turnCenterZ + (sinNewYaw * signedTurnRadius);
+        candidateX = candidateRearX + (sinNewYaw * centerOffset);
+        candidateZ = candidateRearZ + (cosNewYaw * centerOffset);
+        turnRadiusMagnitude = signedTurnRadius;
+        if (turnRadiusMagnitude < 0.0f) {
+            turnRadiusMagnitude = -turnRadiusMagnitude;
+        } else {
+            turningRight = 1;
+        }
+        carLastLateralAcceleration = lateralAcceleration;
+        if (carLastLateralAcceleration >
+            CAR_MAX_BODY_LATERAL_ACCELERATION) {
+            carLastLateralAcceleration = CAR_MAX_BODY_LATERAL_ACCELERATION;
+        }
+        if (carLastLateralAcceleration <
+            -CAR_MAX_BODY_LATERAL_ACCELERATION) {
+            carLastLateralAcceleration =
+                -CAR_MAX_BODY_LATERAL_ACCELERATION;
+        }
+    } else {
+        candidateX = candidateX + (sinOldYaw * travelDistance);
+        candidateZ = candidateZ + (cosOldYaw * travelDistance);
+        carLastLateralAcceleration = 0.0f;
+    }
+
+    if ((carCollidesAt(candidateX, candidateZ) == 0) &&
+        (carWheelTerrainBlocked(candidateX, candidateZ, candidateYaw) == 0)) {
+        worldObjects[carObject].x = candidateX;
+        worldObjects[carObject].z = candidateZ;
+        worldObjects[carObject].angleY = candidateYaw;
+        wheelRollingFraction = 1.0f;
+        if ((oldSpeed > 0.0f) || (carSpeed > 0.0f)) {
+            wheelRollingFraction =
+                1.0f - (carBrakeSlip * CAR_BRAKE_SLIP_WHEEL_LOCK);
+            if (wheelRollingFraction < 0.05f) {
+                wheelRollingFraction = 0.05f;
+            }
+        }
+        advanceCarWheelSpins(travelDistance * wheelRollingFraction,
+                            turnRadiusMagnitude,
+                            turningRight);
+    } else {
+        // A blocked translation is a chassis collision, not an enormous tire
+        // acceleration.  Stop the car without feeding a fake pitch impulse
+        // into the suspension on the next stage of this substep.
+        carSpeed = 0.0f;
+        carLastLongitudinalAcceleration = 0.0f;
+        carLastLateralAcceleration = 0.0f;
+    }
+}
+
+void settleCarRestState() {
+    float groundY;
+    float staticCompression;
+    float staticLength;
+    int i;
+
+    if ((carSpeed > CAR_REST_LINEAR_EPSILON) ||
+        (carSpeed < -CAR_REST_LINEAR_EPSILON) ||
+        (carGroundedWheelCount != CAR_WHEEL_COUNT)) return;
+    if ((carBodyVerticalVelocity > CAR_REST_LINEAR_EPSILON) ||
+        (carBodyVerticalVelocity < -CAR_REST_LINEAR_EPSILON) ||
+        (carPitchVelocity > CAR_REST_ANGULAR_EPSILON) ||
+        (carPitchVelocity < -CAR_REST_ANGULAR_EPSILON) ||
+        (carRollVelocity > CAR_REST_ANGULAR_EPSILON) ||
+        (carRollVelocity < -CAR_REST_ANGULAR_EPSILON)) return;
+    if ((worldObjects[carObject].angleX > CAR_REST_ANGLE_EPSILON) ||
+        (worldObjects[carObject].angleX < -CAR_REST_ANGLE_EPSILON) ||
+        (worldObjects[carObject].angleZ > CAR_REST_ANGLE_EPSILON) ||
+        (worldObjects[carObject].angleZ < -CAR_REST_ANGLE_EPSILON)) return;
+
+    groundY = carWheelGroundY[0];
+    for (i = 1; i < CAR_WHEEL_COUNT; i = i + 1) {
+        if ((carWheelGroundY[i] - groundY > 0.001f) ||
+            (groundY - carWheelGroundY[i] > 0.001f)) return;
+    }
+
+    // Put the fully settled car into one exact static state.  This prevents
+    // tiny integration errors from circulating through the four springs in a
+    // perpetual corner-to-corner "lowrider" cycle on flat ground.
+    staticCompression = -(CAR_BODY_MASS * CAR_BODY_GRAVITY) /
+                        (CAR_SUSPENSION_SPRING * 4.0f);
+    staticLength = CAR_SUSPENSION_REST_LENGTH - staticCompression;
+    worldObjects[carObject].y = groundY + CAR_WHEEL_RADIUS + staticLength -
+                                CAR_SUSPENSION_MOUNT_Y;
+    worldObjects[carObject].angleX = 0.0f;
+    worldObjects[carObject].angleZ = 0.0f;
+    carBodyVerticalVelocity = 0.0f;
+    carPitchVelocity = 0.0f;
+    carRollVelocity = 0.0f;
+    carLastLongitudinalAcceleration = 0.0f;
+    carLastLateralAcceleration = 0.0f;
+    carBrakeSlip = 0.0f;
+    for (i = 0; i < CAR_WHEEL_COUNT; i = i + 1) {
+        carSuspensionLength[i] = staticLength;
+        carSuspensionCompression[i] = staticCompression;
+        carWheelGrounded[i] = 1;
+    }
+}
+
+void updateCarMotion(float dt, float throttleInput, float steeringInput) {
+    float substep = dt / (float)CAR_PHYSICS_SUBSTEPS;
+    int i;
+
+    updateCarSteering(dt, steeringInput);
+    for (i = 0; i < CAR_PHYSICS_SUBSTEPS; i = i + 1) {
+        updateCarPlanarPhysics(substep, throttleInput);
+        updateCarSuspensionPhysics(substep);
+    }
+    settleCarRestState();
+}
+
+void updateCarCamera() {
+    float orbitYaw = wrapPositiveAngle(worldObjects[carObject].angleY +
+                                       carCameraYawOffset);
+    float horizontalDistance = cos(carCameraPitch) * CAR_CAMERA_DISTANCE;
+    float cameraHeight = sin(carCameraPitch) * CAR_CAMERA_DISTANCE;
+
+    worldCamera.x = worldObjects[carObject].x -
+                    (sin(orbitYaw) * horizontalDistance);
+    worldCamera.y = worldObjects[carObject].y + CAR_CAMERA_TARGET_HEIGHT +
+                    cameraHeight;
+    worldCamera.z = worldObjects[carObject].z -
+                    (cos(orbitYaw) * horizontalDistance);
+    worldCamera.angleX = -carCameraPitch;
+    worldCamera.angleY = orbitYaw;
+    worldCamera.angleZ = 0.0f;
+    cameraBasisDirty = 1;
+}
+
+void exitCar() {
+    float sinYaw = sin(worldObjects[carObject].angleY);
+    float cosYaw = cos(worldObjects[carObject].angleY);
+    float sideDistance = CAR_HALF_WIDTH + PLAYER_RADIUS + 0.45f;
+    float endDistance = CAR_HALF_LENGTH + PLAYER_RADIUS + 0.45f;
+    float candidateX = worldObjects[carObject].x + (cosYaw * sideDistance);
+    float candidateZ = worldObjects[carObject].z - (sinYaw * sideDistance);
+    float feetY;
+
+    feetY = playerGroundHeightAt(candidateX, candidateZ);
+    if (playerCollidesAt(candidateX, feetY, candidateZ) != 0) {
+        candidateX = worldObjects[carObject].x - (cosYaw * sideDistance);
+        candidateZ = worldObjects[carObject].z + (sinYaw * sideDistance);
+        feetY = playerGroundHeightAt(candidateX, candidateZ);
+    }
+    if (playerCollidesAt(candidateX, feetY, candidateZ) != 0) {
+        candidateX = worldObjects[carObject].x - (sinYaw * endDistance);
+        candidateZ = worldObjects[carObject].z - (cosYaw * endDistance);
+        feetY = playerGroundHeightAt(candidateX, candidateZ);
+    }
+
+    playerX = candidateX;
+    playerFeetY = feetY;
+    playerZ = candidateZ;
+    playerFacingYaw = worldObjects[carObject].angleY;
+    if (playerCameraMode == PLAYER_CAMERA_THIRD_PERSON) {
+        worldCamera.angleX = -0.30f;
+    } else {
+        worldCamera.angleX = 0.0f;
+    }
+    worldCamera.angleY = worldObjects[carObject].angleY;
+    worldCamera.angleZ = 0.0f;
+    playerVerticalVelocity = 0.0f;
+    playerGrounded = 1;
+    jumpKeyWasDown = 0;
+    cameraBasisDirty = 1;
+    controlMode = CONTROL_PLAYER;
+    playerMoving = 0;
+    playerAnimationState = PLAYER_ANIMATION_IDLE;
+    playerAnimationCursor = 0.0f;
+    updatePlayerCamera();
+}
+
+void updateDrivenCar(float dt) {
+    float throttleInput = 0.0f;
+    float steeringInput = 0.0f;
+
+    key(0x1D, keyData, keyPressed); // W
+    if (keyPressed != 0) throttleInput = throttleInput + 1.0f;
+    key(0x1B, keyData, keyPressed); // S
+    if (keyPressed != 0) throttleInput = throttleInput - 1.0f;
+    key(0x1C, keyData, keyPressed); // A
+    if (keyPressed != 0) steeringInput = steeringInput - 1.0f;
+    key(0x23, keyData, keyPressed); // D
+    if (keyPressed != 0) steeringInput = steeringInput + 1.0f;
+
+    key(0x6B, keyData, keyPressed); // Left arrow
+    if (keyPressed != 0) {
+        carCameraYawOffset = carCameraYawOffset - (CAR_CAMERA_ORBIT_SPEED * dt);
+    }
+    key(0x74, keyData, keyPressed); // Right arrow
+    if (keyPressed != 0) {
+        carCameraYawOffset = carCameraYawOffset + (CAR_CAMERA_ORBIT_SPEED * dt);
+    }
+    if (carCameraYawOffset >= TAU) carCameraYawOffset = carCameraYawOffset - TAU;
+    if (carCameraYawOffset <= -TAU) carCameraYawOffset = carCameraYawOffset + TAU;
+
+    key(0x75, keyData, keyPressed); // Up arrow
+    if (keyPressed != 0) {
+        carCameraPitch = carCameraPitch + (CAR_CAMERA_PITCH_SPEED * dt);
+    }
+    key(0x72, keyData, keyPressed); // Down arrow
+    if (keyPressed != 0) {
+        carCameraPitch = carCameraPitch - (CAR_CAMERA_PITCH_SPEED * dt);
+    }
+    if (carCameraPitch > CAR_CAMERA_MAX_PITCH) {
+        carCameraPitch = CAR_CAMERA_MAX_PITCH;
+    }
+    if (carCameraPitch < CAR_CAMERA_MIN_PITCH) {
+        carCameraPitch = CAR_CAMERA_MIN_PITCH;
+    }
+    updateCarMotion(dt, throttleInput, steeringInput);
+}
+
+void clampVelocity() {
+    if (worldObjects[controlledObject].angularVelocityX > MAX_SPEED) {
+        worldObjects[controlledObject].angularVelocityX = MAX_SPEED;
+    }
+    if (worldObjects[controlledObject].angularVelocityX < -MAX_SPEED) {
+        worldObjects[controlledObject].angularVelocityX = -MAX_SPEED;
+    }
+
+    if (worldObjects[controlledObject].angularVelocityY > MAX_SPEED) {
+        worldObjects[controlledObject].angularVelocityY = MAX_SPEED;
+    }
+    if (worldObjects[controlledObject].angularVelocityY < -MAX_SPEED) {
+        worldObjects[controlledObject].angularVelocityY = -MAX_SPEED;
+    }
+
+    if (worldObjects[controlledObject].angularVelocityZ > MAX_SPEED) {
+        worldObjects[controlledObject].angularVelocityZ = MAX_SPEED;
+    }
+    if (worldObjects[controlledObject].angularVelocityZ < -MAX_SPEED) {
+        worldObjects[controlledObject].angularVelocityZ = -MAX_SPEED;
+    }
+}
+
+void wrapAngles() {
+    if (worldObjects[controlledObject].angleX >= TAU) {
+        worldObjects[controlledObject].angleX =
+            worldObjects[controlledObject].angleX - TAU;
+    }
+    if (worldObjects[controlledObject].angleX < 0.0f) {
+        worldObjects[controlledObject].angleX =
+            worldObjects[controlledObject].angleX + TAU;
+    }
+
+    if (worldObjects[controlledObject].angleY >= TAU) {
+        worldObjects[controlledObject].angleY =
+            worldObjects[controlledObject].angleY - TAU;
+    }
+    if (worldObjects[controlledObject].angleY < 0.0f) {
+        worldObjects[controlledObject].angleY =
+            worldObjects[controlledObject].angleY + TAU;
+    }
+
+    if (worldObjects[controlledObject].angleZ >= TAU) {
+        worldObjects[controlledObject].angleZ =
+            worldObjects[controlledObject].angleZ - TAU;
+    }
+    if (worldObjects[controlledObject].angleZ < 0.0f) {
+        worldObjects[controlledObject].angleZ =
+            worldObjects[controlledObject].angleZ + TAU;
+    }
+}
+
+void updateSphereMotion(float dt) {
+    clampVelocity();
+    worldObjects[controlledObject].angleX =
+        worldObjects[controlledObject].angleX +
+        worldObjects[controlledObject].angularVelocityX * dt;
+    worldObjects[controlledObject].angleY =
+        worldObjects[controlledObject].angleY +
+        worldObjects[controlledObject].angularVelocityY * dt;
+    worldObjects[controlledObject].angleZ =
+        worldObjects[controlledObject].angleZ +
+        worldObjects[controlledObject].angularVelocityZ * dt;
+    wrapAngles();
+}
+
+void updateScene(float dt) {
+    int eDown;
+    int escDown;
+    int spaceDown;
+
+    key(0x24, keyData, keyPressed); // E
+    eDown = keyPressed;
+    key(0x76, keyData, keyPressed); // Escape
+    escDown = keyPressed;
+    key(0x29, keyData, keyPressed); // Space
+    spaceDown = keyPressed;
+
+    if (controlMode == CONTROL_PLAYER) {
+        handlePlayerInput(dt, spaceDown);
+
+        if ((eDown != 0) && (interactionKeyWasDown == 0)) {
+            interactionAvailable = findPlayerInteraction();
+            if (interactionAvailable == INTERACTION_SPHERE) {
+                controlMode = CONTROL_SPHERE;
+                interactionAvailable = INTERACTION_NONE;
+                objectEBlocked = 1;
+                sphereLodDownWasDown = 0;
+                sphereLodUpWasDown = 0;
+                sphereShadingKeyWasDown = 0;
+            } else if (interactionAvailable == INTERACTION_CAR) {
+                controlMode = CONTROL_CAR;
+                interactionAvailable = INTERACTION_NONE;
+            }
+        }
+    } else if (controlMode == CONTROL_SPHERE) {
+        if ((escDown != 0) && (escapeKeyWasDown == 0)) {
+            controlMode = CONTROL_PLAYER;
+        } else {
+            if (eDown == 0) objectEBlocked = 0;
+            if (objectEBlocked != 0) {
+                handleSphereRotationInput(dt, 0, spaceDown);
+            } else {
+                handleSphereRotationInput(dt, eDown, spaceDown);
+            }
+            handleSphereSettingsInput();
+        }
+    } else {
+        if ((eDown != 0) && (interactionKeyWasDown == 0)) {
+            exitCar();
+        }
+    }
+
+    interactionKeyWasDown = eDown;
+    escapeKeyWasDown = escDown;
+    jumpKeyWasDown = spaceDown;
+
+    // The parked car coasts to rest and the sphere keeps rotating regardless
+    // of which object currently owns the controls.
+    if (controlMode != CONTROL_CAR) {
+        updatePlayerPhysics(dt);
+        updateCarMotion(dt, 0.0f, 0.0f);
+    } else {
+        updateDrivenCar(dt);
+    }
+    if (controlMode == CONTROL_PLAYER) {
+        updatePlayerAnimation(dt);
+        updatePlayerCamera();
+    } else {
+        playerMoving = 0;
+    }
+    updateSphereMotion(dt);
+    if (controlMode == CONTROL_CAR) updateCarCamera();
+}
+
+DEMO_HOT float clamp01(float v) {
+    if (v < 0.0f) {
+        v = 0.0f;
+    }
+    if (v > 1.0f) {
+        v = 1.0f;
+    }
+    return v;
+}
+
+DEMO_HOT int shadedMaterialColor(int baseR, int baseG, int baseB, float shade) {
+    int r;
+    int g;
+    int b;
+
+    shade = clamp01(shade);
+
+    r = (int)((float)baseR * shade);
+    g = (int)((float)baseG * shade);
+    b = (int)((float)baseB * shade);
+
+    // Keep lit faces visible in RGB332, without turning everything brown.
+    if (shade > 0.20f) {
+        if ((baseR > 0) && (r < 1)) {
+            r = 1;
+        }
+        if ((baseG > 0) && (g < 1)) {
+            g = 1;
+        }
+        if ((baseB > 0) && (b < 1)) {
+            b = 1;
+        }
+    }
+
+    return (r * 32) + (g * 4) + b;
+}
+
+// Builds Rz * Rx * Ry, matching the original demo's rotation order.
+DEMO_HOT void buildRotationMatrix(float angleX, float angleY, float angleZ, float *matrix) {
+    float sinX;
+    float cosX;
+    float sinY;
+    float cosY;
+    float sinZ;
+    float cosZ;
+
+    sinX = 0.0f;
+    cosX = 1.0f;
+    sinY = 0.0f;
+    cosY = 1.0f;
+    sinZ = 0.0f;
+    cosZ = 1.0f;
+    if (angleX != 0.0f) {
+        sinX = sin(angleX);
+        cosX = cos(angleX);
+    }
+    if (angleY != 0.0f) {
+        sinY = sin(angleY);
+        cosY = cos(angleY);
+    }
+    if (angleZ != 0.0f) {
+        sinZ = sin(angleZ);
+        cosZ = cos(angleZ);
+    }
+
+    matrix[0] = (cosZ * cosY) - (sinZ * sinX * sinY);
+    matrix[1] = -sinZ * cosX;
+    matrix[2] = (cosZ * sinY) + (sinZ * sinX * cosY);
+
+    matrix[3] = (sinZ * cosY) + (cosZ * sinX * sinY);
+    matrix[4] = cosZ * cosX;
+    matrix[5] = (sinZ * sinY) - (cosZ * sinX * cosY);
+
+    matrix[6] = -cosX * sinY;
+    matrix[7] = sinX;
+    matrix[8] = cosX * cosY;
+}
+
+// Vehicle attitude uses local pitch and roll followed by world-space yaw.
+// Its vertical row is therefore independent of heading: turning the car does
+// not rotate a front/rear spring correction into a left/right spring.
+DEMO_HOT void buildCarRotationMatrix(float angleX, float angleY, float angleZ,
+                            float *matrix) {
+    float sinX = sin(angleX);
+    float cosX = cos(angleX);
+    float sinY = sin(angleY);
+    float cosY = cos(angleY);
+    float sinZ = sin(angleZ);
+    float cosZ = cos(angleZ);
+
+    // Ry * Rz * Rx.  At zero yaw this exactly matches the original Rz * Rx
+    // body attitude, while yaw can no longer cross-couple suspension axes.
+    matrix[0] = cosY * cosZ;
+    matrix[1] = (-cosY * sinZ * cosX) + (sinY * sinX);
+    matrix[2] = (cosY * sinZ * sinX) + (sinY * cosX);
+
+    matrix[3] = sinZ;
+    matrix[4] = cosZ * cosX;
+    matrix[5] = -cosZ * sinX;
+
+    matrix[6] = -sinY * cosZ;
+    matrix[7] = (sinY * sinZ * cosX) + (cosY * sinX);
+    matrix[8] = (-sinY * sinZ * sinX) + (cosY * cosX);
+}
+
+// First-person camera basis. Roll is reserved but intentionally unused.
+DEMO_HOT void ensureCameraBasis() {
+    float sinPitch;
+    float cosPitch;
+    float sinYaw;
+    float cosYaw;
+
+    if (cameraBasisDirty == 0) return;
+
+    sinPitch = sin(worldCamera.angleX);
+    cosPitch = cos(worldCamera.angleX);
+    sinYaw = sin(worldCamera.angleY);
+    cosYaw = cos(worldCamera.angleY);
+
+    cameraRightX = cosYaw;
+    cameraRightY = 0.0f;
+    cameraRightZ = -sinYaw;
+
+    cameraUpX = -sinYaw * sinPitch;
+    cameraUpY = cosPitch;
+    cameraUpZ = -cosYaw * sinPitch;
+
+    cameraForwardX = sinYaw * cosPitch;
+    cameraForwardY = sinPitch;
+    cameraForwardZ = cosYaw * cosPitch;
+
+    cameraWalkForwardX = sinYaw;
+    cameraWalkForwardZ = cosYaw;
+    cameraBasisDirty = 0;
+}
+
+// Dotting world-relative positions with the camera basis builds world-to-view.
+DEMO_HOT void buildCameraViewMatrix() {
+    ensureCameraBasis();
+
+    cameraViewMatrix[0] = cameraRightX;
+    cameraViewMatrix[1] = cameraRightY;
+    cameraViewMatrix[2] = cameraRightZ;
+    cameraViewMatrix[3] = -((cameraViewMatrix[0] * worldCamera.x) +
+                            (cameraViewMatrix[1] * worldCamera.y) +
+                            (cameraViewMatrix[2] * worldCamera.z));
+
+    cameraViewMatrix[4] = cameraUpX;
+    cameraViewMatrix[5] = cameraUpY;
+    cameraViewMatrix[6] = cameraUpZ;
+    cameraViewMatrix[7] = -((cameraViewMatrix[4] * worldCamera.x) +
+                            (cameraViewMatrix[5] * worldCamera.y) +
+                            (cameraViewMatrix[6] * worldCamera.z));
+
+    cameraViewMatrix[8] = cameraForwardX;
+    cameraViewMatrix[9] = cameraForwardY;
+    cameraViewMatrix[10] = cameraForwardZ;
+    cameraViewMatrix[11] = -((cameraViewMatrix[8] * worldCamera.x) +
+                             (cameraViewMatrix[9] * worldCamera.y) +
+                             (cameraViewMatrix[10] * worldCamera.z));
+}
+
+// Conservative bounding-sphere test against all six camera-frustum planes.
+// A rejected object cannot produce a pixel, so rejecting here avoids its
+// NARM shading, vertex transforms and clipping feed the GPU rasterizer.
+DEMO_HOT int cameraSpaceSphereVisible(float x, float y, float z, float radius) {
+    if (z + radius < worldCamera.nearZ) return 0;
+    if (z - radius > worldCamera.farZ) return 0;
+
+    if (x + (z * VIEW_LEFT_SLOPE) <
+        -(radius * VIEW_HORIZONTAL_RADIUS_SCALE)) return 0;
+    if (-x + (z * VIEW_RIGHT_SLOPE) <
+        -(radius * VIEW_HORIZONTAL_RADIUS_SCALE)) return 0;
+    if (-y + (z * VIEW_TOP_SLOPE) <
+        -(radius * VIEW_VERTICAL_RADIUS_SCALE)) return 0;
+    if (y + (z * VIEW_BOTTOM_SLOPE) <
+        -(radius * VIEW_VERTICAL_RADIUS_SCALE)) return 0;
+
+    return 1;
+}
+
+DEMO_HOT int worldSphereVisible(float x, float y, float z, float radius) {
+    float dx = x - worldCamera.x;
+    float dy = y - worldCamera.y;
+    float dz = z - worldCamera.z;
+    float cameraX = (cameraViewMatrix[0] * dx) +
+                    (cameraViewMatrix[1] * dy) +
+                    (cameraViewMatrix[2] * dz);
+    float cameraY = (cameraViewMatrix[4] * dx) +
+                    (cameraViewMatrix[5] * dy) +
+                    (cameraViewMatrix[6] * dz);
+    float cameraZ = (cameraViewMatrix[8] * dx) +
+                    (cameraViewMatrix[9] * dy) +
+                    (cameraViewMatrix[10] * dz);
+
+    return cameraSpaceSphereVisible(cameraX, cameraY, cameraZ, radius);
+}
+
+DEMO_HOT int renderSphereVisible(float x, float y, float z, float radius) {
+    float cameraX = (renderTransform[0] * x) +
+                    (renderTransform[1] * y) +
+                    (renderTransform[2] * z) + renderTransform[3];
+    float cameraY = (renderTransform[4] * x) +
+                    (renderTransform[5] * y) +
+                    (renderTransform[6] * z) + renderTransform[7];
+    float cameraZ = (renderTransform[8] * x) +
+                    (renderTransform[9] * y) +
+                    (renderTransform[10] * z) + renderTransform[11];
+
+    return cameraSpaceSphereVisible(cameraX, cameraY, cameraZ, radius);
+}
+
+DEMO_HOT float absoluteFloat(float value) {
+    if (value < 0.0f) return -value;
+    return value;
+}
+
+DEMO_HOT void prepareRenderFrustumPlanes() {
+    // Near and far.
+    renderFrustumPlaneX[0] = renderTransform[8];
+    renderFrustumPlaneY[0] = renderTransform[9];
+    renderFrustumPlaneZ[0] = renderTransform[10];
+    renderFrustumPlaneD[0] = renderTransform[11] - worldCamera.nearZ;
+    renderFrustumPlaneX[1] = -renderTransform[8];
+    renderFrustumPlaneY[1] = -renderTransform[9];
+    renderFrustumPlaneZ[1] = -renderTransform[10];
+    renderFrustumPlaneD[1] = worldCamera.farZ - renderTransform[11];
+
+    // Left, right, top and bottom. These are the same planes used by the
+    // GPU demo's projection path, transformed into town-local coordinates.
+    renderFrustumPlaneX[2] = renderTransform[0] +
+                             (renderTransform[8] * VIEW_LEFT_SLOPE);
+    renderFrustumPlaneY[2] = renderTransform[1] +
+                             (renderTransform[9] * VIEW_LEFT_SLOPE);
+    renderFrustumPlaneZ[2] = renderTransform[2] +
+                             (renderTransform[10] * VIEW_LEFT_SLOPE);
+    renderFrustumPlaneD[2] = renderTransform[3] +
+                             (renderTransform[11] * VIEW_LEFT_SLOPE);
+    renderFrustumPlaneX[3] = -renderTransform[0] +
+                             (renderTransform[8] * VIEW_RIGHT_SLOPE);
+    renderFrustumPlaneY[3] = -renderTransform[1] +
+                             (renderTransform[9] * VIEW_RIGHT_SLOPE);
+    renderFrustumPlaneZ[3] = -renderTransform[2] +
+                             (renderTransform[10] * VIEW_RIGHT_SLOPE);
+    renderFrustumPlaneD[3] = -renderTransform[3] +
+                             (renderTransform[11] * VIEW_RIGHT_SLOPE);
+    renderFrustumPlaneX[4] = -renderTransform[4] +
+                             (renderTransform[8] * VIEW_TOP_SLOPE);
+    renderFrustumPlaneY[4] = -renderTransform[5] +
+                             (renderTransform[9] * VIEW_TOP_SLOPE);
+    renderFrustumPlaneZ[4] = -renderTransform[6] +
+                             (renderTransform[10] * VIEW_TOP_SLOPE);
+    renderFrustumPlaneD[4] = -renderTransform[7] +
+                             (renderTransform[11] * VIEW_TOP_SLOPE);
+    renderFrustumPlaneX[5] = renderTransform[4] +
+                             (renderTransform[8] * VIEW_BOTTOM_SLOPE);
+    renderFrustumPlaneY[5] = renderTransform[5] +
+                             (renderTransform[9] * VIEW_BOTTOM_SLOPE);
+    renderFrustumPlaneZ[5] = renderTransform[6] +
+                             (renderTransform[10] * VIEW_BOTTOM_SLOPE);
+    renderFrustumPlaneD[5] = renderTransform[7] +
+                             (renderTransform[11] * VIEW_BOTTOM_SLOPE);
+}
+
+DEMO_HOT int renderAabbVisible(float x0, float y0, float z0,
+                      float x1, float y1, float z1) {
+    float centerX = (x0 + x1) * 0.5f;
+    float centerY = (y0 + y1) * 0.5f;
+    float centerZ = (z0 + z1) * 0.5f;
+    float halfX = (x1 - x0) * 0.5f;
+    float halfY = (y1 - y0) * 0.5f;
+    float halfZ = (z1 - z0) * 0.5f;
+    float centerDistance;
+    float projectedRadius;
+    int i;
+
+    for (i = 0; i < RENDER_FRUSTUM_PLANE_COUNT; i = i + 1) {
+        centerDistance = (renderFrustumPlaneX[i] * centerX) +
+                         (renderFrustumPlaneY[i] * centerY) +
+                         (renderFrustumPlaneZ[i] * centerZ) +
+                         renderFrustumPlaneD[i];
+        projectedRadius = (absoluteFloat(renderFrustumPlaneX[i]) * halfX) +
+                          (absoluteFloat(renderFrustumPlaneY[i]) * halfY) +
+                          (absoluteFloat(renderFrustumPlaneZ[i]) * halfZ);
+        if (centerDistance + projectedRadius < 0.0f) return 0;
+    }
+    return 1;
+}
+
+DEMO_HOT float townDistanceSquaredToAabb(float x0, float y0, float z0,
+                                float x1, float y1, float z1) {
+    float dx = 0.0f;
+    float dy = 0.0f;
+    float dz = 0.0f;
+
+    if (townRenderCameraX < x0) dx = x0 - townRenderCameraX;
+    else if (townRenderCameraX > x1) dx = townRenderCameraX - x1;
+    if (townRenderCameraY < y0) dy = y0 - townRenderCameraY;
+    else if (townRenderCameraY > y1) dy = townRenderCameraY - y1;
+    if (townRenderCameraZ < z0) dz = z0 - townRenderCameraZ;
+    else if (townRenderCameraZ > z1) dz = townRenderCameraZ - z1;
+    return (dx * dx) + (dy * dy) + (dz * dz);
+}
+
+DEMO_HOT void sortTownDrawItems(int count) {
+    int i;
+    int j;
+    int item;
+    float distance;
+
+    for (i = 1; i < count; i = i + 1) {
+        item = townDrawItemOrder[i];
+        distance = townDrawItemDistance[i];
+        j = i;
+        while ((j > 0) && (townDrawItemDistance[j - 1] > distance)) {
+            townDrawItemOrder[j] = townDrawItemOrder[j - 1];
+            townDrawItemDistance[j] = townDrawItemDistance[j - 1];
+            j = j - 1;
+        }
+        townDrawItemOrder[j] = item;
+        townDrawItemDistance[j] = distance;
+    }
+}
+
+DEMO_HOT int worldObjectVisible(int objectId) {
+    float scale = worldObjects[objectId].scale;
+
+    if (worldObjects[objectId].meshId == MESH_SPHERE) {
+        return worldSphereVisible(worldObjects[objectId].x,
+                                  worldObjects[objectId].y,
+                                  worldObjects[objectId].z,
+                                  SPHERE_RADIUS * scale);
+    }
+    if (worldObjects[objectId].meshId == MESH_TOWN) {
+        return worldSphereVisible(worldObjects[objectId].x,
+                                  worldObjects[objectId].y,
+                                  worldObjects[objectId].z,
+                                  TOWN_RENDER_BOUND_RADIUS * scale);
+    }
+    if (worldObjects[objectId].meshId == MESH_CAR) {
+        return worldSphereVisible(worldObjects[objectId].x,
+                                  worldObjects[objectId].y,
+                                  worldObjects[objectId].z,
+                                  CAR_RENDER_BOUND_RADIUS * scale);
+    }
+
+    // The baseplate surrounds the camera and must remain continuous. Its four
+    // huge patches are already a cheaper representation than subdividing it.
+    return 1;
+}
+
+DEMO_HOT void buildObjectWorldMatrix(int objectId) {
+    float scale;
+
+    if (worldObjects[objectId].meshId == MESH_CAR) {
+        buildCarRotationMatrix(worldObjects[objectId].angleX,
+                               worldObjects[objectId].angleY,
+                               worldObjects[objectId].angleZ,
+                               &rotationScratch[0]);
+    } else {
+        buildRotationMatrix(worldObjects[objectId].angleX,
+                            worldObjects[objectId].angleY,
+                            worldObjects[objectId].angleZ,
+                            &rotationScratch[0]);
+    }
+
+    scale = worldObjects[objectId].scale;
+
+    objectWorldMatrix[0] = rotationScratch[0] * scale;
+    objectWorldMatrix[1] = rotationScratch[1] * scale;
+    objectWorldMatrix[2] = rotationScratch[2] * scale;
+    objectWorldMatrix[3] = worldObjects[objectId].x;
+
+    objectWorldMatrix[4] = rotationScratch[3] * scale;
+    objectWorldMatrix[5] = rotationScratch[4] * scale;
+    objectWorldMatrix[6] = rotationScratch[5] * scale;
+    objectWorldMatrix[7] = worldObjects[objectId].y;
+
+    objectWorldMatrix[8] = rotationScratch[6] * scale;
+    objectWorldMatrix[9] = rotationScratch[7] * scale;
+    objectWorldMatrix[10] = rotationScratch[8] * scale;
+    objectWorldMatrix[11] = worldObjects[objectId].z;
+}
+
+// Compose cameraView * objectWorld. World objects and animated character parts
+// both use this path before CPU transform and clipping.
+DEMO_HOT void composeRenderTransform() {
+    renderTransform[0] = (cameraViewMatrix[0] * objectWorldMatrix[0]) +
+                         (cameraViewMatrix[1] * objectWorldMatrix[4]) +
+                         (cameraViewMatrix[2] * objectWorldMatrix[8]);
+    renderTransform[1] = (cameraViewMatrix[0] * objectWorldMatrix[1]) +
+                         (cameraViewMatrix[1] * objectWorldMatrix[5]) +
+                         (cameraViewMatrix[2] * objectWorldMatrix[9]);
+    renderTransform[2] = (cameraViewMatrix[0] * objectWorldMatrix[2]) +
+                         (cameraViewMatrix[1] * objectWorldMatrix[6]) +
+                         (cameraViewMatrix[2] * objectWorldMatrix[10]);
+    renderTransform[3] = (cameraViewMatrix[0] * objectWorldMatrix[3]) +
+                         (cameraViewMatrix[1] * objectWorldMatrix[7]) +
+                         (cameraViewMatrix[2] * objectWorldMatrix[11]) +
+                         cameraViewMatrix[3];
+
+    renderTransform[4] = (cameraViewMatrix[4] * objectWorldMatrix[0]) +
+                         (cameraViewMatrix[5] * objectWorldMatrix[4]) +
+                         (cameraViewMatrix[6] * objectWorldMatrix[8]);
+    renderTransform[5] = (cameraViewMatrix[4] * objectWorldMatrix[1]) +
+                         (cameraViewMatrix[5] * objectWorldMatrix[5]) +
+                         (cameraViewMatrix[6] * objectWorldMatrix[9]);
+    renderTransform[6] = (cameraViewMatrix[4] * objectWorldMatrix[2]) +
+                         (cameraViewMatrix[5] * objectWorldMatrix[6]) +
+                         (cameraViewMatrix[6] * objectWorldMatrix[10]);
+    renderTransform[7] = (cameraViewMatrix[4] * objectWorldMatrix[3]) +
+                         (cameraViewMatrix[5] * objectWorldMatrix[7]) +
+                         (cameraViewMatrix[6] * objectWorldMatrix[11]) +
+                         cameraViewMatrix[7];
+
+    renderTransform[8] = (cameraViewMatrix[8] * objectWorldMatrix[0]) +
+                         (cameraViewMatrix[9] * objectWorldMatrix[4]) +
+                         (cameraViewMatrix[10] * objectWorldMatrix[8]);
+    renderTransform[9] = (cameraViewMatrix[8] * objectWorldMatrix[1]) +
+                         (cameraViewMatrix[9] * objectWorldMatrix[5]) +
+                         (cameraViewMatrix[10] * objectWorldMatrix[9]);
+    renderTransform[10] = (cameraViewMatrix[8] * objectWorldMatrix[2]) +
+                          (cameraViewMatrix[9] * objectWorldMatrix[6]) +
+                          (cameraViewMatrix[10] * objectWorldMatrix[10]);
+    renderTransform[11] = (cameraViewMatrix[8] * objectWorldMatrix[3]) +
+                          (cameraViewMatrix[9] * objectWorldMatrix[7]) +
+                          (cameraViewMatrix[10] * objectWorldMatrix[11]) +
+                          cameraViewMatrix[11];
+
+    renderTransform[12] = worldCamera.focalX;
+    renderTransform[13] = worldCamera.focalY;
+    renderTransform[14] = worldCamera.centerX;
+    renderTransform[15] = worldCamera.centerY;
+    renderTransform[16] = worldCamera.nearZ;
+    renderTransform[17] = worldCamera.farZ;
+}
+
+DEMO_HOT void buildRenderTransform(int objectId) {
+    buildObjectWorldMatrix(objectId);
+    composeRenderTransform();
+}
+
+DEMO_HOT void prepareSphereLocalLight() {
+    sphereLocalLightX = (rotationScratch[0] * worldLight.x) +
+                        (rotationScratch[3] * worldLight.y) +
+                        (rotationScratch[6] * worldLight.z);
+    sphereLocalLightY = (rotationScratch[1] * worldLight.x) +
+                        (rotationScratch[4] * worldLight.y) +
+                        (rotationScratch[7] * worldLight.z);
+    sphereLocalLightZ = (rotationScratch[2] * worldLight.x) +
+                        (rotationScratch[5] * worldLight.y) +
+                        (rotationScratch[8] * worldLight.z);
+}
+
+DEMO_HOT void updateSphereGouraudLighting() {
+    float dot;
+    int i;
+
+    for (i = 0; i < sphereVertexCount; i = i + 1) {
+        dot = ((ox[i] * sphereLocalLightX) +
+               (oy[i] * sphereLocalLightY) +
+               (oz[i] * sphereLocalLightZ)) * SPHERE_INV_RADIUS;
+        if (dot < 0.0f) dot = 0.0f;
+
+        bright[i] = clamp01(worldLight.ambient + (worldLight.diffuse * dot));
+    }
+}
+
+// Project each shared sphere vertex at most once for the common unclipped
+// case. Faces crossing a frustum plane use the same polygon clipper as quads.
+struct DemoVertex sphereCamera[MAX_SPHERE_VERTICES];
+struct DemoProjected sphereProjected[MAX_SPHERE_VERTICES];
+uint sphereOutcode[MAX_SPHERE_VERTICES];
+
+DEMO_HOT void prepareSphereGeometry() {
+    for (int i = 0; i < sphereVertexCount; ++i) {
+        demo_transform(&sphereCamera[i], ox[i], oy[i], oz[i], renderTransform);
+        sphereOutcode[i] = demo_outcode(&sphereCamera[i], renderTransform);
+        if (!sphereOutcode[i]) demo_project(&sphereProjected[i], &sphereCamera[i], renderTransform);
+    }
+}
+
+DEMO_HOT int sphereFaceVisible(int a, int b, int c) {
+    if (sphereOutcode[a] & sphereOutcode[b] & sphereOutcode[c]) return 0;
+    if (sphereOutcode[a] | sphereOutcode[b] | sphereOutcode[c]) return 1;
+    int ax = sphereProjected[a].x, ay = sphereProjected[a].y;
+    return (sphereProjected[b].x-ax)*(sphereProjected[c].y-ay) >
+           (sphereProjected[b].y-ay)*(sphereProjected[c].x-ax);
+}
+
+DEMO_HOT void emitSphereFace(int a, int b, int c, uint ca, uint cb, uint cc, uint mode) {
+    const struct DemoVertex *v0 = &sphereCamera[a], *v1 = &sphereCamera[b], *v2 = &sphereCamera[c];
+    if (mode == NARM_GPU_SHADE_GOURAUD) {
+        demo_copy_vertex(&demoClip[0][0], v0);
+        demo_copy_vertex(&demoClip[0][1], v1);
+        demo_copy_vertex(&demoClip[0][2], v2);
+        demo_vertex_color(&demoClip[0][0], ca);
+        demo_vertex_color(&demoClip[0][1], cb);
+        demo_vertex_color(&demoClip[0][2], cc);
+        v0 = &demoClip[0][0]; v1 = &demoClip[0][1]; v2 = &demoClip[0][2];
+    }
+    if (!(sphereOutcode[a] | sphereOutcode[b] | sphereOutcode[c])) {
+        demo_emit(&sphereProjected[a], &sphereProjected[b], &sphereProjected[c],
+                  v0, v1, v2, mode, ca);
+    } else {
+        if (mode == NARM_GPU_SHADE_FLAT) {
+            demo_copy_vertex(&demoClip[0][0], v0);
+            demo_copy_vertex(&demoClip[0][1], v1);
+            demo_copy_vertex(&demoClip[0][2], v2);
+        }
+        demo_polygon(3, renderTransform, mode, ca);
+    }
+}
+
+DEMO_HOT void drawSphereGouraudFace(int id) {
+    int a;
+    int b;
+    int c;
+
+    int colorA;
+    int colorB;
+    int colorC;
+    int colorIsland;
+    int materialR;
+    int materialG;
+    int materialB;
+
+    a = f0[id];
+    b = f1[id];
+    c = f2[id];
+    if (!sphereFaceVisible(a, b, c)) return;
+    colorIsland = faceColorIsland[id];
+    materialR = sphereIslandR[colorIsland];
+    materialG = sphereIslandG[colorIsland];
+    materialB = sphereIslandB[colorIsland];
+
+    colorA = shadedMaterialColor(materialR, materialG, materialB, bright[a]) |
+             CULL_NEGATIVE_AREA;
+    colorB = shadedMaterialColor(materialR, materialG, materialB, bright[b]);
+    colorC = shadedMaterialColor(materialR, materialG, materialB, bright[c]);
+
+    emitSphereFace(a, b, c, colorA, colorB, colorC, NARM_GPU_SHADE_GOURAUD);
+}
+
+DEMO_HOT void drawSphereFlatFace(int id) {
+    int a;
+    int b;
+    int c;
+    int color;
+    int colorIsland;
+    float dot;
+    float shade;
+
+    a = f0[id];
+    b = f1[id];
+    c = f2[id];
+    if (!sphereFaceVisible(a, b, c)) return;
+    colorIsland = faceColorIsland[id];
+    dot = (faceNormalX[id] * sphereLocalLightX) +
+          (faceNormalY[id] * sphereLocalLightY) +
+          (faceNormalZ[id] * sphereLocalLightZ);
+    if (dot < 0.0f) dot = 0.0f;
+    shade = clamp01(worldLight.ambient + (worldLight.diffuse * dot));
+    color = shadedMaterialColor(sphereIslandR[colorIsland],
+                                sphereIslandG[colorIsland],
+                                sphereIslandB[colorIsland], shade) |
+            CULL_NEGATIVE_AREA;
+
+    emitSphereFace(a, b, c, color, 0, 0, NARM_GPU_SHADE_FLAT);
+}
+
+DEMO_HOT void drawSphereUnlitFace(int id) {
+    int a;
+    int b;
+    int c;
+    int colorIsland;
+    int color;
+
+    a = f0[id];
+    b = f1[id];
+    c = f2[id];
+    if (!sphereFaceVisible(a, b, c)) return;
+    colorIsland = faceColorIsland[id];
+    color = (sphereIslandR[colorIsland] * 32) +
+            (sphereIslandG[colorIsland] * 4) +
+            sphereIslandB[colorIsland] + CULL_NEGATIVE_AREA;
+
+    emitSphereFace(a, b, c, color, 0, 0, NARM_GPU_SHADE_FLAT);
+}
+
+DEMO_HOT void drawSphere(int objectId) {
+    int i;
+
+    buildRenderTransform(objectId);
+    prepareSphereGeometry();
+
+    if (sphereShadingMode == SHADING_GOURAUD) {
+        prepareSphereLocalLight();
+        updateSphereGouraudLighting();
+        for (i = 0; i < sphereFaceCount; i = i + 1) {
+            drawSphereGouraudFace(i);
+        }
+    } else if (sphereShadingMode == SHADING_FLAT) {
+        prepareSphereLocalLight();
+        for (i = 0; i < sphereFaceCount; i = i + 1) {
+            drawSphereFlatFace(i);
+        }
+    } else {
+        for (i = 0; i < sphereFaceCount; i = i + 1) {
+            drawSphereUnlitFace(i);
+        }
+    }
+}
+
+DEMO_HOT void drawCarBox(float x0, float y0, float z0,
+                float x1, float y1, float z1,
+                int baseR, int baseG, int baseB) {
+    int topColor = shadedMaterialColor(baseR, baseG, baseB, 1.0f) |
+                   CULL_NEGATIVE_AREA;
+    int frontColor = shadedMaterialColor(baseR, baseG, baseB, 0.86f) |
+                     CULL_NEGATIVE_AREA;
+    int rightColor = shadedMaterialColor(baseR, baseG, baseB, 0.72f) |
+                     CULL_NEGATIVE_AREA;
+    int rearColor = shadedMaterialColor(baseR, baseG, baseB, 0.62f) |
+                    CULL_NEGATIVE_AREA;
+    int leftColor = shadedMaterialColor(baseR, baseG, baseB, 0.78f) |
+                    CULL_NEGATIVE_AREA;
+
+    demo_quad(x0, y1, z0, x0, y1, z1, x1, y1, z1, x1, y1, z0,
+                topColor, &renderTransform[0]);
+    demo_quad(x1, y0, z1, x1, y1, z1, x0, y1, z1, x0, y0, z1,
+                frontColor, &renderTransform[0]);
+    demo_quad(x1, y0, z0, x1, y1, z0, x1, y1, z1, x1, y0, z1,
+                rightColor, &renderTransform[0]);
+    demo_quad(x0, y0, z0, x0, y1, z0, x1, y1, z0, x1, y0, z0,
+                rearColor, &renderTransform[0]);
+    demo_quad(x0, y0, z1, x0, y1, z1, x0, y1, z0, x0, y0, z0,
+                leftColor, &renderTransform[0]);
+}
+
+DEMO_HOT void drawCarSideRectangle(float x, float y0, float z0,
+                          float y1, float z1, int rightSide, int color) {
+    if (rightSide != 0) {
+        demo_quad(x, y0, z0, x, y1, z0,
+                    x, y1, z1, x, y0, z1,
+                    color, &renderTransform[0]);
+    } else {
+        demo_quad(x, y0, z1, x, y1, z1,
+                    x, y1, z0, x, y0, z0,
+                    color, &renderTransform[0]);
+    }
+}
+
+DEMO_HOT int carWheelWellArchIndex(int position) {
+    if (position == 0) return 6;
+    if (position == 1) return 7;
+    if (position == 2) return 0;
+    if (position == 3) return 1;
+    return 2;
+}
+
+DEMO_HOT void drawCarWheelWellSide(float x, float innerX, float centerZ,
+                          int rightSide, int color) {
+    float y0;
+    float y1;
+    float z0;
+    float z1;
+    int darkWellColor = 0x24;
+    int first;
+    int second;
+    int segment;
+
+    for (segment = 0; segment < 4; segment = segment + 1) {
+        first = carWheelWellArchIndex(segment);
+        second = carWheelWellArchIndex(segment + 1);
+        y0 = CAR_WHEEL_WELL_CENTER_Y +
+             (wheelOctagonY[first] * CAR_WHEEL_WELL_RADIUS);
+        y1 = CAR_WHEEL_WELL_CENTER_Y +
+             (wheelOctagonY[second] * CAR_WHEEL_WELL_RADIUS);
+        z0 = centerZ + (wheelOctagonZ[first] * CAR_WHEEL_WELL_RADIUS);
+        z1 = centerZ + (wheelOctagonZ[second] * CAR_WHEEL_WELL_RADIUS);
+
+        // Body sheet above the octagonal arch; no polygon is submitted below
+        // the arch, leaving a genuine opening for suspension travel.
+        if (rightSide != 0) {
+            demo_quad(x, y0, z0, x, CAR_BODY_TOP_Y, z0,
+                        x, CAR_BODY_TOP_Y, z1, x, y1, z1,
+                        color, &renderTransform[0]);
+        } else {
+            demo_quad(x, y1, z1, x, CAR_BODY_TOP_Y, z1,
+                        x, CAR_BODY_TOP_Y, z0, x, y0, z0,
+                        color, &renderTransform[0]);
+        }
+
+        // Short inward-facing liner makes the opening read as a wheel well
+        // instead of a missing side polygon.
+        demo_quad(x, y0, z0, x, y1, z1,
+                    innerX, y1, z1, innerX, y0, z0,
+                    darkWellColor, &renderTransform[0]);
+    }
+
+    // Recessed inner wall behind the tire.  Only the upper arch is closed:
+    // extending this into a full octagonal disc would put its lower half
+    // beneath the body and, at normal ride height, below the ground plane.
+    for (segment = 0; segment < 4; segment = segment + 1) {
+        first = carWheelWellArchIndex(segment);
+        second = carWheelWellArchIndex(segment + 1);
+        y0 = CAR_WHEEL_WELL_CENTER_Y +
+             (wheelOctagonY[first] * CAR_WHEEL_WELL_RADIUS);
+        y1 = CAR_WHEEL_WELL_CENTER_Y +
+             (wheelOctagonY[second] * CAR_WHEEL_WELL_RADIUS);
+        z0 = centerZ +
+             (wheelOctagonZ[first] * CAR_WHEEL_WELL_RADIUS);
+        z1 = centerZ +
+             (wheelOctagonZ[second] * CAR_WHEEL_WELL_RADIUS);
+        demo_triangle(innerX, CAR_WHEEL_WELL_CENTER_Y, centerZ,
+                   innerX, y0, z0,
+                   innerX, y1, z1,
+                   darkWellColor, &renderTransform[0]);
+    }
+}
+
+DEMO_HOT void drawCarBodyWithWheelWells() {
+    float rearOpeningStart = CAR_REAR_AXLE_Z - CAR_WHEEL_WELL_RADIUS;
+    float rearOpeningEnd = CAR_REAR_AXLE_Z + CAR_WHEEL_WELL_RADIUS;
+    float frontOpeningStart = CAR_FRONT_AXLE_Z - CAR_WHEEL_WELL_RADIUS;
+    float frontOpeningEnd = CAR_FRONT_AXLE_Z + CAR_WHEEL_WELL_RADIUS;
+    int topColor = shadedMaterialColor(6, 2, 1, 1.0f) |
+                   CULL_NEGATIVE_AREA;
+    int frontColor = shadedMaterialColor(5, 1, 1, 0.86f) |
+                     CULL_NEGATIVE_AREA;
+    int rightColor = shadedMaterialColor(5, 1, 1, 0.72f) |
+                     CULL_NEGATIVE_AREA;
+    int rearColor = shadedMaterialColor(5, 1, 1, 0.62f) |
+                    CULL_NEGATIVE_AREA;
+    int leftColor = shadedMaterialColor(5, 1, 1, 0.78f) |
+                    CULL_NEGATIVE_AREA;
+
+    demo_quad(-CAR_HALF_WIDTH, CAR_BODY_TOP_Y, -CAR_HALF_LENGTH,
+                -CAR_HALF_WIDTH, CAR_BODY_TOP_Y, CAR_HALF_LENGTH,
+                CAR_HALF_WIDTH, CAR_BODY_TOP_Y, CAR_HALF_LENGTH,
+                CAR_HALF_WIDTH, CAR_BODY_TOP_Y, -CAR_HALF_LENGTH,
+                topColor, &renderTransform[0]);
+    demo_quad(CAR_HALF_WIDTH, 0.28f, CAR_HALF_LENGTH,
+                CAR_HALF_WIDTH, CAR_BODY_TOP_Y, CAR_HALF_LENGTH,
+                -CAR_HALF_WIDTH, CAR_BODY_TOP_Y, CAR_HALF_LENGTH,
+                -CAR_HALF_WIDTH, 0.28f, CAR_HALF_LENGTH,
+                frontColor, &renderTransform[0]);
+    demo_quad(-CAR_HALF_WIDTH, 0.28f, -CAR_HALF_LENGTH,
+                -CAR_HALF_WIDTH, CAR_BODY_TOP_Y, -CAR_HALF_LENGTH,
+                CAR_HALF_WIDTH, CAR_BODY_TOP_Y, -CAR_HALF_LENGTH,
+                CAR_HALF_WIDTH, 0.28f, -CAR_HALF_LENGTH,
+                rearColor, &renderTransform[0]);
+
+    drawCarSideRectangle(CAR_HALF_WIDTH, 0.28f, -CAR_HALF_LENGTH,
+                         CAR_BODY_TOP_Y, rearOpeningStart, 1, rightColor);
+    drawCarSideRectangle(CAR_HALF_WIDTH, 0.28f, rearOpeningEnd,
+                         CAR_BODY_TOP_Y, frontOpeningStart, 1, rightColor);
+    drawCarSideRectangle(CAR_HALF_WIDTH, 0.28f, frontOpeningEnd,
+                         CAR_BODY_TOP_Y, CAR_HALF_LENGTH, 1, rightColor);
+    drawCarWheelWellSide(CAR_HALF_WIDTH, CAR_HALF_WIDTH - 0.16f,
+                         CAR_REAR_AXLE_Z, 1, rightColor);
+    drawCarWheelWellSide(CAR_HALF_WIDTH, CAR_HALF_WIDTH - 0.16f,
+                         CAR_FRONT_AXLE_Z, 1, rightColor);
+
+    drawCarSideRectangle(-CAR_HALF_WIDTH, 0.28f, -CAR_HALF_LENGTH,
+                         CAR_BODY_TOP_Y, rearOpeningStart, 0, leftColor);
+    drawCarSideRectangle(-CAR_HALF_WIDTH, 0.28f, rearOpeningEnd,
+                         CAR_BODY_TOP_Y, frontOpeningStart, 0, leftColor);
+    drawCarSideRectangle(-CAR_HALF_WIDTH, 0.28f, frontOpeningEnd,
+                         CAR_BODY_TOP_Y, CAR_HALF_LENGTH, 0, leftColor);
+    drawCarWheelWellSide(-CAR_HALF_WIDTH, -CAR_HALF_WIDTH + 0.16f,
+                         CAR_REAR_AXLE_Z, 0, leftColor);
+    drawCarWheelWellSide(-CAR_HALF_WIDTH, -CAR_HALF_WIDTH + 0.16f,
+                         CAR_FRONT_AXLE_Z, 0, leftColor);
+}
+
+DEMO_HOT void prepareCarWheelGeometry(float centerX, float centerY, float centerZ,
+                             float spinAngle, float steerAngle,
+                             int rightSide) {
+    float spinSin = sin(spinAngle);
+    float spinCos = cos(spinAngle);
+    float steerSin;
+    float steerCos;
+    float leftAxle = -CAR_WHEEL_WIDTH * 0.5f;
+    float rightAxle = CAR_WHEEL_WIDTH * 0.5f;
+    float hubAxle;
+    float baseY;
+    float baseZ;
+    float rolledY;
+    float rolledZ;
+    float hubY;
+    float hubZ;
+    int i;
+
+    if (steerAngle == 0.0f) {
+        steerSin = 0.0f;
+        steerCos = 1.0f;
+    } else {
+        steerSin = sin(steerAngle);
+        steerCos = cos(steerAngle);
+    }
+    wheelPreparedSteerSin = steerSin;
+    wheelPreparedSteerCos = steerCos;
+
+    hubAxle = rightAxle + 0.012f;
+    if (rightSide == 0) hubAxle = leftAxle - 0.012f;
+
+    for (i = 0; i < WHEEL_OCTAGON_VERTICES; i = i + 1) {
+        baseY = wheelOctagonY[i] * CAR_WHEEL_RADIUS;
+        baseZ = wheelOctagonZ[i] * CAR_WHEEL_RADIUS;
+        rolledY = (baseY * spinCos) - (baseZ * spinSin);
+        rolledZ = (baseY * spinSin) + (baseZ * spinCos);
+
+        wheelRingLeftX[i] = centerX + (leftAxle * steerCos) +
+                            (rolledZ * steerSin);
+        wheelRingLeftY[i] = centerY + rolledY;
+        wheelRingLeftZ[i] = centerZ + (rolledZ * steerCos) -
+                            (leftAxle * steerSin);
+        wheelRingRightX[i] = centerX + (rightAxle * steerCos) +
+                             (rolledZ * steerSin);
+        wheelRingRightY[i] = centerY + rolledY;
+        wheelRingRightZ[i] = centerZ + (rolledZ * steerCos) -
+                             (rightAxle * steerSin);
+
+        // The hub uses the same rolling phase and steering transform as the
+        // tire, but is smaller and slightly outside the sidewall.
+        hubY = rolledY * 0.46f;
+        hubZ = rolledZ * 0.46f;
+        wheelHubX[i] = centerX + (hubAxle * steerCos) +
+                       (hubZ * steerSin);
+        wheelHubY[i] = centerY + hubY;
+        wheelHubZ[i] = centerZ + (hubZ * steerCos) -
+                       (hubAxle * steerSin);
+    }
+}
+
+DEMO_HOT void drawCarWheel(float centerX, float centerY, float centerZ, float spinAngle,
+                  float steerAngle, int rightSide) {
+    float outerAxle = CAR_WHEEL_WIDTH * 0.5f;
+    float innerAxle;
+    float hubAxle;
+    float innerHubAxle;
+    float capCenterX;
+    float capCenterZ;
+    float hubCenterX;
+    float hubCenterZ;
+    float innerCapCenterX;
+    float innerCapCenterZ;
+    float innerHubCenterX;
+    float innerHubCenterZ;
+    float innerRingX0;
+    float innerRingY0;
+    float innerRingZ0;
+    float innerRingX1;
+    float innerRingY1;
+    float innerRingZ1;
+    float innerHubX0;
+    float innerHubY0;
+    float innerHubZ0;
+    float innerHubX1;
+    float innerHubY1;
+    float innerHubZ1;
+    int tireColor = 0x24 | CULL_NEGATIVE_AREA;
+    int alternateTireColor = 0x25 | CULL_NEGATIVE_AREA;
+    int hubColor = 0x92 | CULL_NEGATIVE_AREA;
+    int innerTireColor = 0x24;
+    int innerHubColor = 0x6D;
+    int treadColor;
+    int next;
+    int i;
+
+    if (rightSide == 0) outerAxle = -outerAxle;
+    innerAxle = -outerAxle;
+    hubAxle = outerAxle;
+    innerHubAxle = innerAxle;
+    if (rightSide != 0) {
+        hubAxle = hubAxle + 0.012f;
+        innerHubAxle = innerHubAxle - 0.012f;
+    } else {
+        hubAxle = hubAxle - 0.012f;
+        innerHubAxle = innerHubAxle + 0.012f;
+    }
+
+    prepareCarWheelGeometry(centerX, centerY, centerZ, spinAngle, steerAngle,
+                            rightSide);
+    capCenterX = centerX + (outerAxle * wheelPreparedSteerCos);
+    capCenterZ = centerZ - (outerAxle * wheelPreparedSteerSin);
+    hubCenterX = centerX + (hubAxle * wheelPreparedSteerCos);
+    hubCenterZ = centerZ - (hubAxle * wheelPreparedSteerSin);
+    innerCapCenterX = centerX + (innerAxle * wheelPreparedSteerCos);
+    innerCapCenterZ = centerZ - (innerAxle * wheelPreparedSteerSin);
+    innerHubCenterX = centerX +
+                      (innerHubAxle * wheelPreparedSteerCos);
+    innerHubCenterZ = centerZ -
+                      (innerHubAxle * wheelPreparedSteerSin);
+
+    for (i = 0; i < WHEEL_OCTAGON_VERTICES; i = i + 1) {
+        next = i + 1;
+        if (next == WHEEL_OCTAGON_VERTICES) next = 0;
+        treadColor = tireColor;
+        if ((i & 1) != 0) treadColor = alternateTireColor;
+        demo_quad(
+            wheelRingLeftX[i], wheelRingLeftY[i], wheelRingLeftZ[i],
+            wheelRingLeftX[next], wheelRingLeftY[next], wheelRingLeftZ[next],
+            wheelRingRightX[next], wheelRingRightY[next], wheelRingRightZ[next],
+            wheelRingRightX[i], wheelRingRightY[i], wheelRingRightZ[i],
+            treadColor, &renderTransform[0]
+        );
+
+        if (rightSide != 0) {
+            innerRingX0 = wheelRingLeftX[i];
+            innerRingY0 = wheelRingLeftY[i];
+            innerRingZ0 = wheelRingLeftZ[i];
+            innerRingX1 = wheelRingLeftX[next];
+            innerRingY1 = wheelRingLeftY[next];
+            innerRingZ1 = wheelRingLeftZ[next];
+        } else {
+            innerRingX0 = wheelRingRightX[i];
+            innerRingY0 = wheelRingRightY[i];
+            innerRingZ0 = wheelRingRightZ[i];
+            innerRingX1 = wheelRingRightX[next];
+            innerRingY1 = wheelRingRightY[next];
+            innerRingZ1 = wheelRingRightZ[next];
+        }
+        innerHubX0 = innerHubCenterX +
+                     ((innerRingX0 - innerCapCenterX) * 0.46f);
+        innerHubY0 = centerY + ((innerRingY0 - centerY) * 0.46f);
+        innerHubZ0 = innerHubCenterZ +
+                     ((innerRingZ0 - innerCapCenterZ) * 0.46f);
+        innerHubX1 = innerHubCenterX +
+                     ((innerRingX1 - innerCapCenterX) * 0.46f);
+        innerHubY1 = centerY + ((innerRingY1 - centerY) * 0.46f);
+        innerHubZ1 = innerHubCenterZ +
+                     ((innerRingZ1 - innerCapCenterZ) * 0.46f);
+
+        // Close the inboard sidewall and add an inset inner hub.  These use
+        // unculled colors because the inner faces can be seen through either
+        // wheel well as the front tires steer.
+        if (rightSide != 0) {
+            demo_triangle(innerCapCenterX, centerY, innerCapCenterZ,
+                       innerRingX1, innerRingY1, innerRingZ1,
+                       innerRingX0, innerRingY0, innerRingZ0,
+                       innerTireColor, &renderTransform[0]);
+            demo_triangle(innerHubCenterX, centerY, innerHubCenterZ,
+                       innerHubX1, innerHubY1, innerHubZ1,
+                       innerHubX0, innerHubY0, innerHubZ0,
+                       innerHubColor, &renderTransform[0]);
+        } else {
+            demo_triangle(innerCapCenterX, centerY, innerCapCenterZ,
+                       innerRingX0, innerRingY0, innerRingZ0,
+                       innerRingX1, innerRingY1, innerRingZ1,
+                       innerTireColor, &renderTransform[0]);
+            demo_triangle(innerHubCenterX, centerY, innerHubCenterZ,
+                       innerHubX0, innerHubY0, innerHubZ0,
+                       innerHubX1, innerHubY1, innerHubZ1,
+                       innerHubColor, &renderTransform[0]);
+        }
+
+        if (rightSide != 0) {
+            demo_triangle(capCenterX, centerY, capCenterZ,
+                       wheelRingRightX[i], wheelRingRightY[i], wheelRingRightZ[i],
+                       wheelRingRightX[next], wheelRingRightY[next], wheelRingRightZ[next],
+                       tireColor, &renderTransform[0]);
+            demo_triangle(hubCenterX, centerY, hubCenterZ,
+                       wheelHubX[i], wheelHubY[i], wheelHubZ[i],
+                       wheelHubX[next], wheelHubY[next], wheelHubZ[next],
+                       hubColor, &renderTransform[0]);
+        } else {
+            demo_triangle(capCenterX, centerY, capCenterZ,
+                       wheelRingLeftX[next], wheelRingLeftY[next], wheelRingLeftZ[next],
+                       wheelRingLeftX[i], wheelRingLeftY[i], wheelRingLeftZ[i],
+                       tireColor, &renderTransform[0]);
+            demo_triangle(hubCenterX, centerY, hubCenterZ,
+                       wheelHubX[next], wheelHubY[next], wheelHubZ[next],
+                       wheelHubX[i], wheelHubY[i], wheelHubZ[i],
+                       hubColor, &renderTransform[0]);
+        }
+    }
+}
+
+DEMO_HOT void drawSuspendedCarWheel(int wheel, float spinAngle, float steerAngle,
+                           int rightSide) {
+    float length = carSuspensionLength[wheel];
+    float centerX = carWheelLocalX(wheel) - (rotationScratch[3] * length);
+    float centerY = CAR_SUSPENSION_MOUNT_Y -
+                    (rotationScratch[4] * length);
+    float centerZ = carWheelLocalZ(wheel) - (rotationScratch[5] * length);
+
+    // Suspension travel is vertical in world space.  Converting that travel
+    // back through the car rotation keeps each rendered tire at the same
+    // contact height used by physics, even while the chassis pitches/rolls.
+    drawCarWheel(centerX, centerY, centerZ, spinAngle, steerAngle, rightSide);
+}
+
+DEMO_HOT void drawCar(int objectId) {
+    int bodyTop;
+    int windowFront;
+    int windowSide;
+    int roofColor;
+    int headlightColor = 0xFF | CULL_NEGATIVE_AREA;
+    int tailColor = 0xE0 | CULL_NEGATIVE_AREA;
+    int bumperColor = 0x6D | CULL_NEGATIVE_AREA;
+
+    buildRenderTransform(objectId);
+
+    // A compact late-1980s-style low-poly sedan: one slab body, a tapered
+    // cabin, four animated octagonal wheels, and flat polygon details.
+    drawCarBodyWithWheelWells();
+    bodyTop = shadedMaterialColor(6, 2, 1, 1.0f) | CULL_NEGATIVE_AREA;
+    windowFront = 0x4B | CULL_NEGATIVE_AREA;
+    windowSide = 0x2A | CULL_NEGATIVE_AREA;
+    roofColor = shadedMaterialColor(5, 1, 1, 1.0f) | CULL_NEGATIVE_AREA;
+
+    // Tapered glasshouse. Front is local +Z.
+    demo_quad(0.78f, CAR_BODY_TOP_Y, 0.84f, 0.62f, 1.42f, 0.46f,
+                -0.62f, 1.42f, 0.46f, -0.78f, CAR_BODY_TOP_Y, 0.84f,
+                windowFront, &renderTransform[0]);
+    demo_quad(-0.78f, CAR_BODY_TOP_Y, -0.82f, -0.62f, 1.42f, -0.50f,
+                0.62f, 1.42f, -0.50f, 0.78f, CAR_BODY_TOP_Y, -0.82f,
+                windowFront, &renderTransform[0]);
+    demo_quad(0.78f, CAR_BODY_TOP_Y, -0.82f, 0.62f, 1.42f, -0.50f,
+                0.62f, 1.42f, 0.46f, 0.78f, CAR_BODY_TOP_Y, 0.84f,
+                windowSide, &renderTransform[0]);
+    demo_quad(-0.78f, CAR_BODY_TOP_Y, 0.84f, -0.62f, 1.42f, 0.46f,
+                -0.62f, 1.42f, -0.50f, -0.78f, CAR_BODY_TOP_Y, -0.82f,
+                windowSide, &renderTransform[0]);
+    demo_quad(-0.62f, 1.42f, -0.50f, -0.62f, 1.42f, 0.46f,
+                0.62f, 1.42f, 0.46f, 0.62f, 1.42f, -0.50f,
+                roofColor, &renderTransform[0]);
+
+    // Hood and trunk strips preserve the angular body-color silhouette.
+    demo_quad(-0.82f, 0.93f, 0.84f, -0.82f, 0.93f, 1.68f,
+                0.82f, 0.93f, 1.68f, 0.82f, 0.93f, 0.84f,
+                bodyTop, &renderTransform[0]);
+    demo_quad(-0.82f, 0.93f, -1.68f, -0.82f, 0.93f, -0.82f,
+                0.82f, 0.93f, -0.82f, 0.82f, 0.93f, -1.68f,
+                bodyTop, &renderTransform[0]);
+
+    drawSuspendedCarWheel(CAR_WHEEL_REAR_LEFT,
+                          carWheelSpinRearLeft, 0.0f, 0);
+    drawSuspendedCarWheel(CAR_WHEEL_REAR_RIGHT,
+                          carWheelSpinRearRight, 0.0f, 1);
+    drawSuspendedCarWheel(CAR_WHEEL_FRONT_LEFT,
+                          carWheelSpinFrontLeft, carFrontLeftSteerAngle, 0);
+    drawSuspendedCarWheel(CAR_WHEEL_FRONT_RIGHT,
+                          carWheelSpinFrontRight, carFrontRightSteerAngle, 1);
+
+    // Headlights, tail lights, and simple metal bumpers sit slightly outside
+    // the body surfaces so they do not form coplanar depth conflicts.
+    demo_quad(0.73f, 0.46f, 1.77f, 0.73f, 0.68f, 1.77f,
+                0.38f, 0.68f, 1.77f, 0.38f, 0.46f, 1.77f,
+                headlightColor, &renderTransform[0]);
+    demo_quad(-0.38f, 0.46f, 1.77f, -0.38f, 0.68f, 1.77f,
+                -0.73f, 0.68f, 1.77f, -0.73f, 0.46f, 1.77f,
+                headlightColor, &renderTransform[0]);
+    demo_quad(-0.73f, 0.45f, -1.77f, -0.73f, 0.66f, -1.77f,
+                -0.42f, 0.66f, -1.77f, -0.42f, 0.45f, -1.77f,
+                tailColor, &renderTransform[0]);
+    demo_quad(0.42f, 0.45f, -1.77f, 0.42f, 0.66f, -1.77f,
+                0.73f, 0.66f, -1.77f, 0.73f, 0.45f, -1.77f,
+                tailColor, &renderTransform[0]);
+    demo_quad(0.88f, 0.24f, 1.80f, 0.88f, 0.35f, 1.80f,
+                -0.88f, 0.35f, 1.80f, -0.88f, 0.24f, 1.80f,
+                bumperColor, &renderTransform[0]);
+    demo_quad(-0.88f, 0.24f, -1.80f, -0.88f, 0.35f, -1.80f,
+                0.88f, 0.35f, -1.80f, 0.88f, 0.24f, -1.80f,
+                bumperColor, &renderTransform[0]);
+}
+
+DEMO_HOT void buildPlayerPartRenderTransform(float pivotX, float pivotY, float pivotZ,
+                                    float centerX, float centerY, float centerZ,
+                                    float angleX, float angleZ) {
+    float sinX = 0.0f;
+    float cosX = 1.0f;
+    float sinZ = 0.0f;
+    float cosZ = 1.0f;
+    float pivotWorldX;
+    float pivotWorldY;
+    float pivotWorldZ;
+
+    if (angleX != 0.0f) {
+        sinX = sin(angleX);
+        cosX = cos(angleX);
+    }
+    if (angleZ != 0.0f) {
+        sinZ = sin(angleZ);
+        cosZ = cos(angleZ);
+    }
+
+    // Rz * Rx with zero local yaw. Avoid evaluating the general six-trig
+    // object rotation for each limb, especially for rigid torso/head parts.
+    rotationScratch[0] = cosZ;
+    rotationScratch[1] = -sinZ * cosX;
+    rotationScratch[2] = sinZ * sinX;
+    rotationScratch[3] = sinZ;
+    rotationScratch[4] = cosZ * cosX;
+    rotationScratch[5] = -cosZ * sinX;
+    rotationScratch[6] = 0.0f;
+    rotationScratch[7] = sinX;
+    rotationScratch[8] = cosX;
+
+    // Player yaw multiplied by the part's local keyframed rotation.
+    objectWorldMatrix[0] = (playerRenderCosYaw * rotationScratch[0]) +
+                           (playerRenderSinYaw * rotationScratch[6]);
+    objectWorldMatrix[1] = (playerRenderCosYaw * rotationScratch[1]) +
+                           (playerRenderSinYaw * rotationScratch[7]);
+    objectWorldMatrix[2] = (playerRenderCosYaw * rotationScratch[2]) +
+                           (playerRenderSinYaw * rotationScratch[8]);
+    objectWorldMatrix[4] = rotationScratch[3];
+    objectWorldMatrix[5] = rotationScratch[4];
+    objectWorldMatrix[6] = rotationScratch[5];
+    objectWorldMatrix[8] = (-playerRenderSinYaw * rotationScratch[0]) +
+                           (playerRenderCosYaw * rotationScratch[6]);
+    objectWorldMatrix[9] = (-playerRenderSinYaw * rotationScratch[1]) +
+                           (playerRenderCosYaw * rotationScratch[7]);
+    objectWorldMatrix[10] = (-playerRenderSinYaw * rotationScratch[2]) +
+                            (playerRenderCosYaw * rotationScratch[8]);
+
+    pivotWorldX = playerX + (playerRenderCosYaw * pivotX) +
+                  (playerRenderSinYaw * pivotZ);
+    pivotWorldY = playerFeetY + pivotY;
+    pivotWorldZ = playerZ - (playerRenderSinYaw * pivotX) +
+                  (playerRenderCosYaw * pivotZ);
+    objectWorldMatrix[3] = pivotWorldX +
+                           (objectWorldMatrix[0] * centerX) +
+                           (objectWorldMatrix[1] * centerY) +
+                           (objectWorldMatrix[2] * centerZ);
+    objectWorldMatrix[7] = pivotWorldY +
+                           (objectWorldMatrix[4] * centerX) +
+                           (objectWorldMatrix[5] * centerY) +
+                           (objectWorldMatrix[6] * centerZ);
+    objectWorldMatrix[11] = pivotWorldZ +
+                            (objectWorldMatrix[8] * centerX) +
+                            (objectWorldMatrix[9] * centerY) +
+                            (objectWorldMatrix[10] * centerZ);
+    composeRenderTransform();
+}
+
+DEMO_HOT void drawPlayerBox(float halfX, float halfY, float halfZ,
+                   int baseR, int baseG, int baseB) {
+    float x0 = -halfX;
+    float x1 = halfX;
+    float y0 = -halfY;
+    float y1 = halfY;
+    float z0 = -halfZ;
+    float z1 = halfZ;
+    int topColor = shadedMaterialColor(baseR, baseG, baseB, 1.0f) |
+                   CULL_NEGATIVE_AREA;
+    int frontColor = shadedMaterialColor(baseR, baseG, baseB, 0.88f) |
+                     CULL_NEGATIVE_AREA;
+    int rightColor = shadedMaterialColor(baseR, baseG, baseB, 0.76f) |
+                     CULL_NEGATIVE_AREA;
+    int rearColor = shadedMaterialColor(baseR, baseG, baseB, 0.64f) |
+                    CULL_NEGATIVE_AREA;
+    int leftColor = shadedMaterialColor(baseR, baseG, baseB, 0.80f) |
+                    CULL_NEGATIVE_AREA;
+    int bottomColor = shadedMaterialColor(baseR, baseG, baseB, 0.58f) |
+                      CULL_NEGATIVE_AREA;
+
+    demo_quad(x0, y1, z0, x0, y1, z1, x1, y1, z1, x1, y1, z0,
+                topColor, &renderTransform[0]);
+    demo_quad(x1, y0, z1, x1, y1, z1, x0, y1, z1, x0, y0, z1,
+                frontColor, &renderTransform[0]);
+    demo_quad(x1, y0, z0, x1, y1, z0, x1, y1, z1, x1, y0, z1,
+                rightColor, &renderTransform[0]);
+    demo_quad(x0, y0, z0, x0, y1, z0, x1, y1, z0, x1, y0, z0,
+                rearColor, &renderTransform[0]);
+    demo_quad(x0, y0, z1, x0, y1, z1, x0, y1, z0, x0, y0, z0,
+                leftColor, &renderTransform[0]);
+    demo_quad(x0, y0, z1, x0, y0, z0, x1, y0, z0, x1, y0, z1,
+                bottomColor, &renderTransform[0]);
+}
+
+DEMO_HOT void drawPlayerPart(float pivotX, float pivotY, float pivotZ,
+                    float centerX, float centerY, float centerZ,
+                    float angleX, float angleZ,
+                    float halfX, float halfY, float halfZ,
+                    int baseR, int baseG, int baseB) {
+    buildPlayerPartRenderTransform(pivotX, pivotY, pivotZ,
+                                   centerX, centerY, centerZ,
+                                   angleX, angleZ);
+    drawPlayerBox(halfX, halfY, halfZ, baseR, baseG, baseB);
+}
+
+DEMO_HOT void drawPlayerCharacter() {
+    float bob = playerPoseBodyBob;
+
+    playerRenderSinYaw = sin(playerFacingYaw);
+    playerRenderCosYaw = cos(playerFacingYaw);
+
+    // Torso and head.
+    drawPlayerPart(0.0f, 1.04f + bob, 0.0f,
+                   0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                   0.38f, 0.34f, 0.22f, 1, 3, 3);
+    drawPlayerPart(0.0f, 1.62f + bob, 0.0f,
+                   0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                   0.27f, 0.24f, 0.27f, 7, 5, 2);
+
+    // Arms rotate around shoulder pivots; legs rotate around hip pivots.
+    drawPlayerPart(-0.53f, 1.38f + bob, 0.0f,
+                   0.0f, -0.37f, 0.0f,
+                   playerPoseLeftArmX, playerPoseLeftArmZ,
+                   0.15f, 0.37f, 0.17f, 7, 5, 2);
+    drawPlayerPart(0.53f, 1.38f + bob, 0.0f,
+                   0.0f, -0.37f, 0.0f,
+                   playerPoseRightArmX, playerPoseRightArmZ,
+                   0.15f, 0.37f, 0.17f, 7, 5, 2);
+    drawPlayerPart(-0.20f, 0.72f + bob, 0.0f,
+                   0.0f, -0.36f, 0.0f,
+                   playerPoseLeftLegX, 0.0f,
+                   0.17f, 0.36f, 0.19f, 1, 1, 3);
+    drawPlayerPart(0.20f, 0.72f + bob, 0.0f,
+                   0.0f, -0.36f, 0.0f,
+                   playerPoseRightLegX, 0.0f,
+                   0.17f, 0.36f, 0.19f, 1, 1, 3);
+}
+
+DEMO_HOT void drawTownTopQuad(float x0, float z0, float x1, float z1,
+                     float y, int color) {
+    demo_quad(
+        x0, y, z0,
+        x0, y, z1,
+        x1, y, z1,
+        x1, y, z0,
+        color | CULL_NEGATIVE_AREA, &renderTransform[0]
+    );
+}
+
+DEMO_HOT void drawTownSidewalkBlock(float x0, float z0, float x1, float z1) {
+    int curbColor = TOWN_CURB_COLOR | CULL_NEGATIVE_AREA;
+
+    drawTownTopQuad(x0, z0, x1, z1, TOWN_SIDEWALK_Y, TOWN_SIDEWALK_COLOR);
+    demo_quad(x0, 0.0f, z0, x0, TOWN_SIDEWALK_Y, z0,
+                x1, TOWN_SIDEWALK_Y, z0, x1, 0.0f, z0,
+                curbColor, &renderTransform[0]);
+    demo_quad(x1, 0.0f, z0, x1, TOWN_SIDEWALK_Y, z0,
+                x1, TOWN_SIDEWALK_Y, z1, x1, 0.0f, z1,
+                curbColor, &renderTransform[0]);
+    demo_quad(x1, 0.0f, z1, x1, TOWN_SIDEWALK_Y, z1,
+                x0, TOWN_SIDEWALK_Y, z1, x0, 0.0f, z1,
+                curbColor, &renderTransform[0]);
+    demo_quad(x0, 0.0f, z1, x0, TOWN_SIDEWALK_Y, z1,
+                x0, TOWN_SIDEWALK_Y, z0, x0, 0.0f, z0,
+                curbColor, &renderTransform[0]);
+}
+
+DEMO_HOT void drawTownZPanel(float centerX, float panelY0, float panelY1,
+                    float z, float halfWidth, int positiveZ, int color) {
+    float x0 = centerX - halfWidth;
+    float x1 = centerX + halfWidth;
+    int drawColor = color | CULL_NEGATIVE_AREA;
+
+    if (positiveZ != 0) {
+        demo_quad(x1, panelY0, z, x1, panelY1, z,
+                    x0, panelY1, z, x0, panelY0, z,
+                    drawColor, &renderTransform[0]);
+    } else {
+        demo_quad(x0, panelY0, z, x0, panelY1, z,
+                    x1, panelY1, z, x1, panelY0, z,
+                    drawColor, &renderTransform[0]);
+    }
+}
+
+DEMO_HOT void drawTownXPanel(float centerZ, float panelY0, float panelY1,
+                    float x, float halfWidth, int positiveX, int color) {
+    float z0 = centerZ - halfWidth;
+    float z1 = centerZ + halfWidth;
+    int drawColor = color | CULL_NEGATIVE_AREA;
+
+    if (positiveX != 0) {
+        demo_quad(x, panelY0, z0, x, panelY1, z0,
+                    x, panelY1, z1, x, panelY0, z1,
+                    drawColor, &renderTransform[0]);
+    } else {
+        demo_quad(x, panelY0, z1, x, panelY1, z1,
+                    x, panelY1, z0, x, panelY0, z0,
+                    drawColor, &renderTransform[0]);
+    }
+}
+
+DEMO_HOT void drawTownBuilding(int id) {
+    float x0 = townBuildingX[id] - townBuildingHalfX[id];
+    float x1 = townBuildingX[id] + townBuildingHalfX[id];
+    float z0 = townBuildingZ[id] - townBuildingHalfZ[id];
+    float z1 = townBuildingZ[id] + townBuildingHalfZ[id];
+    float y0 = TOWN_SIDEWALK_Y;
+    float y1 = TOWN_SIDEWALK_Y + townBuildingHeight[id];
+    float windowY0 = y0 + 2.8f;
+    float windowY1 = y0 + 3.9f;
+    float facadeZ;
+    float facadeX;
+    int positiveZ;
+    int positiveX;
+    int topColor;
+    int frontColor;
+    int rightColor;
+    int backColor;
+    int leftColor;
+
+    // Reject planar back faces before preparing GPU draw records. These are
+    // closed, axis-aligned boxes, so the camera's side of each face plane is
+    // an exact visibility test rather than an approximation.
+    if (townRenderCameraY > y1) {
+        topColor = shadedMaterialColor(townBuildingR[id], townBuildingG[id],
+                                       townBuildingB[id], 1.0f) |
+                   CULL_NEGATIVE_AREA;
+        demo_quad(x0, y1, z0, x0, y1, z1, x1, y1, z1, x1, y1, z0,
+                    topColor, &renderTransform[0]);
+    }
+    if (townRenderCameraZ < z0) {
+        frontColor = shadedMaterialColor(townBuildingR[id], townBuildingG[id],
+                                         townBuildingB[id], 0.86f) |
+                     CULL_NEGATIVE_AREA;
+        demo_quad(x0, y0, z0, x0, y1, z0, x1, y1, z0, x1, y0, z0,
+                    frontColor, &renderTransform[0]);
+    }
+    if (townRenderCameraX > x1) {
+        rightColor = shadedMaterialColor(townBuildingR[id], townBuildingG[id],
+                                         townBuildingB[id], 0.72f) |
+                     CULL_NEGATIVE_AREA;
+        demo_quad(x1, y0, z0, x1, y1, z0, x1, y1, z1, x1, y0, z1,
+                    rightColor, &renderTransform[0]);
+    }
+    if (townRenderCameraZ > z1) {
+        backColor = shadedMaterialColor(townBuildingR[id], townBuildingG[id],
+                                        townBuildingB[id], 0.62f) |
+                    CULL_NEGATIVE_AREA;
+        demo_quad(x1, y0, z1, x1, y1, z1, x0, y1, z1, x0, y0, z1,
+                    backColor, &renderTransform[0]);
+    }
+    if (townRenderCameraX < x0) {
+        leftColor = shadedMaterialColor(townBuildingR[id], townBuildingG[id],
+                                        townBuildingB[id], 0.78f) |
+                    CULL_NEGATIVE_AREA;
+        demo_quad(x0, y0, z1, x0, y1, z1, x0, y1, z0, x0, y0, z0,
+                    leftColor, &renderTransform[0]);
+    }
+
+    // Doors and windows are slightly offset from the road-facing walls so
+    // they remain distinct depth surfaces instead of coplanar decals.
+    if (townBuildingZ[id] < 0.0f) {
+        facadeZ = z1 + TOWN_PANEL_OFFSET;
+        positiveZ = 1;
+    } else {
+        facadeZ = z0 - TOWN_PANEL_OFFSET;
+        positiveZ = 0;
+    }
+    if (((positiveZ != 0) && (townRenderCameraZ > facadeZ)) ||
+        ((positiveZ == 0) && (townRenderCameraZ < facadeZ))) {
+        drawTownZPanel(townBuildingX[id], y0 + 0.01f, y0 + 2.25f,
+                       facadeZ, 0.70f, positiveZ, TOWN_DOOR_COLOR);
+        drawTownZPanel(townBuildingX[id] - townBuildingHalfX[id] * 0.48f,
+                       windowY0, windowY1, facadeZ, 0.62f,
+                       positiveZ, TOWN_WINDOW_COLOR);
+        drawTownZPanel(townBuildingX[id] + townBuildingHalfX[id] * 0.48f,
+                       windowY0, windowY1, facadeZ, 0.62f,
+                       positiveZ, TOWN_WINDOW_COLOR);
+    }
+
+    if (townBuildingX[id] < 0.0f) {
+        facadeX = x1 + TOWN_PANEL_OFFSET;
+        positiveX = 1;
+    } else {
+        facadeX = x0 - TOWN_PANEL_OFFSET;
+        positiveX = 0;
+    }
+    if (((positiveX != 0) && (townRenderCameraX > facadeX)) ||
+        ((positiveX == 0) && (townRenderCameraX < facadeX))) {
+        drawTownXPanel(townBuildingZ[id] - townBuildingHalfZ[id] * 0.42f,
+                       windowY0, windowY1, facadeX, 0.62f,
+                       positiveX, TOWN_WINDOW_COLOR);
+        drawTownXPanel(townBuildingZ[id] + townBuildingHalfZ[id] * 0.42f,
+                       windowY0, windowY1, facadeX, 0.62f,
+                       positiveX, TOWN_WINDOW_COLOR);
+    }
+}
+
+DEMO_HOT void drawTownVerticalRoadSegment(float z0, float z1) {
+    drawTownTopQuad(-TOWN_ROAD_HALF_WIDTH, z0, -0.22f, z1,
+                    TOWN_ROAD_Y, TOWN_ASPHALT_COLOR);
+    drawTownTopQuad(-0.22f, z0, -0.08f, z1,
+                    TOWN_ROAD_Y, TOWN_LINE_COLOR);
+    drawTownTopQuad(-0.08f, z0, 0.08f, z1,
+                    TOWN_ROAD_Y, TOWN_ASPHALT_COLOR);
+    drawTownTopQuad(0.08f, z0, 0.22f, z1,
+                    TOWN_ROAD_Y, TOWN_LINE_COLOR);
+    drawTownTopQuad(0.22f, z0, TOWN_ROAD_HALF_WIDTH, z1,
+                    TOWN_ROAD_Y, TOWN_ASPHALT_COLOR);
+}
+
+DEMO_HOT void drawTownHorizontalRoadSegment(float x0, float x1) {
+    drawTownTopQuad(x0, -TOWN_ROAD_HALF_WIDTH, x1, -0.22f,
+                    TOWN_ROAD_Y, TOWN_ASPHALT_COLOR);
+    drawTownTopQuad(x0, -0.22f, x1, -0.08f,
+                    TOWN_ROAD_Y, TOWN_LINE_COLOR);
+    drawTownTopQuad(x0, -0.08f, x1, 0.08f,
+                    TOWN_ROAD_Y, TOWN_ASPHALT_COLOR);
+    drawTownTopQuad(x0, 0.08f, x1, 0.22f,
+                    TOWN_ROAD_Y, TOWN_LINE_COLOR);
+    drawTownTopQuad(x0, 0.22f, x1, TOWN_ROAD_HALF_WIDTH,
+                    TOWN_ROAD_Y, TOWN_ASPHALT_COLOR);
+}
+
+DEMO_HOT void drawTownGroundRegion(int id) {
+    if (id < 4) {
+        drawTownSidewalkBlock(townGroundX0[id], townGroundZ0[id],
+                              townGroundX1[id], townGroundZ1[id]);
+    } else if (id < 6) {
+        drawTownVerticalRoadSegment(townGroundZ0[id], townGroundZ1[id]);
+    } else if (id < 8) {
+        drawTownHorizontalRoadSegment(townGroundX0[id], townGroundX1[id]);
+    } else {
+        drawTownTopQuad(townGroundX0[id], townGroundZ0[id],
+                        townGroundX1[id], townGroundZ1[id],
+                        TOWN_ROAD_Y, TOWN_ASPHALT_COLOR);
+    }
+}
+
+DEMO_HOT void drawTown(int objectId) {
+    int i;
+    int j;
+    int sector;
+    int first;
+    int visibleCount = 0;
+    int item;
+    float dx;
+    float dy;
+    float dz;
+    float x0;
+    float y0;
+    float z0;
+    float x1;
+    float y1;
+    float z1;
+    float inverseScale;
+    float renderScale = worldObjects[objectId].scale;
+
+    buildRenderTransform(objectId);
+
+    // Transform the camera by the inverse town rotation/scale once. Buildings
+    // use this for exact planar back-face rejection.
+    dx = worldCamera.x - worldObjects[objectId].x;
+    dy = worldCamera.y - worldObjects[objectId].y;
+    dz = worldCamera.z - worldObjects[objectId].z;
+    inverseScale = 1.0f / renderScale;
+    townRenderCameraX = ((rotationScratch[0] * dx) +
+                         (rotationScratch[3] * dy) +
+                         (rotationScratch[6] * dz)) * inverseScale;
+    townRenderCameraY = ((rotationScratch[1] * dx) +
+                         (rotationScratch[4] * dy) +
+                         (rotationScratch[7] * dz)) * inverseScale;
+    townRenderCameraZ = ((rotationScratch[2] * dx) +
+                         (rotationScratch[5] * dy) +
+                         (rotationScratch[8] * dz)) * inverseScale;
+
+    prepareRenderFrustumPlanes();
+
+    // Cull each three-building sector first, then its exact building boxes.
+    // Survivors join the same opaque distance-sorted list as the ground.
+    for (sector = 0; sector < TOWN_SECTOR_COUNT; sector = sector + 1) {
+        if (renderAabbVisible(townSectorX0[sector], townSectorY0[sector],
+                              townSectorZ0[sector], townSectorX1[sector],
+                              townSectorY1[sector], townSectorZ1[sector]) != 0) {
+            first = sector * 3;
+            for (j = 0; j < 3; j = j + 1) {
+                i = first + j;
+                x0 = townBuildingX[i] - townBuildingHalfX[i] - TOWN_PANEL_OFFSET;
+                y0 = TOWN_SIDEWALK_Y;
+                z0 = townBuildingZ[i] - townBuildingHalfZ[i] - TOWN_PANEL_OFFSET;
+                x1 = townBuildingX[i] + townBuildingHalfX[i] + TOWN_PANEL_OFFSET;
+                y1 = TOWN_SIDEWALK_Y + townBuildingHeight[i];
+                z1 = townBuildingZ[i] + townBuildingHalfZ[i] + TOWN_PANEL_OFFSET;
+                if (renderAabbVisible(x0, y0, z0, x1, y1, z1) != 0) {
+                    townDrawItemOrder[visibleCount] = i;
+                    townDrawItemDistance[visibleCount] =
+                        townDistanceSquaredToAabb(x0, y0, z0, x1, y1, z1);
+                    visibleCount = visibleCount + 1;
+                }
+            }
+        }
+    }
+
+    // Flat regions use their true thin boxes. The old spheres extended many
+    // units vertically and survived downward-looking frustum tests needlessly.
+    for (i = 0; i < TOWN_GROUND_REGION_COUNT; i = i + 1) {
+        if (renderAabbVisible(townGroundX0[i], townGroundY0[i], townGroundZ0[i],
+                              townGroundX1[i], townGroundY1[i], townGroundZ1[i]) != 0) {
+            townDrawItemOrder[visibleCount] = TOWN_BUILDING_COUNT + i;
+            townDrawItemDistance[visibleCount] = townDistanceSquaredToAabb(
+                townGroundX0[i], townGroundY0[i], townGroundZ0[i],
+                townGroundX1[i], townGroundY1[i], townGroundZ1[i]);
+            visibleCount = visibleCount + 1;
+        }
+    }
+
+    sortTownDrawItems(visibleCount);
+    for (i = 0; i < visibleCount; i = i + 1) {
+        item = townDrawItemOrder[i];
+        if (item < TOWN_BUILDING_COUNT) drawTownBuilding(item);
+        else drawTownGroundRegion(item - TOWN_BUILDING_COUNT);
+    }
+}
+
+DEMO_HOT void drawBaseplatePatch(float x0, float z0, float x1, float z1) {
+    // Keep each patch within the GPU's rebased UV range of +/-1024 texels.
+    if (x1 - x0 > 120.0f) {
+        demo_grid_patch(x0, z0, 0.0f, z1, renderTransform);
+        demo_grid_patch(0.0f, z0, x1, z1, renderTransform);
+    } else {
+        demo_grid_patch(x0, z0, x1, z1, renderTransform);
+    }
+}
+
+DEMO_HOT void drawBaseplate(int objectId) {
+    float townMinZ = TOWN_CENTER_Z - TOWN_HALF_SIZE;
+    float townMaxZ = TOWN_CENTER_Z + TOWN_HALF_SIZE;
+
+    buildRenderTransform(objectId);
+
+    // If even the lowest frustum ray cannot hit the ground at z < far/64,
+    // every visible patch already meets the texture perspective ratio limit.
+    // Use one decision across the grid so adjoining patches split together.
+    float maxDropPerZ = absoluteFloat(cameraViewMatrix[1])*0.640f +
+                        absoluteFloat(cameraViewMatrix[5])*0.504f +
+                        absoluteFloat(cameraViewMatrix[9]);
+    demoGridSplit = worldCamera.y < (DEMO_FAR_Z/64.0f)*maxDropPerZ;
+
+    // Leave a precise square hole beneath the town. The UV coordinates stay
+    // in world tile units, preserving the one-unit grid across all patches.
+    drawBaseplatePatch(-BASEPLATE_HALF_SIZE, -BASEPLATE_HALF_SIZE,
+                       BASEPLATE_HALF_SIZE, townMinZ);
+    drawBaseplatePatch(-BASEPLATE_HALF_SIZE, townMaxZ,
+                       BASEPLATE_HALF_SIZE, BASEPLATE_HALF_SIZE);
+    drawBaseplatePatch(-BASEPLATE_HALF_SIZE, townMinZ,
+                       -TOWN_HALF_SIZE, townMaxZ);
+    drawBaseplatePatch(TOWN_HALF_SIZE, townMinZ,
+                       BASEPLATE_HALF_SIZE, townMaxZ);
+}
+
+DEMO_HOT void renderWorld() {
+    int i;
+
+    buildCameraViewMatrix();
+    if (controlMode == CONTROL_PLAYER) {
+        interactionAvailable = findPlayerInteraction();
+    } else {
+        interactionAvailable = INTERACTION_NONE;
+    }
+
+    // Draw the nearby opaque avatar first so its depth can reject town pixels.
+    // First-person intentionally omits it, avoiding head/body self-occlusion.
+    if ((controlMode == CONTROL_PLAYER) &&
+        (playerCameraMode == PLAYER_CAMERA_THIRD_PERSON)) {
+        drawPlayerCharacter();
+    }
+
+    for (i = 0; i < worldObjectCount; i = i + 1) {
+        // A non-positive uniform scale disables drawing and avoids invalid
+        // normal normalization; positive scales preserve outward winding.
+        if ((worldObjects[i].active != 0) &&
+            (worldObjects[i].scale > 0.0f) &&
+            (worldObjectVisible(i) != 0)) {
+            if (worldObjects[i].meshId == MESH_SPHERE) {
+                drawSphere(i);
+            } else if (worldObjects[i].meshId == MESH_BASEPLATE) {
+                drawBaseplate(i);
+            } else if (worldObjects[i].meshId == MESH_TOWN) {
+                drawTown(i);
+            } else if (worldObjects[i].meshId == MESH_CAR) {
+                drawCar(i);
+            }
+        }
+    }
+}
+
+// Compact 5x7 A-Z and slash glyphs, packed MSB-first.
+uint hintFont[54] = {
+    0x7463F8C6, 0x20000000, 0xF463E8C7, 0xC0000000,
+    0x74610845, 0xC0000000, 0xF46318C7, 0xC0000000,
+    0xFC21E843, 0xE0000000, 0xFC21E842, 0x00000000,
+    0x746178C5, 0xE0000000, 0x8C63F8C6, 0x20000000,
+    0x71084211, 0xC0000000, 0x38842949, 0x80000000,
+    0x8CA98A4A, 0x20000000, 0x84210843, 0xE0000000,
+    0x8EEB58C6, 0x20000000, 0x8E6B38C6, 0x20000000,
+    0x746318C5, 0xC0000000, 0xF463E842, 0x00000000,
+    0x74631AC9, 0xA0000000, 0xF463EA4A, 0x20000000,
+    0x7C20E087, 0xC0000000, 0xF9084210, 0x80000000,
+    0x8C6318C5, 0xC0000000, 0x8C6318A8, 0x80000000,
+    0x8C635AD5, 0x40000000, 0x8C544546, 0x20000000,
+    0x8C544210, 0x80000000, 0xF8444443, 0xE0000000,
+    0x08444442, 0x00000000
+};
+
+// Compact 5x7 digits, packed MSB-first.
+uint digitFont[20] = {
+    0x74675CC5, 0xC0000000, 0x23084211, 0xC0000000,
+    0x74422223, 0xE0000000, 0xF042E087, 0xC0000000,
+    0x11952F88, 0x40000000, 0xFC21E087, 0xC0000000,
+    0x3221E8C5, 0xC0000000, 0xF8444421, 0x00000000,
+    0x7462E8C5, 0xC0000000, 0x7462F089, 0x80000000
+};
+
+DEMO_HOT void drawHint(const char *text, int x, int y, int color) {
+    demo_draw_hint(text, 2*x, 2*y, gpu_rgb332((uint)color), hintFont);
+}
+
+DEMO_HOT void updateFps(uint nowMs) {
+    uint elapsed;
+
+    fpsFrameCount = fpsFrameCount + 1u;
+    elapsed = nowMs - fpsLastMs;
+
+    if (elapsed >= 1000u) {
+        // Round to the nearest whole frame per second.
+        fpsValue = ((fpsFrameCount * 1000u) + (elapsed / 2u)) / elapsed;
+        fpsFrameCount = 0u;
+        fpsLastMs = nowMs;
+    }
+}
+
+DEMO_HOT void drawUnsigned(uint value, int x, int y, int color) {
+    int digit;
+    uint divisor = 1000u;
+    int started = 0;
+
+    while (divisor > 1u) {
+        digit = (int)(value / divisor);
+        if ((digit != 0) || (started != 0)) {
+            gpu_draw_mask(2*x, 2*y, 5, 7, &digitFont[digit * 2], 2, gpu_rgb332((uint)color));
+            x = x + 6;
+            started = 1;
+        }
+        value = value - ((uint)digit * divisor);
+        divisor = divisor / 10u;
+    }
+
+    gpu_draw_mask(2*x, 2*y, 5, 7, &digitFont[(int)value * 2], 2, gpu_rgb332((uint)color));
+}
+
+DEMO_HOT void drawFpsCounter() {
+
+    drawHint("FPS", 4, 12, 0xFF);
+    drawUnsigned(fpsValue, 24, 12, 0xFF);
+}
+
+DEMO_HOT void drawCrosshair() {
+    gpu_draw_rect(312, 252, 329, 253, 0);
+    gpu_draw_rect(320, 244, 321, 261, 0);
+    gpu_draw_rect(316, 252, 325, 253, 0xffffffu);
+    gpu_draw_rect(320, 248, 321, 257, 0xffffffu);
+}
+
+DEMO_HOT void renderFrame() {
+    gpu_draw_clear(gpu_rgb332(SKY_COLOR));
+    renderWorld();
+    drawFpsCounter();
+    if (controlMode == CONTROL_PLAYER) {
+        if (playerCameraMode == PLAYER_CAMERA_THIRD_PERSON) {
+            drawHint("THIRD PERSON", 121, 12, 0xFF);
+        } else {
+            drawHint("FIRST PERSON", 124, 12, 0xFF);
+            drawCrosshair();
+        }
+        drawHint("WASD MOVE  SHIFT RUN  SPACE JUMP", 61, 223, 0x00);
+        drawHint("ARROWS CAMERA  V VIEW", 97, 210, 0x00);
+        if (interactionAvailable == INTERACTION_SPHERE) {
+            drawHint("E CONTROL SPHERE", 112, 197, 0x00);
+        } else if (interactionAvailable == INTERACTION_CAR) {
+            drawHint("E ENTER CAR", 127, 197, 0x00);
+        }
+    } else if (controlMode == CONTROL_SPHERE) {
+        drawHint("SPHERE CONTROL", 118, 12, 0xFF);
+        drawHint("FACES", 240, 12, 0xFF);
+        drawUnsigned((uint)sphereFaceCount, 276, 12, 0xFF);
+        drawHint("LEVEL", 4, 25, 0xFF);
+        drawUnsigned((uint)sphereSubdivisionLevel, 40, 25, 0xFF);
+        if (sphereShadingMode == SHADING_GOURAUD) {
+            drawHint("GOURAUD", 139, 25, 0xFF);
+        } else if (sphereShadingMode == SHADING_FLAT) {
+            drawHint("FLAT", 148, 25, 0xFF);
+        } else {
+            drawHint("UNLIT", 145, 25, 0xFF);
+        }
+        drawHint("LEFT/RIGHT POLYS  F SHADING", 79, 197, 0x00);
+        drawHint("W/S PITCH  A/D YAW  Q/E ROLL", 82, 210, 0x00);
+        drawHint("SPACE STOP  R RESET  ESC EXIT", 76, 223, 0x00);
+    } else {
+        drawHint("CAR CONTROL", 127, 12, 0xFF);
+        drawHint("ARROWS CAMERA", 121, 197, 0x00);
+        drawHint("W/S DRIVE  A/D STEER", 97, 210, 0x00);
+        drawHint("E EXIT CAR", 130, 223, 0x00);
+    }
+}
+
+int main() {
+    initState();
+    uint previousMs = millis();
+    fpsLastMs = previousMs;
+
+    while (1) {
+        int event = narm_poll_system_event();
+        if (event == NARM_EVENT_CLOSE_REQUESTED) return 0;
+        if (event == NARM_EVENT_FOCUS_GAINED) {
+            demo_invalidate_assets();
+            previousMs = millis();
+        }
+        if (!narm_has_focus()) { narm_sleep_ms(20); continue; }
+
+        uint now = millis();
+        uint elapsed = now - previousMs;
+        if (elapsed >= FRAME_MS) {
+            previousMs = now;
+            if (elapsed > MAX_FRAME_MS) elapsed = MAX_FRAME_MS;
+            updateScene((float)elapsed * 0.001f);
+        }
+
+        // Pipelined frames: this frame is built on the CPU while the GPU
+        // renders the previous one, then the previous one is presented and
+        // this one submitted. Without DEMO_SERIAL_FRAMES the display runs one
+        // frame behind the simulation; -DDEMO_SERIAL_FRAMES restores the
+        // build/present/wait loop, for comparison.
+        if (!demo_upload_grid(baseplateTexture)) return 1;
+        renderFrame();
+#ifdef DEMO_SERIAL_FRAMES
+        if (!gpu_draw_present()) return 1;
+#else
+        // Binning and tile tables are CPU work: do them while the GPU still
+        // renders the previous frame. gpu_draw_submit_frame() then presents
+        // the previous frame and sends this one at once: the GPU runs the
+        // uploads while it waits for vertical blank and starts this frame's
+        // pass at the swap. Nothing here waits for the swap.
+        if (!gpu_draw_prepare_frame() || !gpu_draw_submit_frame()) return 1;
+#endif
+        updateFps(millis());
+    }
+}

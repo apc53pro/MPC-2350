@@ -551,9 +551,7 @@ uint glyphBits[2];
 uint fontTable[512];
 
 #ifdef __NARM__
-/* Matches vga_4bit_color in the MPC-2350 video driver. Nearest-colour lookup
-   is computed from expanded RGB332 components, preserving black and white. */
-uint8 graphicsVgaPalette[256] = {
+uint8 mmMode3Map[256] = {
     1, 10, 2, 12, 1, 10, 2, 12, 1, 10, 2, 12, 3, 10, 10, 12,
     3, 10, 10, 12, 3, 3, 10, 12, 9, 9, 15, 11, 9, 9, 11, 11,
     1, 6, 2, 12, 1, 10, 2, 12, 1, 10, 2, 12, 3, 10, 10, 12,
@@ -571,92 +569,120 @@ uint8 graphicsVgaPalette[256] = {
     4, 4, 13, 13, 4, 4, 13, 13, 7, 7, 13, 13, 7, 7, 15, 13,
     7, 7, 15, 0, 7, 7, 0, 0, 8, 8, 0, 0, 8, 8, 0, 0
 };
+uint8 mmMode3Palette[16] = {255,0,2,16,224,128,97,236,252,28,9,159,7,227,73,146};
 
-void mm_clear(uint color)
+uint mm_rgb(uint color)
 {
-    if (graphicsMode == 3) narm_clear(graphicsVgaPalette[color & 255u]);
-    else narm_half_clear(color);
+    color &= 255u;
+    return gpu_rgb332(graphicsMode == 3 ? mmMode3Palette[mmMode3Map[color]] : color);
+}
+
+int mm_scale() { return graphicsMode == 3 ? 1 : 2; }
+
+void mm_clear(uint color) { gpu_draw_clear(mm_rgb(color)); }
+
+void mm_fill_rect(int x0, int y0, int x1, int y1, uint color)
+{
+    int s = mm_scale();
+    gpu_draw_rect(gd_min(x0, x1) * s, gd_min(y0, y1) * s,
+                  gd_max(x0, x1) * s + s - 1, gd_max(y0, y1) * s + s - 1, mm_rgb(color));
 }
 
 void mm_pixel(uint index, uint color)
 {
-    if (graphicsMode == 3) narm_pixel((int)(index % 640u), (int)(index / 640u), graphicsVgaPalette[color & 255u]);
-    else narm_half_pixel(index, color);
-}
-
-void mm_fill_rect(int x0, int y0, int x1, int y1, uint color)
-{
-    if (graphicsMode == 3) narm_fill_rect(x0, y0, x1, y1, graphicsVgaPalette[color & 255u]);
-    else narm_half_fill_rect(x0, y0, x1, y1, color);
+    if (index >= (uint)(SCREEN_W * SCREEN_H)) return;
+    int x = (int)(index % (uint)SCREEN_W), y = (int)(index / (uint)SCREEN_W);
+    mm_fill_rect(x, y, x, y, color);
 }
 
 void mm_line(int x0, int y0, int x1, int y1, uint color)
 {
-    if (graphicsMode == 3) narm_line(x0, y0, x1, y1, graphicsVgaPalette[color & 255u]);
-    else narm_half_line(x0, y0, x1, y1, color);
+    int s = mm_scale();
+    if (x0 == x1 || y0 == y1) { mm_fill_rect(x0, y0, x1, y1, color); return; }
+    gpu_draw_line(x0 * s, y0 * s, x1 * s, y1 * s, mm_rgb(color));
 }
 
 void mm_glyph(int x, int y, int w, int h, const uint *glyph, uint color)
 {
-    if (graphicsMode == 3) narm_vga4_glyph(x, y, w, h, glyph, graphicsVgaPalette[color & 255u]);
-    else narm_half_glyph(x, y, w, h, glyph, color);
+    int s = mm_scale();
+    gpu_draw_mask(x * s, y * s, w, h, glyph, s, mm_rgb(color));
+}
+
+struct NarmMouseState mmPointer;
+int mmDrawnPointerX = -1, mmDrawnPointerY = -1;
+int mmSwapPending;
+uint mmSwapArgs[2];
+uint mmSwapStarted;
+uint mmServiceMs = 0xffffffffu;
+int bcHasPresent;
+void mm_invalidate_source_rows();
+
+int mm_pointer_visible()
+{
+    return (mmPointer.flags & (NARM_MOUSE_CONNECTED | NARM_MOUSE_FOCUSED | NARM_MOUSE_CURSOR_VISIBLE)) ==
+           (NARM_MOUSE_CONNECTED | NARM_MOUSE_FOCUSED | NARM_MOUSE_CURSOR_VISIBLE);
+}
+
+void mm_finish_present(int wait)
+{
+    if (!mmSwapPending) return;
+    if (!wait && !gdFault) {
+        int ready = narm_gpu_submit(NARM_GPU_FRAME_READY, mmSwapArgs, 0);
+        if (ready == 0 && millis() - mmSwapStarted <= 10000u) return;
+        if (ready <= 0) gdFault = 1;
+    }
+    mmSwapPending = 0;
+    if (gdFault) return;
+
+    // The render pass is already queued. A blocking swap uses the working
+    // board reply path. In the wait case the GPU orders it after the pass.
+    gdBack = (int)mmSwapArgs[0];
+    if (mmDrawnPointerX >= 0) gd_draw_pointer(mmDrawnPointerX, mmDrawnPointerY);
+    gdArgs[0] = mmSwapArgs[0];
+    gdArgs[1] = mmSwapArgs[1];
+    if (gd_call(NARM_GPU_PRESENT, 2)) gd_frame_done();
+    gdBack = -1;
+}
+
+void mm_wait_present()
+{
+    if (mmSwapPending && !narm_has_focus()) gdFault = 1;
+    mm_finish_present(1);
 }
 
 void mm_present()
 {
-    if (graphicsMode == 3) narm_present();
-    else narm_half_present();
+    if (!narm_has_focus()) return;
+    mm_wait_present();
+    if (gdFault) return;
+    narm_mouse_get_state(&mmPointer);
+    int visible = mm_pointer_visible();
+    int x = visible ? mmPointer.x : -1;
+    int y = visible ? mmPointer.y : -1;
+    int cursorChanged = x != mmDrawnPointerX || y != mmDrawnPointerY;
+    if (!gdCount && !gdClear && gdBack < 0 && !cursorChanged) {
+        screenDirty = 0;
+        return;
+    }
+    if (!gd_begin()) return;
+    gd_flush_final();
+    if (gdFault) return;
+
+    mmDrawnPointerX = x;
+    mmDrawnPointerY = y;
+    mmSwapArgs[0] = (uint)gdBack;
+    mmSwapArgs[1] = ++gdToken;
+    mmSwapStarted = millis();
+    mmSwapPending = 1;
+    gdBack = -1;
+    screenDirty = 0;
 }
 
 void mm_fill_triangle(int x0, int y0, int x1, int y1, int x2, int y2, uint color)
 {
-    int t;
-    int y;
-    int lastY;
-    int left;
-    int right;
-    float longStep;
-    float shortStep;
-    float longX;
-    float shortX;
-    if (graphicsMode != 3) {
-        narm_half_fill_triangle(x0, y0, x1, y1, x2, y2, color);
-        return;
-    }
-    /* The full-resolution service provides spans. Sort and clip the scan
-       range before interpolating, so triangles outside the screen are cheap. */
-    if (y0 > y1) { t = x0; x0 = x1; x1 = t; t = y0; y0 = y1; y1 = t; }
-    if (y1 > y2) { t = x1; x1 = x2; x2 = t; t = y1; y1 = y2; y2 = t; }
-    if (y0 > y1) { t = x0; x0 = x1; x1 = t; t = y0; y0 = y1; y1 = t; }
-    if (y2 < 0 || y0 >= SCREEN_H) return;
-    if (y0 == y2) {
-        left = x0; right = x0;
-        if (x1 < left) left = x1;
-        if (x2 < left) left = x2;
-        if (x1 > right) right = x1;
-        if (x2 > right) right = x2;
-        mm_fill_rect(left, y0, right, y0, color);
-        return;
-    }
-    longStep = ((float)x2 - (float)x0) / ((float)y2 - (float)y0);
-    y = y0;
-    if (y < 0) y = 0;
-    lastY = y2;
-    if (lastY >= SCREEN_H) lastY = SCREEN_H - 1;
-    while (y <= lastY) {
-        longX = (float)x0 + ((float)y - (float)y0) * longStep;
-        if (y < y1) {
-            shortStep = ((float)x1 - (float)x0) / ((float)y1 - (float)y0);
-            shortX = (float)x0 + ((float)y - (float)y0) * shortStep;
-        } else if (y2 != y1) {
-            shortStep = ((float)x2 - (float)x1) / ((float)y2 - (float)y1);
-            shortX = (float)x1 + ((float)y - (float)y1) * shortStep;
-        } else shortX = (float)x1;
-        left = (int)longX;
-        right = (int)shortX;
-        mm_fill_rect(left, y, right, y, color);
-        y = y + 1;
-    }
+    int s = mm_scale();
+    gpu_draw_triangle(x0 * s, y0 * s, 0, mm_rgb(color), x1 * s, y1 * s, 0, 0,
+                      x2 * s, y2 * s, 0, 0, 0);
 }
 
 int graphics_rgb(int red, int green, int blue)
@@ -704,7 +730,7 @@ void graphics_set_mode(int mode)
 #define mm_line drawLine
 #define mm_fill_triangle fillTri
 #define mm_glyph putFont
-#define mm_present present
+void mm_present() { present(); screenDirty = 0; }
 #endif
 
 void fillRectClip(int x0, int y0, int x1, int y1, uint color)
@@ -968,6 +994,11 @@ void pollNarmSystemEvents()
             mouseMotionValid = 0;
         }
         if (systemEvent == NARM_EVENT_FOCUS_GAINED) {
+            mmSwapPending = 0;
+            mmDrawnPointerX = -1;
+            mmDrawnPointerY = -1;
+            gpu_draw_invalidate_assets();
+            mm_invalidate_source_rows();
             if (fsEditorActive != 0) fsNeedRedraw = 1;
             else redrawConsole();
         }
@@ -976,15 +1007,30 @@ void pollNarmSystemEvents()
 }
 #endif
 
+#ifdef __NARM__
+void mm_service_screen(int allowDraw)
+{
+    uint now = millis();
+    if (now == mmServiceMs) return;
+    mmServiceMs = now;
+    pollNarmSystemEvents();
+    if (!narm_has_focus()) return;
+    mm_finish_present(0);
+    if (!allowDraw || mmSwapPending || gdFault) return;
+    narm_mouse_get_state(&mmPointer);
+    int visible = mm_pointer_visible();
+    if (screenDirty || mmDrawnPointerX != (visible ? mmPointer.x : -1) ||
+        mmDrawnPointerY != (visible ? mmPointer.y : -1)) mm_present();
+}
+#endif
+
 void flushScreen()
 {
 #ifdef __NARM__
-    pollNarmSystemEvents();
+    mm_service_screen(1);
+#else
+    if (screenDirty) mm_present();
 #endif
-    if (screenDirty != 0) {
-        mm_present();
-        screenDirty = 0;
-    }
 }
 
 void scrollConsole()
@@ -7979,7 +8025,6 @@ void exec_present_stmt()
     file_require_statement_end();
     if (running == 0) return;
     mm_present();
-    screenDirty = 0;
 }
 
 void exec_delay_stmt(int kwLen)
@@ -8000,6 +8045,9 @@ void exec_delay_stmt(int kwLen)
     target = (uint)ms;
     start = millis();
     while ((uint)(millis() - start) < target) {
+#ifdef __NARM__
+        mm_service_screen(1);
+#endif
     }
 }
 
@@ -9664,6 +9712,9 @@ void bc_tokenize_line(int lineIdx)
                     if (q >= len || bc_source_char(base + q) != '(') tok = 0;
                 }
             }
+#ifdef __NARM__
+            if (tok == B_PRESENT) bcHasPresent = 1;
+#endif
             if (tok != 0) { if (tok == B_REM) break; bc_emit(tok); atStatementStart = 0; if (tok == B_INKEY || tok == B_LEFT || tok == B_RIGHT || tok == B_MID || tok == B_CHR || tok == B_STRFUNC || tok == B_CWD) { if (p < len) { if (bc_source_char(base + p) == '$') p = p + 1; } } continue; }
             idx = find_or_create_var_from_ident();
             if (running == 0) return;
@@ -9709,6 +9760,9 @@ int bc_build_program()
     i = 0;
     while (i < lineCount) { bcSourceTextBytes = bcSourceTextBytes + lineLen[i]; i = i + 1; }
 
+#ifdef __NARM__
+    bcHasPresent = 0;
+#endif
     bcSourceFromProg = 0;
     bcLen = 0;
     bcByteLen = 0;
@@ -11134,14 +11188,18 @@ void bc_exec_other_statement(int t)
         v = bc_eval_expr();
         if (v > 0) {
 #ifdef __NARM__
-            pollNarmSystemEvents();
+            mm_service_screen(!bcHasPresent);
 #endif
             inputNow = millis();
-            while ((int)(millis() - inputNow) < v) { }
+            while ((int)(millis() - inputNow) < v) {
+#ifdef __NARM__
+                mm_service_screen(!bcHasPresent);
+#endif
+            }
         }
         return;
     }
-    if (t == B_PRESENT) { bcPc = bcPc + 1; mm_present(); screenDirty = 0; return; }
+    if (t == B_PRESENT) { bcPc = bcPc + 1; mm_present(); return; }
     if (t == B_INPUT) { bcPc = bcPc + 1; bc_exec_input(); return; }
     if (t == B_OPEN) { bcPc = bcPc + 1; bc_exec_open(); return; }
     if (t == B_CLOSE) { bcPc = bcPc + 1; bc_exec_close(); return; }
@@ -11240,17 +11298,21 @@ void bc_run_program()
         }
         if (bcFlow != 0) { bcPc = bcNextPc; atLineStart = 1; } else bcNextPc = bcPc;
 #ifdef __NARM__
-        /* Present output immediately. Pure computation still checks the
-           system queue regularly, without a firmware call on every line. */
+        /* Keep the display queue moving during BASIC execution. Programs
+           with PRESENT choose their own frame boundaries. */
         linesSincePoll = linesSincePoll + 1;
-        if (screenDirty != 0 || bcRunning == 0 || linesSincePoll >= 32) {
-            flushScreen();
+        if (linesSincePoll >= 32) {
+            mm_service_screen(!bcHasPresent);
             linesSincePoll = 0;
         }
 #else
         flushScreen();
 #endif
     }
+#ifdef __NARM__
+    // Queue the last output before control returns to the editor or REPL.
+    if (screenDirty) mm_present();
+#endif
     bcRunLinePc = -1;
     running = oldRunning;
 }
@@ -11715,7 +11777,7 @@ void process_env_line()
 
 /* Editor layout in character rows. Source text starts at row 2 so the upper
    divider has its own pixel line and does not overlap the first source row. */
-void fs_draw_cell(int x, int y, char ch, uint fg, uint bg, int cursor)
+void fs_paint_cell(int x, int y, char ch, uint fg, uint bg, int paintBackground)
 {
     int px;
     int py;
@@ -11741,14 +11803,14 @@ void fs_draw_cell(int x, int y, char ch, uint fg, uint bg, int cursor)
     gy = py;
     if (y == 0) { gx = px + 1; gy = py + 1; }
     if (y == CON_ROWS - 1) { gx = px + 1; gy = py; }
-    if (cursor != 0) {
-        fillRectClip(px, py, px + FONT_W - 1, py + FONT_H - 1, fg);
-        if (ch != 32) drawGlyph(gx, gy, ch, bg);
-    } else {
-        fillRectClip(px, py, px + FONT_W - 1, py + FONT_H - 1, bg);
-        if (ch != 32) drawGlyph(gx, gy, ch, fg);
-    }
+    if (paintBackground) fillRectClip(px, py, px + FONT_W - 1, py + FONT_H - 1, bg);
+    if (ch != 32) drawGlyph(gx, gy, ch, fg);
     screenDirty = 1;
+}
+
+void fs_draw_cell(int x, int y, char ch, uint fg, uint bg, int cursor)
+{
+    fs_paint_cell(x, y, ch, cursor ? bg : fg, cursor ? fg : bg, 1);
 }
 
 int fs_cache_index(int x, int row)
@@ -11793,19 +11855,158 @@ void fs_cache_clear_row(int row)
     }
 }
 
-void fs_draw_source_cell_cached(int x, int row, char ch, uint fg)
+#ifdef __NARM__
+// Editor source strips occupy 0x400000 through 0x7bffff. The slot can hold
+// a 640x14 RGB565 strip. Only the used pixels are uploaded.
+#define MM_SOURCE_ROWS 120u
+#define MM_SOURCE_CELLS 106u
+#define MM_SOURCE_BASE 0x400000u
+#define MM_SOURCE_STRIDE 32768u
+struct MmSourceCell {
+    uint bits0;
+    uint bits1;
+    uint color;
+};
+struct MmSourceRow {
+    uint age;
+    uint hash;
+    uint count;
+    uint scale;
+    uint bg;
+    struct MmSourceCell cells[MM_SOURCE_CELLS];
+};
+struct MmSourceCell mmRowCells[MM_SOURCE_CELLS];
+struct MmSourceRow mmRowCache[MM_SOURCE_ROWS];
+uint16 mmRowPixels[640];
+uint mmRowAge;
+uint mmRowCount;
+
+void mm_invalidate_source_rows()
 {
-    fs_cache_set(x, row, fg);
-    fs_draw_cell(x, row, ch, fg, ED_BG, 0);
+    for (uint i = 0; i < MM_SOURCE_ROWS; ++i) mmRowCache[i].count = 0;
+    mmRowAge = 0;
 }
 
-void fs_draw_text_at(int x, int y, char s[], int len, uint fg, uint bg)
+int mm_upload_source_row(uint addr, uint count, uint scale, uint bg)
+{
+    uint width = count * 6u * scale;
+    uint bytes = (width * 2u + 3u) & ~3u;
+    for (uint y = 0; y < 7u; ++y) {
+        uint p = 0;
+        for (uint i = 0; i < count; ++i) {
+            struct MmSourceCell *cell = &mmRowCells[i];
+            for (uint x = 0; x < 5u; ++x) {
+                uint bit = y * 5u + x;
+                uint bits = bit < 32u ? cell->bits0 : cell->bits1;
+                uint pixel = bits & (0x80000000u >> (bit & 31u)) ? cell->color : bg;
+                mmRowPixels[p++] = (uint16)pixel;
+                if (scale == 2u) mmRowPixels[p++] = (uint16)pixel;
+            }
+            mmRowPixels[p++] = (uint16)bg;
+            if (scale == 2u) mmRowPixels[p++] = (uint16)bg;
+        }
+        if (width & 1u) mmRowPixels[p] = (uint16)bg;
+        for (uint sy = 0; sy < scale; ++sy) {
+            if (!gd_upload(addr, mmRowPixels, bytes)) return 0;
+            addr += bytes;
+        }
+    }
+    return 1;
+}
+
+void mm_draw_source_row(int row)
+{
+    if (!mmRowCount || gdFault) return;
+    // Submit the background once, before the first opaque strip copy.
+    gd_flush_final();
+    if (gdFault) return;
+    uint scale = (uint)mm_scale();
+    uint bg = gpu_rgb565(mm_rgb(ED_BG));
+    uint count = mmRowCount;
+    uint hash = (scale ^ bg) * 16777619u;
+    for (uint i = 0; i < count; ++i) {
+        hash = (hash ^ mmRowCells[i].bits0) * 16777619u;
+        hash = (hash ^ mmRowCells[i].bits1) * 16777619u;
+        hash = (hash ^ mmRowCells[i].color) * 16777619u;
+    }
+    uint slot = hash % MM_SOURCE_ROWS;
+    uint oldest = slot;
+    uint maxAge = 0;
+    uint age = ++mmRowAge;
+    int hit = 0;
+    for (uint n = 0; n < MM_SOURCE_ROWS; ++n) {
+        struct MmSourceRow *cached = &mmRowCache[slot];
+        if (!cached->count) break;
+        if (cached->hash == hash && cached->count == count &&
+            cached->scale == scale && cached->bg == bg) {
+            uint i = 0;
+            while (i < count && cached->cells[i].bits0 == mmRowCells[i].bits0 &&
+                   cached->cells[i].bits1 == mmRowCells[i].bits1 &&
+                   cached->cells[i].color == mmRowCells[i].color) ++i;
+            if (i == count) { hit = 1; break; }
+        }
+        if (age - cached->age > maxAge) { maxAge = age - cached->age; oldest = slot; }
+        slot = (slot + 1u) % MM_SOURCE_ROWS;
+    }
+    uint width = count * 6u * scale;
+    uint height = 7u * scale;
+    uint pitch = (width * 2u + 3u) & ~3u;
+    // COPY_RECT and uploads are ordered on the GPU. All earlier reads of an
+    // evicted slot complete before the replacement reaches VRAM.
+    if (!hit && mmRowCache[slot].count) slot = oldest;
+    uint addr = MM_SOURCE_BASE + slot * MM_SOURCE_STRIDE;
+    struct MmSourceRow *cached = &mmRowCache[slot];
+    if (!hit) {
+        if (!mm_upload_source_row(addr, count, scale, bg)) {
+            mm_invalidate_source_rows();
+            return;
+        }
+        cached->hash = hash;
+        cached->count = count;
+        cached->scale = scale;
+        cached->bg = bg;
+        for (uint i = 0; i < count; ++i) {
+            cached->cells[i].bits0 = mmRowCells[i].bits0;
+            cached->cells[i].bits1 = mmRowCells[i].bits1;
+            cached->cells[i].color = mmRowCells[i].color;
+        }
+    }
+    cached->age = age;
+    gd_copy(1, 0, addr, width, height, pitch, (int)scale, (row * 8 - 4) * (int)scale,
+            width, height);
+}
+#endif
+
+void fs_draw_source_cell_cached(int x, int row, char ch, uint fg, int rowSprite)
+{
+    fs_cache_set(x, row, fg);
+#ifdef __NARM__
+    if (rowSprite) {
+        uint glyph = ((uint)ch & 255u) * 2u;
+        struct MmSourceCell *cell = &mmRowCells[x];
+        cell->bits0 = fontTable[glyph];
+        cell->bits1 = fontTable[glyph + 1];
+        cell->color = 0;
+        if (ch != 32 && (cell->bits0 || cell->bits1)) {
+            cell->color = gpu_rgb565(mm_rgb(fg));
+            mmRowCount = (uint)x + 1u;
+        } else {
+            cell->bits0 = 0;
+            cell->bits1 = 0;
+        }
+        return;
+    }
+#endif
+    fs_paint_cell(x, row, ch, fg, ED_BG, 0);
+}
+
+void fs_draw_text_at(int x, int y, char s[], int len, uint fg)
 {
     int i;
     i = 0;
     while (i < len) {
         if (s[i] == 0) return;
-        fs_draw_cell(x + i, y, s[i], fg, bg, 0);
+        fs_paint_cell(x + i, y, s[i], fg, ED_BG, 0);
         i = i + 1;
     }
 }
@@ -11854,13 +12055,13 @@ void fs_clear_source_area()
 
 void fs_draw_status_text_char(int x, char c)
 {
-    fs_draw_cell(x, 0, c, ED_STATUS_TEXT, ED_BG, 0);
+    fs_paint_cell(x, 0, c, ED_STATUS_TEXT, ED_BG, 0);
 }
 
-void fs_draw_status_line()
+void fs_paint_status_line(int eraseRow)
 {
     int x;
-    fs_clear_row(0, ED_BG);
+    if (eraseRow) fs_clear_row(0, ED_BG);
     fs_draw_status_text_char(0,'M'); fs_draw_status_text_char(1,'M'); fs_draw_status_text_char(2,'B'); fs_draw_status_text_char(3,'A'); fs_draw_status_text_char(4,'S'); fs_draw_status_text_char(5,'I'); fs_draw_status_text_char(6,'C');
     fs_draw_status_text_char(8,'E'); fs_draw_status_text_char(9,'D'); fs_draw_status_text_char(10,'I'); fs_draw_status_text_char(11,'T'); fs_draw_status_text_char(12,'O'); fs_draw_status_text_char(13,'R');
     fs_draw_status_text_char(15,'L'); fs_draw_status_text_char(16,'N'); fs_draw_status_text_char(17,' ');
@@ -11882,18 +12083,20 @@ void fs_draw_status_line()
     while (g_j > 0) { g_j = g_j - 1; fs_draw_status_text_char(x, numTmp[g_j]); x = x + 1; }
 }
 
-void fs_draw_bottom_line()
+void fs_paint_bottom_line(int eraseRow)
 {
-    fs_clear_row(CON_ROWS - 1, ED_BG);
+    if (eraseRow) fs_clear_row(CON_ROWS - 1, ED_BG);
     fs_draw_text_at(0, CON_ROWS - 1, "F10 HELP F3 SAVEAS F4 LOAD F5 RUN F6 NEW F9 REPL",
-                    48, ED_STATUS_TEXT, ED_BG);
+                    48, ED_STATUS_TEXT);
     /* Keep the toolbar available while an action status is displayed. */
-    fillRectClip(36 * FONT_W, 0, 46 * FONT_W - 1, FONT_H - 1, ED_BG);
-    if (fsStatus == 1) fs_draw_text_at(36, 0, "SAVED", 5, ED_STATUS_TEXT, ED_BG);
-    if (fsStatus == 2) fs_draw_text_at(36, 0, "LOADED", 6, ED_STATUS_TEXT, ED_BG);
-    if (fsStatus == 3) fs_draw_text_at(36, 0, "NEW", 3, ED_STATUS_TEXT, ED_BG);
-    if (fsStatus == 4) fs_draw_text_at(36, 0, "OUT OF MEM", 10, ED_STATUS_TEXT, ED_BG);
+    if (eraseRow) fillRectClip(36 * FONT_W, 0, 46 * FONT_W - 1, FONT_H - 1, ED_BG);
+    if (fsStatus == 1) fs_draw_text_at(36, 0, "SAVED", 5, ED_STATUS_TEXT);
+    if (fsStatus == 2) fs_draw_text_at(36, 0, "LOADED", 6, ED_STATUS_TEXT);
+    if (fsStatus == 3) fs_draw_text_at(36, 0, "NEW", 3, ED_STATUS_TEXT);
+    if (fsStatus == 4) fs_draw_text_at(36, 0, "OUT OF MEM", 10, ED_STATUS_TEXT);
 }
+
+void fs_draw_bottom_line() { fs_paint_bottom_line(1); }
 
 void fs_draw_dividers()
 {
@@ -12193,7 +12396,7 @@ uint fs_fast_append_color(int line, int pos)
     return fs_fast_local_color(line, pos);
 }
 
-void fs_draw_source_line(int line, int row)
+void fs_draw_source_line(int line, int row, int eraseRow)
 {
     int base;
     int len;
@@ -12205,7 +12408,8 @@ void fs_draw_source_line(int line, int row)
     char c;
     uint color;
 
-    fs_clear_row(row, ED_BG);
+    if (eraseRow) fs_clear_row(row, ED_BG);
+    else fs_cache_clear_row(row);
     if (line < 0) return;
     if (line >= lineCount) return;
 
@@ -12214,20 +12418,23 @@ void fs_draw_source_line(int line, int row)
     j = 0;
     inString = 0;
     inComment = 0;
+#ifdef __NARM__
+    mmRowCount = 0;
+#endif
 
     while (j < len) {
         c = src_get(base + j);
         if (c == 34) {
-            if (j >= fsLeftCol) if (j < fsLeftCol + CON_COLS) fs_draw_source_cell_cached(j - fsLeftCol, row, c, ED_LIT);
+            if (j >= fsLeftCol) if (j < fsLeftCol + CON_COLS) fs_draw_source_cell_cached(j - fsLeftCol, row, c, ED_LIT, !eraseRow);
             inString = 1 - inString;
             j = j + 1;
         } else if (inString != 0) {
-            if (j >= fsLeftCol) if (j < fsLeftCol + CON_COLS) fs_draw_source_cell_cached(j - fsLeftCol, row, c, ED_LIT);
+            if (j >= fsLeftCol) if (j < fsLeftCol + CON_COLS) fs_draw_source_cell_cached(j - fsLeftCol, row, c, ED_LIT, !eraseRow);
             j = j + 1;
         } else if (c == 39) {
             inComment = 1;
             while (j < len) {
-                if (j >= fsLeftCol) if (j < fsLeftCol + CON_COLS) fs_draw_source_cell_cached(j - fsLeftCol, row, src_get(base + j), ED_COMMENT);
+                if (j >= fsLeftCol) if (j < fsLeftCol + CON_COLS) fs_draw_source_cell_cached(j - fsLeftCol, row, src_get(base + j), ED_COMMENT, !eraseRow);
                 j = j + 1;
             }
         } else if (is_digit(c) != 0) {
@@ -12236,7 +12443,7 @@ void fs_draw_source_line(int line, int row)
                 if (is_digit(c) == 0) {
                     if (c != '.') break;
                 }
-                if (j >= fsLeftCol) if (j < fsLeftCol + CON_COLS) fs_draw_source_cell_cached(j - fsLeftCol, row, c, ED_NUM);
+                if (j >= fsLeftCol) if (j < fsLeftCol + CON_COLS) fs_draw_source_cell_cached(j - fsLeftCol, row, c, ED_NUM, !eraseRow);
                 j = j + 1;
             }
         } else if (source_is_ident_start_char(c) != 0) {
@@ -12250,15 +12457,18 @@ void fs_draw_source_line(int line, int row)
             color = fs_token_color(base, wstart, wlen);
             g_i = wstart;
             while (g_i < j) {
-                if (g_i >= fsLeftCol) if (g_i < fsLeftCol + CON_COLS) fs_draw_source_cell_cached(g_i - fsLeftCol, row, src_get(base + g_i), color);
+                if (g_i >= fsLeftCol) if (g_i < fsLeftCol + CON_COLS) fs_draw_source_cell_cached(g_i - fsLeftCol, row, src_get(base + g_i), color, !eraseRow);
                 g_i = g_i + 1;
             }
         } else {
-            if (j >= fsLeftCol) if (j < fsLeftCol + CON_COLS) fs_draw_source_cell_cached(j - fsLeftCol, row, c, ED_TEXT);
+            if (j >= fsLeftCol) if (j < fsLeftCol + CON_COLS) fs_draw_source_cell_cached(j - fsLeftCol, row, c, ED_TEXT, !eraseRow);
             j = j + 1;
         }
     }
 
+#ifdef __NARM__
+    if (!eraseRow) mm_draw_source_row(row);
+#endif
     fsLineStateLen[line] = len;
     fsLineEndInString[line] = inString;
     fsLineEndComment[line] = inComment;
@@ -12292,24 +12502,25 @@ void fs_clamp_cursor()
     if (fsLeftCol < 0) fsLeftCol = 0;
 }
 
+void fs_paint_source_area()
+{
+    for (int row = 0; row < FS_VISIBLE_ROWS; ++row)
+        fs_draw_source_line(fsTopLine + row, row + FS_SOURCE_ROW, 0);
+    // Selection draws follow all strip copies so they stay above the text.
+    for (int row = 0; row < FS_VISIBLE_ROWS; ++row)
+        fs_overlay_selection_line(fsTopLine + row);
+}
+
 void fs_redraw_all()
 {
-    int row;
-    int line;
     int base;
     int ch;
     fs_clamp_cursor();
     mm_clear(ED_BG);
-    fs_draw_status_line();
-    row = 0;
-    while (row < FS_VISIBLE_ROWS) {
-        line = fsTopLine + row;
-        fs_draw_source_line(line, row + FS_SOURCE_ROW);
-        fs_overlay_selection_line(line);
-        row = row + 1;
-    }
-    fs_draw_bottom_line();
+    fs_paint_status_line(0);
+    fs_paint_bottom_line(0);
     fs_draw_dividers();
+    fs_paint_source_area();
     base = fs_line_base(fsCurLine);
     ch = 32;
     if (fsCurCol < lineLen[fsCurLine]) ch = src_get(base + fsCurCol);
@@ -13156,27 +13367,15 @@ void fs_redraw_one_source_line(int line)
     if (line < fsTopLine) return;
     if (line >= fsTopLine + FS_VISIBLE_ROWS) return;
     row = line - fsTopLine + FS_SOURCE_ROW;
-    fs_draw_source_line(line, row);
+    fs_draw_source_line(line, row, 1);
     fs_overlay_selection_line(line);
     fs_draw_cursor_for_line(line);
 }
 
 void fs_redraw_visible_from_line(int startLine, int oldStatus)
 {
-    int row;
-    int line;
-
     fs_clear_source_area();
-
-    startLine = fsTopLine;
-    row = 0;
-    if (row < 0) row = 0;
-    while (row < FS_VISIBLE_ROWS) {
-        line = fsTopLine + row;
-        fs_draw_source_line(line, row + FS_SOURCE_ROW);
-        fs_overlay_selection_line(line);
-        row = row + 1;
-    }
+    fs_paint_source_area();
     fs_draw_cursor_for_line(fsCurLine);
     if (oldStatus != fsStatus) fs_draw_bottom_line();
 }
@@ -13607,7 +13806,7 @@ void fs_redraw_mouse_selection(int oldLine)
         fs_redraw_one_source_line(line);
         line = line + 1;
     }
-    fs_draw_status_line();
+    fs_paint_status_line(1);
     fs_draw_bottom_line();
 }
 #endif
@@ -13824,8 +14023,12 @@ void fs_editor_loop()
             fsNeedRedraw = 0;
         }
 
-        if (redrawMode != 0) flushScreen();
-        else if (screenDirty != 0) flushScreen();
+#ifdef __NARM__
+        // Finish queued swaps and follow the pointer during idle editor loops.
+        flushScreen();
+#else
+        if (redrawMode != 0 || screenDirty != 0) flushScreen();
+#endif
     }
 }
 

@@ -1,0 +1,581 @@
+#ifndef CS_RENDER_TCH
+#define CS_RENDER_TCH
+
+// 3D drawing for car_sim. Every 3D triangle is a flat GPU-setup triangle
+// (gpu_draw_vertex_triangle, kind 4): a 64-byte record the GPU sets up
+// itself, so the CPU does no plane setup and uploads a fifth of a prepared
+// triangle. Before a triangle reaches the SDK it has survived:
+//   - object culling (terrain patches: bounding sphere against the frustum
+//     and a draw distance);
+//   - back-face culling in object space (n . eye > d with precomputed
+//     planes), before any vertex of it is transformed;
+//   - trivial rejection by outcodes; only triangles that cross the view
+//     frustum are clipped (in camera space, on the planes they cross).
+// Shared vertices are transformed and projected once per object (a stamped
+// cache). The baseplate is one ground polygon plus a checker of dark squares
+// near the camera, drawn without depth (nothing is ever below them), so the
+// sky above the horizon is only the clear colour: tiles with no geometry
+// cost the GPU nothing beyond the clear.
+
+#include "cs_detail.tch"          // CS_FOCAL, CS_NEAR, the GRAPHICS tab's settings, car levels
+
+#define CS_INV_NEAR 4.0f
+#define CS_DEPTH_SCALE (16777214.0f / (CS_INV_NEAR - 0.002f))
+#define CS_CHECK_SIZE 8.0f
+#define CS_CHECK_CELLS 16          // squares per side of the checker window
+#define CS_GROUND_COLOUR 0x8c948cu
+#define CS_CHECK_COLOUR 0x747c74u
+#define CS_SKY_COLOUR 0xe8b878u
+#define CS_SHADOW_COLOUR 0x4a4e4au
+
+// Vertex cache slots.
+#define CS_SLOT_BODY CS_MAX_TVERTS
+#define CS_SLOT_WHEEL (CS_SLOT_BODY + CS_CAR_MAX_BODY_VERTICES)
+#define CS_SLOT_CHECK (CS_SLOT_WHEEL + 4 * CS_CAR_MAX_WHEEL_VERTICES)
+#define CS_SLOT_TEMP (CS_SLOT_CHECK + (CS_CHECK_CELLS + 1) * (CS_CHECK_CELLS + 1))
+#define CS_SLOT_WALL (CS_SLOT_TEMP + 8)
+#define CS_SLOTS (CS_SLOT_WALL + 8 * CS_MAX_WALLS)
+
+#define CS_3D_FLAGS (NARM_GPU_COLOR_WRITE | NARM_GPU_DEPTH_TEST | NARM_GPU_DEPTH_WRITE)
+
+// The camera, the current object's transform and the vertex cache are read
+// for every vertex and triangle: on-chip SRAM in the NARM build (59 KB),
+// not PSRAM behind the 16 KB XIP cache.
+CS_HOT float csCamPos[3];
+CS_HOT float csCamRight[3];
+CS_HOT float csCamUp[3];
+CS_HOT float csCamFwd[3];
+CS_HOT float csM[12];               // object -> camera, 3x4 row-major
+CS_HOT float csEyeLocal[3];         // camera position in object coordinates
+CS_HOT float csSunLocal[3];         // sun direction in object coordinates
+
+CS_HOT float csVcx[CS_SLOTS];
+CS_HOT float csVcy[CS_SLOTS];
+CS_HOT float csVcz[CS_SLOTS];
+CS_HOT int csVsx[CS_SLOTS];
+CS_HOT int csVsy[CS_SLOTS];
+CS_HOT uint csVsz[CS_SLOTS];
+CS_HOT unsigned char csVcode[CS_SLOTS];
+CS_HOT uint csVstamp[CS_SLOTS];
+CS_HOT uint csStamp = 1;
+
+// Clipping scratch: polygon in camera space, two buffers.
+CS_HOT float csClipX[2 * 10];
+CS_HOT float csClipY[2 * 10];
+CS_HOT float csClipZ[2 * 10];
+
+// 3D triangles sent in the current frame (the F3 profiler shows it).
+int csStatTris;
+
+// ---- Camera ---------------------------------------------------------------------
+
+// Camera at eye looking at target, with the world up as reference.
+void cs_camera_look(const float *eye, const float *target) {
+    float f[3];
+    f[0] = target[0] - eye[0]; f[1] = target[1] - eye[1]; f[2] = target[2] - eye[2];
+    float l = 1.0f / sqrtf(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
+    f[0] *= l; f[1] *= l; f[2] *= l;
+    // right = up x forward with up = (0, 1, 0)
+    float rx = f[2], rz = -f[0];
+    l = 1.0f / sqrtf(rx * rx + rz * rz);
+    rx *= l; rz *= l;
+    csCamRight[0] = rx; csCamRight[1] = 0.0f; csCamRight[2] = rz;
+    // up = forward x right
+    csCamUp[0] = f[1] * rz;
+    csCamUp[1] = f[2] * rx - f[0] * rz;
+    csCamUp[2] = -f[1] * rx;
+    csCamFwd[0] = f[0]; csCamFwd[1] = f[1]; csCamFwd[2] = f[2];
+    csCamPos[0] = eye[0]; csCamPos[1] = eye[1]; csCamPos[2] = eye[2];
+}
+
+// Camera with the car's own axes (a car-mounted view): rot columns are
+// right, up, forward.
+void cs_camera_basis(const float *eye, const float *rot) {
+    for (int i = 0; i < 3; ++i) {
+        csCamRight[i] = rot[i * 3];
+        csCamUp[i] = rot[i * 3 + 1];
+        csCamFwd[i] = rot[i * 3 + 2];
+        csCamPos[i] = eye[i];
+    }
+}
+
+// Object -> camera matrix for an object with rotation rot (row-major, or
+// 0 for the identity) at position pos. Also sets the eye and the sun in
+// object coordinates, for back-face tests and shading.
+CS_HOT void cs_set_object(const float *rot, const float *pos) {
+    float t[3];
+    t[0] = pos[0] - csCamPos[0]; t[1] = pos[1] - csCamPos[1]; t[2] = pos[2] - csCamPos[2];
+    const float *rows[3];
+    rows[0] = csCamRight; rows[1] = csCamUp; rows[2] = csCamFwd;
+    for (int r = 0; r < 3; ++r) {
+        const float *a = rows[r];
+        float *m = &csM[r * 4];
+        if (rot) {
+            m[0] = a[0] * rot[0] + a[1] * rot[3] + a[2] * rot[6];
+            m[1] = a[0] * rot[1] + a[1] * rot[4] + a[2] * rot[7];
+            m[2] = a[0] * rot[2] + a[1] * rot[5] + a[2] * rot[8];
+        } else {
+            m[0] = a[0]; m[1] = a[1]; m[2] = a[2];
+        }
+        m[3] = a[0] * t[0] + a[1] * t[1] + a[2] * t[2];
+    }
+    if (rot) {
+        // R^T (eye - pos) and R^T sun.
+        float e0 = -t[0], e1 = -t[1], e2 = -t[2];
+        csEyeLocal[0] = rot[0] * e0 + rot[3] * e1 + rot[6] * e2;
+        csEyeLocal[1] = rot[1] * e0 + rot[4] * e1 + rot[7] * e2;
+        csEyeLocal[2] = rot[2] * e0 + rot[5] * e1 + rot[8] * e2;
+        csSunLocal[0] = rot[0] * CS_SUN_X + rot[3] * CS_SUN_Y + rot[6] * CS_SUN_Z;
+        csSunLocal[1] = rot[1] * CS_SUN_X + rot[4] * CS_SUN_Y + rot[7] * CS_SUN_Z;
+        csSunLocal[2] = rot[2] * CS_SUN_X + rot[5] * CS_SUN_Y + rot[8] * CS_SUN_Z;
+    } else {
+        csEyeLocal[0] = -t[0]; csEyeLocal[1] = -t[1]; csEyeLocal[2] = -t[2];
+        csSunLocal[0] = CS_SUN_X; csSunLocal[1] = CS_SUN_Y; csSunLocal[2] = CS_SUN_Z;
+    }
+    ++csStamp;   // a new object: its vertex slots must be transformed again
+}
+
+// ---- Vertices ---------------------------------------------------------------------
+
+CS_HOT uint cs_depth8(float iz) {
+    float code = (CS_INV_NEAR - iz) * CS_DEPTH_SCALE;
+    if (code <= 0.0f) return 0u;
+    if (code >= 16777214.0f) return 0xfffffe00u;
+    int integer = (int)code;
+    return ((uint)integer << 8) + (uint)(int)((code - (float)integer) * 256.0f);
+}
+
+CS_HOT void cs_project(int slot, float x, float y, float z) {
+    float iz = 1.0f / z;
+    float sx = (320.0f + CS_FOCAL * x * iz) * 16.0f + 0.5f;
+    float sy = (240.0f - CS_FOCAL * y * iz) * 16.0f + 0.5f;
+    int ix = (int)sx, iy = (int)sy;
+    csVsx[slot] = ix < 0 ? 0 : ix > 10240 ? 10240 : ix;
+    csVsy[slot] = iy < 0 ? 0 : iy > 7680 ? 7680 : iy;
+    csVsz[slot] = cs_depth8(iz);
+}
+
+// Transforms object point p into slot (once per object), with its outcode:
+// 1 near, 2 left, 4 right, 8 top, 16 bottom.
+CS_HOT void cs_vertex(int slot, const float *p) {
+    if (csVstamp[slot] == csStamp) return;
+    csVstamp[slot] = csStamp;
+    float x = csM[0] * p[0] + csM[1] * p[1] + csM[2] * p[2] + csM[3];
+    float y = csM[4] * p[0] + csM[5] * p[1] + csM[6] * p[2] + csM[7];
+    float z = csM[8] * p[0] + csM[9] * p[1] + csM[10] * p[2] + csM[11];
+    csVcx[slot] = x; csVcy[slot] = y; csVcz[slot] = z;
+    float fx = CS_FOCAL * x, fy = CS_FOCAL * y;
+    float wx = 320.0f * z, wy = 240.0f * z;
+    uint code = 0;
+    if (z < CS_NEAR) code = 1u;
+    if (fx < -wx) code |= 2u;
+    if (fx > wx) code |= 4u;
+    if (fy > wy) code |= 8u;
+    if (fy < -wy) code |= 16u;
+    csVcode[slot] = code;
+    if (!code) cs_project(slot, x, y, z);
+}
+
+// ---- Triangles ------------------------------------------------------------------------
+
+CS_HOT float cs_plane_distance(int plane, float x, float y, float z) {
+    if (plane == 1) return z - CS_NEAR;
+    if (plane == 2) return CS_FOCAL * x + 320.0f * z;
+    if (plane == 4) return 320.0f * z - CS_FOCAL * x;
+    if (plane == 8) return 240.0f * z - CS_FOCAL * y;
+    return CS_FOCAL * y + 240.0f * z;
+}
+
+// Clips the triangle of slots a, b, c against the planes in mask and draws
+// the remaining convex polygon as a fan.
+CS_HOT void cs_clip_triangle(int a, int b, int c, uint mask, uint rgb, uint flags) {
+    int count = 3, src = 0;
+    csClipX[0] = csVcx[a]; csClipY[0] = csVcy[a]; csClipZ[0] = csVcz[a];
+    csClipX[1] = csVcx[b]; csClipY[1] = csVcy[b]; csClipZ[1] = csVcz[b];
+    csClipX[2] = csVcx[c]; csClipY[2] = csVcy[c]; csClipZ[2] = csVcz[c];
+    for (uint plane = 1u; plane <= 16u; plane <<= 1) {
+        if (!(mask & plane)) continue;
+        int in = src * 10, out = (src ^ 1) * 10, used = 0;
+        int prev = count - 1;
+        float dPrev = cs_plane_distance((int)plane, csClipX[in + prev], csClipY[in + prev], csClipZ[in + prev]);
+        for (int i = 0; i < count; ++i) {
+            float d = cs_plane_distance((int)plane, csClipX[in + i], csClipY[in + i], csClipZ[in + i]);
+            if ((dPrev < 0.0f) != (d < 0.0f)) {
+                float t = dPrev / (dPrev - d);
+                csClipX[out + used] = csClipX[in + prev] + (csClipX[in + i] - csClipX[in + prev]) * t;
+                csClipY[out + used] = csClipY[in + prev] + (csClipY[in + i] - csClipY[in + prev]) * t;
+                csClipZ[out + used] = csClipZ[in + prev] + (csClipZ[in + i] - csClipZ[in + prev]) * t;
+                ++used;
+            }
+            if (d >= 0.0f) {
+                csClipX[out + used] = csClipX[in + i];
+                csClipY[out + used] = csClipY[in + i];
+                csClipZ[out + used] = csClipZ[in + i];
+                ++used;
+            }
+            prev = i;
+            dPrev = d;
+        }
+        count = used;
+        src ^= 1;
+        if (count < 3) return;
+    }
+    // Project into the temporary slots and fan.
+    int base = src * 10;
+    if (count > 8) count = 8;
+    for (int i = 0; i < count; ++i) {
+        float z = csClipZ[base + i];
+        if (z < CS_NEAR) z = CS_NEAR;
+        cs_project(CS_SLOT_TEMP + i, csClipX[base + i], csClipY[base + i], z);
+    }
+    int t0 = CS_SLOT_TEMP;
+    for (int i = 1; i + 1 < count; ++i) {
+        int t1 = CS_SLOT_TEMP + i, t2 = CS_SLOT_TEMP + i + 1;
+        gpu_draw_vertex_triangle(csVsx[t0], csVsy[t0], csVsz[t0], csVsx[t1], csVsy[t1], csVsz[t1],
+                                 csVsx[t2], csVsy[t2], csVsz[t2], flags, rgb, 0);
+        ++csStatTris;
+    }
+}
+
+// Draws the triangle of transformed slots a, b, c.
+CS_HOT void cs_triangle(int a, int b, int c, uint rgb, uint flags) {
+    uint ca = csVcode[a], cb = csVcode[b], cc = csVcode[c];
+    if (!(ca | cb | cc)) {
+        gpu_draw_vertex_triangle(csVsx[a], csVsy[a], csVsz[a], csVsx[b], csVsy[b], csVsz[b],
+                                 csVsx[c], csVsy[c], csVsz[c], flags, rgb, 0);
+        ++csStatTris;
+        return;
+    }
+    if (ca & cb & cc) { return; }
+    cs_clip_triangle(a, b, c, ca | cb | cc, rgb, flags);
+}
+
+// Base colour shaded by the sun at normal n (object coordinates).
+CS_HOT uint cs_lit(uint colour, const float *n) {
+    float l = n[0] * csSunLocal[0] + n[1] * csSunLocal[1] + n[2] * csSunLocal[2];
+    if (l < 0.0f) l = 0.0f;
+    int k = (int)((0.46f + 0.66f * l) * 256.0f);
+    int r = (int)(colour & 255u) * k >> 8;
+    int g = (int)((colour >> 8) & 255u) * k >> 8;
+    int b = (int)((colour >> 16) & 255u) * k >> 8;
+    if (r > 255) r = 255;
+    if (g > 255) g = 255;
+    if (b > 255) b = 255;
+    return (uint)r | ((uint)g << 8) | ((uint)b << 16);
+}
+
+// The car model's paint colour: cs_draw_mesh() replaces it by each car's.
+#define CS_PAINT 0x121accu
+
+// Car triangles sent and cars per level this frame, for the profiler.
+int csCarTris;
+int csCarsAt[3];
+
+// Draws a mesh with per-face planes and colours after cs_set_object(); faces
+// in the model's paint colour get `paint`.
+CS_HOT void cs_draw_mesh(int slotBase, const float *vertex, int faces, const unsigned short *index,
+                         const float *plane, const uint *colour, uint paint) {
+    float ex = csEyeLocal[0], ey = csEyeLocal[1], ez = csEyeLocal[2];
+    for (int f = 0; f < faces; ++f) {
+        const float *pl = &plane[f * 4];
+        if (pl[0] * ex + pl[1] * ey + pl[2] * ez <= pl[3]) continue;
+        int a = index[f * 3], b = index[f * 3 + 1], c = index[f * 3 + 2];
+        cs_vertex(slotBase + a, &vertex[a * 3]);
+        cs_vertex(slotBase + b, &vertex[b * 3]);
+        cs_vertex(slotBase + c, &vertex[c * 3]);
+        uint base = colour[f] == CS_PAINT ? paint : colour[f];
+        ++csCarTris;
+        cs_triangle(slotBase + a, slotBase + b, slotBase + c, cs_lit(base, pl), CS_3D_FLAGS);
+    }
+}
+
+// ---- Ground -----------------------------------------------------------------------------
+
+// The baseplate, then dark checker squares near the camera. No depth:
+// everything else stands on top of them.
+//
+// With a level camera (no roll: every view but the bonnet) the horizon of
+// the endless plane is a screen row, and everything below it is ground: one
+// rectangle record, whose tile references need no triangle setup and cover
+// exactly its tiles. A rolled camera draws a large square around the camera
+// as two clipped triangles instead.
+CS_HOT void cs_draw_ground() {
+    float zero[3];
+    zero[0] = 0.0f; zero[1] = 0.0f; zero[2] = 0.0f;
+    cs_set_object(0, zero);
+    float p[3];
+    float cx = csCamPos[0], cz = csCamPos[2];
+    p[1] = 0.0f;
+    float level = csCamRight[1] < 0.0f ? -csCamRight[1] : csCamRight[1];
+    float hl = sqrtf(csCamFwd[0] * csCamFwd[0] + csCamFwd[2] * csCamFwd[2]);
+    if (level < 0.0001f && hl > 0.05f) {
+        // Horizon: the screen row of the horizontal direction ahead.
+        float up = (csCamUp[0] * csCamFwd[0] + csCamUp[2] * csCamFwd[2]) / hl;
+        float yh = 240.0f - CS_FOCAL * up / hl;
+        int y0 = yh < 0.0f ? 0 : yh > 480.0f ? 480 : (int)(yh + 0.5f);
+        if (y0 < 480) gpu_draw_rect(0, y0, 639, 479, CS_GROUND_COLOUR);
+    } else {
+        float g = 600.0f;
+        p[0] = cx - g; p[2] = cz - g; cs_vertex(CS_SLOT_TEMP + 0, p);
+        p[0] = cx + g; p[2] = cz - g; cs_vertex(CS_SLOT_TEMP + 1, p);
+        p[0] = cx + g; p[2] = cz + g; cs_vertex(CS_SLOT_TEMP + 2, p);
+        p[0] = cx - g; p[2] = cz + g; cs_vertex(CS_SLOT_TEMP + 3, p);
+        // The clipper reuses the temporary slots, so copy them first.
+        for (int i = 0; i < 4; ++i) {
+            int s = CS_SLOT_CHECK + i, t = CS_SLOT_TEMP + i;
+            csVcx[s] = csVcx[t]; csVcy[s] = csVcy[t]; csVcz[s] = csVcz[t];
+            csVsx[s] = csVsx[t]; csVsy[s] = csVsy[t]; csVsz[s] = csVsz[t];
+            csVcode[s] = csVcode[t];
+        }
+        int s0 = CS_SLOT_CHECK;
+        cs_triangle(s0, s0 + 1, s0 + 2, CS_GROUND_COLOUR, NARM_GPU_COLOR_WRITE);
+        cs_triangle(s0, s0 + 2, s0 + 3, CS_GROUND_COLOUR, NARM_GPU_COLOR_WRITE);
+    }
+    // Checker: the CS_CHECK_CELLS^2 window of cells around the camera; dark
+    // squares are those with (i + j) odd. Corners are shared. GROUND CHECKER
+    // on the GRAPHICS tab turns it off.
+    if (!csGfxChecker) return;
+    ++csStamp;
+    int half = CS_CHECK_CELLS / 2;
+    int i0 = (int)(cx / CS_CHECK_SIZE + 100000.0f) - 100000 - half;
+    int j0 = (int)(cz / CS_CHECK_SIZE + 100000.0f) - 100000 - half;
+    float radius2 = (float)(half * half) * CS_CHECK_SIZE * CS_CHECK_SIZE;
+    int row = CS_CHECK_CELLS + 1;
+    for (int j = 0; j < CS_CHECK_CELLS; ++j) {
+        for (int i = 0; i < CS_CHECK_CELLS; ++i) {
+            if (((i0 + i + j0 + j) & 1) == 0) continue;
+            float x0 = (float)(i0 + i) * CS_CHECK_SIZE, z0 = (float)(j0 + j) * CS_CHECK_SIZE;
+            float dx = x0 + CS_CHECK_SIZE * 0.5f - cx, dz = z0 + CS_CHECK_SIZE * 0.5f - cz;
+            if (dx * dx + dz * dz > radius2) continue;
+            // Behind the camera: skip before transforming anything.
+            if (dx * csCamFwd[0] + dz * csCamFwd[2] < -CS_CHECK_SIZE) continue;
+            int s = CS_SLOT_CHECK + j * row + i;
+            p[0] = x0; p[2] = z0; cs_vertex(s, p);
+            p[0] = x0 + CS_CHECK_SIZE; cs_vertex(s + 1, p);
+            p[2] = z0 + CS_CHECK_SIZE; cs_vertex(s + row + 1, p);
+            p[0] = x0; cs_vertex(s + row, p);
+            cs_triangle(s, s + 1, s + row + 1, CS_CHECK_COLOUR, NARM_GPU_COLOR_WRITE);
+            cs_triangle(s, s + row + 1, s + row, CS_CHECK_COLOUR, NARM_GPU_COLOR_WRITE);
+        }
+    }
+}
+
+// ---- Terrain features -----------------------------------------------------------------
+
+// 1 when a sphere (world centre c, radius r) can be visible.
+CS_HOT int cs_sphere_visible(const float *c, float r) {
+    float dx = c[0] - csCamPos[0], dy = c[1] - csCamPos[1], dz = c[2] - csCamPos[2];
+    float x = csCamRight[0] * dx + csCamRight[1] * dy + csCamRight[2] * dz;
+    float y = csCamUp[0] * dx + csCamUp[1] * dy + csCamUp[2] * dz;
+    float z = csCamFwd[0] * dx + csCamFwd[1] * dy + csCamFwd[2] * dz;
+    if (z < CS_NEAR - r || z > csGfxDrawDistance + r) return 0;
+    // Side planes, normalized: (F x + 320 z) / sqrt(F^2 + 320^2) >= -r.
+    float kx = 1.0f / 561.18f, ky = 1.0f / 519.73f;
+    if ((CS_FOCAL * x + 320.0f * z) * kx < -r) return 0;
+    if ((320.0f * z - CS_FOCAL * x) * kx < -r) return 0;
+    if ((240.0f * z - CS_FOCAL * y) * ky < -r) return 0;
+    if ((CS_FOCAL * y + 240.0f * z) * ky < -r) return 0;
+    return 1;
+}
+
+CS_HOT void cs_draw_terrain() {
+    float zero[3];
+    zero[0] = 0.0f; zero[1] = 0.0f; zero[2] = 0.0f;
+    for (int p = 0; p < csPatchCount; ++p) {
+        if (!cs_sphere_visible(&csPatchSphere[p * 4], csPatchSphere[p * 4 + 3])) continue;
+        cs_set_object(0, zero);
+        float ex = csCamPos[0], ey = csCamPos[1], ez = csCamPos[2];
+        // Level of detail from the distance to the patch's box: the finest
+        // level whose cells project to at least csGfxMapPixels (MAP DETAIL).
+        const float *box = &csPatchBox[p * 4];
+        float dx = cs_maxf(cs_maxf(box[0] - ex, ex - box[2]), 0.0f);
+        float dz = cs_maxf(cs_maxf(box[1] - ez, ez - box[3]), 0.0f);
+        float d = sqrtf(dx * dx + dz * dz + ey * ey);
+        float cell = csPatchCell[p] * CS_FOCAL;
+        int k = 0;
+        while (k < CS_LODS - 1 && cell < csGfxMapPixels * d) { cell *= 2.0f; ++k; }
+        int t0 = csPatchT0[p * CS_LODS + k], t1 = t0 + csPatchTn[p * CS_LODS + k];
+        for (int t = t0; t < t1; ++t) {
+            const float *pl = &csTPlane[t * 4];
+            if (pl[0] * ex + pl[1] * ey + pl[2] * ez <= pl[3]) continue;
+            int a = csTTri[t * 3], b = csTTri[t * 3 + 1], c = csTTri[t * 3 + 2];
+            cs_vertex(a, &csTV[a * 3]);
+            cs_vertex(b, &csTV[b * 3]);
+            cs_vertex(c, &csTV[c * 3]);
+            cs_triangle(a, b, c, csTColour[t], CS_3D_FLAGS);
+        }
+    }
+}
+
+// ---- Car ----------------------------------------------------------------------------------
+
+float csWheelRot[9];
+float csWheelCentre[3];
+
+// Wheel w's rotation (car rotation x steering x spin, mirrored for the left
+// side) and world centre, from the physics state.
+CS_HOT void cs_wheel_pose(int w) {
+    float st = csSteerTan[w];
+    float c = 1.0f / sqrtf(1.0f + st * st), s = st * c;   // steering cos, sin
+    float angle = csWheelAngle[w];
+    int left = (w & 1) == 0;
+    if (left) angle = -angle;
+    float ca = cos(angle), sa = sin(angle);
+    // S = Ysteer * [Yflip] * Xspin, with Xspin = [1 0 0; 0 ca -sa; 0 sa ca].
+    float m[9];
+    if (left) {
+        // Yflip = diag(-1, 1, -1): Ysteer * Yflip = [-c 0 -s; 0 1 0; s 0 -c].
+        m[0] = -c; m[1] = -s * sa; m[2] = -s * ca;
+        m[3] = 0.0f; m[4] = ca; m[5] = -sa;
+        m[6] = s; m[7] = -c * sa; m[8] = -c * ca;
+    } else {
+        // Ysteer = [c 0 s; 0 1 0; -s 0 c].
+        m[0] = c; m[1] = s * sa; m[2] = s * ca;
+        m[3] = 0.0f; m[4] = ca; m[5] = -sa;
+        m[6] = -s; m[7] = c * sa; m[8] = c * ca;
+    }
+    for (int r = 0; r < 3; ++r)
+        for (int k = 0; k < 3; ++k)
+            csWheelRot[r * 3 + k] = csRot[r * 3] * m[k] + csRot[r * 3 + 1] * m[3 + k] + csRot[r * 3 + 2] * m[6 + k];
+    // Centre: below the mount by the spring length, within the travel.
+    float comp = csComp[w];
+    float stopAt = csStaticComp[w] + CS_TRAVEL_UP + 0.02f;
+    if (comp > stopAt) comp = stopAt;
+    float local[3];
+    local[0] = csWheelPos[w * 3];
+    local[1] = CS_MOUNT_Y - (csRest[w] - comp);
+    local[2] = csWheelPos[w * 3 + 2];
+    cs_to_world(csWheelCentre, local);
+    csWheelCentre[0] += csPos[0]; csWheelCentre[1] += csPos[1]; csWheelCentre[2] += csPos[2];
+}
+
+// Draws car i (the current car, csC) at the detail level its size on
+// screen and its class's cap allow (cs_detail.tch).
+CS_HOT void cs_draw_car(int i) {
+    float d = (csPos[0] - csCamPos[0]) * csCamFwd[0] + (csPos[1] - csCamPos[1]) * csCamFwd[1] +
+              (csPos[2] - csCamPos[2]) * csCamFwd[2];
+    int cap = i == csActive ? csGfxCapPlayer : csGfxCapOther;
+    int lv = cs_car_level(cap, csCarLevel[i], cs_car_pixels(d), csGfxCarSize);
+    csCarLevel[i] = lv;
+    ++csCarsAt[lv];
+    const float *bv = &csBodylowVertex[0];
+    const unsigned short *bi = &csBodylowIndex[0];
+    const float *bp = &csBodylowPlane[0];
+    const uint *bc = &csBodylowColour[0];
+    int bf = CS_BODYLOW_FACES;
+    const float *wv = &csWheellowVertex[0];
+    const unsigned short *wi = &csWheellowIndex[0];
+    const float *wp = &csWheellowPlane[0];
+    const uint *wc = &csWheellowColour[0];
+    int wf = CS_WHEELLOW_FACES;
+    if (lv == CS_LEVEL_MEDIUM) {
+        bv = &csBodymidVertex[0]; bi = &csBodymidIndex[0]; bp = &csBodymidPlane[0]; bc = &csBodymidColour[0];
+        bf = CS_BODYMID_FACES;
+        wv = &csWheelmidVertex[0]; wi = &csWheelmidIndex[0]; wp = &csWheelmidPlane[0]; wc = &csWheelmidColour[0];
+        wf = CS_WHEELMID_FACES;
+    } else if (lv == CS_LEVEL_HIGH) {
+        bv = &csBodyhighVertex[0]; bi = &csBodyhighIndex[0]; bp = &csBodyhighPlane[0]; bc = &csBodyhighColour[0];
+        bf = CS_BODYHIGH_FACES;
+        wv = &csWheelhighVertex[0]; wi = &csWheelhighIndex[0]; wp = &csWheelhighPlane[0]; wc = &csWheelhighColour[0];
+        wf = CS_WHEELHIGH_FACES;
+    }
+    cs_set_object(csRot, csPos);
+    cs_draw_mesh(CS_SLOT_BODY, bv, bf, bi, bp, bc, csC->paint);
+    for (int w = 0; w < 4; ++w) {
+        cs_wheel_pose(w);
+        cs_set_object(csWheelRot, csWheelCentre);
+        cs_draw_mesh(CS_SLOT_WHEEL + w * CS_CAR_MAX_WHEEL_VERTICES, wv, wf, wi, wp, wc, CS_PAINT);
+    }
+}
+
+// A soft-edged blob would need blending; this is a flat dark quad under the
+// body on the ground (depth-tested, not written), which grounds the car and
+// shows its height on jumps.
+CS_HOT void cs_draw_shadow() {
+    float n[3], local[3], w[3], p[3];
+    float lift = csPos[1] - cs_ground(csPos[0], csPos[2], n);
+    if (lift > 3.5f || csRot[4] < 0.2f) return;
+    float zero[3];
+    zero[0] = 0.0f; zero[1] = 0.0f; zero[2] = 0.0f;
+    cs_set_object(0, zero);
+    // Shrinks as the car rises.
+    float k = 1.0f - lift * 0.12f;
+    for (int i = 0; i < 4; ++i) {
+        local[0] = (i == 1 || i == 2) ? 0.86f * k : -0.86f * k;
+        local[1] = 0.0f;
+        local[2] = (i >= 2) ? -2.0f * k : 2.0f * k;
+        cs_to_world(w, local);
+        p[0] = csPos[0] + w[0]; p[2] = csPos[2] + w[2];
+        p[1] = cs_ground(p[0], p[2], n) + 0.06f;
+        cs_vertex(CS_SLOT_CHECK + 4 + i, p);
+    }
+    int s = CS_SLOT_CHECK + 4;
+    uint flags = NARM_GPU_COLOR_WRITE | NARM_GPU_DEPTH_TEST;
+    cs_triangle(s, s + 1, s + 2, CS_SHADOW_COLOUR, flags);
+    cs_triangle(s, s + 2, s + 3, CS_SHADOW_COLOUR, flags);
+}
+
+// ---- Walls and cars ------------------------------------------------------------------
+
+// Box corners: bit 0 x, bit 1 y, bit 2 z (set = positive side). Faces (no
+// bottom) as quads, with the axis and side of their normal.
+unsigned char csBoxFace[20] = { 1, 3, 7, 5,  0, 4, 6, 2,  2, 6, 7, 3,  4, 5, 7, 6,  0, 2, 3, 1 };
+int csBoxFaceAxis[5] = { 0, 0, 1, 2, 2 };
+float csBoxFaceSign[5] = { 1.0f, -1.0f, 1.0f, 1.0f, -1.0f };
+
+CS_HOT void cs_draw_walls() {
+    float zero[3], p[3], n[3];
+    zero[0] = 0.0f; zero[1] = 0.0f; zero[2] = 0.0f;
+    for (int w = 0; w < csWallCount; ++w) {
+        const float *c = &csWallCentre[w * 3], *h = &csWallHalf[w * 3], *r = &csWallRot[w * 9];
+        if (!cs_sphere_visible(c, csWallRadius[w])) continue;
+        cs_set_object(0, zero);
+        int slot = CS_SLOT_WALL + w * 8;
+        for (int f = 0; f < 5; ++f) {
+            int axis = csBoxFaceAxis[f];
+            float sg = csBoxFaceSign[f];
+            n[0] = r[axis] * sg; n[1] = r[3 + axis] * sg; n[2] = r[6 + axis] * sg;
+            // Visible when the camera is on the outer side of the face plane.
+            float fx = c[0] + n[0] * h[axis], fy = c[1] + n[1] * h[axis], fz = c[2] + n[2] * h[axis];
+            if (n[0] * (csCamPos[0] - fx) + n[1] * (csCamPos[1] - fy) + n[2] * (csCamPos[2] - fz) <= 0.0f) continue;
+            for (int k = 0; k < 4; ++k) {
+                int v = csBoxFace[f * 4 + k];
+                float lx = (v & 1) ? h[0] : -h[0], ly = (v & 2) ? h[1] : -h[1], lz = (v & 4) ? h[2] : -h[2];
+                p[0] = c[0] + r[0] * lx + r[1] * ly + r[2] * lz;
+                p[1] = c[1] + r[3] * lx + r[4] * ly + r[5] * lz;
+                p[2] = c[2] + r[6] * lx + r[7] * ly + r[8] * lz;
+                cs_vertex(slot + v, p);
+            }
+            uint colour = cs_shade(csWallColour[w], n[0], n[1], n[2]);
+            int a = slot + csBoxFace[f * 4], b = slot + csBoxFace[f * 4 + 1];
+            int cc = slot + csBoxFace[f * 4 + 2], d = slot + csBoxFace[f * 4 + 3];
+            cs_triangle(a, b, cc, colour, CS_3D_FLAGS);
+            cs_triangle(a, cc, d, colour, CS_3D_FLAGS);
+        }
+    }
+}
+
+// Every car in view, with its shadow; csC is left on the driven car. The
+// bonnet camera does not draw the car it sits in.
+CS_HOT void cs_draw_cars(int skipActive) {
+    float centre[3];
+    csCarTris = 0;
+    csCarsAt[0] = 0; csCarsAt[1] = 0; csCarsAt[2] = 0;
+    for (int i = 0; i < CS_CARS; ++i) {
+        if (skipActive && i == csActive) continue;
+        csC = &csCars[i];
+        centre[0] = csPos[0]; centre[1] = csPos[1]; centre[2] = csPos[2];
+        if (!cs_sphere_visible(centre, 2.8f)) continue;
+        // A chase camera can end up inside another car after a crash: from
+        // there its body would only be screen-filling clipped back sides.
+        float boxCentre[3], n[3], grown[3];
+        cs_car_box(csC, boxCentre);
+        grown[0] = CS_BOX_HX + 0.3f; grown[1] = CS_BOX_HY + 0.3f; grown[2] = CS_BOX_HZ + 0.3f;
+        if (cs_box_depth(csCamPos, boxCentre, csRot, grown, n) > 0.0f) continue;
+        if (csGfxShadows) cs_draw_shadow();
+        cs_draw_car(i);
+    }
+    csC = &csCars[csActive];
+}
+
+#endif

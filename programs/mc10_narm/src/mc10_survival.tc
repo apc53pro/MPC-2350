@@ -1,0 +1,647 @@
+/* Minecraft 1.0 survival rules for the single player:
+ *   DamageSource flags; EntityPlayer.attackEntityFrom/damageEntity and
+ *   EntityLiving.attackEntityFrom/damageEntity/heal/onDeath, including armor
+ *   (func_40115_d), protection enchantments (func_40128_b), armor wear and
+ *   the heartsLife/naturalArmorRating repeat rule;
+ *   Entity.onEntityUpdate fire, lava and void, EntityLiving air, suffocation
+ *   and the death timer; Entity.moveEntity fall damage, cactus contact and
+ *   burning blocks; FoodStats with every exhaustion source the port has
+ *   (movement, jumps, damage, block harvest); ItemFood/ItemSoup/
+ *   ItemBucketMilk eating; EntityPlayer death drops; GuiGameOver; and
+ *   Minecraft.respawn with World.setSpawnLocation and the bed check.
+ * Not ported, with explicit effects: potions (food effects say so instead),
+ * statistics and achievements, XP orbs at death, sounds and particles (their
+ * player-Random draws are not modelled, as elsewhere in the port), weather
+ * wetness, sword blocking and bows, webs/soul sand/portals, mobs. */
+#ifdef MC10_WORLD_EDIT
+#define MC_DMG_IN_FIRE 0
+#define MC_DMG_ON_FIRE 1
+#define MC_DMG_LAVA 2
+#define MC_DMG_IN_WALL 3
+#define MC_DMG_DROWN 4
+#define MC_DMG_STARVE 5
+#define MC_DMG_CACTUS 6
+#define MC_DMG_FALL 7
+#define MC_DMG_OUT_OF_WORLD 8
+/* DamageSource: bit 0 setDamageBypassesArmor (also no hunger), bit 1
+ * func_40546_j (fire), bit 2 setDamageAllowedInCreativeMode. */
+int mc_sv_source_flags[9]={2,3,2,1,1,1,0,1,5};
+struct MCSurvival mc_sv_saved;
+int mc_sv_saved_health,mc_sv_saved_food,mc_sv_saved_air;float mc_sv_saved_saturation;
+struct MCItemStack mc_sv_saved_slots[40];
+struct MCItemStack mc_sv_death_items[40];
+struct MCJDouble mc_sv_death_pos[3];
+int mc_sv_drops_pending,mc_sv_score,mc_sv_respawning,mc_sv_respawn_stage;
+int mc_sv_respawn_x,mc_sv_respawn_y,mc_sv_respawn_z;
+struct MCJavaRandom mc_sv_enchant_rand; /* EnchantmentHelper's own Random */
+struct MCMenuButton mc_sv_buttons[2];
+
+void mc_sv_copy(struct MCSurvival *to,struct MCSurvival *from)
+{int *a=(int *)to,*b=(int *)from,i;for(i=0;i<(int)sizeof(struct MCSurvival)/4;i=i+1)a[i]=b[i];}
+void mc_sv_sync(void)
+{mc_runtime_player.health=mc_inventory_health;mc_runtime_player.food=mc_inventory_food;mc_player.food=mc_inventory_food;}
+int mc_sv_alive(void){return !mc_survival.dead&&mc_inventory_health>0;}
+int mc_sv_using_item(void){return mc_survival.use_count>0;}
+void mc_sv_clear_use(void){mc_survival.use_count=0;mc_survival.use_slot=-1;mc_survival.use_id=0;}
+/* Game start: the loaded state becomes the live state. */
+void mc_sv_init(void)
+{
+    mc_java_random_seed_u32(&mc_sv_enchant_rand,narm_micros()*747796405u+1);
+    mc_sv_drops_pending=0;mc_sv_score=0;mc_sv_respawning=0;mc_sv_respawn_stage=0;mc_sv_clear_use();
+    mc_survival.in_water=0; /* prevHealth and prevFoodLevel are not saved: 0 and 20 */
+    mc_sv_sync();
+}
+
+/* ---------------------------------------------------------------- damage */
+/* EntityPlayer.addExhaustion -> FoodStats.addExhaustion */
+void mc_sv_exhaust(float amount)
+{
+    if(mc_inventory_creative)return;
+    mc_survival.food_exhaustion=mc_survival.food_exhaustion+amount;
+    if(mc_survival.food_exhaustion>40.0f)mc_survival.food_exhaustion=40.0f;
+}
+/* EntityLiving.heal */
+void mc_sv_heal(int amount)
+{
+    if(mc_inventory_health<=0)return;
+    mc_inventory_health=mc_inventory_health+amount;if(mc_inventory_health>20)mc_inventory_health=20;
+    mc_survival.hearts_life=10;mc_sv_sync();
+}
+/* Entity.func_40046_d: set on fire for at least this many seconds. */
+void mc_sv_set_fire(int seconds){if(mc_survival.fire<seconds*20)mc_survival.fire=seconds*20;}
+/* InventoryPlayer.damageArmor -> ItemStack.damageItem. Unbreaking is read
+ * from the held item, as getUnbreakingModifier(inventory) does in 1.0. */
+void mc_sv_damage_armor(int amount)
+{
+    int i,unbreaking,maximum;struct MCItemStack *s,*held=mc_inventory_current();
+    amount=amount/4;if(amount<1)amount=1;
+    for(i=36;i<40;i=i+1)
+    {
+        s=&mc_inventory_slots[i];
+        if(s->count<=0||mc_item_armor_type(s->id)<0)continue;
+        maximum=mc_item_max_damage(s->id);
+        unbreaking=held->count>0?mc_items_enchant(held,34):0;
+        if(unbreaking>0&&mc_items_randi(&mc_world_rand,unbreaking+1)>0)continue;
+        s->damage=s->damage+amount;
+        if(s->damage>maximum){s->count=s->count-1;if(s->count<0)s->count=0;s->damage=0;}
+        if(s->count==0)mc_inventory_empty(s);
+        mc_inventory_changed=1;
+    }
+}
+/* EnchantmentHelper.getEnchantmentModifierDamage over the armor slots with
+ * EnchantmentProtection.calcModifierDamage (types 0 all, 1 fire, 2 fall;
+ * explosion and projectile sources do not exist yet). */
+int mc_sv_protection(int source)
+{
+    int i,type,level,value,modifier=0,flags=mc_sv_source_flags[source];struct MCItemStack *s;
+    for(i=36;i<40;i=i+1)
+    {
+        s=&mc_inventory_slots[i];if(s->count<=0)continue;
+        for(type=0;type<=2;type=type+1)
+        {
+            level=mc_items_enchant(s,type);if(level<=0||(flags&4))continue;
+            value=(6+level*level)/2;
+            if(type==0||(type==1&&(flags&2)))modifier=modifier+value;
+            else if(type==2&&source==MC_DMG_FALL)modifier=modifier+value*2;
+        }
+    }
+    if(modifier>25)modifier=25;
+    return ((modifier+1)>>1)+mc_java_random_next_int_bound(&mc_sv_enchant_rand,(modifier>>1)+1);
+}
+void mc_sv_on_death(int source);
+/* EntityLiving.func_40115_d (armor) then EntityPlayer.func_40128_b
+ * (resistance potion: not ported; protection enchantments). */
+int mc_sv_reduce(int source,int amount)
+{
+    int value,modifier;
+    if(!(mc_sv_source_flags[source]&1))
+    {
+        value=amount*(25-mc_inventory_armor_value())+mc_survival.armor_carry;
+        mc_sv_damage_armor(amount);
+        amount=value/25;mc_survival.armor_carry=value%25;
+    }
+    if(amount<=0)return 0;
+    modifier=mc_sv_protection(source);if(modifier>20)modifier=20;
+    if(modifier>0)
+    {value=amount*(25-modifier)+mc_survival.armor_carry;amount=value/25;mc_survival.armor_carry=value%25;}
+    return amount;
+}
+/* EntityPlayer.damageEntity reduces the damage and then calls
+ * EntityLiving.damageEntity, which reduces it again: in 1.0 armor and
+ * protection count (and armor wears) twice. Sword blocking is not ported. */
+void mc_sv_damage(int source,int amount)
+{
+    amount=mc_sv_reduce(source,amount);
+    mc_sv_exhaust((mc_sv_source_flags[source]&1)?0.0f:0.3f);
+    amount=mc_sv_reduce(source,amount);
+    mc_inventory_health=mc_inventory_health-amount;mc_sv_sync();
+}
+/* EntityPlayer.attackEntityFrom -> EntityLiving.attackEntityFrom. Returns 1
+ * when the damage was taken. Sources here have no entity: no difficulty
+ * scaling, knockback or wolves; Math.random uses the port's entity Random. */
+int mc_sv_attack(int source,int amount)
+{
+    int hurt=1;
+    if(mc_inventory_creative&&!(mc_sv_source_flags[source]&4))return 0;
+    if(mc_inventory_health<=0||amount==0)return 0;
+#ifdef MC10_WORLD_SYSTEMS
+    mc_tp_limb=1.5f; /* field_704_R */
+#endif
+    if((float)mc_survival.hearts_life>20.0f/2.0f)
+    {
+        if(amount<=mc_survival.last_damage)return 0;
+        mc_sv_damage(source,amount-mc_survival.last_damage);
+        mc_survival.last_damage=amount;hurt=0;
+    }
+    else
+    {
+        mc_survival.last_damage=amount;mc_survival.prev_health=mc_inventory_health;
+        mc_survival.hearts_life=20;mc_sv_damage(source,amount);mc_survival.hurt_time=10;
+    }
+    mc_survival.attacked_yaw=0;
+    if(hurt)mc_survival.attacked_yaw=mc_items_randf(&mc_entity_rand)<.5f?0.0f:180.0f;
+    if(mc_inventory_health<=0)mc_sv_on_death(source);
+    return 1;
+}
+/* EntityPlayer.onDeath: the body shrinks to 0.2 x 0.2 with yOffset 0.1 and
+ * InventoryPlayer.dropAllItems runs; the drops spawn when the tick commits. */
+void mc_sv_on_death(int source)
+{
+    int i,half;float angle;
+    for(i=0;i<40;i=i+1){mc_inventory_copy(&mc_sv_death_items[i],&mc_inventory_slots[i]);mc_inventory_empty(&mc_inventory_slots[i]);}
+    for(i=0;i<3;i=i+1){mc_sv_death_pos[i].lo=mc_fp_values[i].lo;mc_sv_death_pos[i].hi=mc_fp_values[i].hi;}
+    mc_sv_drops_pending=1;mc_inventory_changed=1;mc_sv_clear_use();
+    mc_player.width=.2f;mc_player.height=.2f;
+    half=mc_fp_f32(mc_player.width/2.0f);
+    mc_player.box.low[0]=mc_fp_sub(0,half);mc_player.box.high[0]=mc_fp_add(0,half);
+    mc_player.box.low[1]=mc_fp_add(mc_fp_sub(1,mc_fp_f32(mc_player.y_offset)),mc_fp_f32(mc_player.y_size));
+    mc_player.box.high[1]=mc_fp_add(mc_player.box.low[1],mc_fp_f32(mc_player.height));
+    mc_player.box.low[2]=mc_fp_sub(2,half);mc_player.box.high[2]=mc_fp_add(2,half);
+    mc_fp_store(4,mc_fp_f32(.1f));
+    angle=(mc_survival.attacked_yaw+mc_player.yaw)*3.1415927f/180.0f;
+    mc_fp_store(3,mc_fp_f32(0.0f-mc_math_cos(angle)*.1f));
+    mc_fp_store(5,mc_fp_f32(0.0f-mc_math_sin(angle)*.1f));
+    mc_player.y_offset=.1f;
+}
+/* dropPlayerItemWithRandomChoice(stack, true) at the death position. */
+void mc_sv_drop_random(struct MCItemStack *stack,int px,int py,int pz)
+{
+    struct MCWorldItem *e;int mark=mc_fp_next,y;float speed,angle;
+    if(stack->count<=0)return;
+    if(!mc_items_seeded)mc_items_seed();
+    y=mc_fp_add(mc_fp_sub(py,mc_fp_f32(.3f)),mc_fp_f32(.12f));
+    e=mc_items_spawn(px,y,pz,stack->id,stack->count,stack->damage,stack->tag_offset,stack->tag_bytes);
+    e->delay=40;
+    speed=mc_items_randf(&mc_entity_rand)*.5f;angle=mc_items_randf(&mc_entity_rand)*3.1415927f*2.0f;
+    mc_items_store(&e->motion[0],mc_fp_f32(0.0f-mc_math_sin(angle)*speed));
+    mc_items_store(&e->motion[2],mc_fp_f32(mc_math_cos(angle)*speed));
+    mc_items_store(&e->motion[1],mc_fp_f32(.2f));
+    mc_fp_next=mark;
+}
+
+/* ---------------------------------------------------------- environment */
+/* Entity.isInsideOfMaterial at EntityPlayer's 0.12F eye height. */
+int mc_sv_eye_in(int material)
+{
+    int eye=mc_fp_add(1,mc_fp_f32(.12f)),x=mc_fp_floor(0),y=mc_fp_floor(eye),z=mc_fp_floor(2);uint id,meta;float level;
+    if(!mc_runtime_try_get_block(x,y,z,&id)||id==0||id>=256||mc_blocks[id].material!=material)return 0;
+    if(!mc_runtime_try_get_metadata(x,y,z,&meta))return 0;
+    if(meta>=8)meta=0;
+    level=(float)(y+1)-((float)(meta+1)/9.0f-1.0f/9.0f);
+    return mc_fp_lt(eye,mc_fp_f32(level));
+}
+/* Entity.isEntityInsideOpaqueBlock (EntityPlayer: not sleeping). */
+int mc_sv_inside_opaque(void)
+{
+    int i;float fx,fy,fz;
+    for(i=0;i<8;i=i+1)
+    {
+        fx=((float)((i>>0)%2)-.5f)*mc_player.width*.8f;
+        fy=((float)((i>>1)%2)-.5f)*.1f;
+        fz=((float)((i>>2)%2)-.5f)*mc_player.width*.8f;
+        if(mc_player_normal_cube(mc_fp_floor(mc_fp_add(0,mc_fp_f32(fx))),
+                                 mc_fp_floor(mc_fp_add(mc_fp_add(1,mc_fp_f32(.12f)),mc_fp_f32(fy))),
+                                 mc_fp_floor(mc_fp_add(2,mc_fp_f32(fz)))))return 1;
+    }
+    return 0;
+}
+/* World.getBlockId with checkChunksExist: 0 when a column is not resident. */
+int mc_sv_block(int x,int y,int z,uint *id)
+{*id=0;if(y<0||y>=MC_WORLD_HEIGHT)return 1;return mc_runtime_try_get_block(x,y,z,id);}
+int mc_sv_region_loaded(int x0,int y0,int z0,int x1,int y1,int z1)
+{
+    int x,y,z;uint id;
+    if(y1<0||y0>=MC_WORLD_HEIGHT)return 0;
+    for(x=x0;x<=x1;x=x+1)for(y=y0;y<=y1;y=y+1)for(z=z0;z<=z1;z=z+1)if(!mc_sv_block(x,y,z,&id))return 0;
+    return 1;
+}
+/* The end of Entity.moveEntity: onEntityCollidedWithBlock over the box
+ * contracted by 0.001 (cactus), then World.isBoundingBoxBurning. Wetness is
+ * inWater only: the rain test needs the weather port. */
+void mc_sv_move_collisions(void)
+{
+    int x0,y0,z0,x1,y1,z1,x,y,z,burning=0,wet;uint id;int e=D0001;
+    int lx=mc_fp_add(mc_player.box.low[0],e),ly=mc_fp_add(mc_player.box.low[1],e),lz=mc_fp_add(mc_player.box.low[2],e);
+    int hx=mc_fp_sub(mc_player.box.high[0],e),hy=mc_fp_sub(mc_player.box.high[1],e),hz=mc_fp_sub(mc_player.box.high[2],e);
+    x0=mc_fp_floor(lx);y0=mc_fp_floor(ly);z0=mc_fp_floor(lz);x1=mc_fp_floor(hx);y1=mc_fp_floor(hy);z1=mc_fp_floor(hz);
+    if(mc_sv_region_loaded(x0,y0,z0,x1,y1,z1))
+        for(x=x0;x<=x1;x=x+1)for(y=y0;y<=y1;y=y+1)for(z=z0;z<=z1;z=z+1)
+            if(mc_sv_block(x,y,z,&id)&&id==81)mc_sv_attack(MC_DMG_CACTUS,1); /* BlockCactus */
+    wet=mc_survival.in_water;
+    x1=mc_fp_floor(mc_fp_add(hx,D1));y1=mc_fp_floor(mc_fp_add(hy,D1));z1=mc_fp_floor(mc_fp_add(hz,D1));
+    if(mc_sv_region_loaded(x0,y0,z0,x1,y1,z1))
+        for(x=x0;x<x1&&!burning;x=x+1)for(y=y0;y<y1&&!burning;y=y+1)for(z=z0;z<z1&&!burning;z=z+1)
+            if(mc_sv_block(x,y,z,&id)&&(id==51||id==10||id==11))burning=1;
+    if(burning)
+    {
+        mc_sv_attack(MC_DMG_IN_FIRE,1); /* dealFireDamage */
+        if(!wet){mc_survival.fire=mc_survival.fire+1;if(mc_survival.fire==0)mc_sv_set_fire(8);}
+    }
+    else if(mc_survival.fire<=0)mc_survival.fire=-20; /* -fireResistance */
+    if(wet&&mc_survival.fire>0)mc_survival.fire=-20;
+}
+/* Entity.updateFallState -> EntityPlayer.fall -> EntityLiving.fall */
+void mc_sv_fall(float distance)
+{
+    float over=distance-3.0f;int damage=(int)over;
+    if(mc_player.mayfly)return; /* capabilities.allowFlying */
+    if((float)damage<over)damage=damage+1; /* Math.ceil */
+    if(damage>0)mc_sv_attack(MC_DMG_FALL,damage);
+}
+/* Entity.onEntityUpdate after handleWaterMovement/handleLavaMovement, then
+ * the rest of EntityLiving.onEntityUpdate. */
+void mc_sv_entity_update(void)
+{
+    if(mc_player.water){mc_survival.in_water=1;mc_survival.fire=0;}else mc_survival.in_water=0;
+    if(mc_survival.fire>0)
+    {if(mc_survival.fire%20==0)mc_sv_attack(MC_DMG_ON_FIRE,1);mc_survival.fire=mc_survival.fire-1;}
+    if(mc_player.lava){mc_sv_attack(MC_DMG_LAVA,4);mc_sv_set_fire(15);mc_player.fall_distance=mc_player.fall_distance*.5f;}
+    if(mc_fp_lt(1,mc_fp_i32(-64)))mc_sv_attack(MC_DMG_OUT_OF_WORLD,4); /* EntityLiving.kill */
+    if(mc_sv_alive()&&mc_sv_inside_opaque())mc_sv_attack(MC_DMG_IN_WALL,1);
+    if(mc_sv_alive()&&mc_sv_eye_in(MC_MATERIAL_WATER))
+    {
+        int respiration=0,i,level;
+        for(i=36;i<40;i=i+1){level=mc_items_enchant(&mc_inventory_slots[i],5);if(level>respiration)respiration=level;}
+        /* EntityPlayer.func_40116_f; the player's Random is the entity one here. */
+        if(!(respiration>0&&mc_items_randi(&mc_entity_rand,respiration+1)>0))mc_inventory_air=mc_inventory_air-1;
+        if(mc_inventory_air==-20){mc_inventory_air=0;mc_sv_attack(MC_DMG_DROWN,2);}
+        mc_survival.fire=0;
+    }
+    else mc_inventory_air=300;
+    if(mc_survival.attack_time>0)mc_survival.attack_time=mc_survival.attack_time-1;
+    if(mc_survival.hurt_time>0)mc_survival.hurt_time=mc_survival.hurt_time-1;
+    if(mc_survival.hearts_life>0)mc_survival.hearts_life=mc_survival.hearts_life-1;
+    if(mc_inventory_health<=0)
+    {
+        /* func_40120_m_: at 20 the player entity is removed. Its XP orbs
+         * (playerLevel*7, at most 100) need the XP orb port. */
+        mc_survival.death_time=mc_survival.death_time+1;
+        if(mc_survival.death_time==20)mc_survival.dead=1;
+    }
+}
+/* EntityPlayer.onLivingUpdate: Peaceful regenerates one point whenever
+ * ticksExisted % 20 * 12 == 0. */
+void mc_sv_living_update(void)
+{
+    if(mc_options.difficulty==0&&mc_inventory_health<20&&((mc_player.ticks+1)%20)*12==0)mc_sv_heal(1);
+}
+/* Java Math.round for a non-negative float: exact round half up. */
+int mc_sv_round(float value){int n=(int)value;if(value-(float)n>=.5f)n=n+1;return n;}
+/* EntityPlayer.addMovementStat (exhaustion part). */
+void mc_sv_movement_stat(int dx,int dy,int dz)
+{
+    int n;float length;
+    if(mc_sv_eye_in(MC_MATERIAL_WATER))
+    {
+        length=mc_fp_to_f32(mc_fp_sqrt(mc_fp_add(mc_fp_add(mc_fp_mul(dx,dx),mc_fp_mul(dy,dy)),mc_fp_mul(dz,dz))));
+        n=mc_sv_round(length*100.0f);if(n>0)mc_sv_exhaust(.015f*(float)n*.01f);
+    }
+    else if(mc_survival.in_water)
+    {
+        length=mc_fp_to_f32(mc_fp_sqrt(mc_fp_add(mc_fp_mul(dx,dx),mc_fp_mul(dz,dz))));
+        n=mc_sv_round(length*100.0f);if(n>0)mc_sv_exhaust(.015f*(float)n*.01f);
+    }
+    else if(mc_player_on_ladder()){}
+    else if(mc_player.grounded)
+    {
+        length=mc_fp_to_f32(mc_fp_sqrt(mc_fp_add(mc_fp_mul(dx,dx),mc_fp_mul(dz,dz))));
+        n=mc_sv_round(length*100.0f);
+        if(n>0)mc_sv_exhaust(mc_player.sprint?10.0f*.01f*(float)n*.01f:.01f*(float)n*.01f);
+    }
+}
+/* FoodStats.onUpdate */
+void mc_sv_food_update(void)
+{
+    int difficulty=mc_options.difficulty;
+    mc_survival.prev_food=mc_inventory_food;
+    if(mc_survival.food_exhaustion>4.0f)
+    {
+        mc_survival.food_exhaustion=mc_survival.food_exhaustion-4.0f;
+        if(mc_inventory_food_saturation>0.0f)
+        {mc_inventory_food_saturation=mc_inventory_food_saturation-1.0f;if(mc_inventory_food_saturation<0.0f)mc_inventory_food_saturation=0.0f;}
+        else if(difficulty>0){mc_inventory_food=mc_inventory_food-1;if(mc_inventory_food<0)mc_inventory_food=0;}
+    }
+    if(mc_inventory_food>=18&&mc_inventory_health>0&&mc_inventory_health<20)
+    {mc_survival.food_timer=mc_survival.food_timer+1;if(mc_survival.food_timer>=80){mc_sv_heal(1);mc_survival.food_timer=0;}}
+    else if(mc_inventory_food<=0)
+    {
+        mc_survival.food_timer=mc_survival.food_timer+1;
+        if(mc_survival.food_timer>=80)
+        {
+            if(mc_inventory_health>10||difficulty>=3||(mc_inventory_health>1&&difficulty>=2))mc_sv_attack(MC_DMG_STARVE,1);
+            mc_survival.food_timer=0;
+        }
+    }
+    else mc_survival.food_timer=0;
+    mc_sv_sync();
+}
+
+/* ---------------------------------------------------------------- eating */
+/* ItemFood/ItemBucketMilk.onItemRightClick (via sendUseItem). */
+void mc_sv_use_item_click(void)
+{
+    struct MCItemStack *s=mc_inventory_current();int food;
+    if(s->count<=0)return;
+    if(s->id==373){mc_edit_say("Drinking potions is not ported yet");return;}
+    food=mc_item_food(s->id);
+    if(food>=0)
+    {
+        /* EntityPlayer.func_35197_b: (alwaysEdible || needFood) && !disableDamage */
+        if(!((mc_food_table[food*6+3]||mc_inventory_food<20)&&!mc_inventory_creative))return;
+    }
+    else if(s->id!=335)return;
+    /* setItemInUse: a stack already in use is not restarted. */
+    if(mc_survival.use_count>0&&mc_survival.use_slot==mc_inventory_selected&&mc_survival.use_id==s->id)return;
+    mc_survival.use_count=32;mc_survival.use_slot=mc_inventory_selected;mc_survival.use_id=s->id;
+}
+/* EntityPlayer.func_35208_ae with the item's onFoodEaten. */
+/* EntityPlayer.func_35201_a: drinking plays random.drink with a World.rand
+ * pitch (eating uses the player's Random, not modelled here). */
+void mc_sv_use_effects(int id)
+{
+    if(mc_item_use_action(id)!=2)return;
+    if(!mc_items_seeded)mc_items_seed();
+    mc_items_randf(&mc_world_rand);
+}
+void mc_sv_finish_eating(void)
+{
+    struct MCItemStack *s=mc_inventory_current();int food=mc_item_food(s->id),heal;uint bits;float modifier;
+    mc_sv_use_effects(s->id);
+    s->count=s->count-1;
+    if(food>=0)
+    {
+        heal=mc_food_table[food*6+1];bits=(uint)mc_food_table[food*6+2];modifier=*(float *)&bits;
+        /* FoodStats.addStats */
+        mc_inventory_food=mc_inventory_food+heal;if(mc_inventory_food>20)mc_inventory_food=20;
+        mc_inventory_food_saturation=mc_inventory_food_saturation+(float)heal*modifier*2.0f;
+        if(mc_inventory_food_saturation>(float)mc_inventory_food)mc_inventory_food_saturation=(float)mc_inventory_food;
+        if(!mc_items_seeded)mc_items_seed();
+        mc_items_randf(&mc_world_rand); /* the random.burp pitch */
+        if(mc_food_table[food*6+4]>0)
+        {
+            bits=(uint)mc_food_table[food*6+5];
+            if(mc_items_randf(&mc_world_rand)<*(float *)&bits)mc_edit_say("Potion effects are not ported yet");
+        }
+        if(s->id==282){s->id=281;s->count=1;s->damage=0;s->tag_offset=0;s->tag_bytes=0;} /* ItemSoup: a bowl */
+    }
+    else if(s->id==335&&s->count<=0){s->id=325;s->count=1;s->damage=0;s->tag_offset=0;s->tag_bytes=0;} /* milk: bucket */
+    if(s->count<=0)mc_inventory_empty(s);
+    mc_inventory_changed=1;mc_sv_clear_use();mc_sv_sync();
+}
+
+/* ------------------------------------------------------------ tick order */
+void mc_sv_tick_begin(void)
+{
+    int i;struct MCItemStack *s;
+    mc_sv_copy(&mc_sv_saved,&mc_survival);mc_sv_saved_health=mc_inventory_health;mc_sv_saved_food=mc_inventory_food;
+    mc_sv_saved_air=mc_inventory_air;mc_sv_saved_saturation=mc_inventory_food_saturation;
+    for(i=0;i<40;i=i+1)mc_inventory_copy(&mc_sv_saved_slots[i],&mc_inventory_slots[i]);
+    /* EntityPlayer.onUpdate: a different current stack ends the use. */
+    if(mc_survival.use_count>0)
+    {
+        s=mc_inventory_current();
+        if(mc_inventory_selected!=mc_survival.use_slot||s->count<=0||s->id!=mc_survival.use_id)mc_sv_clear_use();
+        else
+        {
+            if(mc_survival.use_count<=25&&mc_survival.use_count%4==0)mc_sv_use_effects(s->id);
+            mc_survival.use_count=mc_survival.use_count-1;
+            if(mc_survival.use_count==0)mc_sv_finish_eating();
+        }
+    }
+}
+/* ok: commit (FoodStats.onUpdate, then the death drops); else roll back
+ * everything this tick changed, as mc_player_tick does for the body. */
+void mc_sv_tick_end(int ok)
+{
+    int i,x,y,z;
+    if(!ok)
+    {
+        mc_sv_copy(&mc_survival,&mc_sv_saved);mc_inventory_health=mc_sv_saved_health;mc_inventory_food=mc_sv_saved_food;
+        mc_inventory_air=mc_sv_saved_air;mc_inventory_food_saturation=mc_sv_saved_saturation;
+        for(i=0;i<40;i=i+1)mc_inventory_copy(&mc_inventory_slots[i],&mc_sv_saved_slots[i]);
+        mc_sv_drops_pending=0;mc_sv_sync();return;
+    }
+    mc_sv_food_update();
+    if(mc_sv_drops_pending)
+    {
+        mc_sv_drops_pending=0;
+        x=mc_fp_bits(mc_sv_death_pos[0].lo,mc_sv_death_pos[0].hi);y=mc_fp_bits(mc_sv_death_pos[1].lo,mc_sv_death_pos[1].hi);
+        z=mc_fp_bits(mc_sv_death_pos[2].lo,mc_sv_death_pos[2].hi);
+        for(i=0;i<40;i=i+1)mc_sv_drop_random(&mc_sv_death_items[i],x,y,z);
+    }
+}
+
+/* -------------------------------------------------------- camera effects */
+/* EntityRenderer.hurtCameraEffect as GL eye-space rotations. */
+float mc_sv_hurt_amount(float partial)
+{
+    float t=(float)mc_survival.hurt_time-partial;
+    if(t<0.0f)return -1.0f;
+    t=t/10.0f;return mc_math_sin(t*t*t*t*3.1415927f);
+}
+float mc_sv_death_roll(float partial)
+{
+    float t;if(mc_inventory_health>0)return 0.0f;
+    t=(float)mc_survival.death_time+partial;return 40.0f-8000.0f/(t+200.0f);
+}
+void mc_sv_rotate_rows(float *e,int axis,float degrees)
+{
+    /* e = R * e for glRotatef(degrees, axis); e holds three 4-wide rows. */
+    float a=degrees*3.1415927f/180.0f,c=narm_cos(a),s=narm_sin(a),p,q;int i,r0,r1;
+    r0=axis==0?1:0;r1=axis==2?1:2;
+    if(axis==1){r0=2;r1=0;} /* Ry: z' = c z - s x, x' = s z + c x */
+    for(i=0;i<4;i=i+1)
+    {p=e[r0*4+i];q=e[r1*4+i];e[r0*4+i]=c*p-s*q;e[r1*4+i]=s*p+c*q;}
+}
+/* Applied to the render camera rows (right, up, forward). */
+void mc_sv_camera_effect(float *m,float partial)
+{
+    float e[12],roll=mc_sv_death_roll(partial),hurt=mc_sv_hurt_amount(partial);int i;
+    if(roll==0.0f&&hurt<0.0f)return;
+    for(i=0;i<4;i=i+1){e[i]=m[i];e[4+i]=m[4+i];e[8+i]=0.0f-m[8+i];}
+    /* M = Rz(roll) Ry(-yaw) Rz(-hurt*14) Ry(yaw); apply the rightmost first. */
+    if(hurt>=0.0f)
+    {
+        mc_sv_rotate_rows(e,1,mc_survival.attacked_yaw);
+        mc_sv_rotate_rows(e,2,0.0f-hurt*14.0f);
+        mc_sv_rotate_rows(e,1,0.0f-mc_survival.attacked_yaw);
+    }
+    if(roll!=0.0f)mc_sv_rotate_rows(e,2,roll);
+    for(i=0;i<4;i=i+1){m[i]=e[i];m[4+i]=e[4+i];m[8+i]=0.0f-e[8+i];}
+}
+/* The same effect on the hand's matrix, in glRotatef order. */
+void mc_sv_hand_effect(float partial)
+{
+    float roll=mc_sv_death_roll(partial),hurt=mc_sv_hurt_amount(partial);
+    if(roll!=0.0f)mc_vm_rotate(2,roll);
+    if(hurt>=0.0f)
+    {mc_vm_rotate(1,0.0f-mc_survival.attacked_yaw);mc_vm_rotate(2,0.0f-hurt*14.0f);mc_vm_rotate(1,mc_survival.attacked_yaw);}
+}
+
+/* ------------------------------------------------------------- game over */
+void mc_sv_game_over_build(void)
+{
+    int i;
+    for(i=0;i<2;i=i+1)
+    {
+        mc_sv_buttons[i].x_position=60;mc_sv_buttons[i].width=200;mc_sv_buttons[i].height=20;
+        mc_sv_buttons[i].enabled=1;mc_sv_buttons[i].draw_button=1;
+    }
+    if(mc_hud_hardcore)
+    {
+        mc_sv_buttons[0].id=1;mc_sv_buttons[0].y_position=156;mc_sv_buttons[0].display_string="Delete world";
+        mc_sv_buttons[1].draw_button=0;mc_sv_buttons[1].enabled=0;
+    }
+    else
+    {
+        mc_sv_buttons[0].id=1;mc_sv_buttons[0].y_position=132;mc_sv_buttons[0].display_string="Respawn";
+        mc_sv_buttons[1].id=2;mc_sv_buttons[1].y_position=156;mc_sv_buttons[1].display_string="Title screen";
+    }
+}
+/* GuiGameOver.drawScreen. backdrop: the screen has no world behind it. */
+void mc_sv_game_over_draw(int backdrop)
+{
+    char *title=mc_hud_hardcore?"Game over!":"You died!";char score[16];int width,x,i;
+    if(backdrop)
+    {
+        /* Presentation adaptation: the source gradient 0x60500000..0xA0803030
+         * over black, as three opaque bands. */
+        mc_ui_fill(0,0,320,80,0x1e0000);mc_ui_fill(0,80,320,80,0x371010);mc_ui_fill(0,160,320,80,0x501e1e);
+    }
+    width=mc_menu_font_width(title);
+    mc_menu_draw_transformed_string(title,(float)(80-width/2),30.0f,0.0f,0.0f,2.0f,0.0f,(0xffffff&0xfcfcfc)>>2,1);
+    mc_menu_draw_transformed_string(title,(float)(80-width/2),30.0f,0.0f,0.0f,2.0f,0.0f,0xffffff,0);
+    if(mc_hud_hardcore)
+    {
+        mc_menu_draw_centered_string("You cannot respawn in hardcore mode!",160,144,0xffffff);
+        mc_menu_draw_centered_string("Deleting worlds is not ported yet: the world is kept",160,214,0xffff55);
+    }
+    score[0]=0;mc_world_append_int(score,16,mc_sv_score);
+    width=mc_menu_font_width("Score: ")+mc_menu_font_width(score);x=160-width/2;
+    mc_menu_draw_string("Score: ",x,100,0xffffff);mc_menu_draw_string(score,x+mc_menu_font_width("Score: "),100,0xffff55);
+    for(i=0;i<2;i=i+1)if(mc_sv_buttons[i].draw_button)mc_menu_draw_button(&mc_sv_buttons[i]);
+}
+/* GuiGameOver.actionPerformed: 1 respawn, 2 title screen, 0 nothing. */
+int mc_sv_game_over_click(void)
+{
+    int i;
+    for(i=0;i<2;i=i+1)
+        if(mc_sv_buttons[i].enabled&&mc_sv_buttons[i].draw_button&&mc_menu_button_hovered(&mc_sv_buttons[i]))
+            return mc_hud_hardcore?2:mc_sv_buttons[i].id;
+    return 0;
+}
+
+/* --------------------------------------------------------------- respawn */
+/* Minecraft.respawn: the bed (if any) is checked first, so its chunks are
+ * streamed in; then the world spawn. Stage 1 bed, 2 world spawn. */
+void mc_sv_respawn_target(void)
+{
+    struct MCWorldInfo *w=mc_runtime_world.info;
+    if(mc_sv_respawn_stage==1){mc_sv_respawn_x=mc_survival.bed_x;mc_sv_respawn_y=mc_survival.bed_y;mc_sv_respawn_z=mc_survival.bed_z;}
+    else{mc_sv_respawn_x=w->spawn_x;mc_sv_respawn_y=w->spawn_y;mc_sv_respawn_z=w->spawn_z;}
+    mc_runtime_player.block_x=mc_sv_respawn_x;mc_runtime_player.block_y=mc_sv_respawn_y;mc_runtime_player.block_z=mc_sv_respawn_z;
+}
+void mc_sv_respawn_begin(void)
+{
+    mc_sv_respawning=1;mc_sv_respawn_stage=mc_survival.bed_set?1:2;mc_sv_respawn_target();
+}
+int mc_sv_air(int x,int y,int z){uint id;mc_sv_block(x,y,z,&id);return id==0;}
+/* BlockBed.getNearestEmptyChunkCoordinates(world, x, y, z, 0) */
+int mc_sv_bed_exit(int x,int y,int z,int *out_x,int *out_z)
+{
+    int map[8]={0,1,-1,0,0,-1,1,0},direction,i,bx,bz,cx,cz;uint meta;
+    if(!mc_runtime_try_get_metadata(x,y,z,&meta))return 0;
+    direction=(int)(meta&3);
+    for(i=0;i<=1;i=i+1)
+    {
+        bx=x-map[direction*2]*i-1;bz=z-map[direction*2+1]*i-1;
+        for(cx=bx;cx<=bx+2;cx=cx+1)for(cz=bz;cz<=bz+2;cz=cz+1)
+            if(mc_player_normal_cube(cx,y-1,cz)&&mc_sv_air(cx,y,cz)&&mc_sv_air(cx,y+1,cz)){*out_x=cx;*out_z=cz;return 1;}
+    }
+    return 0;
+}
+/* World.setSpawnLocation over the resident columns (a walk that leaves them
+ * stops there). */
+void mc_sv_set_spawn_location(void)
+{
+    struct MCWorldInfo *w=mc_runtime_world.info;int x,z,y,tries=0;uint id;
+    if(!mc_items_seeded)mc_items_seed();
+    if(w->spawn_y<=0)w->spawn_y=MC_WORLD_HEIGHT/2;
+    x=w->spawn_x;z=w->spawn_z;
+    for(;;)
+    {
+        for(y=63;;y=y+1){if(!mc_sv_block(x,y+1,z,&id))break;if(id==0)break;}
+        if(!mc_sv_block(x,y,z,&id)||id!=0)break;
+        x=x+mc_items_randi(&mc_world_rand,8)-mc_items_randi(&mc_world_rand,8);
+        z=z+mc_items_randi(&mc_world_rand,8)-mc_items_randi(&mc_world_rand,8);
+        tries=tries+1;if(tries==10000)break;
+    }
+    w->spawn_x=x;w->spawn_z=z;
+}
+/* The resident window covers the target: 1 when the new player exists. */
+int mc_sv_respawn_ready(void)
+{
+    int bed=0,bx=0,bz=0,i;uint id;float yaw=-180.0f;
+    if(mc_sv_respawn_stage==1)
+    {
+        /* EntityPlayer.verifyRespawnCoordinates */
+        if(mc_sv_block(mc_survival.bed_x,mc_survival.bed_y,mc_survival.bed_z,&id)&&id==26&&
+           mc_sv_bed_exit(mc_survival.bed_x,mc_survival.bed_y,mc_survival.bed_z,&bx,&bz))bed=1;
+        if(!bed){mc_edit_say("Your home bed was missing or obstructed");mc_survival.bed_set=0;mc_sv_respawn_stage=2;mc_sv_respawn_target();return 0;}
+        mc_sv_respawn_y=mc_survival.bed_y;
+    }
+    mc_sv_set_spawn_location();
+    /* A new EntityPlayerSP: preparePlayerToSpawn, flipPlayer, empty
+     * inventory, new FoodStats, no XP. */
+    for(i=0;i<40;i=i+1)mc_inventory_empty(&mc_inventory_slots[i]);
+    mc_inventory_selected=0;mc_inventory_health=20;mc_inventory_food=20;mc_inventory_food_saturation=5.0f;mc_inventory_air=300;
+    mc_inventory_xp_level=0;mc_inventory_xp_total=0;mc_inventory_xp_progress=0;
+    {int *w=(int *)&mc_survival,keep=mc_survival.bed_set;for(i=0;i<(int)sizeof(struct MCSurvival)/4;i=i+1)w[i]=0;mc_survival.bed_set=keep&&bed;}
+    if(bed){mc_survival.bed_x=mc_sv_respawn_x;mc_survival.bed_y=mc_sv_respawn_y;mc_survival.bed_z=mc_sv_respawn_z;}
+    mc_survival.prev_food=20;mc_sv_clear_use();mc_sv_score=0;
+    mc_runtime_player.motion_x.lo=0;mc_runtime_player.motion_x.hi=0;mc_runtime_player.motion_y.lo=0;mc_runtime_player.motion_y.hi=0;
+    mc_runtime_player.motion_z.lo=0;mc_runtime_player.motion_z.hi=0;
+    mc_runtime_player.yaw_bits=0;mc_runtime_player.pitch_bits=0;mc_runtime_player.fall_distance_bits=0;
+    mc_runtime_player.flying=0;mc_runtime_player.on_ground=0;mc_runtime_player.health=20;mc_runtime_player.food=20;
+    if(bed)
+    {
+        /* setLocationAndAngles(x + 0.5F, y + 0.1F, z + 0.5F), then flipPlayer */
+        int px,py,pz;mc_fp_reset();
+        px=mc_fp_f32((float)bx+.5f);py=mc_fp_f32((float)mc_sv_respawn_y+.1f);pz=mc_fp_f32((float)bz+.5f);
+        mc_runtime_player.pos_x.lo=mc_fp_values[px].lo;mc_runtime_player.pos_x.hi=mc_fp_values[px].hi;
+        mc_runtime_player.pos_y.lo=mc_fp_values[py].lo;mc_runtime_player.pos_y.hi=mc_fp_values[py].hi;
+        mc_runtime_player.pos_z.lo=mc_fp_values[pz].lo;mc_runtime_player.pos_z.hi=mc_fp_values[pz].hi;
+        mc_runtime_player.yaw_bits=*(uint *)&yaw;mc_runtime_player.present=1;
+    }
+    else
+    {
+        struct MCWorldInfo *w=mc_runtime_world.info;
+        mc_runtime_player.block_x=w->spawn_x;mc_runtime_player.block_y=w->spawn_y;mc_runtime_player.block_z=w->spawn_z;
+        mc_runtime_player.present=0; /* mc_player_init: the spawn placement path */
+    }
+    mc_player_init();
+    mc_save_player_present=0;mc_save_player_extra_len=0; /* a new player's tags */
+    mc_sv_respawning=0;mc_sv_respawn_stage=0;mc_sv_sync();mc_inventory_changed=1;
+    return 1;
+}
+#endif

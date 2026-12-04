@@ -22,7 +22,11 @@ struct MCFrameProfile
     int ticks;
 };
 struct MCFrameProfile mc_profile_last;
+#ifdef MC10_NANO_GPU
+int mc_profile_enabled=0;
+#else
 int mc_profile_enabled=1;
+#endif
 int mc_profile_active;
 int mc_profile_valid;
 uint mc_profile_started;

@@ -1,13 +1,30 @@
 /* Standalone MC10 platform and storage constants. */
 
+// Layout units preserve the original UI scale. GPU coverage is 640×480.
 #define MC_SCREEN_WIDTH 320
 #define MC_SCREEN_HEIGHT 240
+
+#ifdef MC10_RGB565_ASSETS
+#define MC_ASSET_FILENAME "assets565.mc10"
+#define MC_BLOCK_TINT_FILENAME "blocktint565.dat"
+#define MC_PIXEL_BYTES 2
+typedef unsigned short MCPixel;
+#else
+#define MC_ASSET_FILENAME "assets.mc10"
+#define MC_BLOCK_TINT_FILENAME "blocktint10.dat"
+#define MC_PIXEL_BYTES 1
+typedef unsigned char MCPixel;
+#endif
 
 #define MC_CHUNK_WIDTH 16
 #define MC_CHUNK_DEPTH 16
 #define MC_WORLD_HEIGHT 128
 #define MC_CHUNK_BLOCK_COUNT 32768
 #define MC_CHUNK_NIBBLE_BYTES 16384
+
+#if defined(MC10_NANO_GPU) && defined(MC10_WORLD_SYSTEMS) && defined(MC10_INTERACTIVE) && defined(MC10_PLAYER_FOUNDATION) && defined(MC10_TILE_PROFILE) && !defined(MC10_AUTOPROFILE)
+#define MC10_GREEDY_TERRAIN 1
+#endif
 
 #define MC_COLOR_BLACK 0x00
 #define MC_COLOR_DARK 0x24

@@ -1,0 +1,693 @@
+/* SRAM placement hints are NARM-only; host fixtures compile this file too. */
+#ifndef __NARM__
+#ifndef __prefer_sram
+#define __prefer_sram
+#endif
+#endif
+/*
+ * World saving, from Minecraft 1.0: World.saveWorld (autosave every 40
+ * ticks, and saveWorld(true) on quit), ChunkProvider.saveChunks with
+ * Chunk.needsSaving, ChunkLoader.storeChunkInCompound, RegionFile.write
+ * (sector allocation, header offsets and timestamps), Entity/EntityItem
+ * writeToNBT and readFromNBT, InventoryPlayer.writeToNBT, WorldInfo
+ * updateTagCompound and SaveHandler.saveWorldInfoAndPlayer
+ * (level.dat_new, level.dat_old, level.dat).
+ *
+ * Platform adaptations:
+ * - The NBT tree pool shares memory with the live render cache, so saving
+ *   never parses. When a chunk loads, the data the port does not simulate
+ *   (non-item entities, tile entities, TileTicks) is copied as raw NBT into
+ *   a per-slot side buffer; item entities enter the item pool. A save then
+ *   streams the chunk's NBT straight into its region record through one
+ *   16 KB buffer.
+ * - Records use zlib (compression 2) with stored deflate blocks. Minecraft
+ *   reads them normally; they are larger than compressed ones.
+ * - A chunk is also saved when it leaves the 3x3 window, as
+ *   ChunkProvider.unloadChunk would save it.
+ * - Chunk.hasEntities considers item entities only: other entities are
+ *   not simulated, so their raw copy never changes.
+ * - There is no real-time clock: LastPlayed advances by the time played,
+ *   and region timestamps use LastPlayed.
+ * - Weather timers are written as loaded (weather does not tick yet).
+ * - SD cost: every firmware file call opens, seeks and closes the file, so
+ *   calls are kept few. Region headers are cached (only the game writes
+ *   them while it runs), a chunk record is written from the 80 KB stream
+ *   staging buffer (idle at every save point) in one or two calls, and
+ *   level.dat is replaced with four calls once its files are known.
+ *   An autosave writes level.dat at once and then one modified chunk per
+ *   frame boundary, so the chunk writes spread over a few frames. Quitting
+ *   and eviction still save at once.
+ */
+#ifdef MC10_WORLD_EDIT
+#define MC_SAVE_EXTRA_BYTES 16384
+#define MC_SAVE_BUFFER_BYTES 16384
+#define MC_SAVE_MAX_SECTORS 16384
+struct MCSaveExtra {
+    int valid;int overflow;int other_len;int ent_count;int ent_len;int te_count;int te_len;
+    int had_items;uint saved_tick;
+};
+struct MCSaveExtra mc_save_extra[MC_RUNTIME_CHUNKS];
+unsigned char mc_save_extra_bytes[MC_RUNTIME_CHUNKS*MC_SAVE_EXTRA_BYTES];
+unsigned char mc_save_player_extra[8192];
+int mc_save_player_extra_len,mc_save_player_present,mc_save_player_overflow;
+unsigned char mc_save_level_name[256];int mc_save_level_name_len;
+unsigned char mc_save_buffer[MC_SAVE_BUFFER_BYTES];
+unsigned char mc_save_used[MC_SAVE_MAX_SECTORS];
+char mc_save_path[MC_WORLD_PATH_CAP],mc_save_path2[MC_WORLD_PATH_CAP],mc_save_path3[MC_WORLD_PATH_CAP];
+uint mc_save_loaded_ms;
+int mc_save_pending,mc_save_errors,mc_save_chunks_written;
+int mc_save_write_player=1; /* 0: a new world's first level.dat */
+uint mc_save_last_ms;
+
+/* Chest and furnace tile entities (mc10_tiles.tc). */
+int mc_tile_find(int x,int y,int z);
+void mc_tiles_evict(int slot);
+int mc_tile_capture(int slot,int element);
+int mc_tiles_count(int slot);
+void mc_tiles_emit(int slot);
+
+/* ------------------------------------------------------------ the sink */
+int mc_save_mode; /* 0 count, 1 zlib record, 2 gzip file */
+uint mc_save_total,mc_save_done,mc_save_block_left,mc_save_adler_a,mc_save_adler_b,mc_save_crc;
+uint mc_save_file_pos,mc_save_fill;int mc_save_error;char *mc_save_file;
+unsigned char *mc_save_out_buf;uint mc_save_out_cap;
+uint mc_save_crc_table[256];int mc_save_crc_ready;
+void mc_save_crc_init(void)
+{
+    uint c;int n,k;
+    for(n=0;n<256;n=n+1){c=(uint)n;for(k=0;k<8;k=k+1)c=(c&1)?(0xedb88320^(c>>1)):(c>>1);mc_save_crc_table[n]=c;}
+    mc_save_crc_ready=1;
+}
+void mc_save_flush(void)
+{
+    int wrote;
+    if(!mc_save_fill||mc_save_error)return;
+    wrote=narm_file_write(mc_save_file,mc_save_out_buf,mc_save_file_pos,mc_save_fill,mc_game_storage);
+    if(wrote!=(int)mc_save_fill)mc_save_error=-1;
+    mc_save_file_pos=mc_save_file_pos+mc_save_fill;mc_save_fill=0;
+}
+void mc_save_out(uint b)
+{
+    mc_save_out_buf[mc_save_fill]=(unsigned char)b;mc_save_fill=mc_save_fill+1;
+    if(mc_save_fill==mc_save_out_cap)mc_save_flush();
+}
+void mc_save_begin(int mode,char *file,uint position)
+{
+    mc_save_mode=mode;mc_save_file=file;mc_save_file_pos=position;mc_save_fill=0;mc_save_error=0;
+    mc_save_out_buf=mc_save_buffer;mc_save_out_cap=MC_SAVE_BUFFER_BYTES;
+    mc_save_done=0;mc_save_block_left=0;mc_save_adler_a=1;mc_save_adler_b=0;mc_save_crc=0xffffffff;
+    if(mode==0)mc_save_total=0;
+}
+/* Raw NBT bytes: stored deflate framing plus the stream checksum. */
+__prefer_sram void mc_save_bytes(unsigned char *p,int n)
+{
+    int take,i;uint size,b;
+    if(mc_save_mode==0){mc_save_total=mc_save_total+(uint)n;return;}
+    while(n>0)
+    {
+        if(mc_save_block_left==0)
+        {
+            size=mc_save_total-mc_save_done;if(size>65535)size=65535;
+            mc_save_out(mc_save_done+size==mc_save_total?1:0);
+            mc_save_out(size&255);mc_save_out(size>>8);mc_save_out((~size)&255);mc_save_out(((~size)>>8)&255);
+            mc_save_block_left=size;
+        }
+        take=n;if((uint)take>mc_save_block_left)take=(int)mc_save_block_left;
+        /* Bulk: copy up to the buffer's end, then checksum the run. Adler
+         * sums are reduced before each 5552-byte block (zlib's NMAX), so
+         * they never overflow; the final reduced values are unchanged. */
+        {
+            int done=0,run,k;uint a,c,crc;unsigned char *q;
+            while(done<take)
+            {
+                run=take-done;
+                if((uint)run>mc_save_out_cap-mc_save_fill)run=(int)(mc_save_out_cap-mc_save_fill);
+                q=&p[done];
+                memcpy(&mc_save_out_buf[mc_save_fill],q,(uint)run);
+                if(mc_save_mode==1)
+                {
+                    k=0;
+                    while(k<run)
+                    {
+                        int end=run-k>5552?k+5552:run;
+                        a=mc_save_adler_a%65521;c=mc_save_adler_b%65521;
+                        for(i=k;i<end;i=i+1){a=a+q[i];c=c+a;}
+                        mc_save_adler_a=a;mc_save_adler_b=c;k=end;
+                    }
+                }
+                else
+                {
+                    crc=mc_save_crc;
+                    for(i=0;i<run;i=i+1)crc=mc_save_crc_table[(crc^q[i])&255]^(crc>>8);
+                    mc_save_crc=crc;
+                }
+                mc_save_fill=mc_save_fill+(uint)run;done=done+run;
+                if(mc_save_fill==mc_save_out_cap)mc_save_flush();
+            }
+        }
+        p=&p[take];n=n-take;mc_save_block_left=mc_save_block_left-(uint)take;mc_save_done=mc_save_done+(uint)take;
+    }
+}
+unsigned char mc_save_scratch[8];
+void mc_save_u8(uint v){mc_save_scratch[0]=(unsigned char)v;mc_save_bytes(&mc_save_scratch[0],1);}
+void mc_save_u16(uint v){mc_save_scratch[0]=(unsigned char)(v>>8);mc_save_scratch[1]=(unsigned char)v;mc_save_bytes(&mc_save_scratch[0],2);}
+void mc_save_u32(uint v)
+{mc_save_scratch[0]=(unsigned char)(v>>24);mc_save_scratch[1]=(unsigned char)(v>>16);mc_save_scratch[2]=(unsigned char)(v>>8);mc_save_scratch[3]=(unsigned char)v;mc_save_bytes(&mc_save_scratch[0],4);}
+void mc_save_name(int type,char *key)
+{int n=0;while(key[n])n=n+1;mc_save_u8((uint)type);mc_save_u16((uint)n);mc_save_bytes((unsigned char *)key,n);}
+void mc_save_byte(char *k,int v){mc_save_name(1,k);mc_save_u8((uint)v&255);}
+void mc_save_short(char *k,int v){mc_save_name(2,k);mc_save_u16((uint)v&65535);}
+void mc_save_int(char *k,int v){mc_save_name(3,k);mc_save_u32((uint)v);}
+void mc_save_long(char *k,uint hi,uint lo){mc_save_name(4,k);mc_save_u32(hi);mc_save_u32(lo);}
+void mc_save_float(char *k,float v){mc_save_name(5,k);mc_save_u32(*(uint *)&v);}
+void mc_save_array(char *k,char *p,int n){mc_save_name(7,k);mc_save_u32((uint)n);mc_save_bytes((unsigned char *)p,n);}
+void mc_save_string(char *k,char *s){int n=0;while(s[n])n=n+1;mc_save_name(8,k);mc_save_u16((uint)n);mc_save_bytes((unsigned char *)s,n);}
+void mc_save_list(char *k,int type,int count){mc_save_name(9,k);mc_save_u8((uint)(count>0?type:1));mc_save_u32((uint)count);}
+void mc_save_doubles(char *k,struct MCJDouble *a,struct MCJDouble *b,struct MCJDouble *c)
+{mc_save_list(k,6,3);mc_save_u32(a->hi);mc_save_u32(a->lo);mc_save_u32(b->hi);mc_save_u32(b->lo);mc_save_u32(c->hi);mc_save_u32(c->lo);}
+void mc_save_floats2(char *k,float a,float b){mc_save_list(k,5,2);mc_save_u32(*(uint *)&a);mc_save_u32(*(uint *)&b);}
+void mc_save_end(void){mc_save_u8(0);}
+
+/* ------------------------------------------------------------- capture */
+int mc_save_writer_put(struct MCNBTWriter *w,unsigned char *base,int at,int capacity)
+{w->data=&base[at];w->capacity=(uint)(capacity-at);w->pos=0;w->error=0;return at;}
+int mc_save_key(int tag,char *key){return mc_nbt_key_equals_ascii(tag,key);}
+/* new EntityItem(world) + readFromNBT, into the item pool. */
+void mc_save_restore_item(int tag)
+{
+    struct MCJDouble p[3],m[3],r[3];struct MCWorldItem *e;struct MCItemStack s;int item,i,value,mark;
+    if(!mc_runtime_list_bits(tag,"Pos",MC_NBT_DOUBLE,3,&p[0],&p[1],&p[2])||
+       !mc_runtime_list_bits(tag,"Motion",MC_NBT_DOUBLE,3,&m[0],&m[1],&m[2])||
+       !mc_runtime_list_bits(tag,"Rotation",MC_NBT_FLOAT,2,&r[0],&r[1],&r[2]))return;
+    item=mc_nbt_get_compound(tag,"Item");if(item<0)return;
+    if(mc_inventory_read_stack(item,&s)<=0)return; /* setEntityDead */
+    if(!mc_items_seeded)mc_items_seed();
+    e=&mc_items[mc_items_slot()];mark=mc_fp_next;
+    for(i=0;i<3;i=i+1)mc_runtime_sanitize_motion(&m[i]);
+    for(i=0;i<3;i=i+1){e->pos[i].lo=p[i].lo;e->pos[i].hi=p[i].hi;e->motion[i].lo=m[i].lo;e->motion[i].hi=m[i].hi;}
+    mc_items_keep_prev(e);
+    /* setPosition: width 0.25, yOffset 0.125, ySize 0 */
+    for(i=0;i<3;i=i+1)
+    {
+        int c=mc_items_load(&e->pos[i]),h=mc_fp_f32(.125f);
+        if(i==1){mc_items_store(&e->low[1],mc_fp_sub(c,h));mc_items_store(&e->high[1],mc_fp_add(mc_fp_sub(c,h),mc_fp_f32(.25f)));}
+        else{mc_items_store(&e->low[i],mc_fp_sub(c,h));mc_items_store(&e->high[i],mc_fp_add(c,h));}
+    }
+    mc_fp_next=mark;
+    e->yaw=*(float *)&r[0].lo;e->spin=mc_items_randf(&mc_entity_rand)*3.1415927f*2.0f;
+    value=0;mc_nbt_get_boolean(tag,"OnGround",&value);e->ground=value;
+    value=0;mc_nbt_get_short(tag,"Fire",&value);e->fire=(short)value;
+    value=5;mc_nbt_get_short(tag,"Health",&value);e->health=value&255;
+    value=0;mc_nbt_get_short(tag,"Age",&value);e->age=(short)value;
+    e->id=s.id;e->count=s.count;e->damage=s.damage;e->tag_offset=s.tag_offset;e->tag_bytes=s.tag_bytes;
+    e->delay=0;e->web=0;e->water=0;e->active=1;
+    mc_items_need_icon(s.id,s.damage);
+    if(e->health<=0||e->age>=6000)e->active=0;
+}
+/* Called while the chunk's NBT tree is still in the pool. */
+void mc_save_capture_chunk(int slot,int level)
+{
+    struct MCSaveExtra *x=&mc_save_extra[slot];unsigned char *base=&mc_save_extra_bytes[slot*MC_SAVE_EXTRA_BYTES];
+    struct MCNBTWriter w;int link,child,list,i,n,element,at=0;char id[16];
+    x->valid=0;x->overflow=0;x->other_len=0;x->ent_count=0;x->ent_len=0;x->te_count=0;x->te_len=0;
+    x->had_items=0;x->saved_tick=mc_world_clock_ticks;mc_edit_modified[slot]=0;
+    mc_tiles_evict(slot);
+    /* A loaded chunk has no pending lateral skylight columns. */
+    for(i=0;i<8;i=i+1)mc_edit_columns[slot*8+i]=0;
+    if(level<0)return;
+    /* TileTicks stands in for the world's pending tick list. */
+    for(link=mc_nbt_tags[level].first;link>=0;link=mc_nbt_link_next[link])
+    {
+        child=mc_nbt_link_tag[link];
+        if(!mc_save_key(child,"TileTicks"))continue;
+        mc_save_writer_put(&w,base,at,MC_SAVE_EXTRA_BYTES);mc_nbt_write_named(&w,child,1);
+        if(w.error<0){x->overflow=1;return;}
+        at=at+(int)w.pos;x->other_len=x->other_len+(int)w.pos;
+    }
+    list=mc_nbt_get_list(level,"Entities");
+    n=list>=0?mc_nbt_list_tag_count(list):0;
+    for(i=0;i<n;i=i+1)
+    {
+        element=mc_nbt_list_tag_at(list,i);
+        if(element<0||mc_nbt_tags[element].type!=MC_NBT_COMPOUND)continue;
+        id[0]=0;mc_nbt_get_string_ascii(element,"id",id,16);
+        if(id[0]=='I'&&id[1]=='t'&&id[2]=='e'&&id[3]=='m'&&id[4]==0){mc_save_restore_item(element);x->had_items=1;continue;}
+        mc_save_writer_put(&w,base,at,MC_SAVE_EXTRA_BYTES);mc_nbt_write_payload(&w,element,1);
+        if(w.error<0){x->overflow=1;return;}
+        at=at+(int)w.pos;x->ent_len=x->ent_len+(int)w.pos;x->ent_count=x->ent_count+1;
+    }
+    list=mc_nbt_get_list(level,"TileEntities");
+    n=list>=0?mc_nbt_list_tag_count(list):0;
+    for(i=0;i<n;i=i+1)
+    {
+        element=mc_nbt_list_tag_at(list,i);
+        if(element<0||mc_nbt_tags[element].type!=MC_NBT_COMPOUND)continue;
+        if(mc_tile_capture(slot,element))continue; /* a live chest or furnace */
+        mc_save_writer_put(&w,base,at,MC_SAVE_EXTRA_BYTES);mc_nbt_write_payload(&w,element,1);
+        if(w.error<0){x->overflow=1;return;}
+        at=at+(int)w.pos;x->te_len=x->te_len+(int)w.pos;x->te_count=x->te_count+1;
+    }
+    x->valid=1;
+}
+/* A generated chunk has no foreign NBT yet. */
+void mc_save_capture_empty(int slot)
+{
+    struct MCSaveExtra *x=&mc_save_extra[slot];
+    x->valid=1;x->overflow=0;x->other_len=0;x->ent_count=0;x->ent_len=0;x->te_count=0;x->te_len=0;
+    x->had_items=0;x->saved_tick=mc_world_clock_ticks;
+    mc_tiles_evict(slot);
+}
+/* Append one tile entity compound payload (generation: chests, spawners). */
+void mc_save_add_tile(int slot,unsigned char *payload,int length)
+{
+    struct MCSaveExtra *x;unsigned char *base;int at,i;
+    if(slot<0)return;
+    x=&mc_save_extra[slot];base=&mc_save_extra_bytes[slot*MC_SAVE_EXTRA_BYTES];
+    at=x->other_len+x->ent_len+x->te_len;
+    if(at+length>MC_SAVE_EXTRA_BYTES){x->overflow=1;return;}
+    for(i=0;i<length;i=i+1)base[at+i]=payload[i];
+    x->te_len=x->te_len+length;x->te_count=x->te_count+1;
+}
+/* level.dat: keep LevelName's bytes and the Player tags the port does not own. */
+void mc_save_capture_level(int data,int player)
+{
+    struct MCNBTWriter w;int link,child,name;
+    mc_save_loaded_ms=narm_millis();mc_save_player_extra_len=0;mc_save_player_overflow=0;mc_save_level_name_len=-1;
+    mc_save_player_present=player>=0;
+    name=mc_nbt_compound_find(data,"LevelName");
+    if(name>=0&&mc_nbt_tags[name].type==MC_NBT_STRING)
+    {
+        mc_save_writer_put(&w,mc_save_level_name,0,256);mc_nbt_write_payload(&w,name,1);
+        if(w.error>=0)mc_save_level_name_len=(int)w.pos;
+    }
+    if(player<0)return;
+    for(link=mc_nbt_tags[player].first;link>=0;link=mc_nbt_link_next[link])
+    {
+        child=mc_nbt_link_tag[link];
+        if(mc_save_key(child,"Pos")||mc_save_key(child,"Motion")||mc_save_key(child,"Rotation")||
+           mc_save_key(child,"FallDistance")||mc_save_key(child,"OnGround")||mc_save_key(child,"Health")||
+           mc_save_key(child,"Air")||mc_save_key(child,"Inventory")||mc_save_key(child,"abilities")||
+           mc_save_key(child,"Fire")||mc_save_key(child,"HurtTime")||mc_save_key(child,"DeathTime")||
+           mc_save_key(child,"AttackTime")||mc_save_key(child,"XpP")||mc_save_key(child,"XpLevel")||
+           mc_save_key(child,"XpTotal")||mc_save_key(child,"foodLevel")||mc_save_key(child,"foodTickTimer")||
+           mc_save_key(child,"foodSaturationLevel")||mc_save_key(child,"foodExhaustionLevel")||
+           mc_save_key(child,"SpawnX")||mc_save_key(child,"SpawnY")||mc_save_key(child,"SpawnZ"))continue;
+        mc_save_writer_put(&w,mc_save_player_extra,mc_save_player_extra_len,8192);mc_nbt_write_named(&w,child,1);
+        if(w.error<0){mc_save_player_overflow=1;return;}
+        mc_save_player_extra_len=mc_save_player_extra_len+(int)w.pos;
+    }
+}
+
+/* ------------------------------------------------------------- emitters */
+int mc_save_item_chunk(struct MCWorldItem *e,int cx,int cz)
+{
+    return e->active&&e->count>0&&mc_region_floor_div(mc_java_double_floor_i32(&e->pos[0]),16)==cx&&
+           mc_region_floor_div(mc_java_double_floor_i32(&e->pos[2]),16)==cz;
+}
+int mc_save_items_in(int cx,int cz)
+{int i,n=0;for(i=0;i<MC_ITEM_MAX;i=i+1)if(mc_save_item_chunk(&mc_items[i],cx,cz))n=n+1;return n;}
+/* ItemStack.writeToNBT body */
+void mc_save_stack(int id,int count,int damage,int tag_offset,int tag_bytes)
+{
+    mc_save_short("id",id);mc_save_byte("Count",count);mc_save_short("Damage",damage);
+    if(tag_bytes>0)mc_save_bytes(&mc_inventory_tags[tag_offset],tag_bytes);
+}
+/* Entity.addEntityID + writeToNBT + EntityItem.writeEntityToNBT */
+void mc_save_item_entity(struct MCWorldItem *e)
+{
+    mc_save_string("id","Item");
+    mc_save_doubles("Pos",&e->pos[0],&e->pos[1],&e->pos[2]);
+    mc_save_doubles("Motion",&e->motion[0],&e->motion[1],&e->motion[2]);
+    mc_save_floats2("Rotation",e->yaw,0.0f);
+    mc_save_float("FallDistance",0.0f);mc_save_short("Fire",e->fire);mc_save_short("Air",300);
+    mc_save_byte("OnGround",e->ground);
+    mc_save_short("Health",(int)(char)e->health);mc_save_short("Age",e->age);
+    mc_save_name(10,"Item");mc_save_stack(e->id,e->count,e->damage,e->tag_offset,e->tag_bytes);mc_save_end();
+    mc_save_end();
+}
+int mc_string_compare(char *a,char *b)
+{int i=0;while(a[i]&&a[i]==b[i])i=i+1;return (int)(unsigned char)a[i]-(int)(unsigned char)b[i];}
+/* The block a tile entity id belongs to. */
+int mc_save_tile_matches(char *id,uint block)
+{
+    if(!mc_string_compare(id,"Chest"))return block==54;
+    if(!mc_string_compare(id,"Furnace"))return block==61||block==62;
+    if(!mc_string_compare(id,"Trap"))return block==23;
+    if(!mc_string_compare(id,"Sign"))return block==63||block==68;
+    if(!mc_string_compare(id,"MobSpawner"))return block==52;
+    if(!mc_string_compare(id,"Music"))return block==25;
+    if(!mc_string_compare(id,"RecordPlayer"))return block==84;
+    if(!mc_string_compare(id,"Piston"))return block==36;
+    if(!mc_string_compare(id,"Cauldron"))return block==117;
+    if(!mc_string_compare(id,"EnchantTable"))return block==116;
+    if(!mc_string_compare(id,"Airportal"))return block==119;
+    return 1;
+}
+/* Length of one raw compound payload, and whether its block still holds it. */
+int mc_save_tile_keep(unsigned char *d,int at,int end,int slot,int *next)
+{
+    int type,length,inner,x=0,y=-1,z=0,k;char id[24];uint block;struct MCResidentChunk *r=&mc_runtime_chunks[slot];
+    id[0]=0;
+    while(at<end)
+    {
+        type=d[at];if(type==0){at=at+1;break;}
+        length=(d[at+1]<<8)|d[at+2];inner=at+3+length;
+        if(type==3&&mc_items_name_is(d,at+1,"x"))x=(d[inner]<<24)|(d[inner+1]<<16)|(d[inner+2]<<8)|d[inner+3];
+        if(type==3&&mc_items_name_is(d,at+1,"y"))y=(d[inner]<<24)|(d[inner+1]<<16)|(d[inner+2]<<8)|d[inner+3];
+        if(type==3&&mc_items_name_is(d,at+1,"z"))z=(d[inner]<<24)|(d[inner+1]<<16)|(d[inner+2]<<8)|d[inner+3];
+        if(type==8&&mc_items_name_is(d,at+1,"id"))
+        {length=(d[inner]<<8)|d[inner+1];for(k=0;k<length&&k<23;k=k+1)id[k]=(char)d[inner+2+k];id[k]=0;}
+        at=mc_items_nbt_skip(d,inner,end,type);if(at<0){*next=end;return 1;}
+    }
+    *next=at;
+    if(y<0||y>=MC_WORLD_HEIGHT)return 1;
+    /* A live chest or furnace at the same place supersedes raw NBT. */
+    if((!mc_string_compare(id,"Chest")||!mc_string_compare(id,"Furnace"))&&mc_tile_find(x,y,z)>=0)return 0;
+    block=(uint)r->chunk.blocks[(x&15)<<11|(z&15)<<7|y]&255;
+    return mc_save_tile_matches(id,block);
+}
+/* ChunkLoader.saveChunk: { Level: storeChunkInCompound } */
+void mc_save_emit_chunk(int slot)
+{
+    struct MCResidentChunk *r=&mc_runtime_chunks[slot];struct MCSaveExtra *x=&mc_save_extra[slot];
+    unsigned char *base=&mc_save_extra_bytes[slot*MC_SAVE_EXTRA_BYTES];
+    int cx=r->chunk.x_position,cz=r->chunk.z_position,i,at,next,count,items;
+    mc_save_u8(10);mc_save_u16(0);
+    mc_save_name(10,"Level");
+    mc_save_int("xPos",cx);mc_save_int("zPos",cz);
+    mc_save_long("LastUpdate",mc_runtime_world.info->world_time_hi,mc_runtime_world.info->world_time_lo);
+    mc_save_array("Blocks",&mc_runtime_blocks[slot*MC_CHUNK_BLOCK_COUNT],MC_CHUNK_BLOCK_COUNT);
+    mc_save_array("Data",&mc_runtime_metadata[slot*MC_CHUNK_NIBBLE_BYTES],MC_CHUNK_NIBBLE_BYTES);
+    mc_save_array("SkyLight",&mc_runtime_skylight[slot*MC_CHUNK_NIBBLE_BYTES],MC_CHUNK_NIBBLE_BYTES);
+    mc_save_array("BlockLight",&mc_runtime_blocklight[slot*MC_CHUNK_NIBBLE_BYTES],MC_CHUNK_NIBBLE_BYTES);
+    mc_save_array("HeightMap",&mc_runtime_heightmap[slot*256],256);
+    mc_save_byte("TerrainPopulated",r->chunk.is_terrain_populated?1:0);
+    items=mc_save_items_in(cx,cz);
+    mc_save_list("Entities",10,x->ent_count+items);
+    mc_save_bytes(&base[x->other_len],x->ent_len);
+    for(i=0;i<MC_ITEM_MAX;i=i+1)if(mc_save_item_chunk(&mc_items[i],cx,cz))mc_save_item_entity(&mc_items[i]);
+    /* TileEntities whose block is gone are dropped (removeBlockTileEntity). */
+    count=0;at=x->other_len+x->ent_len;
+    for(i=0;i<x->te_count;i=i+1){if(mc_save_tile_keep(base,at,at+x->te_len,slot,&next))count=count+1;at=next;}
+    mc_save_list("TileEntities",10,count+mc_tiles_count(slot));
+    at=x->other_len+x->ent_len;
+    for(i=0;i<x->te_count;i=i+1)
+    {int start=at;if(mc_save_tile_keep(base,at,x->other_len+x->ent_len+x->te_len,slot,&next))mc_save_bytes(&base[start],next-start);at=next;}
+    mc_tiles_emit(slot);
+    mc_save_bytes(base,x->other_len);
+    mc_save_end();
+    mc_save_end();
+}
+
+/* ----------------------------------------------------------- region file */
+uint mc_save_timestamp(void)
+{
+    /* LastPlayed / 1000 (no real-time clock). */
+    uint lo=mc_runtime_world.info->last_played_lo,hi=mc_runtime_world.info->last_played_hi;
+    uint elapsed=narm_millis()-mc_save_loaded_ms,remainder=0,q=0;int bit;
+    lo=lo+elapsed;if(lo<elapsed)hi=hi+1;
+    /* low 32 bits of (hi:lo)/1000 */
+    for(bit=63;bit>=0;bit=bit-1)
+    {
+        remainder=(remainder<<1)|(bit>=32?((hi>>(bit-32))&1):((lo>>bit)&1));
+        if(remainder>=1000){remainder=remainder-1000;if(bit<32)q=q|((uint)1<<bit);}
+    }
+    return q;
+}
+int mc_save_be32_at(unsigned char *d){return (int)(((uint)d[0]<<24)|((uint)d[1]<<16)|((uint)d[2]<<8)|d[3]);}
+int mc_save_level_known; /* level.dat exists, level.dat_old exists, _new does not */
+/* Region headers are cached by mc_region_header (mc10_region.tc), shared
+ * with chunk loading. */
+void mc_save_headers_reset(void){mc_region_headers_reset();mc_save_level_known=0;}
+/* RegionFile.write for one chunk. */
+int mc_save_chunk(int slot)
+{
+    struct MCResidentChunk *r=&mc_runtime_chunks[slot];struct MCSaveExtra *x=&mc_save_extra[slot];
+    uint sectors_total,length,location,old_sector,old_count,need,sector,i,entry,run_start,run;int k,h;
+    unsigned char *hdr;
+    if(r->state!=1)return 0;
+    if(!x->valid||x->overflow){mc_save_errors=mc_save_errors+1;return -1;}
+    if(!mc_save_crc_ready)mc_save_crc_init();
+    mc_region_region_x=mc_region_floor_div(r->chunk.x_position,32);mc_region_region_z=mc_region_floor_div(r->chunk.z_position,32);
+    if(!mc_region_make_path(mc_runtime_world.info))return -1;
+    for(k=0;mc_world_path[k];k=k+1)mc_save_path[k]=mc_world_path[k];mc_save_path[k]=0;
+    entry=(uint)((r->chunk.x_position&31)+(r->chunk.z_position&31)*32);
+    h=mc_region_header(mc_save_path,1);
+    if(h<0){mc_save_errors=mc_save_errors+1;return -1;}
+    hdr=&mc_region_hdr[h*8192];sectors_total=mc_region_hdr_sectors[h];
+    if(sectors_total>MC_SAVE_MAX_SECTORS)return -1;
+    for(i=0;i<sectors_total;i=i+1)mc_save_used[i]=0;
+    mc_save_used[0]=1;mc_save_used[1]=1;
+    for(i=0;i<1024;i=i+1)
+    {
+        location=(uint)mc_save_be32_at(&hdr[i*4]);
+        old_sector=location>>8;old_count=location&255;
+        if(old_sector+old_count<=sectors_total)for(k=0;k<(int)old_count;k=k+1)mc_save_used[old_sector+(uint)k]=1;
+    }
+    location=(uint)mc_save_be32_at(&hdr[entry*4]);old_sector=location>>8;old_count=location&255;
+    if(old_sector+old_count>sectors_total){old_sector=0;old_count=0;}
+    /* Count the NBT, then size the zlib stream: header, stored blocks, adler. */
+    mc_save_begin(0,mc_save_path,0);mc_save_emit_chunk(slot);
+    length=2+mc_save_total+5*((mc_save_total+65534)/65535)+4;
+    need=(length+5)/4096+1;
+    if(need>=256)return -1;
+    if(old_sector!=0&&old_count==need)sector=old_sector;
+    else
+    {
+        for(i=0;i<old_count;i=i+1)mc_save_used[old_sector+i]=0;
+        sector=0;run=0;run_start=0;
+        for(i=2;i<sectors_total&&run<need;i=i+1)
+        {
+            if(mc_save_used[i]){run=0;continue;}
+            if(run==0)run_start=i;
+            run=run+1;
+        }
+        if(run>=need)sector=run_start;
+        else sector=sectors_total;
+    }
+    /* Record: length, compression 2, zlib stream, through the staging
+     * buffer (a whole record of a chunk without extras fits in it). */
+    mc_save_begin(1,mc_save_path,sector*4096);
+    mc_save_out_buf=(unsigned char *)&mc_stream_staging[0];mc_save_out_cap=MC_STREAM_STAGE_BYTES;
+    mc_save_out((length+1)>>24);mc_save_out(((length+1)>>16)&255);mc_save_out(((length+1)>>8)&255);mc_save_out((length+1)&255);
+    mc_save_out(2);mc_save_out(0x78);mc_save_out(0x01);
+    mc_save_emit_chunk(slot);
+    mc_save_adler_a=mc_save_adler_a%65521;mc_save_adler_b=mc_save_adler_b%65521;
+    mc_save_out(mc_save_adler_b>>8);mc_save_out(mc_save_adler_b&255);mc_save_out(mc_save_adler_a>>8);mc_save_out(mc_save_adler_a&255);
+    if(sector==sectors_total)
+    {
+        /* Appended: keep the file a whole number of sectors. */
+        while(((mc_save_file_pos+mc_save_fill)&4095)!=0)mc_save_out(0);
+    }
+    mc_save_flush();
+    if(mc_save_error<0){mc_region_hdr_valid[h]=0;mc_save_errors=mc_save_errors+1;return -1;}
+    if(sector+need>sectors_total)mc_region_hdr_sectors[h]=sector+need;
+    /* Header last: offset, then timestamp. */
+    location=(sector<<8)|need;
+    hdr[entry*4]=(unsigned char)(location>>24);hdr[entry*4+1]=(unsigned char)(location>>16);
+    hdr[entry*4+2]=(unsigned char)(location>>8);hdr[entry*4+3]=(unsigned char)location;
+    location=mc_save_timestamp();
+    hdr[4096+entry*4]=(unsigned char)(location>>24);hdr[4096+entry*4+1]=(unsigned char)(location>>16);
+    hdr[4096+entry*4+2]=(unsigned char)(location>>8);hdr[4096+entry*4+3]=(unsigned char)location;
+    /* Offset and timestamp in one call, from the cached header (the bytes
+     * between them are the file's own, unchanged). */
+    if(narm_file_write(mc_save_path,&hdr[entry*4],entry*4,4100,mc_game_storage)!=4100){mc_region_hdr_valid[h]=0;return -1;}
+    mc_edit_modified[slot]=0;x->saved_tick=mc_world_clock_ticks;
+    x->had_items=mc_save_items_in(r->chunk.x_position,r->chunk.z_position)>0;
+    mc_save_chunks_written=mc_save_chunks_written+1;
+    return 1;
+}
+
+/* ------------------------------------------------------------- level.dat */
+void mc_save_emit_inventory(void)
+{
+    int i,n=0;struct MCItemStack *s;
+    for(i=0;i<40;i=i+1)if(mc_inventory_slots[i].count>0)n=n+1;
+    mc_save_list("Inventory",10,n);
+    for(i=0;i<40;i=i+1)
+    {
+        s=&mc_inventory_slots[i];if(s->count<=0)continue;
+        mc_save_byte("Slot",i<36?i:i-36+100);
+        mc_save_stack(s->id,s->count,s->damage,s->tag_offset,s->tag_bytes);
+        mc_save_end();
+    }
+}
+void mc_save_emit_level(void)
+{
+    struct MCWorldInfo *w=mc_runtime_world.info;struct MCJDouble y;int mark=mc_fp_next;
+    uint lo,hi,elapsed;
+    mc_save_u8(10);mc_save_u16(0);
+    mc_save_name(10,"Data");
+    mc_save_long("RandomSeed",w->random_seed_hi,w->random_seed_lo);
+    mc_save_int("GameType",w->game_type);mc_save_byte("MapFeatures",w->map_features?1:0);
+    mc_save_int("SpawnX",w->spawn_x);mc_save_int("SpawnY",w->spawn_y);mc_save_int("SpawnZ",w->spawn_z);
+    mc_save_long("Time",w->world_time_hi,w->world_time_lo);
+    mc_save_long("SizeOnDisk",w->size_on_disk_hi,w->size_on_disk_lo);
+    elapsed=narm_millis()-mc_save_loaded_ms;lo=w->last_played_lo+elapsed;hi=w->last_played_hi+(lo<elapsed?1:0);
+    mc_save_long("LastPlayed",hi,lo);
+    if(mc_save_level_name_len>=0){mc_save_name(8,"LevelName");mc_save_bytes(mc_save_level_name,mc_save_level_name_len);}
+    else mc_save_string("LevelName",w->level_name);
+    mc_save_int("version",w->save_version);
+    mc_save_int("rainTime",w->rain_time);mc_save_byte("raining",w->raining?1:0);
+    mc_save_int("thunderTime",w->thunder_time);mc_save_byte("thundering",w->thundering?1:0);
+    mc_save_byte("hardcore",w->hardcore?1:0);
+    if(!mc_save_write_player){mc_save_end();mc_save_end();mc_fp_next=mark;return;}
+    /* EntityPlayer.writeToNBT: the fields the port owns, then the rest. */
+    mc_save_name(10,"Player");
+    y.lo=mc_fp_values[1].lo;y.hi=mc_fp_values[1].hi;
+    {
+        int h=mc_fp_add(1,mc_fp_f32(mc_player.y_size));y.lo=mc_fp_values[h].lo;y.hi=mc_fp_values[h].hi;
+    }
+    mc_save_doubles("Pos",&mc_fp_values[0],&y,&mc_fp_values[2]);
+    mc_save_doubles("Motion",&mc_fp_values[3],&mc_fp_values[4],&mc_fp_values[5]);
+    mc_save_floats2("Rotation",mc_player.yaw,mc_player.pitch);
+    mc_save_float("FallDistance",mc_player.fall_distance);
+    mc_save_byte("OnGround",mc_player.grounded?1:0);
+    mc_save_short("Health",mc_inventory_health);mc_save_short("Air",mc_inventory_air);
+    mc_save_emit_inventory();
+    mc_save_name(10,"abilities");
+    mc_save_byte("invulnerable",mc_inventory_creative);mc_save_byte("flying",mc_player.flying?1:0);
+    mc_save_byte("mayfly",mc_player.mayfly?1:0);mc_save_byte("instabuild",mc_inventory_creative);
+    mc_save_end();
+    /* Entity, EntityLiving, EntityPlayer and FoodStats fields the survival
+     * port owns. */
+    mc_save_short("Fire",mc_survival.fire);mc_save_short("HurtTime",mc_survival.hurt_time);
+    mc_save_short("DeathTime",mc_survival.death_time);mc_save_short("AttackTime",mc_survival.attack_time);
+    mc_save_float("XpP",mc_inventory_xp_progress);mc_save_int("XpLevel",mc_inventory_xp_level);mc_save_int("XpTotal",mc_inventory_xp_total);
+    if(mc_survival.bed_set){mc_save_int("SpawnX",mc_survival.bed_x);mc_save_int("SpawnY",mc_survival.bed_y);mc_save_int("SpawnZ",mc_survival.bed_z);}
+    mc_save_int("foodLevel",mc_inventory_food);mc_save_int("foodTickTimer",mc_survival.food_timer);
+    mc_save_float("foodSaturationLevel",mc_inventory_food_saturation);mc_save_float("foodExhaustionLevel",mc_survival.food_exhaustion);
+    if(mc_save_player_present)mc_save_bytes(mc_save_player_extra,mc_save_player_extra_len);
+    else {mc_save_int("Dimension",0);mc_save_byte("Sleeping",0);mc_save_short("SleepTimer",0);} /* a new EntityPlayer */
+    mc_save_end();
+    mc_save_end();
+    mc_save_end();
+    mc_fp_next=mark;
+}
+/* SaveHandler.saveWorldInfoAndPlayer */
+int mc_save_level(void)
+{
+    struct MCWorldInfo *w=mc_runtime_world.info;int k;
+    if(mc_save_player_overflow)return -1;
+    if(!mc_save_crc_ready)mc_save_crc_init();
+    if(!mc_world_save_path(w->folder,"level.dat_new"))return -1;
+    for(k=0;mc_world_path[k];k=k+1)mc_save_path[k]=mc_world_path[k];mc_save_path[k]=0;
+    if(!mc_world_save_path(w->folder,"level.dat_old"))return -1;
+    for(k=0;mc_world_path[k];k=k+1)mc_save_path2[k]=mc_world_path[k];mc_save_path2[k]=0;
+    if(!mc_world_save_path(w->folder,"level.dat"))return -1;
+    for(k=0;mc_world_path[k];k=k+1)mc_save_path3[k]=mc_world_path[k];mc_save_path3[k]=0;
+    mc_fp_reset();
+    mc_save_begin(0,mc_save_path,0);mc_save_emit_level();
+    if(!mc_save_level_known&&narm_file_exists(mc_save_path,mc_game_storage))narm_file_delete(mc_save_path,mc_game_storage);
+    mc_save_begin(2,mc_save_path,0);
+    mc_save_out(0x1f);mc_save_out(0x8b);mc_save_out(8);mc_save_out(0);
+    mc_save_out(0);mc_save_out(0);mc_save_out(0);mc_save_out(0);mc_save_out(0);mc_save_out(255);
+    mc_save_emit_level();
+    mc_save_crc=mc_save_crc^0xffffffff;
+    mc_save_out(mc_save_crc&255);mc_save_out((mc_save_crc>>8)&255);mc_save_out((mc_save_crc>>16)&255);mc_save_out(mc_save_crc>>24);
+    mc_save_out(mc_save_total&255);mc_save_out((mc_save_total>>8)&255);mc_save_out((mc_save_total>>16)&255);mc_save_out(mc_save_total>>24);
+    mc_save_flush();
+    if(mc_save_error<0){mc_save_level_known=0;return -1;}
+    if(mc_save_level_known)
+    {
+        /* level.dat and level.dat_old exist: the same three steps. */
+        narm_file_delete(mc_save_path2,mc_game_storage);
+        narm_file_rename(mc_save_path3,mc_save_path2,mc_game_storage);
+    }
+    else
+    {
+        if(narm_file_exists(mc_save_path2,mc_game_storage))narm_file_delete(mc_save_path2,mc_game_storage);
+        if(narm_file_exists(mc_save_path3,mc_game_storage))narm_file_rename(mc_save_path3,mc_save_path2,mc_game_storage);
+        if(narm_file_exists(mc_save_path3,mc_game_storage))narm_file_delete(mc_save_path3,mc_game_storage);
+    }
+    if(narm_file_rename(mc_save_path,mc_save_path3,mc_game_storage)<0){mc_save_level_known=0;return -1;}
+    mc_save_level_known=1;
+    return 1;
+}
+
+/* ------------------------------------------------------------- policy */
+/* Chunk.needsSaving (items are the only entities that change). */
+int mc_save_needed(int slot,int quitting)
+{
+    struct MCResidentChunk *r=&mc_runtime_chunks[slot];struct MCSaveExtra *x=&mc_save_extra[slot];int entities;
+    if(r->state!=1)return 0;
+    entities=x->had_items||mc_save_items_in(r->chunk.x_position,r->chunk.z_position)>0;
+    if(quitting){if(entities&&mc_world_clock_ticks!=x->saved_tick)return 1;}
+    else if(entities&&mc_world_clock_ticks-x->saved_tick>=600)return 1;
+    return mc_edit_modified[slot];
+}
+/* World.saveWorld. An autosave (quitting 0) writes level.dat now and leaves
+ * the chunk pass to mc_save_frame_boundary, one chunk per boundary. */
+int mc_save_chunk_pass,mc_save_chunk_cursor,mc_save_pass_failed;
+void mc_save_world(int quitting)
+{
+    int i,failed=0;
+    if(mc_save_level()<0)failed=1;
+    if(quitting)
+    {
+        mc_save_chunk_pass=0;
+        for(i=0;i<MC_RUNTIME_CHUNKS;i=i+1)
+            if(mc_save_needed(i,quitting)&&mc_save_chunk(i)<0)failed=1;
+        if(failed)mc_edit_say("Could not save the world");
+    }
+    else {mc_save_chunk_pass=1;mc_save_chunk_cursor=0;mc_save_pass_failed=failed;}
+    mc_save_last_ms=narm_millis();
+}
+/* One step of an autosave's chunk pass: save the next chunk that needs it. */
+void mc_save_chunk_step(void)
+{
+    int i;
+    while(mc_save_chunk_cursor<MC_RUNTIME_CHUNKS)
+    {
+        i=mc_save_chunk_cursor;mc_save_chunk_cursor=i+1;
+        if(mc_save_needed(i,0)){if(mc_save_chunk(i)<0)mc_save_pass_failed=1;return;}
+    }
+    mc_save_chunk_pass=0;
+    if(mc_save_pass_failed)mc_edit_say("Could not save the world");
+}
+/* Before a slot is replaced: save it, then its items leave with it. */
+void mc_save_evict(int slot)
+{
+    struct MCResidentChunk *r=&mc_runtime_chunks[slot];int i,cx,cz;
+    if(r->state!=1)return;
+    cx=r->chunk.x_position;cz=r->chunk.z_position;
+    if(mc_save_needed(slot,1))
+    {
+        uint started=narm_millis();
+        if(mc_save_chunk(slot)<0)mc_edit_say("Could not save a chunk");
+        mc_render_save_ms=(uint)(narm_millis()-started);
+    }
+    for(i=0;i<MC_ITEM_MAX;i=i+1)if(mc_save_item_chunk(&mc_items[i],cx,cz))mc_items[i].active=0;
+    mc_tiles_evict(slot);
+}
+/* Autosave runs at the next frame boundary after the tick that asks. */
+void mc_save_tick(void)
+{
+    if(mc_world_clock_div(40,0)==0)mc_save_pending=1;
+}
+void mc_save_frame_boundary(void)
+{
+    uint started;
+    /* Never inside a stream load or rebuild: those pump without frames. */
+    if(!mc_stream_ready())return;
+    if(mc_save_chunk_pass)
+    {
+        started=narm_millis();mc_save_chunk_step();
+        mc_render_save_ms=(uint)(narm_millis()-started);
+        return;
+    }
+    if(!mc_save_pending)return;
+    started=narm_millis();
+    mc_save_pending=0;mc_save_world(0);
+    mc_render_save_ms=(uint)(narm_millis()-started);
+}
+void mc_save_reset(void)
+{
+    int i;
+    mc_save_pending=0;mc_save_errors=0;mc_save_chunks_written=0;
+    mc_save_chunk_pass=0;mc_save_headers_reset();
+    /* The icon cache was rebuilt after the chunks restored their items. */
+    mc_items_icon_queue_count=0;
+    for(i=0;i<MC_ITEM_MAX;i=i+1)if(mc_items[i].active)mc_items_need_icon(mc_items[i].id,mc_items[i].damage);
+}
+#endif

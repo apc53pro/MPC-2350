@@ -420,8 +420,13 @@ void mc_bench_format_metadata(void)
     mc_bench_meta_int("resident_invalid",mc_runtime_invalid);
     mc_bench_meta_uint("asset_source_crc32",mc_asset_source_crc32);
     mc_bench_meta_uint("cache_build_ms",mc_render_cache_build_ms);
+#ifdef MC10_RGB565_ASSETS
+    mc_bench_meta("effective_resolution","640x480 RGB565");
+    mc_bench_meta("effective_projection_scale","342.75 horizontal and vertical");
+#else
     mc_bench_meta("effective_resolution","320x240 RGB332");
     mc_bench_meta("effective_projection_scale","171.375 horizontal and vertical");
+#endif
     mc_bench_meta("effective_far_plane_blocks","48");
     mc_bench_meta("effective_smooth_lighting","off; flat per-face saved light and directional shading");
     mc_bench_meta_int("effective_fancy_grass",mc_options.fancy_graphics);

@@ -1,15 +1,44 @@
+/* SRAM placement hints are NARM-only; host fixtures compile this file too. */
+#ifndef __NARM__
+#ifndef __prefer_sram
+#define __prefer_sram
+#endif
+#endif
 /* Owned RenderBlocks static mesh decoder. Include after blocks/blocks_extra,
  * before renderer. Only source-derived templates are accepted; no cube/air
  * substitution. Source geometry cache remains the primary per-frame path. */
 #ifdef MC10_WORLD_SYSTEMS
-#define MC_BLOCK_MESH_SLOTS 8
+/* 32 slots for meshes of up to 16 quads (99% of the 34,809 entries) and two
+ * for the rest (up to 48). A miss costs two SD calls: every 32nd index key
+ * is kept in memory, so one read fetches the 32-entry index block and one
+ * the quads. (A binary search over the file took ~16 calls per miss.) */
+#define MC_BLOCK_MESH_SMALL 32
+#define MC_BLOCK_MESH_SLOTS 34
+#define MC_BLOCK_MESH_SMALL_QUADS 16
 #define MC_BLOCK_MESH_QUADS 48
+#define MC_BLOCK_MESH_CACHE_QUADS (MC_BLOCK_MESH_SMALL*MC_BLOCK_MESH_SMALL_QUADS+(MC_BLOCK_MESH_SLOTS-MC_BLOCK_MESH_SMALL)*MC_BLOCK_MESH_QUADS)
+#define MC_BLOCK_MESH_STRIDE 32
+#define MC_BLOCK_MESH_SPARSE ((100000+MC_BLOCK_MESH_STRIDE-1)/MC_BLOCK_MESH_STRIDE)
 #define MC_BLOCK_TINT_SLOTS 63
-uint mc_block_mesh_cache[MC_BLOCK_MESH_SLOTS*MC_BLOCK_MESH_QUADS*24];
+uint mc_block_mesh_cache[MC_BLOCK_MESH_CACHE_QUADS*24];
+uint mc_block_mesh_sparse[MC_BLOCK_MESH_SPARSE];
+int mc_block_mesh_sparse_ready;
+uint mc_block_mesh_index_size; /* index validity: file size it was read from */
+/* First uint of slot's quads in mc_block_mesh_cache. */
+#define MC_BLOCK_MESH_BASE(slot) ((slot)<MC_BLOCK_MESH_SMALL?(slot)*MC_BLOCK_MESH_SMALL_QUADS*24:     (MC_BLOCK_MESH_SMALL*MC_BLOCK_MESH_SMALL_QUADS+((slot)-MC_BLOCK_MESH_SMALL)*MC_BLOCK_MESH_QUADS)*24)
 uint mc_block_mesh_keys[MC_BLOCK_MESH_SLOTS];
 uint mc_block_mesh_ages[MC_BLOCK_MESH_SLOTS];
 uint mc_block_mesh_counts[MC_BLOCK_MESH_SLOTS];
-uint mc_block_tint_pixels[MC_BLOCK_TINT_SLOTS*16*64];
+#ifdef MC10_RGB565_ASSETS
+#define MC_BLOCK_TINT_VERSION 2
+#define MC_BLOCK_TINT_LEVELS 1
+#define MC_BLOCK_TINT_BYTES 512
+#else
+#define MC_BLOCK_TINT_VERSION 1
+#define MC_BLOCK_TINT_LEVELS 16
+#define MC_BLOCK_TINT_BYTES 4096
+#endif
+uint mc_block_tint_pixels[MC_BLOCK_TINT_SLOTS*(MC_BLOCK_TINT_BYTES/4)];
 uint mc_block_tint_masks[MC_BLOCK_TINT_SLOTS*8];
 uint mc_block_mesh_count,mc_block_mesh_size,mc_block_mesh_age,mc_block_tint_count;
 int mc_block_mesh_ready,mc_block_mesh_error;
@@ -19,7 +48,7 @@ uint mc_asset_read_u32(char *data,int offset);
 int mc_runtime_try_get_metadata(int x,int y,int z,uint *value);
 void mc_render_source_quad(uint id,int x,int y,int z,float *vertices,uint descriptor);
 
-int mc_block_mesh_has(uint id)
+__prefer_sram int mc_block_mesh_has(uint id)
 {return id==26||id==27||id==28||id==29||id==33||id==34||id==51||id==55||id==66||id==69||id==75||id==76||id==81||id==85||id==93||id==94||id==101||id==102||id==104||id==105||id==106||id==107||id==111||id==113||id==117||id==118||id==120||id==122;}
 int mc_block_normal_at(int x,int y,int z)
 {uint id=0;mc_runtime_try_get_block(x,y,z,&id);return id!=0&&id<256&&mc_blocks[id].present&&mc_blocks[id].normal_block&&mc_material_is_opaque(mc_blocks[id].material);}
@@ -97,7 +126,7 @@ uint mc_block_mesh_key(uint id,uint metadata,int x,int y,int z)
 
 /* Source side predicates, including 1.0's unconditional slab top and its
  * same-ID horizontal slab suppression (there are no upside-down slabs). */
-int mc_block_side_visible(uint id,int x,int y,int z,int side,
+__prefer_sram int mc_block_side_visible(uint id,int x,int y,int z,int side,
                           float x0,float y0,float z0,float x1,float y1,float z1)
 {
     uint neighbor=0,a=0,b=0;int inset,along_x,along_z;
@@ -141,36 +170,77 @@ int mc_block_mesh_open(void)
     if(mc_asset_read_u32(header,8)!=1||mc_asset_read_u32(header,16)!=32||mc_asset_read_u32(header,24)!=96)return 0;
     mc_block_mesh_count=mc_asset_read_u32(header,12);payload=mc_asset_read_u32(header,20);
     if(mc_block_mesh_count==0||mc_block_mesh_count>100000||payload!=32+mc_block_mesh_count*12||payload>mc_block_mesh_size)return 0;
+    if(!mc_block_mesh_sparse_ready||mc_block_mesh_index_size!=mc_block_mesh_size)
+    {
+        /* blocks10.idx (tools/mc10_mesh_index.py) holds the same keys: one
+         * small read instead of reading the 418 KB index. It must describe
+         * this blocks10.dat (size and count), else the index is read. */
+        uint sparse=(mc_block_mesh_count+MC_BLOCK_MESH_STRIDE-1)/MC_BLOCK_MESH_STRIDE,k;
+        char *buffer=(char *)&mc_block_mesh_cache[0];
+        if(narm_file_read(mc_block_index_path,buffer,0,20+sparse*4,mc_game_storage)==(int)(20+sparse*4)&&
+           buffer[0]=='M'&&buffer[1]=='C'&&buffer[2]=='B'&&buffer[3]=='I'&&buffer[4]=='1'&&buffer[5]=='0'&&
+           mc_asset_read_u32(buffer,8)==mc_block_mesh_size&&mc_asset_read_u32(buffer,12)==mc_block_mesh_count&&
+           mc_asset_read_u32(buffer,16)==MC_BLOCK_MESH_STRIDE)
+        {
+            for(k=0;k<sparse;k=k+1)mc_block_mesh_sparse[k]=mc_asset_read_u32(buffer,(int)(20+k*4));
+            mc_block_mesh_sparse_ready=1;mc_block_mesh_index_size=mc_block_mesh_size;
+        }
+    }
+    if(!mc_block_mesh_sparse_ready||mc_block_mesh_index_size!=mc_block_mesh_size)
+    {
+        /* Every 32nd key, reading the index in large pieces through the
+         * (still empty) quad cache. */
+        uint at=0,n,k,chunk=(MC_BLOCK_MESH_CACHE_QUADS*96/12/MC_BLOCK_MESH_STRIDE)*MC_BLOCK_MESH_STRIDE;
+        char *buffer=(char *)&mc_block_mesh_cache[0];
+        while(at<mc_block_mesh_count)
+        {
+            n=mc_block_mesh_count-at;if(n>chunk)n=chunk;
+            if(narm_file_read(mc_block_mesh_path,buffer,32+at*12,n*12,mc_game_storage)!=(int)(n*12))return 0;
+            for(k=0;k<n;k=k+MC_BLOCK_MESH_STRIDE)mc_block_mesh_sparse[(at+k)/MC_BLOCK_MESH_STRIDE]=mc_asset_read_u32(buffer,(int)(k*12));
+            at=at+n;
+        }
+        mc_block_mesh_sparse_ready=1;mc_block_mesh_index_size=mc_block_mesh_size;
+    }
     if(narm_file_size(mc_block_tint_path,mc_game_storage,&tint_size)<0)return 0;
     if(narm_file_read(mc_block_tint_path,header,0,32,mc_game_storage)!=32)return 0;
     if(header[0]!='M'||header[1]!='C'||header[2]!='B'||header[3]!='T'||header[4]!='1'||header[5]!='0'||header[6]||header[7])return 0;
     mc_block_tint_count=mc_asset_read_u32(header,12);masks=mc_asset_read_u32(header,28);
-    if(mc_asset_read_u32(header,8)!=1||mc_block_tint_count>MC_BLOCK_TINT_SLOTS||mc_asset_read_u32(header,16)!=256||mc_asset_read_u32(header,20)!=16||mc_asset_read_u32(header,24)!=32||masks!=32+mc_block_tint_count*4096||tint_size!=masks+mc_block_tint_count*32)return 0;
-    if(narm_file_read(mc_block_tint_path,&mc_block_tint_pixels[0],32,mc_block_tint_count*4096,mc_game_storage)!=(int)(mc_block_tint_count*4096))return 0;
+    if(mc_asset_read_u32(header,8)!=MC_BLOCK_TINT_VERSION||mc_block_tint_count>MC_BLOCK_TINT_SLOTS||mc_asset_read_u32(header,16)!=256||mc_asset_read_u32(header,20)!=MC_BLOCK_TINT_LEVELS||mc_asset_read_u32(header,24)!=32||masks!=32+mc_block_tint_count*MC_BLOCK_TINT_BYTES||tint_size!=masks+mc_block_tint_count*32)return 0;
+#ifdef MC10_NANO_GPU
+    mc_gpu_tiles_invalidate(); // Static tint tiles are resident by slot.
+#endif
+    if(narm_file_read(mc_block_tint_path,&mc_block_tint_pixels[0],32,mc_block_tint_count*MC_BLOCK_TINT_BYTES,mc_game_storage)!=(int)(mc_block_tint_count*MC_BLOCK_TINT_BYTES))return 0;
     if(narm_file_read(mc_block_tint_path,&mc_block_tint_masks[0],masks,mc_block_tint_count*32,mc_game_storage)!=(int)(mc_block_tint_count*32))return 0;
     mc_block_mesh_ready=1;return 1;
 }
 
+char mc_block_mesh_block[MC_BLOCK_MESH_STRIDE*12];
 int mc_block_mesh_load(uint key)
 {
-    char entry[12];uint low=0,high=mc_block_mesh_count,mid,found,offset,count;
-    int i,slot=0;uint oldest=0xffffffff;
+    uint low=0,high,mid,found=0,offset=0,count=0,first,n;
+    int i,slot=-1,big=-1;uint oldest=0xffffffff,oldest_big=0xffffffff;
     if(!mc_block_mesh_ready){mc_block_mesh_error=1;return -1;}
     mc_block_mesh_age=mc_block_mesh_age+1;
     for(i=0;i<MC_BLOCK_MESH_SLOTS;i=i+1)
-    {if(mc_block_mesh_keys[i]==key){mc_block_mesh_ages[i]=mc_block_mesh_age;mc_block_mesh_hits=mc_block_mesh_hits+1;return i;}if(mc_block_mesh_ages[i]<oldest){oldest=mc_block_mesh_ages[i];slot=i;}}
-    while(low<high)
     {
-        mid=low+(high-low)/2;
-        if(narm_file_read(mc_block_mesh_path,entry,32+mid*12,12,mc_game_storage)!=12){mc_block_mesh_error=2;return -1;}
-        found=mc_asset_read_u32(entry,0);
-        if(found<key)low=mid+1;else high=mid;
+        if(mc_block_mesh_keys[i]==key){mc_block_mesh_ages[i]=mc_block_mesh_age;mc_block_mesh_hits=mc_block_mesh_hits+1;return i;}
+        if(i<MC_BLOCK_MESH_SMALL){if(mc_block_mesh_ages[i]<oldest){oldest=mc_block_mesh_ages[i];slot=i;}}
+        else if(mc_block_mesh_ages[i]<oldest_big){oldest_big=mc_block_mesh_ages[i];big=i;}
     }
-    if(low>=mc_block_mesh_count){mc_block_mesh_error=3;return -1;}
-    if(narm_file_read(mc_block_mesh_path,entry,32+low*12,12,mc_game_storage)!=12){mc_block_mesh_error=2;return -1;}
-    found=mc_asset_read_u32(entry,0);offset=mc_asset_read_u32(entry,4);count=mc_asset_read_u32(entry,8)&65535;
+    /* The index block that holds key: the last one whose first key <= key
+     * (the same lower-bound entry the full binary search finds). */
+    high=(mc_block_mesh_count+MC_BLOCK_MESH_STRIDE-1)/MC_BLOCK_MESH_STRIDE;
+    while(low+1<high){mid=low+(high-low)/2;if(mc_block_mesh_sparse[mid]<=key)low=mid;else high=mid;}
+    first=low*MC_BLOCK_MESH_STRIDE;n=mc_block_mesh_count-first;if(n>MC_BLOCK_MESH_STRIDE)n=MC_BLOCK_MESH_STRIDE;
+    if(narm_file_read(mc_block_mesh_path,mc_block_mesh_block,32+first*12,n*12,mc_game_storage)!=(int)(n*12)){mc_block_mesh_error=2;return -1;}
+    for(i=0;i<(int)n;i=i+1)
+    {
+        found=mc_asset_read_u32(mc_block_mesh_block,i*12);
+        if(found>=key){offset=mc_asset_read_u32(mc_block_mesh_block,i*12+4);count=mc_asset_read_u32(mc_block_mesh_block,i*12+8)&65535;break;}
+    }
     if(found!=key||count>MC_BLOCK_MESH_QUADS||offset>mc_block_mesh_size||count*96>mc_block_mesh_size-offset){mc_block_mesh_error=3;return -1;}
-    if(count&&narm_file_read(mc_block_mesh_path,&mc_block_mesh_cache[slot*MC_BLOCK_MESH_QUADS*24],offset,count*96,mc_game_storage)!=(int)(count*96)){mc_block_mesh_error=2;return -1;}
+    if(count>MC_BLOCK_MESH_SMALL_QUADS)slot=big;
+    if(count&&narm_file_read(mc_block_mesh_path,&mc_block_mesh_cache[MC_BLOCK_MESH_BASE(slot)],offset,count*96,mc_game_storage)!=(int)(count*96)){mc_block_mesh_error=2;return -1;}
     mc_block_mesh_keys[slot]=key;mc_block_mesh_ages[slot]=mc_block_mesh_age;mc_block_mesh_counts[slot]=count;mc_block_mesh_disk_reads=mc_block_mesh_disk_reads+1;return slot;
 }
 int mc_block_mesh_render(uint id,uint metadata,int x,int y,int z)
@@ -180,7 +250,7 @@ int mc_block_mesh_render(uint id,uint metadata,int x,int y,int z)
     slot=mc_block_mesh_load(mc_block_mesh_key(id,metadata,x,y,z));if(slot<0)return -1;
     for(q=0;q<(int)mc_block_mesh_counts[slot];q=q+1)
     {
-        record=&mc_block_mesh_cache[(slot*MC_BLOCK_MESH_QUADS+q)*24];descriptor=record[23];
+        record=&mc_block_mesh_cache[MC_BLOCK_MESH_BASE(slot)+q*24];descriptor=record[23];
         if(((descriptor>>18)&63)>mc_block_tint_count){mc_block_mesh_error=4;return -1;}
         if(mc_block_mesh_face_visible(id,x,y,z,descriptor))
         {
@@ -192,7 +262,13 @@ int mc_block_mesh_render(uint id,uint metadata,int x,int y,int z)
     return 1;
 }
 uint *mc_block_mesh_tint_pixels(int slot,int variant)
-{return &mc_block_tint_pixels[(slot-1)*1024+variant*64];}
+{
+#ifdef MC10_RGB565_ASSETS
+    return &mc_block_tint_pixels[(slot-1)*128];
+#else
+    return &mc_block_tint_pixels[(slot-1)*1024+variant*64];
+#endif
+}
 uint *mc_block_mesh_tint_mask(int slot)
 {return &mc_block_tint_masks[(slot-1)*8];}
 #endif

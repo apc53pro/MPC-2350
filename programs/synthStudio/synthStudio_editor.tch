@@ -1,0 +1,494 @@
+/* Selected-track editor and workflow dialogs for the 640x480 Studio UI. */
+
+#define ED_TAB 100
+#define ED_BACK 101
+#define ED_ADD_TRACK 102
+#define ED_PICK_FILE 103
+#define ED_OPEN_FILE 104
+#define ED_SCROLL_FILES 105
+#define ED_NAME_KEY 106
+#define ED_NAME_ERASE 107
+#define ED_NAME_SAVE 108
+#define ED_DURATION 109
+#define ED_PRESET 110
+#define ED_DURATION_MODE 111
+#define ED_MS_KEY 112
+#define ED_MS_ERASE 113
+#define ED_MS_APPLY 114
+#define ED_POINTS_APPLY 115
+#define ED_ERASER 116
+#define ED_PARAM_SELECT 117
+#define ED_PARAM_ADJUST 118
+#define ED_REPLACE_WAV 119
+#define ED_WAVE_DETAIL 120
+#define ED_MOVE_CLIP 121
+#define ED_VELOCITY 122
+#define ED_OPEN_VIEW 123
+
+#define ED_GRID_TOP 355
+#define ED_GRID_ROWS 10
+#define ED_GRID_ROW_H 9
+#define ED_GRID_BOTTOM (ED_GRID_TOP + ED_GRID_ROWS * ED_GRID_ROW_H - 1)
+#define ED_PATCH_X 16
+#define ED_PATCH_STRIDE 153
+#define ED_PATCH_W 145
+#define ED_PATCH_Y 352
+#define ED_PATCH_ROW_H 47
+#define ED_FILE_ROWS 10
+
+int studio_piano_low = -1;
+int studio_piano_erase = 0;
+const char *editor_length_label(int index) {
+    if (index == 0) return "1/1";
+    if (index == 1) return "1/2";
+    if (index == 2) return "1/4";
+    if (index == 3) return "1/8";
+    if (index == 4) return "1/16";
+    if (index == 5) return "1/32";
+    if (index == 6) return "1/4 DOT";
+    if (index == 7) return "1/8 DOT";
+    if (index == 8) return "1/4 TRI";
+    return "1/8 TRI";
+}
+
+const char *editor_patch_label(int index) {
+    if (index == 0) return "OSC 1 WAVE";
+    if (index == 1) return "OSC 2 WAVE";
+    if (index == 2) return "OSC 1 LEVEL";
+    if (index == 3) return "OSC 2 LEVEL";
+    if (index == 4) return "OSC 2 DETUNE";
+    if (index == 5) return "ATTACK";
+    if (index == 6) return "SUSTAIN";
+    return "RELEASE";
+}
+
+int editor_has_track(void) {
+    return selected_track >= 0 && selected_track < track_count;
+}
+
+int editor_has_synth(void) {
+    return editor_has_track() && tracks[selected_track].type == TRACK_SYNTH;
+}
+
+void editor_button(int id, int arg, int x, int y, int w, int h, const char *label, int style) {
+    studio_button(id, arg, x, y, x + w - 1, y + h - 1, label, style);
+}
+
+void editor_number_label(int value, char *label) {
+    char reversed[10];
+    unsigned digits = 0u, at = 0u;
+    unsigned magnitude = (unsigned)value;
+    if (value < 0) {
+        label[at++] = '-';
+        magnitude = 0u - magnitude;
+    }
+    do {
+        reversed[digits++] = (char)('0' + magnitude % 10u);
+        magnitude /= 10u;
+    } while (magnitude);
+    while (digits) label[at++] = reversed[--digits];
+    label[at] = 0;
+}
+
+void editor_dialog_title(const char *title) {
+    draw_small_text(17, 329, title, UI_INK);
+    editor_button(ED_BACK, 0, 553, 321, 68, 22, "BACK", UI_NORMAL);
+}
+
+void editor_draw_tabs(void) {
+    editor_button(ED_TAB, FOCUS_TIMELINE, 16, 321, 83, 23, "TRACK", focus_mode == FOCUS_TIMELINE ? UI_ACTIVE : UI_NORMAL);
+    editor_button(ED_TAB, FOCUS_NOTES, 105, 321, 89, 23, "PIANO ROLL", focus_mode == FOCUS_NOTES ? UI_ACTIVE : UI_NORMAL);
+    editor_button(ED_TAB, FOCUS_SYNTH, 200, 321, 80, 23, "SYNTH", focus_mode == FOCUS_SYNTH ? UI_ACTIVE : UI_NORMAL);
+    draw_small_text(548, 330, "SYNTH", UI_SYNTH);
+    draw_small_number(590, 330, selected_track + 1, UI_INK);
+}
+
+int editor_piano_low(void) {
+    int low = studio_piano_low;
+    if (low < 0 || note_edit_pitch < low || note_edit_pitch >= low + ED_GRID_ROWS) low = note_edit_pitch - ED_GRID_ROWS / 2;
+    if (low < 0) low = 0;
+    if (low > 128 - ED_GRID_ROWS) low = 128 - ED_GRID_ROWS;
+    studio_piano_low = low;
+    return low;
+}
+
+/* The painted rectangles are the same ones used for note selection/erasing.
+ * A very short note still gets a two-pixel target. */
+int editor_note_bounds(int index, int low, int *left, int *top, int *right) {
+    struct Note *note = &notes[index];
+    unsigned end = note->start + note->length;
+    if (note->track != selected_track || note->pitch < low || note->pitch >= low + ED_GRID_ROWS) return 0;
+    if (end <= view_start_frame || note->start > view_start_frame + view_span_frames) return 0;
+    *left = timeline_x(note->start);
+    *right = timeline_x(end);
+    if (*right <= *left && *left < TL_X1) *right = *left + 1;
+    *top = ED_GRID_TOP + (low + ED_GRID_ROWS - 1 - note->pitch) * ED_GRID_ROW_H;
+    return 1;
+}
+
+void editor_draw_piano(void) {
+    int row, pitch, x, y, i, left, right, low = editor_piano_low();
+    editor_button(ED_ERASER, 0, 15, 355, 41, 19, "DRAW", studio_piano_erase ? UI_NORMAL : UI_ACTIVE);
+    editor_button(ED_ERASER, 1, 60, 355, 43, 19, "ERASE", studio_piano_erase ? UI_ACTIVE : UI_NORMAL);
+    editor_button(ED_DURATION, 0, 15, 379, 88, 20, "DURATION", UI_NORMAL);
+    draw_small_number(17, 406, (int)ms_from_frames(note_edit_length), UI_INK);
+    draw_small_text(65, 406, "MS", UI_MUTED);
+    draw_small_text(15, 430, "VEL", UI_MUTED);
+    editor_button(ED_VELOCITY, -5, 36, 423, 18, 20, "-", note_edit_velocity > 1 ? UI_NORMAL : UI_DISABLED);
+    draw_small_number(57, 430, note_edit_velocity, UI_INK);
+    editor_button(ED_VELOCITY, 5, 85, 423, 18, 20, "+", note_edit_velocity < 127 ? UI_NORMAL : UI_DISABLED);
+    draw_small_text(363, 329, "WHEEL TO SCROLL PITCH", UI_MUTED);
+
+    for (row = 0; row < ED_GRID_ROWS; ++row) {
+        int sharp;
+        pitch = low + ED_GRID_ROWS - 1 - row;
+        y = ED_GRID_TOP + row * ED_GRID_ROW_H;
+        sharp = pitch % 12 == 1 || pitch % 12 == 3 || pitch % 12 == 6 || pitch % 12 == 8 || pitch % 12 == 10;
+        narm_fill_rect(108, y, TL_X0 - 3, y + ED_GRID_ROW_H - 2,
+                       pitch == note_edit_pitch ? UI_ACCENT : sharp ? UI_BG : UI_SURFACE);
+        draw_pitch_label(110, y, pitch, pitch == note_edit_pitch ? UI_BG : UI_INK);
+        narm_fill_rect(TL_X0, y, TL_X1, y + ED_GRID_ROW_H - 1, sharp ? UI_BG : UI_SURFACE);
+        narm_line(TL_X0, y + ED_GRID_ROW_H - 1, TL_X1, y + ED_GRID_ROW_H - 1, UI_BORDER);
+    }
+    for (i = 1; i < 8; ++i) {
+        x = TL_X0 + (TL_X1 - TL_X0) * i / 8;
+        narm_line(x, ED_GRID_TOP, x, ED_GRID_BOTTOM, UI_GRID);
+    }
+    for (i = 0; i < note_count; ++i) {
+        unsigned color;
+        if (!editor_note_bounds(i, low, &left, &y, &right)) continue;
+        color = notes[i].pitch == note_edit_pitch && playhead_frame >= notes[i].start &&
+                playhead_frame < notes[i].start + notes[i].length ? UI_INK : UI_SYNTH;
+        narm_fill_rect(left, y + 1, right, y + ED_GRID_ROW_H - 2, color);
+    }
+}
+
+int editor_patch_value(struct SynthPatch *patch, int index) {
+    if (index == 0) return patch->wave1;
+    if (index == 1) return patch->wave2;
+    if (index == 2) return patch->level1;
+    if (index == 3) return patch->level2;
+    if (index == 4) return patch->detune2;
+    if (index == 5) return patch->attack;
+    if (index == 6) return patch->sustain;
+    return patch->release;
+}
+
+void editor_draw_patch(void) {
+    int i;
+    struct SynthPatch *patch = &tracks[selected_track].synth;
+    for (i = 0; i < PARAM_COUNT; ++i) {
+        int x = ED_PATCH_X + (i % 4) * ED_PATCH_STRIDE;
+        int y = ED_PATCH_Y + (i / 4) * ED_PATCH_ROW_H;
+        int value = editor_patch_value(patch, i);
+        char label[12];
+        narm_fill_rect(x, y, x + ED_PATCH_W - 1, y + 40, UI_SURFACE);
+        draw_small_text(x + 7, y + 5, editor_patch_label(i), UI_MUTED);
+        editor_button(ED_PARAM_ADJUST, i * 2, x + 5, y + 16, 26, 21, "-", UI_NORMAL);
+        editor_number_label(value, label);
+        editor_button(ED_PARAM_SELECT, i, x + 35, y + 16, 75, 21, i < 2 ? wave_name(value) : label,
+                      selected_param == i ? UI_ACTIVE : UI_NORMAL);
+        editor_button(ED_PARAM_ADJUST, i * 2 + 1, x + 114, y + 16, 26, 21, "+", UI_NORMAL);
+    }
+}
+
+void editor_draw_track(void) {
+    if (!editor_has_track()) {
+        draw_small_text(20, 334, "NO TRACK SELECTED", UI_MUTED);
+        editor_button(ED_ADD_TRACK, -1, 20, 365, 116, 30, "+ ADD TRACK", track_count >= MAX_TRACKS ? UI_DISABLED : UI_PRIMARY);
+        return;
+    }
+    if (editor_has_synth()) {
+        editor_draw_tabs();
+        if (focus_mode == FOCUS_NOTES) editor_draw_piano();
+        else if (focus_mode == FOCUS_SYNTH) editor_draw_patch();
+        else {
+            draw_small_text(20, 363, "COMPOSE", UI_SYNTH);
+            draw_small_text(20, 384, "PLACE AND ERASE NOTES ON THE PIANO ROLL.", UI_INK);
+            draw_small_text(352, 363, "DESIGN SOUND", UI_SYNTH);
+            draw_small_text(352, 384, "EDIT OSCILLATORS AND ENVELOPES.", UI_INK);
+            editor_button(ED_OPEN_VIEW, FOCUS_NOTES, 20, 407, 122, 27, "OPEN PIANO ROLL", UI_PRIMARY);
+            editor_button(ED_OPEN_VIEW, FOCUS_SYNTH, 352, 407, 122, 27, "EDIT SYNTH", UI_NORMAL);
+        }
+    } else {
+        char duration[12];
+        struct WavInfo *info = &track_wavs[selected_track];
+        draw_small_text(20, 328, "AUDIO CLIP", UI_AUDIO);
+        draw_small_number(91, 328, selected_track + 1, UI_INK);
+        narm_fill_rect(17, 347, 622, 383, UI_SURFACE);
+        draw_small_text_n(25, 355, track_paths[selected_track][0] ? track_paths[selected_track] : "NO WAV FILE", 70, UI_INK);
+        if (info->valid) {
+            format_time(info->frames, duration);
+            draw_small_text(25, 370, duration, UI_MUTED);
+            draw_small_text(100, 370, info->channels == 2u ? "STEREO" : "MONO", UI_MUTED);
+            draw_small_text(156, 370, "44.1 KHZ", UI_MUTED);
+        }
+        editor_button(ED_REPLACE_WAV, 0, 20, 402, 116, 26, info->valid ? "REPLACE WAV" : "IMPORT WAV", UI_PRIMARY);
+        editor_button(ED_WAVE_DETAIL, 0, 143, 402, 136, 26, "WAVEFORM DETAIL", info->valid ? UI_NORMAL : UI_DISABLED);
+        editor_button(ED_MOVE_CLIP, -1, 289, 402, 141, 26, "< CLIP 250 MS", info->valid ? UI_NORMAL : UI_DISABLED);
+        editor_button(ED_MOVE_CLIP, 1, 438, 402, 141, 26, "CLIP 250 MS >", info->valid ? UI_NORMAL : UI_DISABLED);
+    }
+}
+
+void editor_draw_add(void) {
+    editor_dialog_title("ADD TRACK");
+    narm_fill_rect(16, 352, 313, 440, UI_SURFACE);
+    narm_fill_rect(324, 352, 621, 440, UI_SURFACE);
+    draw_small_text(27, 365, "SYNTH INSTRUMENT", UI_SYNTH);
+    draw_small_text(27, 383, "COMPOSE NOTES AND SHAPE A PATCH.", UI_INK);
+    draw_small_text(335, 365, "WAV AUDIO", UI_AUDIO);
+    draw_small_text(335, 383, "IMPORT A WAV FROM THE SD CARD.", UI_INK);
+    editor_button(ED_ADD_TRACK, 0, 27, 402, 132, 26, "+ ADD SYNTH", track_count >= MAX_TRACKS ? UI_DISABLED : add_choice == 0 ? UI_PRIMARY : UI_NORMAL);
+    editor_button(ED_ADD_TRACK, 1, 335, 402, 132, 26, "BROWSE WAVS", track_count >= MAX_TRACKS ? UI_DISABLED : add_choice == 1 ? UI_PRIMARY : UI_NORMAL);
+}
+
+void editor_draw_files(int project) {
+    int i, count = project ? project_browser_count : browser_count;
+    int first = project ? project_browser_first : browser_first;
+    int selected = project ? project_browser_selected : browser_selected;
+    editor_dialog_title(project ? "OPEN PROJECT / NARMSTUDIO" : "IMPORT WAV / SD CARD ROOT");
+    for (i = 0; i < ED_FILE_ROWS && first + i < count; ++i) {
+        int x = 16 + (i / 5) * 255, y = 347 + (i % 5) * 20;
+        int file = first + i;
+        const char *name = project ? project_browser_names[file] : browser_names[file];
+        editor_button(ED_PICK_FILE, file, x, y, 249, 18, name, file == selected ? UI_ACTIVE : UI_NORMAL);
+    }
+    if (!count) draw_small_text(19, 358, project ? "NO SAVED PROJECTS" : "NO WAV FILES IN SD ROOT", UI_MUTED);
+    editor_button(ED_SCROLL_FILES, -1, 531, 347, 90, 19, "UP", selected > 0 ? UI_NORMAL : UI_DISABLED);
+    editor_button(ED_SCROLL_FILES, 1, 531, 370, 90, 19, "DOWN", selected + 1 < count ? UI_NORMAL : UI_DISABLED);
+    editor_button(ED_OPEN_FILE, 0, 531, 417, 90, 28, project ? "OPEN" : "IMPORT", count ? UI_PRIMARY : UI_DISABLED);
+}
+
+void editor_draw_name(void) {
+    const char *keys = "1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ-_";
+    int i;
+    char key[2];
+    editor_dialog_title("SAVE NEW PROJECT");
+    narm_fill_rect(16, 347, 622, 368, UI_SURFACE);
+    draw_small_text(24, 354, project_name_input_len ? project_name_input : "PROJECT NAME", project_name_input_len ? UI_INK : UI_MUTED);
+    key[1] = 0;
+    for (i = 0; keys[i]; ++i) {
+        key[0] = keys[i];
+        editor_button(ED_NAME_KEY, keys[i], 16 + (i % 13) * 39, 373 + (i / 13) * 24, 35, 21, key, UI_NORMAL);
+    }
+    editor_button(ED_NAME_KEY, ' ', 531, 373, 90, 21, "SPACE", project_name_input_len ? UI_NORMAL : UI_DISABLED);
+    editor_button(ED_NAME_ERASE, 0, 531, 397, 90, 21, "BACKSPACE", project_name_input_len ? UI_NORMAL : UI_DISABLED);
+    editor_button(ED_NAME_SAVE, 0, 531, 421, 90, 21, "SAVE", project_name_input_len ? UI_PRIMARY : UI_DISABLED);
+}
+
+void editor_draw_duration(void) {
+    int i;
+    editor_dialog_title("NOTE DURATION");
+    draw_small_text(16, 350, "PRESETS", UI_MUTED);
+    draw_small_number(73, 350, (int)tempo_bpm, UI_INK);
+    draw_small_text(99, 350, "BPM", UI_MUTED);
+    for (i = 0; i < 10; ++i) {
+        editor_button(ED_PRESET, i, 16 + i * 60, 367, 56, 25, editor_length_label(i),
+                      note_edit_length == musical_length_frames(i) && length_menu_choice == 0 ? UI_ACTIVE : UI_NORMAL);
+    }
+    editor_button(ED_DURATION_MODE, 1, 16, 408, 170, 28, "ENTER MILLISECONDS", length_menu_choice == 1 ? UI_ACTIVE : UI_NORMAL);
+    editor_button(ED_DURATION_MODE, 2, 195, 408, 170, 28, "USE TWO TIMELINE POINTS", length_menu_choice == 2 ? UI_ACTIVE : UI_NORMAL);
+    draw_small_text(398, 418, "CURRENT", UI_MUTED);
+    draw_small_number(450, 418, (int)ms_from_frames(note_edit_length), UI_INK);
+    draw_small_text(510, 418, "MS", UI_MUTED);
+}
+
+void editor_draw_ms(void) {
+    int i;
+    char key[2];
+    editor_dialog_title("EXACT NOTE DURATION / MS");
+    narm_fill_rect(16, 347, 622, 373, UI_SURFACE);
+    draw_small_text(26, 357, length_ms_digits ? length_ms_input : "ENTER MILLISECONDS", length_ms_digits ? UI_INK : UI_MUTED);
+    key[1] = 0;
+    for (i = 0; i < 10; ++i) {
+        int digit = (i + 1) % 10;
+        key[0] = (char)('0' + digit);
+        editor_button(ED_MS_KEY, digit, 16 + i * 60, 380, 56, 24, key, UI_NORMAL);
+    }
+    editor_button(ED_MS_ERASE, 0, 16, 414, 112, 27, "BACKSPACE", length_ms_digits ? UI_NORMAL : UI_DISABLED);
+    editor_button(ED_MS_APPLY, 0, 509, 414, 112, 27, "APPLY", length_ms_digits ? UI_PRIMARY : UI_DISABLED);
+}
+
+void editor_draw_points(void) {
+    char start[12], end[12];
+    editor_dialog_title("NOTE DURATION / TWO POINTS");
+    format_time(length_point_a, start);
+    format_time(playhead_frame, end);
+    draw_small_text(18, 356, "CLICK THE TIMELINE TO SET POINT B.", UI_INK);
+    draw_small_text(18, 383, "A", UI_MUTED);
+    draw_small_text(35, 383, start, UI_INK);
+    draw_small_text(124, 383, "B", UI_MUTED);
+    draw_small_text(141, 383, end, UI_CLOCK);
+    editor_button(ED_POINTS_APPLY, 0, 18, 410, 125, 28, "USE DURATION", playhead_frame == length_point_a ? UI_DISABLED : UI_PRIMARY);
+}
+
+void studio_draw_editor(void) {
+    narm_fill_rect(8, 316, 631, 452, UI_PANEL);
+    narm_line(8, 316, 631, 316, UI_BORDER);
+    if (focus_mode == FOCUS_ADD) editor_draw_add();
+    else if (focus_mode == FOCUS_BROWSER || focus_mode == FOCUS_PROJECT_BROWSER) editor_draw_files(focus_mode == FOCUS_PROJECT_BROWSER);
+    else if (focus_mode == FOCUS_PROJECT_NAME) editor_draw_name();
+    else if (focus_mode == FOCUS_NOTE_LENGTH) editor_draw_duration();
+    else if (focus_mode == FOCUS_MS_INPUT) editor_draw_ms();
+    else if (focus_mode == FOCUS_LENGTH_POINTS) editor_draw_points();
+    else editor_draw_track();
+}
+
+void editor_scroll_files(int delta) {
+    int project = focus_mode == FOCUS_PROJECT_BROWSER;
+    int count = project ? project_browser_count : browser_count;
+    int *selected = project ? &project_browser_selected : &browser_selected;
+    int *first = project ? &project_browser_first : &browser_first;
+    if (!count) return;
+    *selected += delta;
+    if (*selected < 0) *selected = 0;
+    if (*selected >= count) *selected = count - 1;
+    if (*selected < *first) *first = *selected;
+    if (*selected >= *first + ED_FILE_ROWS) *first = *selected - ED_FILE_ROWS + 1;
+}
+
+void editor_adjust_param(int index, int delta) {
+    if (!editor_has_synth() || index < 0 || index >= PARAM_COUNT) return;
+    pause_playback();
+    selected_param = index;
+    while (delta < 0) { adjust_synth_selected(-1); ++delta; }
+    while (delta > 0) { adjust_synth_selected(1); --delta; }
+}
+
+void studio_editor_action(int id, int arg) {
+    if (id == ED_TAB || id == ED_OPEN_VIEW) {
+        if (arg == FOCUS_TIMELINE || editor_has_synth()) focus_mode = arg;
+    } else if (id == ED_BACK) studio_mouse_back();
+    else if (id == ED_ADD_TRACK) {
+        if (track_count >= MAX_TRACKS) return;
+        pause_playback();
+        if (arg < 0) { add_choice = 0; focus_mode = FOCUS_ADD; }
+        else if (arg == 1) open_browser(-1);
+        else if (add_synth_track() >= 0) {
+            ensure_track_visible();
+            focus_mode = FOCUS_NOTES;
+            set_status("SYNTH TRACK ADDED");
+        }
+    } else if (id == ED_PICK_FILE) {
+        if (focus_mode == FOCUS_PROJECT_BROWSER) project_browser_selected = arg;
+        else if (focus_mode == FOCUS_BROWSER) browser_selected = arg;
+    } else if (id == ED_OPEN_FILE) {
+        pause_playback();
+        if (focus_mode == FOCUS_PROJECT_BROWSER) project_browser_accept();
+        else if (focus_mode == FOCUS_BROWSER) browser_accept();
+    } else if (id == ED_SCROLL_FILES) editor_scroll_files(arg);
+    else if (id == ED_NAME_KEY) {
+        if (project_name_input_len + 1 < PROJECT_NAME_MAX && (project_name_input_len || arg != ' ')) {
+            project_name_input[project_name_input_len++] = (char)arg;
+            project_name_input[project_name_input_len] = 0;
+        }
+    } else if (id == ED_NAME_ERASE) {
+        if (project_name_input_len) project_name_input[--project_name_input_len] = 0;
+    } else if (id == ED_NAME_SAVE) {
+        pause_playback();
+        accept_project_name();
+    } else if (id == ED_DURATION) open_note_length_menu();
+    else if (id == ED_PRESET) {
+        musical_length_index = arg;
+        note_edit_length = musical_length_frames(arg);
+        focus_mode = FOCUS_NOTES;
+        set_status("NOTE DURATION SET");
+    } else if (id == ED_DURATION_MODE) {
+        if (arg == 1) begin_ms_input();
+        else {
+            pause_playback();
+            begin_length_points();
+            set_status("CLICK THE TIMELINE TO SET POINT B");
+        }
+    } else if (id == ED_MS_KEY) {
+        if (length_ms_digits < 7) {
+            length_ms_input[length_ms_digits++] = (char)('0' + arg);
+            length_ms_input[length_ms_digits] = 0;
+        }
+    } else if (id == ED_MS_ERASE) {
+        if (length_ms_digits) length_ms_input[--length_ms_digits] = 0;
+    } else if (id == ED_MS_APPLY) accept_ms_input();
+    else if (id == ED_POINTS_APPLY) accept_length_points();
+    else if (id == ED_ERASER) studio_piano_erase = arg;
+    else if (id == ED_VELOCITY) {
+        note_edit_velocity += arg;
+        if (note_edit_velocity < 1) note_edit_velocity = 1;
+        if (note_edit_velocity > 127) note_edit_velocity = 127;
+    }
+    else if (id == ED_PARAM_SELECT) selected_param = arg;
+    else if (id == ED_PARAM_ADJUST) editor_adjust_param(arg / 2, arg % 2 ? 1 : -1);
+    else if (id == ED_REPLACE_WAV && editor_has_track()) {
+        pause_playback();
+        open_browser(selected_track);
+    } else if (id == ED_WAVE_DETAIL && editor_has_track() && track_wavs[selected_track].valid) {
+        int result;
+        pause_playback();
+        waveform_level = (waveform_level + 1) % WAVEFORM_LEVELS;
+        waveform_bucket_frames = waveform_levels[waveform_level];
+        result = build_waveform_cache_for_track(selected_track);
+        if (result < 0) {
+            waveform_loaded_track = -1;
+            waveform_ready = 0;
+            set_status("WAVEFORM CACHE UNAVAILABLE - LIVE MODE");
+        } else set_status("WAVEFORM DETAIL UPDATED");
+    } else if (id == ED_MOVE_CLIP && editor_has_track()) {
+        pause_playback();
+        move_selected_audio_clip(arg);
+        set_status("AUDIO CLIP MOVED");
+    }
+}
+
+int studio_editor_canvas(int x, int y, int button) {
+    int row, i, low;
+    if (focus_mode != FOCUS_NOTES || !editor_has_synth()) return 0;
+    if (!studio_inside(x, y, 108, ED_GRID_TOP, TL_X1, ED_GRID_BOTTOM)) return 0;
+    if (button != NARM_MOUSE_BUTTON_LEFT && button != NARM_MOUSE_BUTTON_RIGHT) return 0;
+    if (x < TL_X0 && button == NARM_MOUSE_BUTTON_RIGHT) return 0;
+    low = editor_piano_low();
+    row = (y - ED_GRID_TOP) / ED_GRID_ROW_H;
+    note_edit_pitch = low + ED_GRID_ROWS - 1 - row;
+    if (x < TL_X0) return 1;
+
+    studio_scrub_to_x(x);
+    for (i = note_count - 1; i >= 0; --i) {
+        int left, top, right;
+        if (!editor_note_bounds(i, low, &left, &top, &right)) continue;
+        if (!studio_inside(x, y, left, top, right, top + ED_GRID_ROW_H - 1)) continue;
+        if (studio_piano_erase || button == NARM_MOUSE_BUTTON_RIGHT) delete_note_index(i);
+        else {
+            playhead_frame = notes[i].start > view_start_frame ? notes[i].start : view_start_frame;
+            set_status("NOTE SELECTED");
+        }
+        return 1;
+    }
+    if (!studio_piano_erase && button == NARM_MOUSE_BUTTON_LEFT) insert_note_here();
+    return 1;
+}
+
+int studio_editor_wheel(int x, int y, int wheel) {
+    if (!wheel || !studio_inside(x, y, 8, 316, 631, 452)) return 0;
+    if (wheel < -8) wheel = -8;
+    if (wheel > 8) wheel = 8;
+    if (focus_mode == FOCUS_BROWSER || focus_mode == FOCUS_PROJECT_BROWSER) {
+        editor_scroll_files(-wheel);
+        return 1;
+    }
+    if (focus_mode == FOCUS_NOTES && studio_inside(x, y, 108, ED_GRID_TOP, TL_X1, ED_GRID_BOTTOM)) {
+        int low = editor_piano_low() + wheel;
+        if (low < 0) low = 0;
+        if (low > 128 - ED_GRID_ROWS) low = 128 - ED_GRID_ROWS;
+        studio_piano_low = low;
+        if (note_edit_pitch < low) note_edit_pitch = low;
+        if (note_edit_pitch >= low + ED_GRID_ROWS) note_edit_pitch = low + ED_GRID_ROWS - 1;
+        return 1;
+    }
+    if (focus_mode == FOCUS_SYNTH && editor_has_synth() && x >= ED_PATCH_X && y >= ED_PATCH_Y) {
+        int col = (x - ED_PATCH_X) / ED_PATCH_STRIDE;
+        int row = (y - ED_PATCH_Y) / ED_PATCH_ROW_H;
+        if (col < 4 && row < 2 && (x - ED_PATCH_X) % ED_PATCH_STRIDE < ED_PATCH_W && (y - ED_PATCH_Y) % ED_PATCH_ROW_H <= 40) {
+            editor_adjust_param(row * 4 + col, wheel);
+            return 1;
+        }
+    }
+    return 0;
+}

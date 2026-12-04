@@ -1,24 +1,30 @@
+/* SRAM placement hints are NARM-only; host fixtures compile this file too. */
+#ifndef __NARM__
+#ifndef __prefer_sram
+#define __prefer_sram
+#endif
+#endif
 /*
  * Minecraft 1.0 GuiMainMenu / GuiButton / FontRenderer reproduction.
  *
- * The fixed 320x240 target and RGB332 quantization are presentation-boundary
- * adaptations. The firmware draws the physical pointer. Without a mouse,
+ * Menu layout uses 320x240 logical units. The Nano GPU draws at 640x480
+ * using the RGB565 menu assets. Without a mouse,
  * arrow keys move the menu's hover position and Enter activates it.
  * The expensive panorama is intentionally disabled for the current milestone;
  * a black presentation placeholder is drawn behind the reproduced menu UI.
  */
 
 #define MC_MENU_SPLASH_BYTES 8192
-#define MC_MENU_BUTTON_200_BYTES 4000
-#define MC_MENU_BUTTON_200_WORDS 1000
-#define MC_MENU_BUTTON_98_BYTES 2000
-#define MC_MENU_BUTTON_98_WORDS 500
-#define MC_MENU_BUTTON_150_BYTES 3040
-#define MC_MENU_BUTTON_150_WORDS 760
-#define MC_MENU_BUTTON_70_BYTES 1440
-#define MC_MENU_BUTTON_70_WORDS 360
-#define MC_MENU_LOGO_BYTES 13728
-#define MC_MENU_LOGO_WORDS 3432
+#define MC_MENU_BUTTON_200_BYTES (4000 * MC_PIXEL_BYTES)
+#define MC_MENU_BUTTON_200_WORDS (1000 * MC_PIXEL_BYTES)
+#define MC_MENU_BUTTON_98_BYTES (2000 * MC_PIXEL_BYTES)
+#define MC_MENU_BUTTON_98_WORDS (500 * MC_PIXEL_BYTES)
+#define MC_MENU_BUTTON_150_BYTES (3040 * MC_PIXEL_BYTES)
+#define MC_MENU_BUTTON_150_WORDS (760 * MC_PIXEL_BYTES)
+#define MC_MENU_BUTTON_70_BYTES (1440 * MC_PIXEL_BYTES)
+#define MC_MENU_BUTTON_70_WORDS (360 * MC_PIXEL_BYTES)
+#define MC_MENU_LOGO_BYTES (13728 * MC_PIXEL_BYTES)
+#define MC_MENU_LOGO_WORDS (3432 * MC_PIXEL_BYTES)
 #define MC_MENU_LOGO_MASK_BYTES 1708
 #define MC_MENU_LOGO_MASK_WORDS 427
 
@@ -84,9 +90,14 @@ void mc_menu_set_cursor_speed(float value)
 
 uint mc_menu_rgb888_to_rgb332(uint color)
 {
+#ifdef MC10_RGB565_ASSETS
+    return MC_GPU_COLOR565 | ((color >> 8) & 0xf800u) |
+           ((color >> 5) & 0x07e0u) | ((color >> 3) & 0x001fu);
+#else
     return (((color >> 16) & 255) >> 5) << 5 |
            (((color >> 8) & 255) >> 5) << 2 |
            ((color & 255) >> 6);
+#endif
 }
 
 int mc_menu_font_has_pixel(int glyph, int column, int row)
@@ -186,9 +197,9 @@ void mc_menu_prepare_glyph_cache(void)
     }
     mc_menu_glyph_cache_ready=1;
 }
-void mc_menu_draw_glyph(int x,int y,int glyph,uint color)
+__prefer_sram void mc_menu_draw_glyph(int x,int y,int glyph,uint color)
 {
-#if defined(MC10_STARTUP_DIAGNOSTIC) || defined(MC10_LEGACY_FONT)
+#if (defined(MC10_STARTUP_DIAGNOSTIC) || defined(MC10_LEGACY_FONT)) && !defined(MC10_NANO_GPU)
     /* Legacy submission throughout, including loading screens and gameplay. */
     mc_menu_draw_glyph_pixels(x,y,glyph,color);
 #else
@@ -200,7 +211,7 @@ void mc_menu_draw_glyph(int x,int y,int glyph,uint color)
 #endif
 }
 
-void mc_menu_draw_string_raw(char *text, int x, int y, uint color)
+__prefer_sram void mc_menu_draw_string_raw(char *text, int x, int y, uint color)
 {
     int index = 0;
     uint glyph;
@@ -279,6 +290,12 @@ void mc_menu_draw_transformed_string(char *text, float x, float y,
     while (text[index] != 0)
     {
         glyph = (uint)text[index] & 255;
+#ifdef MC10_RGB565_ASSETS
+        if (!mc_menu_glyph_cache_ready) mc_menu_prepare_glyph_cache();
+        if (mc_menu_glyph_nonempty[glyph])
+            mc_gpu_rotated_glyph(x+(float)shadow,y+(float)shadow,translate_x,translate_y,
+                                 scale,cosine,sine,&mc_menu_glyph_masks[glyph*2],color);
+#else
         row = 0;
         while (row < 8)
         {
@@ -294,6 +311,7 @@ void mc_menu_draw_transformed_string(char *text, float x, float y,
             }
             row = row + 1;
         }
+#endif
         x = x + (float)((uint)mc_menu_font_metrics[glyph] & 255);
         index = index + 1;
     }
@@ -520,6 +538,15 @@ int mc_menu_load_cached_images(void)
         "mc10/title/logo_rare_310x44",
         &mc_menu_logo_masks[1 * MC_MENU_LOGO_MASK_WORDS],
         MC_MENU_LOGO_MASK_BYTES)) return 0;
+#ifdef MC10_NANO_GPU
+    /* Never modified after loading: drawn without re-hashing. */
+    mc_gpu_static_region(mc_menu_button_200, sizeof(mc_menu_button_200));
+    mc_gpu_static_region(mc_menu_button_98, sizeof(mc_menu_button_98));
+    mc_gpu_static_region(mc_menu_button_150, sizeof(mc_menu_button_150));
+    mc_gpu_static_region(mc_menu_button_70, sizeof(mc_menu_button_70));
+    mc_gpu_static_region(mc_menu_logo_pixels, sizeof(mc_menu_logo_pixels));
+    mc_gpu_static_region(mc_menu_logo_masks, sizeof(mc_menu_logo_masks));
+#endif
     return 1;
 }
 

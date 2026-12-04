@@ -1,0 +1,113 @@
+#ifndef CS_HUD_TCH
+#define CS_HUD_TCH
+
+// cs_hud.tch - what DRIVE LAB's HUD shows, as plain numbers and texts. Pure
+// functions (tests/hud_test.c); car_sim.tc draws them with the art of
+// cs_hud_art.tch, which is included before this file.
+
+// The two panels' corners.
+#define CS_HUD_LEFT_X 12
+#define CS_HUD_RIGHT_X 428
+#define CS_HUD_Y 404
+
+// 0xBBGGRR.
+#define CS_HUD_BLUE 0xff9646u
+#define CS_HUD_YELLOW 0x32c8fau
+#define CS_HUD_RED 0x323cf0u
+#define CS_HUD_DARK_RED 0x222246u
+#define CS_HUD_GREEN 0x60d640u
+#define CS_HUD_GREY 0x746860u
+
+// The ignition sprite: 0 off, 1 on, 2 the starter runs.
+int cs_hud_key(const struct CsCar *c) {
+    if (c->inStarter) return 2;
+    return c->ignition ? 1 : 0;
+}
+
+// The engine speed, rounded to 10, at most five digits.
+int cs_hud_rpm(float rpm) {
+    if (rpm > 99990.0f) return 99990;
+    return (int)(rpm * 0.1f + 0.5f) * 10;
+}
+
+int cs_hud_kmh(float speed) {
+    float kmh = cs_absf(speed) * 3.6f + 0.5f;
+    return kmh > 999.0f ? 999 : (int)kmh;
+}
+
+// A gear's place in csArtBig and csArtGear: N, R, 1 to 6.
+int cs_hud_gear(int gear) { return gear + 1; }
+
+// The rpm bar's right end.
+int cs_hud_rpm_full(float redline) { return (int)redline + 1000; }
+
+// How many of the bar's segments are lit at rpm: those whose middle is below.
+int cs_hud_segments(float rpm, float redline) {
+    int n = (int)(rpm * (float)CS_LAY_SEGMENTS / (float)cs_hud_rpm_full(redline) + 0.5f);
+    if (rpm < 0.0f) return 0;
+    return n > CS_LAY_SEGMENTS ? CS_LAY_SEGMENTS : n;
+}
+
+// A segment's colour: 0 blue, 1 yellow (the 1,200 rpm below the redline), 2 red.
+int cs_hud_zone(int segment, float redline) {
+    if (segment >= cs_hud_segments(redline, redline)) return 2;
+    return segment >= cs_hud_segments(redline - 1200.0f, redline) ? 1 : 0;
+}
+
+// The height of a tyre's bar: its load, 8,000 N for all of it.
+int cs_hud_tyre_fill(float load) {
+    int h = (int)(load * ((float)CS_LAY_TYRE_H / 8000.0f) + 0.01f);
+    if (load < 0.0f) return 0;
+    return h > CS_LAY_TYRE_H ? CS_LAY_TYRE_H : h;
+}
+
+// Its colour: the combined slip (1 is the peak), grey in the air.
+uint cs_hud_tyre_colour(int contact, float slip) {
+    if (!contact) return CS_HUD_GREY;
+    if (slip < 0.8f) return CS_HUD_GREEN;
+    return slip < 1.25f ? CS_HUD_YELLOW : CS_HUD_RED;
+}
+
+// ---- Texts in the chips' font -------------------------------------------------------------
+
+#define CS_HUD_SPACE 4
+
+// The glyph of ch in csArtGlyphs, or -1 when it has none.
+int cs_hud_glyph(int ch) {
+    int i = (ch - 0x25) * 3;
+    if (ch < 0x25 || ch > 'Z' || csArtGlyphs[i + 2] == 0) return -1;
+    return i;
+}
+
+int cs_hud_width(const char *t) {
+    int w = 0;
+    for (int i = 0; t[i]; ++i) {
+        int g = cs_hud_glyph(t[i]);
+        w += g < 0 ? CS_HUD_SPACE : csArtGlyphs[g + 2];
+    }
+    return w;
+}
+
+// A line put together from parts.
+char csHudLine[96];
+int csHudLineLength;
+
+void cs_hud_begin() {
+    csHudLineLength = 0;
+    csHudLine[0] = 0;
+}
+
+void cs_hud_add(const char *t) {
+    for (int i = 0; t[i] && csHudLineLength < 95; ++i) csHudLine[csHudLineLength++] = t[i];
+    csHudLine[csHudLineLength] = 0;
+}
+
+void cs_hud_add_number(int value) {
+    char digits[12];
+    int n = 11;
+    digits[n] = 0;
+    do { digits[--n] = (char)('0' + value % 10); value /= 10; } while (value > 0);
+    cs_hud_add(&digits[n]);
+}
+
+#endif

@@ -1,806 +1,1108 @@
-/* Small 5x7 context menu; the firmware cursor is composited separately. */
-void fmDrawContextMenu()
-{
-    int i;
-    int action;
-    int y;
-    char *label;
-    char *hint;
-    uint background;
-    uint foreground;
-    if (fmMenuOpen == 0) return;
-    fmFillRect(fmMenuX + 3, fmMenuY + 3, fmMenuX + fmMenuWidth + 2, fmMenuY + fmMenuHeight + 2, (uint)1);
-    drawBox(fmMenuX, fmMenuY, fmMenuX + fmMenuWidth - 1, fmMenuY + fmMenuHeight - 1, (uint)15, (uint)0);
-    if (fmMenuActions[0] == 10) drawText("DELETE THIS ITEM?", 96, fmMenuX + 8, fmMenuY + 7, 1, (uint)4);
-    else if (fmMenuTarget >= 0) drawTextMax(fmMenuName, 48, 27, fmMenuX + 8, fmMenuY + 7, 1, (uint)1);
-    else drawText("FOLDER ACTIONS", 96, fmMenuX + 8, fmMenuY + 7, 1, (uint)1);
-    narm_line(fmMenuX + 4, fmMenuY + 17, fmMenuX + fmMenuWidth - 5, fmMenuY + 17, (uint)15);
-    for (i = 0; i < fmMenuCount; i = i + 1)
-    {
-        action = fmMenuActions[i]; label = "CANCEL"; hint = "";
-        if (action == 1) { label = "OPEN / RUN / PLAY"; hint = "ENTER"; }
-        else if (action == 2) { label = "INSPECT BYTES"; }
-        else if (action == 3) { label = "RENAME..."; hint = "E"; }
-        else if (action == 4) { label = "DELETE..."; }
-        else if (action == 5) { label = "NEW FILE..."; hint = "F"; }
-        else if (action == 6) { label = "NEW FOLDER..."; hint = "D"; }
-        else if (action == 7) { label = "REFRESH"; hint = "R"; }
-        else if (action == 8) { label = "PARENT FOLDER"; hint = "BKSP"; }
-        else if (action == 9) { label = "SWITCH FLASH / SD"; hint = "TAB"; }
-        else if (action == 10) { label = "DELETE PERMANENTLY"; }
-        else if (action == 11) { hint = "ESC"; }
-        y = fmMenuY + 20 + i * 15;
-        background = 0; foreground = 1;
-        if (action == 4 || action == 10) foreground = 4;
-        if (i == fmMenuHover) { background = 2; foreground = 0; }
-        fmFillRect(fmMenuX + 3, y, fmMenuX + fmMenuWidth - 4, y + 14, background);
-        drawText(label, 96, fmMenuX + 8, y + 4, 1, foreground);
-        drawText(hint, 96, fmMenuX + fmMenuWidth - 37, y + 4, 1, foreground);
-    }
-    fmMenuDirty = 0;
-}
-
-void fmPresent()
-{
-    fmDrawContextMenu();
-    narm_present();
-}
-
-/* FILEMGR640 UI. Coordinates are native 640x480, and all modes share the
- * firmware VGA4 framebuffer. The player remains visible while browsing or
- * inspecting files. A timer update repaints only its small card. */
-
-int fmNameAudio(char name[], int len)
-{
-    int p;
-    if (len < 4) return 0;
-    p = len - 4;
-    if (name[p] != '.') return 0;
-    if ((name[p + 1] == 'w' || name[p + 1] == 'W') &&
-        (name[p + 2] == 'a' || name[p + 2] == 'A') &&
-        (name[p + 3] == 'v' || name[p + 3] == 'V')) return 1;
-    return 0;
-}
-
-int fmNameImage(char name[], int len)
-{
-    int p;
-    int a;
-    int b;
-    int c;
-    if (len >= 5 && name[len - 5] == '.' &&
-        (name[len - 4] == 'j' || name[len - 4] == 'J') &&
-        (name[len - 3] == 'p' || name[len - 3] == 'P') &&
-        (name[len - 2] == 'e' || name[len - 2] == 'E') &&
-        (name[len - 1] == 'g' || name[len - 1] == 'G')) return 1;
-    if (len < 4) return 0;
-    p = len - 4;
-    if (name[p] != '.') return 0;
-    a = name[p + 1]; b = name[p + 2]; c = name[p + 3];
-    if (a >= 97 && a <= 122) a = a - 32;
-    if (b >= 97 && b <= 122) b = b - 32;
-    if (c >= 97 && c <= 122) c = c - 32;
-    if (a == 'B' && b == 'M' && c == 'P') return 1;
-    if (a == 'P' && (b == 'P' || b == 'G') && c == 'M') return 1;
-    if (a == 'P' && b == 'N' && c == 'G') return 1;
-    if (a == 'J' && b == 'P' && c == 'G') return 1;
-    if (a == 'G' && b == 'I' && c == 'F') return 1;
-    return 0;
-}
-
-int fmNameProgram(char name[], int len)
-{
-    int p;
-    int a;
-    int b;
-    int c;
-    int d;
-    if (len < 5) return 0;
-    p = len - 5;
-    if (name[p] != '.') return 0;
-    a = name[p + 1]; b = name[p + 2]; c = name[p + 3]; d = name[p + 4];
-    if (a >= 97 && a <= 122) a = a - 32;
-    if (b >= 97 && b <= 122) b = b - 32;
-    if (c >= 97 && c <= 122) c = c - 32;
-    if (d >= 97 && d <= 122) d = d - 32;
-    if (a == 'N' && b == 'A' && c == 'R' && d == 'M') return 1;
-    return 0;
-}
-
-/* Small vector icons preserve the same shape in normal and selected rows. */
-void fmIcon(int kind, int x, int y, uint color)
-{
-    if (kind == 1)
-    {
-        fmFillRect(x, y + 2, x + 4, y + 4, color);
-        fmFillRect(x, y + 4, x + 12, y + 10, color);
-        narm_line(x + 1, y + 5, x + 11, y + 5, (uint)1);
-    }
-    else if (kind == 2)
-    {
-        drawBox(x, y + 1, x + 12, y + 10, color, COL_PANEL);
-        narm_line(x + 3, y + 4, x + 5, y + 6, color);
-        narm_line(x + 5, y + 6, x + 3, y + 8, color);
-        narm_line(x + 7, y + 8, x + 10, y + 8, color);
-    }
-    else if (kind == 3)
-    {
-        fmFillRect(x + 4, y + 1, x + 5, y + 9, color);
-        fmFillRect(x + 10, y, x + 11, y + 7, color);
-        narm_line(x + 5, y + 1, x + 10, y, color);
-        fmFillRect(x + 1, y + 8, x + 5, y + 10, color);
-        fmFillRect(x + 7, y + 6, x + 11, y + 8, color);
-    }
-    else if (kind == 4)
-    {
-        drawBox(x, y + 1, x + 12, y + 10, color, COL_PANEL);
-        fmFillRect(x + 8, y + 3, x + 9, y + 4, color);
-        narm_line(x + 1, y + 9, x + 5, y + 5, color);
-        narm_line(x + 5, y + 5, x + 9, y + 9, color);
-        narm_line(x + 8, y + 8, x + 10, y + 6, color);
-    }
-    else
-    {
-        drawBox(x + 2, y, x + 10, y + 11, color, COL_PANEL);
-        narm_line(x + 4, y + 4, x + 8, y + 4, color);
-        narm_line(x + 4, y + 7, x + 8, y + 7, color);
-    }
-}
-
-void fmChip(char text[], int x, int y, int width, uint background, uint foreground)
-{
-    fmFillRect(x, y, x + width - 1, y + 17, background);
-    uiText(text, x + 7, y + 4, foreground);
-}
-
-void fmHeader(char subtitle[])
-{
-    fmFillRect(0, 0, 639, 37, (uint)2);
-    fmFillRect(12, 10, 17, 28, (uint)11);
-    fmFillRect(21, 10, 26, 15, (uint)11);
-    fmFillRect(21, 20, 26, 25, (uint)10);
-    drawText("FILEMGR", 96, 38, 11, 2, (uint)0);
-    uiText(subtitle, 142, 15, (uint)15);
-    if (activeStorage == (uint)0) fmChip("FLASH", 552, 10, 75, (uint)10, (uint)0);
-    else fmChip("SD CARD", 552, 10, 75, (uint)10, (uint)0);
-    narm_line(12, 37, 627, 37, (uint)10);
-}
-
-void drawPathBar()
-{
-    fmFillRect(12, 46, 627, 68, (uint)1);
-    uiText("UP", 20, 52, (uint)11);
-    uiTextN(cwd, 96, 68, 70, 52, (uint)0);
-}
-
-void drawStatus()
-{
-    uint color;
-    char *message;
-    color = (uint)15;
-    message = "READY";
-    if (statusCode == 1) { message = "DIRECTORY OPENED"; color = (uint)9; }
-    else if (statusCode == 2) message = "YOU ARE AT THE ROOT DIRECTORY";
-    else if (statusCode == 3) { message = "DELETE? PRESS DELETE OR X AGAIN TO CONFIRM"; color = (uint)8; }
-    else if (statusCode == 4) { message = "ITEM DELETED"; color = (uint)9; }
-    else if (statusCode == 5) { message = "DELETE FAILED - FOLDER MUST BE EMPTY"; color = (uint)4; }
-    else if (statusCode == 6) { message = "FILE CREATED"; color = (uint)9; }
-    else if (statusCode == 7) { message = "COULD NOT CREATE FILE"; color = (uint)4; }
-    else if (statusCode == 8) { message = "FOLDER CREATED"; color = (uint)9; }
-    else if (statusCode == 9) { message = "COULD NOT CREATE FOLDER"; color = (uint)4; }
-    else if (statusCode == 10) message = "DIRECTORY REFRESHED";
-    else if (statusCode == 11) { message = "THAT ITEM IS NOT A DIRECTORY"; color = (uint)8; }
-    else if (statusCode == 12) { message = "STORAGE ERROR - CHECK DRIVE AND PRESS R"; color = (uint)4; }
-    else if (statusCode == 13) message = "ENTER A NAME, THEN PRESS ENTER TO SAVE";
-    else if (statusCode == 14) { message = "PLEASE ENTER A NAME"; color = (uint)8; }
-    else if (statusCode == 15) message = "CANCELLED";
-    else if (statusCode == 16) { message = "AN ITEM WITH THIS NAME ALREADY EXISTS"; color = (uint)8; }
-    else if (statusCode == 17) { message = "ITEM RENAMED"; color = (uint)9; }
-    else if (statusCode == 18) { message = "RENAME FAILED - ORIGINAL FILE PRESERVED"; color = (uint)4; }
-    else if (statusCode == 19) message = "COPYING TO THE NEW NAME...";
-    else if (statusCode == 20) { message = "PROGRAM LAUNCHED - ALT F2 RETURNS TO FILEMGR"; color = (uint)9; }
-    else if (statusCode == 21) message = "DRIVE CHANGED";
-    else if (statusCode == 22) { message = "THIS IMAGE FORMAT HAS NO PIXEL DECODER"; color = (uint)8; }
-    else if (statusCode == 23) { message = "AUDIO PLAYING - PLAYER CONTROLS BELOW"; color = (uint)9; }
-    else if (statusCode == 24) { message = "AUDIO FAILED - USE AN UNCOMPRESSED PCM WAV"; color = (uint)4; }
-    else if (statusCode == 25) { message = "WAV STREAMING REQUIRES THE SD CARD"; color = (uint)8; }
-    else if (statusCode == 26) message = "AUDIO STOPPED - SPACE RESTARTS THE TRACK";
-    else if (statusCode == 27) message = "AUDIO PAUSED - SPACE RESUMES PLAYBACK";
-    else if (statusCode == 28) { message = "PROGRAM LAUNCH FAILED - CHECK MEMORY AND FILE"; color = (uint)4; }
-    else if (statusCode == 29) message = "PLAYBACK FINISHED - SPACE REPLAYS THE TRACK";
-    /* Confirmation uses the top pixel too; clear the entire owned strip. */
-    fmFillRect(12, 439, 627, 453, COL_BG);
-    if (confirmDelete != 0) fmFillRect(12, 439, 627, 453, (uint)4);
-    uiText(message, 17, 442, color);
-    if (mode == 0 && scanActive != 0) uiText("READING", 569, 442, (uint)15);
-}
-
-void fmFooter(char first[], char second[])
-{
-    drawStatus();
-    drawText(first, 100, 16, 458, 1, (uint)15);
-    drawText(second, 100, 16, 470, 1, (uint)15);
-}
-
-void fmTime(uint frames, uint rate, int x, int y, uint color)
-{
-    uint seconds;
-    uint minutes;
-    uint hours;
-    char out[10];
-    int p;
-    if (rate == 0) rate = 1;
-    seconds = frames / rate;
-    minutes = seconds / (uint)60;
-    hours = minutes / (uint)60;
-    seconds = seconds % (uint)60;
-    minutes = minutes % (uint)60;
-    p = 0;
-    if (hours > 0)
-    {
-        if (hours >= (uint)10) { out[p] = (char)(48 + (int)((hours / (uint)10) % (uint)10)); p = p + 1; }
-        out[p] = (char)(48 + (int)(hours % (uint)10)); p = p + 1;
-        out[p] = ':'; p = p + 1;
-    }
-    out[p] = (char)(48 + (int)(minutes / (uint)10)); p = p + 1;
-    out[p] = (char)(48 + (int)(minutes % (uint)10)); p = p + 1;
-    out[p] = ':'; p = p + 1;
-    out[p] = (char)(48 + (int)(seconds / (uint)10)); p = p + 1;
-    out[p] = (char)(48 + (int)(seconds % (uint)10)); p = p + 1;
-    out[p] = 0;
-    drawText(out, p, x, y, 1, color);
-}
-
-void renderAudioPanel()
-{
-    int width;
-    uint unit;
-    uint color;
-    drawBox(12, 378, 627, 435, (uint)10, (uint)1);
-    color = (uint)11;
-    if (audioPlaying == 0) color = (uint)15;
-    fmFillRect(20, 386, 47, 413, (uint)2);
-    if (audioPlaying != 0)
-    {
-        fmFillRect(28, 393, 31, 406, color);
-        fmFillRect(36, 393, 39, 406, color);
-    }
-    else
-    {
-        narm_line(29, 392, 39, 400, color);
-        narm_line(39, 400, 29, 408, color);
-        narm_line(29, 392, 29, 408, color);
-    }
-    if (audioLoaded == 0)
-    {
-        uiText("AUDIO PLAYER", 58, 385, (uint)0);
-        uiText("SELECT A WAV FILE AND PRESS ENTER", 58, 404, (uint)15);
-        drawText("ONE VOICE  /  PLAYBACK CONTINUES WHILE YOU BROWSE", 96, 58, 423, 1, (uint)15);
-    }
-    else
-    {
-        uiTextN(audioName, 48, 55, 58, 385, (uint)0);
-        if (audioPlaying != 0) uiText("PLAYING", 554, 385, (uint)9);
-        else if (audioPaused != 0) uiText("PAUSED", 562, 385, (uint)8);
-        else if (audioStopped != 0 && audioTotalFrames > 0 && audioCurrentFrame >= audioTotalFrames)
-            uiText("FINISHED", 546, 385, (uint)15);
-        else uiText("STOPPED", 554, 385, (uint)15);
-        fmFillRect(58, 404, 499, 411, (uint)14);
-        width = 0;
-        if (audioTotalFrames > 0)
-        {
-            unit = audioTotalFrames / (uint)440;
-            if (unit > 0) width = (int)(audioCurrentFrame / unit);
-            else width = (int)(audioCurrentFrame * (uint)440 / audioTotalFrames);
-        }
-        if (width > 440) width = 440;
-        if (width < 0) width = 0;
-        if (width > 0) fmFillRect(58, 404, 58 + width, 411, color);
-        fmFillRect(58 + width, 402, 59 + width, 413, (uint)0);
-        fmTime(audioCurrentFrame, audioSampleRate, 514, 405, (uint)0);
-        drawText("/", 96, 561, 405, 1, (uint)15);
-        fmTime(audioTotalFrames, audioSampleRate, 573, 405, (uint)15);
-        if (mode == 2)
-            drawText("SAVE OR CANCEL THE NAME TO USE PLAYBACK CONTROLS", 96, 58, 423, 1, (uint)15);
-        else if (mode == 4)
-            drawText("SPACE PAUSE/PLAY   P STOP   HOME/END START/END   BACKSPACE FOR 10S SEEK", 96, 58, 423, 1, (uint)15);
-        else drawText("SPACE PAUSE/PLAY    P STOP    LEFT/RIGHT SEEK 10S    HOME/END START/END", 96, 58, 423, 1, (uint)15);
-    }
-    audioPanelDirty = 0;
-}
-
-void drawCachedName(int slot, int len, int maxChars, int x, int y, uint color)
-{
-    uiTextN(&cacheNames[slot * 48], len, maxChars, x, y, color);
-}
-
-void drawEntryRow(int row)
-{
-    int entryIndex;
-    int y;
-    int kind;
-    uint color;
-    if (row < 0 || row >= VISIBLE_ROWS) return;
-    if (cacheStatuses[row] == 0) return;
-    entryIndex = cacheStart + row;
-    y = LIST_Y + row * ROW_H;
-    if (entryIndex == selectedIndex)
-    {
-        fmFillRect(17, y - 1, 422, y + 11, (uint)2);
-        fmFillRect(17, y - 1, 19, y + 11, (uint)11);
-    }
-    kind = 0;
-    color = (uint)15;
-    if (cacheTypes[row] == 1) { kind = 1; color = (uint)8; }
-    else if (cachePrograms[row] != 0 || fmNameProgram(&cacheNames[row * 48], cacheLens[row]) != 0) { kind = 2; color = (uint)9; }
-    else if (fmNameAudio(&cacheNames[row * 48], cacheLens[row]) != 0) { kind = 3; color = (uint)11; }
-    else if (fmNameImage(&cacheNames[row * 48], cacheLens[row]) != 0) { kind = 4; color = (uint)13; }
-    fmIcon(kind, 24, y, color);
-    if (entryIndex == selectedIndex) color = (uint)0;
-    drawCachedName(row, cacheLens[row], 43, 43, y + 1, color);
-    if (cacheTypes[row] == 1) drawText(">", 96, 409, y + 2, 1, (uint)8);
-    if (cacheStatuses[row] == 2) drawText("...", 96, 399, y + 2, 1, (uint)8);
-}
-
-void drawEntryRowClean(int row)
-{
-    int y;
-    if (row < 0 || row >= VISIBLE_ROWS) return;
-    y = LIST_Y + row * ROW_H;
-    fmFillRect(17, y - 1, 422, y + 11, (uint)1);
-    drawEntryRow(row);
-}
-
-void drawFileList()
-{
-    int row;
-    int thumbY;
-    int thumbHeight;
-    drawBox(12, 78, 432, 367, (uint)10, (uint)1);
-    uiText("NAME", 24, 83, (uint)15);
-    uiUInt((uint)entryCount, 236, 83, (uint)15);
-    uiText("ITEMS", 276, 83, (uint)15);
-    drawText("ENTER OPEN", 96, 360, 85, 1, (uint)15);
-    narm_line(17, 94, 426, 94, (uint)14);
-    if (scanDone != 0 && entryCount <= 0)
-    {
-        fmIcon(1, 196, 190, (uint)14);
-        uiText("THIS FOLDER IS EMPTY", 140, 215, (uint)15);
-        drawText("F NEW FILE   D NEW FOLDER", 96, 146, 236, 1, (uint)15);
-    }
-    row = 0;
-    while (row < VISIBLE_ROWS) { drawEntryRow(row); row = row + 1; }
-    if (entryCount > VISIBLE_ROWS)
-    {
-        fmFillRect(426, 99, 429, 355, (uint)14);
-        thumbHeight = VISIBLE_ROWS * 256 / entryCount;
-        if (thumbHeight < 12) thumbHeight = 12;
-        thumbY = 99 + scrollIndex * (256 - thumbHeight) / (entryCount - VISIBLE_ROWS);
-        fmFillRect(426, thumbY, 429, thumbY + thumbHeight, (uint)15);
-    }
-}
-
-void drawPreviewLineSmall(int x, int y)
-{
-    char line[22];
-    int i;
-    int ch;
-    i = 0;
-    while (i < 21 && i < (int)previewLen)
-    {
-        ch = (int)previewBuf[i];
-        if (ch < 32 || ch > 126) ch = 46;
-        line[i] = (char)ch;
-        i = i + 1;
-    }
-    line[i] = 0;
-    uiText(line, x, y, (uint)15);
-}
-
-void drawSelectedInfo()
-{
-    int length;
-    int kind;
-    int row;
-    int position;
-    int count;
-    int boundary;
-    uint color;
-    uiText("DETAILS", 454, 85, (uint)15);
-    narm_line(450, 104, 619, 104, (uint)14);
-    if (entryCount <= 0)
-    {
-        uiText("NO SELECTION", 454, 121, (uint)15);
-        return;
-    }
-    if (selectedInfoValid == 0)
-    {
-        uiText("READING FILE INFO...", 454, 121, (uint)15);
-        return;
-    }
-    kind = 0; color = (uint)15;
-    length = strLenLimit(selectedDisplayName, 48);
-    if (selectedType == 1) { kind = 1; color = (uint)8; }
-    else if (selectedIsProgram != 0) { kind = 2; color = (uint)9; }
-    else if (fmNameAudio(selectedDisplayName, length) != 0) { kind = 3; color = (uint)11; }
-    else if (fmNameImage(selectedDisplayName, length) != 0) { kind = 4; color = (uint)13; }
-    fmIcon(kind, 454, 121, color);
-    if (kind == 1) uiText("FOLDER", 476, 122, color);
-    else if (kind == 2) uiText("NARM PROGRAM", 476, 122, color);
-    else if (kind == 3) uiText("WAV AUDIO", 476, 122, color);
-    else if (kind == 4) uiText("IMAGE", 476, 122, color);
-    else uiText("FILE", 476, 122, color);
-    row = 0;
-    position = 0;
-    while (position < length && row < 3)
-    {
-        count = length - position;
-        if (count > 21)
-        {
-            count = 21;
-            boundary = count - 1;
-            while (boundary > 6)
-            {
-                if (selectedDisplayName[position + boundary] == ' ')
-                {
-                    count = boundary;
-                    break;
-                }
-                boundary = boundary - 1;
-            }
-        }
-        uiTextN(&selectedDisplayName[position], count, count, 454, 150 + row * 15, (uint)0);
-        position = position + count;
-        while (position < length && selectedDisplayName[position] == ' ') position = position + 1;
-        row = row + 1;
-    }
-    if (selectedType != 1)
-    {
-        uiText("SIZE", 454, 206, (uint)15);
-        uiUInt(selectedSize, 454, 222, (uint)0);
-        uiText("BYTES", 454, 237, (uint)15);
-    }
-    narm_line(450, 259, 619, 259, (uint)14);
-    if (kind == 1) uiText("ENTER OPEN FOLDER", 454, 274, (uint)8);
-    else if (kind == 2)
-    {
-        uiText("ENTER LAUNCH", 454, 274, (uint)9);
-        drawText("FILEMGR STAYS OPEN", 96, 454, 293, 1, (uint)15);
-        drawText("ALT F2 SWITCHES APPS", 96, 454, 305, 1, (uint)15);
-    }
-    else if (kind == 3)
-    {
-        uiText("ENTER PLAY AUDIO", 454, 274, (uint)11);
-        drawText("PLAYER CONTROLS BELOW", 96, 454, 293, 1, (uint)15);
-    }
-    else if (kind == 4) uiText("ENTER VIEW IMAGE", 454, 274, (uint)13);
-    else
-    {
-        uiText("ENTER INSPECT FILE", 454, 274, (uint)15);
-        drawPreviewLineSmall(454, 297);
-    }
-    drawText("E RENAME   DELETE REMOVE", 96, 454, 345, 1, (uint)15);
-}
-
-void drawSelectedInfoClean()
-{
-    fmFillRect(443, 79, 626, 366, (uint)1);
-    drawSelectedInfo();
-}
-
-void renderBrowser()
-{
-    narm_clear(COL_BG);
-    fmHeader("FILES / PROGRAMS / AUDIO");
-    drawPathBar();
-    drawFileList();
-    drawBox(442, 78, 627, 367, (uint)10, (uint)1);
-    drawSelectedInfo();
-    renderAudioPanel();
-    fmFooter("UP/DOWN MOVE  ENTER OPEN/RUN/PLAY  BACKSPACE PARENT  TAB DRIVE  F FILE  D FOLDER  E RENAME",
-             "CLICK SELECT  DOUBLE CLICK OPEN  RIGHT CLICK MENU  WHEEL SCROLL   ALT F2 SWITCH APP");
-    fmPresent();
-}
-
-void renderBrowserQuickMove()
-{
-    drawEntryRowClean(quickOldSlot);
-    if (quickNewSlot != quickOldSlot) drawEntryRowClean(quickNewSlot);
-    drawSelectedInfoClean();
-    renderAudioPanel();
-    drawStatus();
-    fmPresent();
-}
-
-int hexChar(uint value)
-{
-    if (value < (uint)10) return 48 + (int)value;
-    return 55 + (int)value;
-}
-
-void drawHexByte(uint value, int x, int y, uint color)
-{
-    char hex[3];
-    hex[0] = (char)hexChar((value >> (uint)4) & (uint)15);
-    hex[1] = (char)hexChar(value & (uint)15);
-    hex[2] = 0;
-    uiText(hex, x, y, color);
-}
-
-void drawFileDump()
-{
-    int row;
-    int col;
-    int idx;
-    int ch;
-    drawBox(12, 104, 627, 367, (uint)10, (uint)1);
-    uiText("OFFSET", 24, 113, (uint)15);
-    uiText("HEX BYTES", 126, 113, (uint)15);
-    uiText("TEXT", 442, 113, (uint)15);
-    narm_line(20, 131, 619, 131, (uint)14);
-    if (previewLen == 0 && viewLoading == 0) uiText("EMPTY FILE", 264, 218, (uint)15);
-    row = 0;
-    while (row < 16)
-    {
-        if (row * 8 < (int)previewLen) uiUInt((uint)(viewOffset + row * 8), 24, 141 + row * 13, (uint)14);
-        col = 0;
-        while (col < 8)
-        {
-            idx = row * 8 + col;
-            if (idx < (int)previewLen)
-            {
-                ch = (int)viewBuf[idx] & 255;
-                drawHexByte((uint)ch, 126 + col * 36, 141 + row * 13, (uint)0);
-                if (ch < 32 || ch > 126) ch = 46;
-                drawGlyph(442 + col * 16, 142 + row * 13, 1, ch, (uint)15);
-            }
-            col = col + 1;
-        }
-        row = row + 1;
-    }
-}
-
-void renderFileView()
-{
-    narm_clear(COL_BG);
-    fmHeader("FILE INSPECTOR");
-    drawPathBar();
-    uiTextN(fileViewName, 48, 48, 20, 81, (uint)0);
-    uiText("BYTES", 494, 81, (uint)15);
-    uiUInt(selectedSize, 542, 81, (uint)15);
-    drawFileDump();
-    renderAudioPanel();
-    fmFooter("UP/DOWN OR W/S PREVIOUS/NEXT PAGE    BACKSPACE RETURN TO FILES", "ALT F2 SWITCH APP    ALT F3 RUN MODE    ALT F4 CLOSE");
-    fmPresent();
-}
-
-void drawImageFormatName(int x, int y, uint color)
-{
-    if (imageType == 1) uiText("PNG", x, y, color);
-    else if (imageType == 2) uiText("JPEG", x, y, color);
-    else if (imageType == 3) uiText("GIF", x, y, color);
-    else if (imageType == 4) uiText("BMP", x, y, color);
-    else if (imageType == 5) uiText("PPM", x, y, color);
-    else if (imageType == 6) uiText("PGM", x, y, color);
-}
-
-void drawImageOverlay()
-{
-    uint zoom;
-    fmHeader("IMAGE VIEWER");
-    fmFillRect(12, 46, 627, 68, (uint)1);
-    drawImageFormatName(20, 52, (uint)13);
-    uiUInt((uint)imageWidth, 86, 52, (uint)0);
-    uiText("X", 142, 52, (uint)15);
-    uiUInt((uint)imageHeight, 158, 52, (uint)0);
-    uiText("ZOOM", 489, 52, (uint)15);
-    zoom = (uint)imageScale * (uint)100 / (uint)256;
-    uiUInt(zoom, 537, 52, (uint)0);
-    uiText("%", 594, 52, (uint)15);
-    fmFillRect(0, 368, 639, 479, COL_BG);
-    renderAudioPanel();
-    fmFooter("W A S D PAN    I/K ZOOM IN/OUT    ENTER FIT IMAGE    BACKSPACE RETURN TO FILES", "ALT F2 SWITCH APP    ALT F3 RUN MODE    ALT F4 CLOSE");
-}
-
-void drawImagePlaceholder()
-{
-    drawBox(116, 131, 523, 303, (uint)10, (uint)1);
-    uiText("IMAGE PREVIEW UNAVAILABLE", 148, 162, (uint)0);
-    if (imageDrawError != 0) uiText("THE IMAGE COULD NOT BE READ", 148, 198, (uint)4);
-    else uiText("NO DECODER FOR THIS IMAGE FORMAT", 148, 198, (uint)8);
-    drawText("SUPPORTED: PNG, JPEG, BMP, PPM P6, PGM P5", 96, 148, 235, 1, (uint)15);
-    drawText("BACKSPACE RETURNS TO YOUR FILES", 96, 148, 264, 1, (uint)15);
-}
-
-void drawImageCacheStatus()
-{
-    int width;
-    drawBox(116, 131, 523, 303, (uint)10, (uint)1);
-    uiText("PREPARING IMAGE", 148, 162, (uint)0);
-    if (imageCacheError != 0)
-    {
-        if (imageCodecError == 2) drawText("UNSUPPORTED IMAGE VARIANT", 96, 148, 202, 1, (uint)4);
-        else if (imageCodecError == 3) drawText("IMAGE READ OR WRITE FAILED", 96, 148, 202, 1, (uint)4);
-        else if (imageCodecError == 4) drawText("IMAGE CHECKSUM FAILED", 96, 148, 202, 1, (uint)4);
-        else if (imageCodecError != 0) drawText("INVALID OR TRUNCATED IMAGE", 96, 148, 202, 1, (uint)4);
-        else uiText("IMAGE CACHE FAILED", 148, 202, (uint)4);
-        return;
-    }
-    drawText("BUILDING A ROW CACHE ON THE SELECTED DRIVE", 96, 148, 197, 1, (uint)15);
-    fmFillRect(148, 225, 491, 236, (uint)14);
-    width = 0;
-    if (imageHeight > 0) width = imageCacheBuildY * 344 / imageHeight;
-    if (width > 344) width = 344;
-    if (width > 0) fmFillRect(148, 225, 147 + width, 236, (uint)13);
-    drawText("BACKSPACE CANCELS", 96, 148, 265, 1, (uint)15);
-}
-
-void drawRenderableImage()
-{
-    int y;
-    int y1;
-    int sourceY;
-    int slot;
-    int pendingSlot;
-    int pendingY;
-    int pendingEnd;
-    if (imageCacheReady == 0) return;
-    updateImageLookupTables();
-    pendingSlot = -1;
-    pendingY = IMAGE_TOP;
-    pendingEnd = IMAGE_TOP - 1;
-    y = IMAGE_TOP;
-    while (y < IMAGE_TOP + IMAGE_HEIGHT)
-    {
-        sourceY = imageSrcYTable[y];
-        y1 = y;
-        while (y1 + 1 < IMAGE_TOP + IMAGE_HEIGHT && imageSrcYTable[y1 + 1] == sourceY) y1 = y1 + 1;
-        if (sourceY >= 0 && sourceY < imageHeight)
-        {
-            slot = 0;
-            if (pendingSlot == 0) slot = 1;
-            imageScreenRowValid[slot] = 0;
-            buildImageScreenRowInSlot(sourceY, slot);
-            if (pendingSlot >= 0 && sameImageScreenRows(pendingSlot, slot) != 0) pendingEnd = y1;
-            else
-            {
-                if (pendingSlot >= 0) drawCachedImageRowRuns(pendingSlot, pendingY, pendingEnd);
-                pendingSlot = slot;
-                pendingY = y;
-                pendingEnd = y1;
-            }
-        }
-        else
-        {
-            if (pendingSlot >= 0) drawCachedImageRowRuns(pendingSlot, pendingY, pendingEnd);
-            pendingSlot = -1;
-        }
-        y = y1 + 1;
-    }
-    if (pendingSlot >= 0) drawCachedImageRowRuns(pendingSlot, pendingY, pendingEnd);
-}
-
-void renderImageView()
-{
-    narm_clear((uint)1);
-    if (imageRenderable != 0)
-    {
-        if (imageDrawError != 0) drawImagePlaceholder();
-        else if (imageCacheReady != 0)
-        {
-            drawRenderableImage();
-            if (imageDrawError != 0) drawImagePlaceholder();
-        }
-        else drawImageCacheStatus();
-    }
-    else drawImagePlaceholder();
-    drawImageOverlay();
-    fmPresent();
-}
-
-void fmEditField()
-{
-    int cursorX;
-    fmFillRect(81, 199, 558, 237, (uint)1);
-    uiTextN(editName, editLen, 47, 92, 213, (uint)0);
-    cursorX = 92 + editLen * 8;
-    if (cursorX > 545) cursorX = 545;
-    fmFillRect(cursorX, 225, cursorX + 6, 226, (uint)11);
-}
-
-void renderNameEdit()
-{
-    narm_clear(COL_BG);
-    fmHeader("NAME EDITOR");
-    drawPathBar();
-    drawBox(64, 116, 575, 334, (uint)10, (uint)1);
-    fmFillRect(65, 117, 574, 154, (uint)2);
-    if (createMode == 1) uiText("CREATE A NEW FILE", 82, 131, (uint)0);
-    else if (createMode == 2) uiText("CREATE A NEW FOLDER", 82, 131, (uint)0);
-    else uiText("RENAME SELECTED ITEM", 82, 131, (uint)0);
-    uiText("NAME", 82, 177, (uint)15);
-    drawBox(80, 198, 559, 238, (uint)11, (uint)1);
-    fmEditField();
-    fmChip("ENTER SAVE", 82, 261, 106, (uint)10, (uint)0);
-    fmChip("ESC CANCEL", 202, 261, 106, (uint)14, (uint)0);
-    drawText("BACKSPACE EDITS. EMPTY NAME + BACKSPACE CANCELS", 96, 82, 301, 1, (uint)15);
-    renderAudioPanel();
-    fmFooter("TYPE A NAME    ENTER SAVE    BACKSPACE DELETE A CHARACTER", "ALT F2 SWITCH APP    ALT F3 RUN MODE    ALT F4 CLOSE");
-    fmPresent();
-}
-
-void renderNameEditQuick()
-{
-    fmEditField();
-    renderAudioPanel();
-    drawStatus();
-    fmPresent();
-}
-
-void renderRenameProgress()
-{
-    uint unit;
-    int width;
-    narm_clear(COL_BG);
-    fmHeader("RENAMING FILE");
-    drawPathBar();
-    drawBox(64, 116, 575, 334, (uint)10, (uint)1);
-    uiText("COPYING TO THE NEW NAME", 82, 143, (uint)0);
-    uiTextN(editName, editLen, 47, 82, 177, (uint)11);
-    uiText("COPIED", 82, 211, (uint)15);
-    uiUInt((uint)renameOffset, 146, 211, (uint)0);
-    uiText("OF", 284, 211, (uint)15);
-    uiUInt(renameSize, 316, 211, (uint)0);
-    uiText("BYTES", 486, 211, (uint)15);
-    fmFillRect(82, 242, 557, 255, (uint)14);
-    width = 0;
-    if (renameSize > 0)
-    {
-        unit = renameSize / (uint)476;
-        if (unit > 0) width = (int)((uint)renameOffset / unit);
-        else width = (int)((uint)renameOffset * (uint)476 / renameSize);
-    }
-    if (width > 476) width = 476;
-    if (width > 0) fmFillRect(82, 242, 81 + width, 255, (uint)11);
-    drawText("THE ORIGINAL IS REMOVED ONLY AFTER THE COPY SUCCEEDS", 96, 82, 293, 1, (uint)15);
-    renderAudioPanel();
-    fmFooter("PLEASE WAIT WHILE THE FILE IS COPIED", "ALT F2 SWITCH APP    ALT F3 RUN MODE    ALT F4 CLOSE");
-    fmPresent();
-}
-
-void render()
-{
-    if (fmMenuOpen != 0 && fmMenuTargetValid() == 0) fmDismissMenu();
-    if (fmMenuOpen != 0 && dirty != 0) quickMoveDirty = 0;
-    if (dirty == 0 && fmMenuDirty != 0 && fmMenuOpen != 0)
-    {
-        if (audioPanelDirty != 0) renderAudioPanel();
-        fmPresent();
-        return;
-    }
-    if (dirty == 0)
-    {
-        if (audioPanelDirty != 0)
-        {
-            renderAudioPanel();
-            fmPresent();
-        }
-        return;
-    }
-    if (mode == 0)
-    {
-        if (quickMoveDirty != 0) renderBrowserQuickMove();
-        else renderBrowser();
-    }
-    else if (mode == 1) renderFileView();
-    else if (mode == 3) renderRenameProgress();
-    else if (mode == 4) renderImageView();
-    else
-    {
-        if (nameEditQuickDirty != 0) renderNameEditQuick();
-        else renderNameEdit();
-    }
-    quickMoveDirty = 0;
-    nameEditQuickDirty = 0;
-    dirty = 0;
-}
+/* FILEMGR user interface: layout, widgets, partial repaint and views.
+ *
+ * The screen is split into regions. Input marks regions (or single list
+ * rows) dirty, and render() repaints only those on top of the previous
+ * frame; a full clear happens only when the view itself changes. Every
+ * clickable thing is a widget in one table that both drawing and mouse
+ * hit testing use, so they cannot disagree.
+ */
+
+void fmInvalidate(int regions) { fmRegions = fmRegions | regions; }
+void fmInvalidateAll() { fmFull = 1; }
+
+int fmRowVisible(int pos) { return pos >= scrollTop && pos < scrollTop + VISIBLE_ROWS; }
+
+void fmInvalidateRowPos(int pos)
+{
+    if (fmRowVisible(pos)) fmRowMask = fmRowMask | (1u << (uint)(pos - scrollTop));
+}
+
+void fmInvalidateEntry(int id)
+{
+    if (id >= 0) fmInvalidateRowPos(fmPositionOf(id));
+}
+
+/* ---- Text for widgets, hints and status ------------------------------- */
+
+char *fmActionLabel(int action)
+{
+    if (action == A_UP) return "Up";
+    if (action == A_REFRESH) return "Refresh";
+    if (action == A_NEW_FOLDER) return "New folder";
+    if (action == A_NEW_FILE) return "New file";
+    if (action == A_RENAME) return "Rename";
+    if (action == A_DELETE) return "Delete";
+    if (action == A_FLASH) return "Flash";
+    if (action == A_SD) return "SD card";
+    if (action == A_BACK) return "Back";
+    if (action == A_ZOOM_OUT) return "-";
+    if (action == A_ZOOM_IN) return "+";
+    if (action == A_FIT) return "Fit";
+    if (action == A_ACTUAL) return "1:1";
+    if (action == A_EDIT) return "Edit";
+    if (action == A_CUT) return "Cut";
+    if (action == A_COPY) return "Copy";
+    if (action == A_PASTE) return "Paste";
+    if (action == A_SAVE) return "Save";
+    if (action == A_TEXT) return "Text";
+    if (action == A_HEX) return "Hex";
+    if (action == A_DISCARD) return "Don't save";
+    if (action == A_CANCEL) return "Cancel";
+    return "";
+}
+
+char *fmOpenLabel(int kind)
+{
+    if (kind == FM_ICON_PROGRAM) return "Run";
+    if (kind == FM_ICON_AUDIO) return "Play";
+    if (kind == FM_ICON_IMAGE) return "View";
+    return "Open";
+}
+
+char *fmHint(int action)
+{
+    if (action == A_UP) return "Go up one folder  (Backspace)";
+    if (action == A_REFRESH) return "Read this folder again  (R)";
+    if (action == A_NEW_FOLDER) return "Create a folder here  (D)";
+    if (action == A_NEW_FILE) return "Create an empty file here  (F)";
+    if (action == A_RENAME) return "Rename the selected item  (E)";
+    if (action == A_DELETE) return "Delete the selected item  (Del)";
+    if (action == A_FLASH) return "Show the internal flash drive  (Tab)";
+    if (action == A_SD) return "Show the SD card  (Tab)";
+    if (action == A_BACK) return "Back to the file list  (Esc)";
+    if (action == A_EDIT) return "Edit the file as text or hex";
+    if (action == A_CUT) return "Cut: move the item when you paste  (Ctrl+X)";
+    if (action == A_COPY) return "Copy the item  (Ctrl+C)";
+    if (action == A_PASTE) return "Paste into this folder  (Ctrl+V)";
+    if (action == A_SAVE) return "Save the file  (Ctrl+S)";
+    if (action == A_TEXT) return "Edit as text";
+    if (action == A_HEX) return "Edit as bytes  (Tab switches hex/text typing)";
+    if (action == A_ZOOM_OUT) return "Zoom out  (K or wheel)";
+    if (action == A_ZOOM_IN) return "Zoom in  (I or wheel)";
+    if (action == A_FIT) return "Fit the image to the screen  (Enter)";
+    if (action == A_ACTUAL) return "Show the image at its actual size";
+    if (action == A_OPEN) return "Open the selected item  (Enter or double-click)";
+    if (action == A_PLAY) return "Play or pause  (Space)";
+    if (action == A_STOP) return "Stop playback  (P)";
+    if (action >= A_CRUMB && action < A_MENU) return "Go to this folder";
+    return "";
+}
+
+char *fmStatusText(int code)
+{
+    if (code == 2) return "You are at the top of the drive";
+    if (code == 4) return "Deleted";
+    if (code == 5) return "Couldn't delete it. A folder must be empty first.";
+    if (code == 6) return "File created";
+    if (code == 7) return "Couldn't create the file";
+    if (code == 8) return "Folder created";
+    if (code == 9) return "Couldn't create the folder";
+    if (code == 10) return "Folder reloaded";
+    if (code == 11) return "That item is not a folder";
+    if (code == 12) return "Storage error. Check the drive, then press Refresh.";
+    if (code == 13) return "Type a name, then press Enter";
+    if (code == 14) return "Please enter a name";
+    if (code == 15) return "Cancelled";
+    if (code == 16) return "An item with this name already exists";
+    if (code == 17) return "Renamed";
+    if (code == 18) return "Rename failed. The original was kept.";
+    if (code == 19) return "Copying to the new name...";
+    if (code == 20) return "Program started. Alt+F2 switches back here.";
+    if (code == 22) return "GIF images can't be shown yet";
+    if (code == 23) return "Playing";
+    if (code == 24) return "Couldn't play it. Use an uncompressed PCM WAV.";
+    if (code == 25) return "WAV playback needs the SD card";
+    if (code == 26) return "Playback stopped";
+    if (code == 27) return "Paused";
+    if (code == 28) return "The program couldn't start. Check memory and the file.";
+    if (code == 29) return "Playback finished";
+    if (code == 30) return "This name is too long to change here";
+    if (code == 31) return "Showing the first 1024 items";
+    if (code == 40) return "Pasted";
+    if (code == 41) return "Moved";
+    if (code == 42) return "Folder deleted";
+    if (code == 43) return "Some items couldn't be copied or moved";
+    if (code == 44) return "Some items couldn't be deleted";
+    if (code == 45) return "Stopped. Some items may already be done.";
+    if (code == 46) return "A folder can't be pasted inside itself";
+    if (code == 47) return "The path would be too long";
+    if (code == 48) return "Cut or copy something first";
+    if (code == 49) return "It's already in this folder";
+    if (code == 50) return "Copied. Open a folder and paste it there.";
+    if (code == 51) return "Cut. Open a folder and paste to move it.";
+    if (code == 52) return "Saved";
+    if (code == 53) return "Couldn't save. The original file is unchanged.";
+    if (code == 54) return "Larger than 256 KB: shown read-only";
+    if (code == 55) return "The file can't grow beyond 256 KB";
+    if (code == 56) return "This file is read-only here";
+    if (code == 57) return "Couldn't read the whole file";
+    if (code == 58) return "Couldn't replace the file. Your text is in the copy ending in ~";
+    return "";
+}
+
+uint fmStatusColor(int code)
+{
+    if (code == 5 || code == 7 || code == 9 || code == 12 || code == 18 || code == 24 || code == 28 ||
+        code == 43 || code == 44 || code == 53 || code == 57 || code == 58) return C_DANGER;
+    if (code == 14 || code == 16 || code == 22 || code == 25 || code == 30 || code == 31 || code == 45 ||
+        code == 46 || code == 47 || code == 48 || code == 49 || code == 54 || code == 55 || code == 56) return C_WARN;
+    if (code == 4 || code == 6 || code == 8 || code == 17 || code == 20 || code == 23 || code == 40 ||
+        code == 41 || code == 42 || code == 52) return C_OK;
+    return C_TEXT;
+}
+
+char *fmKindName(int kind)
+{
+    if (kind == FM_ICON_FOLDER) return "Folder";
+    if (kind == FM_ICON_PROGRAM) return "NARM program";
+    if (kind == FM_ICON_AUDIO) return "WAV audio";
+    if (kind == FM_ICON_IMAGE) return "Image";
+    if (kind == FM_ICON_TEXT) return "Text file";
+    return "File";
+}
+
+/* ---- Widget table ------------------------------------------------------ */
+
+int fmAddWidget(int action, int x, int y, int w, int h, int region, int style, int icon)
+{
+    if (wCount >= W_MAX) return -1;
+    int i = wCount++;
+    wAction[i] = action; wX[i] = x; wY[i] = y; wW[i] = w; wH[i] = h;
+    wRegion[i] = region; wStyle[i] = style; wIcon[i] = icon;
+    wEnabled[i] = 1; wOn[i] = 0; wCrumbStart[i] = 0; wCrumbLen[i] = 0; wIconOnly[i] = 0;
+    return i;
+}
+
+/* Toolbar/normal buttons size themselves from their icon and label. */
+int fmButtonWidth(int action, int icon)
+{
+    char *label = fmActionLabel(action);
+    int w = fmTextWidth(label, fmStrLen(label));
+    if (icon >= 0) w = w + 21;
+    if (w == 0) w = 16;
+    return w + 16;
+}
+
+int fmAddButton(int action, int x, int y, int region, int style, int icon)
+{
+    int h = style == S_TOOL ? 28 : 26;
+    return fmAddWidget(action, x, y, fmButtonWidth(action, icon), h, region, style, icon);
+}
+
+int fmSelectedUsable()
+{
+    if (selectedEntry < 0) return 0;
+    return (fmEntryInfo[selectedEntry] & FM_INFO_TRUNCATED) == 0;
+}
+
+void fmLayoutBrowser()
+{
+    int x = 8;
+    int i = fmAddButton(A_UP, x, 6, REG_TOOLBAR, S_TOOL, FM_ICON_UP);
+    wEnabled[i] = strLenLimit(cwd, 96) > 1;
+    x = x + wW[i] + 4;
+    i = fmAddWidget(A_REFRESH, x, 6, 32, 28, REG_TOOLBAR, S_TOOL, FM_ICON_REFRESH);
+    wIconOnly[i] = 1;
+    x = x + wW[i] + 14;
+    i = fmAddButton(A_NEW_FOLDER, x, 6, REG_TOOLBAR, S_TOOL, FM_ICON_NEW_FOLDER);
+    x = x + wW[i] + 4;
+    i = fmAddButton(A_NEW_FILE, x, 6, REG_TOOLBAR, S_TOOL, FM_ICON_NEW_FILE);
+    x = x + wW[i] + 14;
+    i = fmAddButton(A_CUT, x, 6, REG_TOOLBAR, S_TOOL, FM_ICON_CUT);
+    wEnabled[i] = fmSelectedUsable();
+    x = x + wW[i] + 4;
+    i = fmAddButton(A_COPY, x, 6, REG_TOOLBAR, S_TOOL, FM_ICON_COPY);
+    wEnabled[i] = fmSelectedUsable();
+    x = x + wW[i] + 4;
+    i = fmAddButton(A_PASTE, x, 6, REG_TOOLBAR, S_TOOL, FM_ICON_PASTE);
+    wEnabled[i] = fmClipValid;
+
+    /* Drive switch, then the clickable folder path. */
+    i = fmAddWidget(A_FLASH, 12, 47, fmButtonWidth(A_FLASH, -1), 20, REG_PATH, S_SEGMENT, -1);
+    wOn[i] = activeStorage == (uint)0;
+    x = wX[i] + wW[i];
+    i = fmAddWidget(A_SD, x, 47, fmButtonWidth(A_SD, -1), 20, REG_PATH, S_SEGMENT, -1);
+    wOn[i] = activeStorage != (uint)0;
+    x = x + wW[i] + 10;
+    int len = strLenLimit(cwd, 96);
+    int start = 1;
+    int segment = 0;
+    int first = wCount;
+    int firstX = x;
+    while (start < len && segment < 12) {
+        int end = start;
+        while (end < len && cwd[end] != '/') end = end + 1;
+        int textW = fmTextWidth(&cwd[start], end - start);
+        if (textW > 200) textW = 200;
+        i = fmAddWidget(A_CRUMB + segment, x, 47, textW + 12, 20, REG_PATH, S_CRUMB, -1);
+        if (i < 0) break;
+        wCrumbStart[i] = start; wCrumbLen[i] = end - start;
+        x = x + wW[i] + 12;
+        start = end + 1;
+        segment = segment + 1;
+    }
+    /* A long path keeps its last folders and shows "..." for the rest. */
+    int last = wCount - 1;
+    if (last >= first && wX[last] + wW[last] > 624) {
+        /* Hide crumbs first..hidden; the next one moves to firstX + 34. */
+        int hidden = first;
+        while (hidden + 1 < last && wX[last] + wW[last] - (wX[hidden + 1] - firstX - 34) > 624)
+            hidden = hidden + 1;
+        if (hidden < last) {
+            for (int j = first; j <= hidden; ++j) wEnabled[j] = -1;
+            int shift = wX[hidden + 1] - (firstX + 34);
+            for (int j = hidden + 1; j <= last; ++j) wX[j] = wX[j] - shift;
+        }
+    }
+    if (last >= first) wOn[last] = 1; /* the current folder */
+
+    /* Details actions for the selection. */
+    if (selectedEntry >= 0) {
+        int kind = fmEntryKind(selectedEntry);
+        int half = (DET_W - 26) / 2;
+        int y = 250;
+        i = fmAddWidget(A_OPEN, DET_X + 10, y, DET_W - 20, 26, REG_DETAILS, S_PRIMARY, -1);
+        wEnabled[i] = fmSelectedUsable();
+        if (kind != FM_ICON_FOLDER) {
+            i = fmAddWidget(A_EDIT, DET_X + 10, y + 31, DET_W - 20, 26, REG_DETAILS, S_NORMAL, -1);
+            wEnabled[i] = fmSelectedUsable();
+        }
+        y = 312;
+        i = fmAddWidget(A_CUT, DET_X + 10, y, half, 26, REG_DETAILS, S_NORMAL, -1);
+        wEnabled[i] = fmSelectedUsable();
+        i = fmAddWidget(A_COPY, DET_X + 16 + half, y, half, 26, REG_DETAILS, S_NORMAL, -1);
+        wEnabled[i] = fmSelectedUsable();
+        y = 343;
+        i = fmAddWidget(A_RENAME, DET_X + 10, y, (DET_W - 26) / 2, 26, REG_DETAILS, S_NORMAL, -1);
+        wEnabled[i] = fmSelectedUsable();
+        i = fmAddWidget(A_DELETE, DET_X + 16 + (DET_W - 26) / 2, y, (DET_W - 26) / 2, 26, REG_DETAILS, S_DANGER, -1);
+        wEnabled[i] = fmSelectedUsable();
+    }
+}
+
+void fmLayoutPlayer()
+{
+    if (audioLoaded == 0) return;
+    fmAddWidget(A_PLAY, 16, PLAYER_Y + 7, 36, 36, REG_PLAYER, S_ROUND, audioPlaying ? FM_ICON_PAUSE : FM_ICON_PLAY);
+    fmAddWidget(A_STOP, 58, PLAYER_Y + 11, 28, 28, REG_PLAYER, S_NORMAL, FM_ICON_STOP);
+}
+
+void fmLayoutMenu()
+{
+    for (int k = 0; k < fmMenuCount; ++k)
+        fmAddWidget(A_MENU + k, fmMenuX + 4, fmMenuY + 4 + k * 24, 216, 24, REG_OVERLAY, S_MENU, -1);
+}
+
+void fmLayoutDialog()
+{
+    if (fmJob) { fmAddWidget(A_CANCEL, 384, 278, 96, 28, REG_OVERLAY, S_NORMAL, -1); return; }
+    if (fmOverlay == 3) fmAddWidget(A_DISCARD, 164, 278, 104, 28, REG_OVERLAY, S_NORMAL, -1);
+    fmAddWidget(A_CANCEL, 286, 278, 90, 28, REG_OVERLAY, S_NORMAL, -1);
+    int i = fmAddWidget(A_OK, 384, 278, 96, 28, REG_OVERLAY, fmOverlay == 2 ? S_DANGER : S_PRIMARY, -1);
+    if (fmOverlay == 2) wOn[i] = 1; /* filled red */
+}
+
+void fmLayout()
+{
+    wCount = 0;
+    if (mode == 4) {
+        int i = fmAddButton(A_BACK, 8, 6, REG_TOOLBAR, S_TOOL, FM_ICON_BACK);
+        int x = 632;
+        int action = A_ACTUAL;
+        while (action >= A_ZOOM_OUT) {
+            int w = fmButtonWidth(action, -1);
+            if (w < 34) w = 34;
+            x = x - w;
+            i = fmAddWidget(action, x, 6, w, 28, REG_TOOLBAR, S_TOOL, -1);
+            wEnabled[i] = imageCacheReady != 0 && imageCacheError == 0;
+            x = x - 4;
+            action = action - 1;
+        }
+        return;
+    }
+    if (mode == 1) {
+        if (fmOverlay == 3) fmLayoutDialog();
+        fmAddButton(A_BACK, 8, 6, REG_TOOLBAR, S_TOOL, FM_ICON_BACK);
+        int w = fmButtonWidth(A_SAVE, FM_ICON_SAVE);
+        int i = fmAddButton(A_SAVE, 632 - w, 6, REG_TOOLBAR, S_TOOL, FM_ICON_SAVE);
+        wEnabled[i] = fmEdModified && fmEdWhole;
+        int hw = fmButtonWidth(A_HEX, -1);
+        int tw = fmButtonWidth(A_TEXT, -1);
+        i = fmAddWidget(A_HEX, 632 - w - 14 - hw, 9, hw, 22, REG_TOOLBAR, S_SEGMENT, -1);
+        wOn[i] = fmEdHex;
+        i = fmAddWidget(A_TEXT, 632 - w - 14 - hw - tw, 9, tw, 22, REG_TOOLBAR, S_SEGMENT, -1);
+        wOn[i] = !fmEdHex;
+        wEnabled[i] = fmEdWhole;
+        fmLayoutPlayer();
+        return;
+    }
+    /* Dialogs come first; the browser below still draws but ignores the mouse. */
+    if (mode == 2 || fmOverlay == 2 || fmJob) fmLayoutDialog();
+    if (fmOverlay == 1) fmLayoutMenu();
+    fmLayoutBrowser();
+    fmLayoutPlayer();
+}
+
+int fmModal() { return mode == 2 || fmOverlay >= 2 || fmJob; }
+
+int fmWidgetAt(int x, int y)
+{
+    int modal = fmModal();
+    for (int i = 0; i < wCount; ++i) {
+        if (modal && wRegion[i] != REG_OVERLAY) continue;
+        if (wEnabled[i] > 0 && fmInside(x, y, wX[i], wY[i], wW[i], wH[i])) return i;
+    }
+    return -1;
+}
+
+int fmWidgetFor(int action)
+{
+    for (int i = 0; i < wCount; ++i) if (wAction[i] == action) return i;
+    return -1;
+}
+
+/* ---- Widget drawing ---------------------------------------------------- */
+
+void fmDrawWidget(int i)
+{
+    int x = wX[i];
+    int y = wY[i];
+    int w = wW[i];
+    int h = wH[i];
+    int style = wStyle[i];
+    int action = wAction[i];
+    int hot = i == fmHot && wEnabled[i] > 0;
+    int down = hot && i == fmPressed;
+    if (wEnabled[i] < 0) return;
+    uint ink = wEnabled[i] ? C_TEXT : C_SHADOW;
+    char *label = fmActionLabel(action);
+    if (style == S_TOOL) {
+        if (down) fmBox(x, y, w, h, C_SELECT, C_ACCENT);
+        else if (hot) fmBox(x, y, w, h, C_HOT, C_BORDER);
+    } else if (style == S_NORMAL) {
+        fmBox(x, y, w, h, down ? C_SELECT : (hot ? C_HOT : C_PANEL), hot ? C_ACCENT : C_BORDER);
+    } else if (style == S_PRIMARY) {
+        if (!wEnabled[i]) fmBox(x, y, w, h, C_HEADER, C_BORDER);
+        else { fmBox(x, y, w, h, down || hot ? C_ACCENT_DARK : C_ACCENT, C_ACCENT_DARK); ink = C_WHITE; }
+    } else if (style == S_DANGER) {
+        if (wOn[i] && wEnabled[i]) { fmBox(x, y, w, h, hot ? FM_RGB(185, 28, 28) : C_DANGER, FM_RGB(185, 28, 28)); ink = C_WHITE; }
+        else {
+            fmBox(x, y, w, h, hot ? C_DANGER_SOFT : C_PANEL, hot ? C_DANGER : C_BORDER);
+            if (wEnabled[i]) ink = C_DANGER;
+        }
+    } else if (style == S_SEGMENT) {
+        if (wOn[i]) { fmRect(x, y, w, h, C_ACCENT); ink = C_WHITE; }
+        else fmRect(x, y, w, h, hot ? C_HOT : C_HEADER);
+    } else if (style == S_CRUMB) {
+        if (hot) fmBox(x, y, w, h, C_HOT, C_BORDER);
+        ink = wOn[i] ? C_TEXT : C_ACCENT;
+    } else if (style == S_ROUND) {
+        fmRound(x, y, w, h, hot ? C_ACCENT_DARK : C_ACCENT);
+        fmRect(x + 1, y + 1, 1, 1, C_PANEL); fmRect(x + w - 2, y + 1, 1, 1, C_PANEL);
+        fmRect(x + 1, y + h - 2, 1, 1, C_PANEL); fmRect(x + w - 2, y + h - 2, 1, 1, C_PANEL);
+        fmIcon(wIcon[i], x + (w - 16) / 2, y + (h - 16) / 2);
+        return;
+    } else if (style == S_MENU) {
+        int item = fmMenuActions[action - A_MENU];
+        if (hot) fmRect(x, y, w, h, C_ACCENT);
+        uint color = hot ? C_WHITE : (item == A_DELETE ? C_DANGER : C_TEXT);
+        uint muted = hot ? C_SELECT : C_MUTED;
+        char *text = fmActionLabel(item);
+        char *key = "";
+        if (item == A_OPEN) { text = fmMenuTarget >= 0 ? fmOpenLabel(fmEntryKind(fmMenuTarget)) : "Open"; key = "Enter"; }
+        else if (item == A_CUT) key = "Ctrl+X";
+        else if (item == A_COPY) key = "Ctrl+C";
+        else if (item == A_PASTE) { text = "Paste here"; key = "Ctrl+V"; }
+        else if (item == A_RENAME) { text = "Rename..."; key = "E"; }
+        else if (item == A_DELETE) { text = "Delete..."; key = "Del"; }
+        else if (item == A_NEW_FOLDER) { text = "New folder..."; key = "D"; }
+        else if (item == A_NEW_FILE) { text = "New file..."; key = "F"; }
+        else if (item == A_REFRESH) key = "R";
+        else if (item == A_UP) { text = "Up one folder"; key = "Bksp"; }
+        else if (item == A_FLASH) { text = "Show flash drive"; key = "Tab"; }
+        else if (item == A_SD) { text = "Show SD card"; key = "Tab"; }
+        fmLabel(text, x + 10, y + 4, color);
+        fmTextRight(key, 8, x + w - 10, y + 4, muted);
+        return;
+    }
+    if (action == A_OK) {
+        if (fmOverlay == 2) label = "Delete";
+        else if (fmOverlay == 3) label = "Save";
+        else if (createMode >= 3) label = "Rename";
+        else label = "Create";
+    } else if (action == A_OPEN) label = fmOpenLabel(fmEntryKind(selectedEntry));
+    int textW = fmTextWidth(label, fmStrLen(label));
+    if (wIconOnly[i]) textW = 0;
+    int content = textW + (wIcon[i] >= 0 ? (textW ? 21 : 16) : 0);
+    int cx = style == S_TOOL && textW ? x + 8 : x + (w - content) / 2;
+    if (wIcon[i] >= 0) { fmIcon(wIcon[i], cx, y + (h - 16) / 2); cx = cx + 21; }
+    if (style == S_CRUMB) fmTextFit(&cwd[wCrumbStart[i]], wCrumbLen[i], x + 6, y + 2, w - 12, ink);
+    else if (textW && !wIconOnly[i]) fmLabel(label, cx, y + (h - 16) / 2, ink);
+}
+
+void fmDrawWidgets(int region)
+{
+    for (int i = 0; i < wCount; ++i) if (wRegion[i] == region) fmDrawWidget(i);
+}
+
+/* ---- Browser regions ---------------------------------------------------- */
+
+void fmDrawToolbar()
+{
+    fmRect(0, 0, 640, 40, C_BAR);
+    fmRect(0, 40, 640, 1, C_BORDER);
+    fmDrawWidgets(REG_TOOLBAR);
+    if (mode == 0) {
+        int i = fmWidgetFor(A_REFRESH);
+        if (i >= 0) fmRect(wX[i] + wW[i] + 6, 11, 1, 18, C_BORDER);
+    }
+}
+
+void fmDrawPath()
+{
+    fmBox(8, 44, 624, 26, C_PANEL, C_BORDER);
+    int a = fmWidgetFor(A_FLASH);
+    int b = fmWidgetFor(A_SD);
+    if (a >= 0 && b >= 0) fmRound(wX[a] - 1, 46, wX[b] + wW[b] - wX[a] + 2, 22, C_BORDER);
+    fmDrawWidgets(REG_PATH);
+    /* Separators and the overflow mark. */
+    for (int i = 0; i < wCount; ++i) {
+        if (wStyle[i] != S_CRUMB) continue;
+        if (wEnabled[i] < 0) continue;
+        fmLabel(">", wX[i] - 10, 49, C_SHADOW);
+        if (i > 0 && wStyle[i - 1] == S_CRUMB && wEnabled[i - 1] < 0) fmLabel("...", wX[i] - 34, 49, C_MUTED);
+    }
+    if (strLenLimit(cwd, 96) <= 1) {
+        int sd = fmWidgetFor(A_SD);
+        if (sd >= 0) fmLabel("Top of the drive", wX[sd] + wW[sd] + 14, 49, C_MUTED);
+    }
+}
+
+void fmDrawRow(int row)
+{
+    int pos = scrollTop + row;
+    int y = ROW_Y0 + row * ROW_H;
+    uint bg = C_PANEL;
+    if (pos < fmEntryCount) {
+        int id = fmOrder[pos];
+        if (id == selectedEntry) bg = C_SELECT;
+        else if (pos == fmHotRow) bg = C_HOVER;
+        fmRect(LIST_X + 2, y, SB_X - LIST_X - 4, ROW_H, bg);
+        if (id == selectedEntry) fmRect(LIST_X + 2, y, 3, ROW_H, C_ACCENT);
+        fmIcon(fmEntryKind(id), LIST_X + 10, y + 2);
+        char *name = &fmNames[id * 48];
+        uint ink = (fmEntryInfo[id] & FM_INFO_TRUNCATED) ? C_MUTED : C_TEXT;
+        fmTextFit(name, fmNameLen[id] > 47 ? 47 : fmNameLen[id], NAME_X, y + 2, SIZE_RIGHT - NAME_X - 76, ink);
+        if (fmEntryInfo[id] & FM_INFO_DIR) fmTextRight("Folder", 6, SIZE_RIGHT, y + 2, C_MUTED);
+        else if (fmEntryInfo[id] & FM_INFO_SIZE) {
+            int n = fmFormatSize(fmEntrySize[id]);
+            fmTextRight(fmNumber, n, SIZE_RIGHT, y + 2, C_MUTED);
+        }
+    } else fmRect(LIST_X + 2, y, SB_X - LIST_X - 4, ROW_H, bg);
+}
+
+void fmDrawScrollbar()
+{
+    fmRect(SB_X, SB_Y - 1, SB_W, SB_H + 2, C_PANEL);
+    if (fmEntryCount <= VISIBLE_ROWS) return;
+    fmRound(SB_X + 2, SB_Y, SB_W - 4, SB_H, C_HEADER);
+    int thumb = VISIBLE_ROWS * SB_H / fmEntryCount;
+    if (thumb < 24) thumb = 24;
+    int range = fmEntryCount - VISIBLE_ROWS;
+    int top = SB_Y + (SB_H - thumb) * scrollTop / range;
+    fmRound(SB_X + 2, top, SB_W - 4, thumb, fmHotSpecial == 1 || fmScrollDragging ? C_MUTED : C_SHADOW);
+}
+
+void fmDrawList()
+{
+    fmBox(LIST_X, LIST_Y, LIST_W, LIST_H, C_PANEL, C_BORDER);
+    fmRect(LIST_X + 1, LIST_Y + 1, LIST_W - 2, 22, C_HEADER);
+    fmRect(LIST_X + 1, LIST_Y + 23, LIST_W - 2, 1, C_BORDER);
+    fmLabel("Name", NAME_X, LIST_Y + 4, C_MUTED);
+    fmTextRight("Size", 4, SIZE_RIGHT, LIST_Y + 4, C_MUTED);
+    if (fmEntryCount == 0) {
+        if (fmScanning) fmLabel("Reading folder...", NAME_X, ROW_Y0 + 40, C_MUTED);
+        else {
+            fmIconBig(FM_ICON_FOLDER, LIST_X + LIST_W / 2 - 16, ROW_Y0 + 60);
+            fmTextCenter("This folder is empty", 20, LIST_X, LIST_W, ROW_Y0 + 102, C_TEXT);
+            fmTextCenter("Use New folder or New file to add something.", 44, LIST_X, LIST_W, ROW_Y0 + 124, C_MUTED);
+        }
+        return;
+    }
+    for (int row = 0; row < VISIBLE_ROWS; ++row) fmDrawRow(row);
+    fmDrawScrollbar();
+}
+
+void fmDrawDetails()
+{
+    fmBox(DET_X, LIST_Y, DET_W, LIST_H, C_PANEL, C_BORDER);
+    int x = DET_X + 12;
+    if (selectedEntry < 0) {
+        fmLabel(fmScanning ? "Reading..." : "Nothing selected", x, LIST_Y + 14, C_MUTED);
+        if (!fmScanning) {
+            fmLabel("Click an item to", x, LIST_Y + 44, C_MUTED);
+            fmLabel("see its details.", x, LIST_Y + 62, C_MUTED);
+        }
+        fmDrawWidgets(REG_DETAILS);
+        return;
+    }
+    int id = selectedEntry;
+    int kind = fmEntryKind(id);
+    fmIconBig(kind, x, LIST_Y + 12);
+    char *kindName = fmKindName(kind);
+    fmLabel(kindName, x + 42, LIST_Y + 12, C_MUTED);
+    if (kind == FM_ICON_IMAGE || kind == FM_ICON_TEXT) {
+        /* Show the extension, e.g. "PNG". */
+        char *name = &fmNames[id * 48];
+        int dot = -1;
+        for (int k = 0; k < fmNameLen[id] && k < 47; ++k) if (name[k] == '.') dot = k;
+        if (dot >= 0 && fmNameLen[id] - dot - 1 <= 5) {
+            int n = 0;
+            for (int k = dot + 1; k < fmNameLen[id] && k < 47; ++k) {
+                int c = name[k];
+                if (c >= 97 && c <= 122) c = c - 32;
+                fmTextScratch[n++] = (char)c;
+            }
+            fmText(fmTextScratch, n, x + 42, LIST_Y + 30, C_MUTED);
+        }
+    }
+    /* Name, wrapped over up to three lines. */
+    char *name = &fmNames[id * 48];
+    int len = fmNameLen[id] > 47 ? 47 : fmNameLen[id];
+    int pos = 0;
+    int line = 0;
+    while (pos < len && line < 3) {
+        int w = 0;
+        int end = pos;
+        int lastSpace = -1;
+        while (end < len) {
+            int a = fmCharAdvance((int)name[end], 0);
+            if (w + a > DET_W - 24) break;
+            if (name[end] == ' ') lastSpace = end;
+            w = w + a;
+            end = end + 1;
+        }
+        if (end < len && lastSpace > pos) end = lastSpace + 1;
+        if (line == 2 && end < len) fmTextFit(&name[pos], len - pos, x, LIST_Y + 56 + line * 18, DET_W - 24, C_TEXT);
+        else fmText(&name[pos], end - pos, x, LIST_Y + 56 + line * 18, C_TEXT);
+        pos = end;
+        line = line + 1;
+    }
+    int y = LIST_Y + 120;
+    if (fmEntryInfo[id] & FM_INFO_TRUNCATED) {
+        fmLabel("Name too long to", x, y, C_WARN);
+        fmLabel("open or change.", x, y + 18, C_WARN);
+    } else if (!(fmEntryInfo[id] & FM_INFO_DIR)) {
+        fmLabel("Size", x, y, C_MUTED);
+        if (fmEntryInfo[id] & FM_INFO_SIZE) {
+            int n = fmFormatSize(fmEntrySize[id]);
+            fmText(fmNumber, n, x + 42, y, C_TEXT);
+            if (fmEntrySize[id] >= 1024u) {
+                n = fmFormatGrouped(fmEntrySize[id]);
+                fmNumber[n] = ' '; fmNumber[n + 1] = 'b'; fmNumber[n + 2] = 'y';
+                fmNumber[n + 3] = 't'; fmNumber[n + 4] = 'e'; fmNumber[n + 5] = 's';
+                fmText(fmNumber, n + 6, x, y + 18, C_MUTED);
+            }
+        } else fmLabel("...", x + 42, y, C_MUTED);
+    }
+    if (kind == FM_ICON_PROGRAM && !(fmEntryInfo[id] & FM_INFO_TRUNCATED)) {
+        fmLabel("Runs alongside", x, y + 40, C_MUTED);
+        fmLabel("FILEMGR.", x, y + 58, C_MUTED);
+    } else if (kind == FM_ICON_AUDIO && !(fmEntryInfo[id] & FM_INFO_TRUNCATED)) {
+        fmLabel("Keeps playing", x, y + 40, C_MUTED);
+        fmLabel("while you browse.", x, y + 58, C_MUTED);
+    }
+    fmDrawWidgets(REG_DETAILS);
+}
+
+void fmFormatTime(uint frames, uint rate)
+{
+    if (rate == 0u) rate = 1u;
+    uint seconds = frames / rate;
+    uint minutes = seconds / 60u;
+    seconds = seconds % 60u;
+    int n = fmFormatUInt(minutes);
+    fmTextScratch[0] = 0;
+    for (int i = 0; i < n; ++i) fmTextScratch[i] = fmNumber[i];
+    fmTextScratch[n] = ':';
+    fmTextScratch[n + 1] = (char)(48 + (int)(seconds / 10u));
+    fmTextScratch[n + 2] = (char)(48 + (int)(seconds % 10u));
+    fmTextScratch[n + 3] = 0;
+}
+
+int fmSeekX(uint frame)
+{
+    if (audioTotalFrames == 0u) return 0;
+    uint unit = audioTotalFrames / (uint)SEEK_W;
+    int w = unit > 0u ? (int)(frame / unit) : (int)(frame * (uint)SEEK_W / audioTotalFrames);
+    if (w > SEEK_W) w = SEEK_W;
+    if (w < 0) w = 0;
+    return w;
+}
+
+void fmDrawPlayer()
+{
+    fmBox(8, PLAYER_Y, 624, 50, C_PANEL, C_BORDER);
+    if (audioLoaded == 0) {
+        fmIcon(FM_ICON_AUDIO, 22, PLAYER_Y + 17);
+        fmLabel("Nothing playing", 48, PLAYER_Y + 8, C_TEXT);
+        fmLabel("Double-click a .wav file on the SD card to play it here.", 48, PLAYER_Y + 26, C_MUTED);
+        return;
+    }
+    fmDrawWidgets(REG_PLAYER);
+    fmTextFit(audioName, strLenLimit(audioName, 48), SEEK_X, PLAYER_Y + 6, 420, C_TEXT);
+    char *state = "Stopped";
+    uint stateColor = C_MUTED;
+    if (audioPlaying != 0) { state = "Playing"; stateColor = C_OK; }
+    else if (audioPaused != 0) { state = "Paused"; stateColor = C_WARN; }
+    else if (audioStopped != 0 && audioTotalFrames > 0u && audioCurrentFrame >= audioTotalFrames) state = "Finished";
+    fmTextRight(state, 8, 622, PLAYER_Y + 6, stateColor);
+    uint shown = fmSeekDragging ? fmSeekPreview : audioCurrentFrame;
+    int w = fmSeekX(shown);
+    fmRound(SEEK_X, PLAYER_Y + 31, SEEK_W, 6, C_TRACK);
+    if (w > 1) fmRound(SEEK_X, PLAYER_Y + 31, w, 6, C_ACCENT);
+    fmRound(SEEK_X + w - 3, PLAYER_Y + 27, 7, 14, fmHotSpecial == 2 || fmSeekDragging ? C_ACCENT_DARK : C_ACCENT);
+    fmFormatTime(shown, audioSampleRate);
+    int n = fmStrLen(fmTextScratch);
+    fmTextScratch[n] = ' '; fmTextScratch[n + 1] = '/'; fmTextScratch[n + 2] = ' ';
+    char total[24];
+    for (int i = 0; i < n + 3; ++i) total[i] = fmTextScratch[i];
+    fmFormatTime(audioTotalFrames, audioSampleRate);
+    int m = fmStrLen(fmTextScratch);
+    for (int i = 0; i < m; ++i) total[n + 3 + i] = fmTextScratch[i];
+    fmTextRight(total, n + 3 + m, 622, PLAYER_Y + 26, C_MUTED);
+}
+
+void fmDrawStatus()
+{
+    fmRect(0, STATUS_Y, 640, 24, C_STATUS);
+    fmRect(0, STATUS_Y, 640, 1, C_BORDER);
+    char *text = "";
+    uint color = C_TEXT;
+    if (fmHot >= 0 && fmHot < wCount) {
+        text = fmHint(wAction[fmHot]);
+        color = C_MUTED;
+    }
+    if (text[0] == 0) {
+        text = fmStatusText(statusCode);
+        color = fmStatusColor(statusCode);
+    }
+    if (text[0] == 0) {
+        if (mode == 4) { text = "Drag to move, wheel to zoom"; color = C_MUTED; }
+        else if (mode == 1) { fmEdPosition(fmEdLine); fmEdLine[fmEdPosition(fmEdLine)] = 0; text = fmEdLine; color = C_MUTED; }
+        else if (fmClipValid) { text = fmClipCut ? "Cut item ready: open a folder, then Paste" : "Copied item ready: open a folder, then Paste"; color = C_MUTED; }
+        else { text = "Double-click to open. Right-click for more actions."; color = C_MUTED; }
+    }
+    fmTextFit(text, fmStrLen(text), 10, STATUS_Y + 4, 440, color);
+    if (mode == 0 || mode == 2) {
+        if (fmScanning) fmTextRight("Reading...", 10, 630, STATUS_Y + 4, C_MUTED);
+        else {
+            int n = fmFormatGrouped((uint)fmEntryCount);
+            char *word = fmEntryCount == 1 ? " item" : " items";
+            for (int k = 0; word[k]; ++k) fmNumber[n++] = word[k];
+            fmTextRight(fmNumber, n, 630, STATUS_Y + 4, C_MUTED);
+        }
+    }
+}
+
+/* ---- Overlays ------------------------------------------------------------ */
+
+void fmDrawMenu()
+{
+    int h = fmMenuCount * 24 + 8;
+    fmRect(fmMenuX + 3, fmMenuY + 3, 224, h, C_SHADOW);
+    fmBox(fmMenuX, fmMenuY, 224, h, C_PANEL, C_BORDER);
+    fmDrawWidgets(REG_OVERLAY);
+}
+
+void fmDialogFrame(char *title, uint titleColor)
+{
+    fmRect(154, 154, 340, 164, C_SHADOW);
+    fmBox(150, 150, 340, 164, C_PANEL, C_BORDER);
+    fmRect(151, 151, 338, 30, C_HEADER);
+    fmRect(151, 181, 338, 1, C_BORDER);
+    fmLabel(title, 164, 158, titleColor);
+}
+
+void fmDrawNameDialog()
+{
+    char *title = "New file";
+    if (createMode == 2) title = "New folder";
+    else if (createMode >= 3) title = "Rename";
+    fmDialogFrame(title, C_TEXT);
+    fmLabel("Name", 164, 192, C_MUTED);
+    fmBox(164, 212, 312, 28, C_PANEL, C_ACCENT);
+    int shownStart = 0;
+    while (fmTextWidth(&editName[shownStart], editLen - shownStart) > 296) shownStart = shownStart + 1;
+    if (editFresh && editLen > 0) fmRect(170, 217, fmTextWidth(&editName[shownStart], editLen - shownStart) + 2, 18, C_SELECT);
+    int w = fmText(&editName[shownStart], editLen - shownStart, 171, 218, C_TEXT);
+    fmRect(172 + w, 217, 2, 18, C_ACCENT);
+    if (statusCode == 14 || statusCode == 16 || statusCode == 7 || statusCode == 9 || statusCode == 18)
+        fmTextFit(fmStatusText(statusCode), 60, 164, 248, 312, fmStatusColor(statusCode));
+    else fmLabel("Enter saves, Esc cancels", 164, 248, C_MUTED);
+    fmDrawWidgets(REG_OVERLAY);
+}
+
+void fmDrawConfirm()
+{
+    int id = fmConfirmEntry;
+    int dir = id >= 0 && (fmEntryInfo[id] & FM_INFO_DIR);
+    fmDialogFrame(dir ? "Delete this folder?" : "Delete this file?", C_DANGER);
+    if (id >= 0) {
+        fmIcon(fmEntryKind(id), 164, 196);
+        fmTextFit(&fmNames[id * 48], fmNameLen[id], 188, 196, 290, C_TEXT);
+    }
+    fmLabel("This can't be undone.", 164, 222, C_MUTED);
+    if (dir) fmLabel("Everything inside it is deleted too.", 164, 240, C_MUTED);
+    fmDrawWidgets(REG_OVERLAY);
+}
+
+void fmDrawUnsaved()
+{
+    fmDialogFrame("Save your changes?", C_TEXT);
+    fmIcon(FM_ICON_TEXT, 164, 196);
+    fmTextFit(fileViewName, strLenLimit(fileViewName, 48), 188, 196, 290, C_TEXT);
+    fmLabel("Changes are lost if you don't save them.", 164, 226, C_MUTED);
+    fmDrawWidgets(REG_OVERLAY);
+}
+
+void fmDrawJob()
+{
+    char *title = fmJob == JOB_DELETE ? "Deleting" : (fmJobMove ? "Moving" : "Copying");
+    fmDialogFrame(title, C_TEXT);
+    fmTextFit(fmJobName, fmJobNameLen, 164, 196, 312, C_TEXT);
+    fmRound(164, 224, 312, 10, C_TRACK);
+    int w = 0;
+    if (fmJobFile && fmJobFileSize > 0u) {
+        uint unit = fmJobFileSize / 312u;
+        w = unit > 0u ? (int)(fmJobFileDone / unit) : (int)(fmJobFileDone * 312u / fmJobFileSize);
+        if (w > 312) w = 312;
+    }
+    if (w > 1) fmRound(164, 224, w, 10, C_ACCENT);
+    char line[48];
+    int n = fmFormatGrouped(fmJobItems);
+    for (int k = 0; k < n; ++k) line[k] = fmNumber[k];
+    char *items = fmJobItems == 1u ? " item" : " items";
+    for (int k = 0; items[k]; ++k) line[n++] = items[k];
+    if (fmJob == JOB_COPY) {
+        line[n++] = ','; line[n++] = ' ';
+        int m = fmFormatSize(fmJobBytes);
+        for (int k = 0; k < m; ++k) line[n++] = fmNumber[k];
+    }
+    fmText(line, n, 164, 244, C_MUTED);
+    if (fmJobErrors) fmLabel("Some items failed", 340, 244, C_DANGER);
+    fmDrawWidgets(REG_OVERLAY);
+}
+
+void fmDrawOverlay()
+{
+    if (fmJob) fmDrawJob();
+    else if (mode == 2) fmDrawNameDialog();
+    else if (fmOverlay == 1) fmDrawMenu();
+    else if (fmOverlay == 2) fmDrawConfirm();
+    else if (fmOverlay == 3) fmDrawUnsaved();
+}
+
+int fmOverlayOpen() { return mode == 2 || fmOverlay != 0 || fmJob; }
+
+/* ---- Pointer and presentation --------------------------------------------- */
+
+int fmDrawnPointerX = -1;
+int fmDrawnPointerY = -1;
+
+int fmPointerVisible()
+{
+    return (fmMouseState.flags & (NARM_MOUSE_CONNECTED | NARM_MOUSE_FOCUSED)) ==
+           (NARM_MOUSE_CONNECTED | NARM_MOUSE_FOCUSED);
+}
+
+int fmPointerMoved()
+{
+    int visible = fmPointerVisible();
+    return fmDrawnPointerX != (visible ? fmMouseState.x : -1) ||
+           fmDrawnPointerY != (visible ? fmMouseState.y : -1);
+}
+
+void fmPresent()
+{
+    int visible = fmPointerVisible();
+    if (visible || gdPointerSaved) {
+        if (!gpu_draw_present_pointer(fmMouseState.x, fmMouseState.y, visible)) return;
+    } else if (!gpu_draw_present()) return;
+    fmDrawnPointerX = visible ? fmMouseState.x : -1;
+    fmDrawnPointerY = visible ? fmMouseState.y : -1;
+}
+
+/* ---- Editor toolbar ----------------------------------------------------- */
+
+void fmDrawEditorToolbar()
+{
+    fmDrawToolbar();
+    int back = fmWidgetFor(A_BACK);
+    int text = fmWidgetFor(A_TEXT);
+    int x = wX[back] + wW[back] + 12;
+    int right = text >= 0 ? wX[text] - 12 : 520;
+    int w = fmTextFit(fileViewName, strLenLimit(fileViewName, 48), x, 12, right - x - 90, C_TEXT);
+    char *state = "";
+    uint color = C_MUTED;
+    if (!fmEdWhole) state = "read-only";
+    else if (fmEdModified) { state = "modified"; color = C_WARN; }
+    else {
+        int n = fmFormatSize((uint)fmEdLen);
+        fmTextFit(fmNumber, n, x + w + 12, 12, right - x - w - 12, C_MUTED);
+        return;
+    }
+    fmTextFit(state, fmStrLen(state), x + w + 12, 12, right - x - w - 12, color);
+}
+
+/* ---- Image viewer ------------------------------------------------------------ */
+
+uint fmPreviewAsset(int tx, int ty, int step) {
+    uint oldest = 0;
+    for (uint i = 0; i < FM_PREVIEW_TILES; ++i) {
+        struct FmPreviewTile *tile = &fmPreviewTiles[i];
+        if (tile->step == step && tile->x == tx && tile->y == ty) {
+            tile->age = fmPreviewClock;
+            return FM_PREVIEW_BASE + i * 32768u;
+        }
+        if (!tile->step || (fmPreviewTiles[oldest].step &&
+            fmPreviewClock - tile->age > fmPreviewClock - fmPreviewTiles[oldest].age))
+            oldest = i;
+    }
+    // A single viewport at the selected scale covers fewer than 63 tiles.
+    // Never replace one that an unsubmitted record in this frame can use.
+    struct FmPreviewTile *slot = &fmPreviewTiles[oldest];
+    if (slot->step && slot->age == fmPreviewClock) return 0;
+    slot->step = 0;
+    uint address = FM_PREVIEW_BASE + oldest * 32768u;
+    uint palette[16];
+    for (uint i = 0; i < 16; ++i) palette[i] = gpu_rgb565(fmRgb(i));
+    uint used = 0, upload = address;
+    for (int y = 0; y < 128; ++y) {
+        long long sy = (long long)ty + y * step;
+        for (int x = 0; x < 128; x += 2) {
+            long long sx = (long long)tx + x * step;
+            uint a = 0, b = 0;
+            if (sy < imageHeight && sx < imageWidth)
+                a = palette[cachedImagePixel((int)sx, (int)sy)];
+            if (sy < imageHeight && sx + step < imageWidth)
+                b = palette[cachedImagePixel((int)(sx + step), (int)sy)];
+            fmPreviewRows[used++] = a | (b << 16);
+        }
+        if (imageDrawError) return 0;
+        if (used == 192) {
+            if (!gd_upload(upload, fmPreviewRows, 768)) return 0;
+            upload += 768;
+            used = 0;
+        }
+    }
+    if (!gd_upload(upload, fmPreviewRows, used * 4)) return 0;
+    slot->x = tx; slot->y = ty; slot->step = step; slot->age = fmPreviewClock;
+    return address;
+}
+
+int fmPreviewEdge(long long src, int center, int displayCenter, int low, int high) {
+    long long offset = (src - center) * imageScale;
+    long long edge = displayCenter + offset / 256 + (offset % 256 > 0);
+    if (edge < low) return low;
+    if (edge > high) return high;
+    return (int)edge;
+}
+
+int fmPreviewTileAt(int screen, int displayCenter, int center, int extent, int span) {
+    long long offset = (screen - displayCenter) * 256;
+    long long source = center + offset / imageScale - (offset % imageScale < 0);
+    if (source < 0) return 0;
+    if (source >= extent) return (extent - 1) / span;
+    return (int)(source / span);
+}
+
+void fmPreviewTriangle(int x0, int y0, int x1, int y1, int half, uint texture,
+                       long long u, long long v, long long step) {
+    uint *r = gd_record(x0, y0, x1, y1, 0x10000u, 0x40002u, 0);
+    if (!r) return;
+    gd_rect_bounds(r, x0, y0, x1, y1);
+    r[12] = texture; r[13] = 128; r[14] = 128; r[15] = 256;
+    int xs[3], ys[3];
+    xs[0] = x0 * 16; ys[0] = y0 * 16;
+    xs[1] = x1 * 16; ys[1] = (half ? y1 : y0) * 16;
+    xs[2] = (half ? x0 : x1) * 16; ys[2] = y1 * 16;
+    for (int i = 0; i < 3; ++i) {
+        int j = (i + 1) % 3;
+        int dx = xs[j] - xs[i], dy = ys[j] - ys[i];
+        r[20 + i * 2] = (uint)xs[i]; r[21 + i * 2] = (uint)ys[i];
+        uint *edge = &r[26 + i * 4];
+        edge[0] = (uint)-dy; edge[1] = (uint)dx;
+        edge[2] = (uint)(dy * xs[i] - dx * ys[i]);
+        edge[3] = dy < 0 || (dy == 0 && dx > 0);
+    }
+    // q = 1/8. U and V are texels scaled by 2^24 for this q.
+    r[63] = 4;
+    gd_put_i64(r + 68, u); gd_put_i64(r + 70, step);
+    gd_put_i64(r + 74, v); gd_put_i64(r + 78, step);
+}
+
+void drawRenderableImage() {
+    if (!imageCacheReady || imageScale <= 0) return;
+    int step = 1;
+    while ((long long)imageScale * step < 256) step *= 2;
+    int span = step * 128;
+    int midX = SCREEN_W / 2, midY = IMAGE_TOP + IMAGE_HEIGHT / 2;
+    int endY = IMAGE_TOP + IMAGE_HEIGHT;
+    int left = fmPreviewTileAt(0, midX, imageCenterX, imageWidth, span);
+    int right = fmPreviewTileAt(SCREEN_W - 1, midX, imageCenterX, imageWidth, span);
+    int top = fmPreviewTileAt(IMAGE_TOP, midY, imageCenterY, imageHeight, span);
+    int bottom = fmPreviewTileAt(endY - 1, midY, imageCenterY, imageHeight, span);
+    long long divisor = (long long)imageScale * step;
+    long long delta = gd_div_nearest(4294967296LL, divisor);
+    ++fmPreviewClock;
+    for (int ty = top; ty <= bottom; ++ty) {
+        for (int tx = left; tx <= right; ++tx) {
+            int sx = tx * span, sy = ty * span;
+            int maxX = sx + gd_min(span, imageWidth - sx);
+            int maxY = sy + gd_min(span, imageHeight - sy);
+            int x0 = fmPreviewEdge(sx, imageCenterX, midX, 0, SCREEN_W);
+            int x1 = fmPreviewEdge(maxX, imageCenterX, midX, 0, SCREEN_W);
+            int y0 = fmPreviewEdge(sy, imageCenterY, midY, IMAGE_TOP, endY);
+            int y1 = fmPreviewEdge(maxY, imageCenterY, midY, IMAGE_TOP, endY);
+            if (x0 >= x1 || y0 >= y1) continue;
+            uint texture = fmPreviewAsset(sx, sy, step);
+            if (!texture) return;
+            long long u = gd_div_nearest((((long long)imageCenterX - sx) * imageScale +
+                                          (x0 - midX) * 256) * 16777216LL, divisor) + 256;
+            long long v = gd_div_nearest((((long long)imageCenterY - sy) * imageScale +
+                                          (y0 - midY) * 256) * 16777216LL, divisor) + 256;
+            fmPreviewTriangle(x0, y0, x1, y1, 0, texture, u, v, delta);
+            fmPreviewTriangle(x0, y0, x1, y1, 1, texture, u, v, delta);
+        }
+    }
+}
+
+char *fmImageFormatName()
+{
+    if (imageType == 1) return "PNG";
+    if (imageType == 2) return "JPEG";
+    if (imageType == 3) return "GIF";
+    if (imageType == 4) return "BMP";
+    if (imageType == 5) return "PPM";
+    if (imageType == 6) return "PGM";
+    return "";
+}
+
+void fmImageMessage(char *title, char *detail, uint color)
+{
+    fmBox(170, 180, 300, 96, C_PANEL, C_BORDER);
+    fmIconBig(FM_ICON_IMAGE, 186, 196);
+    fmLabel(title, 230, 196, C_TEXT);
+    fmTextFit(detail, fmStrLen(detail), 230, 216, 228, color);
+}
+
+void fmDrawImageView()
+{
+    fmRect(0, IMAGE_TOP, 640, IMAGE_HEIGHT, FM_RGB(51, 65, 85));
+    if (imageRenderable == 0 || imageDrawError != 0) {
+        fmImageMessage("Can't show this image", imageDrawError ? "The file couldn't be read" :
+                       "Use PNG, JPEG, BMP, PPM or PGM", C_DANGER);
+    } else if (imageCacheReady != 0) {
+        drawRenderableImage();
+        if (imageDrawError != 0) fmImageMessage("Can't show this image", "The file couldn't be read", C_DANGER);
+    } else if (imageCacheError != 0) {
+        char *detail = "Preparing the image failed";
+        if (imageCodecError == 2) detail = "This image variant isn't supported";
+        else if (imageCodecError == 3) detail = "Reading or writing the drive failed";
+        else if (imageCodecError == 4) detail = "The image data is damaged (checksum)";
+        else if (imageCodecError != 0) detail = "The image is damaged or incomplete";
+        fmImageMessage("Can't show this image", detail, C_DANGER);
+    } else {
+        fmImageMessage("Preparing image...", "Esc cancels", C_MUTED);
+        int w = 0;
+        if (imageHeight > 0) w = imageCacheBuildY * 228 / imageHeight;
+        if (w > 228) w = 228;
+        fmRound(230, 244, 228, 8, C_TRACK);
+        if (w > 1) fmRound(230, 244, w, 8, C_ACCENT);
+    }
+    /* Toolbar: name, format, size and zoom. */
+    fmDrawToolbar();
+    int back = fmWidgetFor(A_BACK);
+    int out = fmWidgetFor(A_ZOOM_OUT);
+    int x = wX[back] + wW[back] + 12;
+    int right = wX[out] - 64;
+    int nameW = fmTextFit(fileViewName, strLenLimit(fileViewName, 48), x, 12, right - x - 150, C_TEXT);
+    char info[40];
+    char *format = fmImageFormatName();
+    int n = 0;
+    for (int k = 0; format[k]; ++k) info[n++] = format[k];
+    if (imageWidth > 0 && imageHeight > 0) {
+        info[n++] = ' '; info[n++] = ' ';
+        int m = fmFormatUInt((uint)imageWidth);
+        for (int k = 0; k < m; ++k) info[n++] = fmNumber[k];
+        info[n++] = ' '; info[n++] = 'x'; info[n++] = ' ';
+        m = fmFormatUInt((uint)imageHeight);
+        for (int k = 0; k < m; ++k) info[n++] = fmNumber[k];
+    }
+    fmTextFit(info, n, x + nameW + 12, 12, right - x - nameW - 12, C_MUTED);
+    if (imageCacheReady != 0) {
+        int m = fmFormatUInt((uint)imageScale * 100u / 256u);
+        fmNumber[m++] = '%';
+        fmTextRight(fmNumber, m, wX[out] - 10, 14, C_MUTED);
+    }
+}
+
+/* ---- Frame assembly ---------------------------------------------------- */
+
+void fmDrawRegions(int regions)
+{
+    if (mode == 4) {
+        fmDrawImageView();
+        fmDrawStatus();
+        return;
+    }
+    if (mode == 1) {
+        if (regions & REG_TOOLBAR) fmDrawEditorToolbar();
+        if (regions & REG_CONTENT) fmEdDraw();
+        if (regions & REG_PLAYER) fmDrawPlayer();
+        if (regions & REG_STATUS) fmDrawStatus();
+        return;
+    }
+    if (regions & REG_TOOLBAR) fmDrawToolbar();
+    if (regions & REG_PATH) fmDrawPath();
+    if (regions & REG_LIST) fmDrawList();
+    else if (fmRowMask) {
+        for (int row = 0; row < VISIBLE_ROWS; ++row)
+            if (fmRowMask & (1u << (uint)row)) fmDrawRow(row);
+        if (fmEntryCount > 0) fmDrawScrollbar();
+    }
+    if (regions & REG_DETAILS) fmDrawDetails();
+    if (regions & REG_PLAYER) fmDrawPlayer();
+    if (regions & REG_STATUS) fmDrawStatus();
+}
+
+void render()
+{
+    /* While an image decodes, its progress needs no more than ~15 updates/s;
+       the decoder marks the view dirty after every row. */
+    if (mode == 4 && imageCacheActive && (int)(inputNow - (uint)fmLastRenderMs) < 66) return;
+    /* Older code paths set `dirty` for any visible change: repaint the view. */
+    if (dirty) { fmFull = 1; dirty = 0; }
+    if (audioPanelDirty) { fmRegions = fmRegions | REG_PLAYER; audioPanelDirty = 0; }
+    if (!fmFull && !fmRegions && !fmRowMask) return;
+    if (mode == 4) fmFull = 1; /* The viewer is one region. */
+    ++fmFrameStamp;
+    fmLayout();
+    /* Widget indexes change with the layout: re-derive hover and drop presses. */
+    if (fmFull) fmPressed = -1;
+    fmHot = fmPointerVisible() ? fmWidgetAt(fmMouseState.x, fmMouseState.y) : -1;
+    if (fmOverlay == 1 && fmHot >= 0 && wRegion[fmHot] != REG_OVERLAY) fmHot = -1;
+    int regions = fmRegions;
+    if (fmFull) {
+        gpu_draw_clear(C_BG);
+        regions = REG_ALL;
+    }
+    fmDrawRegions(regions);
+    if (fmOverlayOpen()) fmDrawOverlay();
+    fmPresent();
+    fmLastRenderMs = (int)inputNow;
+    fmFull = 0;
+    fmRegions = 0;
+    fmRowMask = 0;
+}

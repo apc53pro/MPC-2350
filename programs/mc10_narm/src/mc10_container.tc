@@ -1,0 +1,446 @@
+/*
+ * Minecraft 1.0 containers: Container.slotClick and mergeItemStack,
+ * ContainerPlayer and ContainerWorkbench (slot layout, transferStackInSlot,
+ * onCraftGuiClosed), Slot, SlotArmor, SlotCrafting, InventoryCrafting and
+ * InventoryCraftResult; ContainerChest (with InventoryLargeChest),
+ * ContainerFurnace and SlotFurnace; TileEntityChest/TileEntityFurnace
+ * contents and TileEntityFurnace.updateEntity with FurnaceRecipes.
+ *
+ * A stack with a count of 0 or less stands for Java's null. The crafting
+ * result is recomputed exactly where the source calls onCraftMatrixChanged:
+ * when a grid slot is set or decremented, not when a stack in it grows.
+ *
+ * Not ported: crafting statistics and achievements (onCrafting/addStat),
+ * and ItemMap.onCreated (a crafted map takes a new map id and map data), so
+ * a crafted map stays in the result slot (mc_inventory_error -5).
+ * The world keeps ticking while a container screen is open (Build 62).
+ * Tile entity storage, saving and world effects are in mc10_tiles.tc.
+ */
+#ifdef MC10_PLAYER_FOUNDATION
+#define MC_CONTAINER_PLAYER 0
+#define MC_CONTAINER_WORKBENCH 1
+#define MC_CONTAINER_CHEST 2
+#define MC_CONTAINER_FURNACE 3
+#define MC_CONTAINER_OUTSIDE (-999)
+#define MC_CONTAINER_LEFT 72   /* GuiContainer: (320 - xSize 176) / 2 */
+/* TileEntityChest (27 slots) and TileEntityFurnace (3 slots, burn and cook
+ * times) of the resident chunks. kind 0 is a free entry. users and the lid
+ * angles are TileEntityChest's numUsingPlayers and lid animation. */
+#define MC_TILE_MAX 64
+#define MC_TILE_CHEST 1
+#define MC_TILE_FURNACE 2
+struct MCTile {
+    int kind;int slot;int x;int y;int z;
+    int burn;int cook;int item_burn;
+    int users;int ticks;float lid;float prev_lid;
+    struct MCItemStack items[27];
+};
+struct MCTile mc_tiles[MC_TILE_MAX];
+struct MCItemStack mc_craft_grid[9];
+struct MCItemStack mc_craft_result;
+int mc_container_kind;
+int mc_container_workbench_pending; /* a blockActivated screen to open: its MC_CONTAINER_* kind + 1 */
+/* The open chest (an InventoryLargeChest when tile_b >= 0: tile_a holds
+ * slots 0..26) or furnace, as mc_tiles indexes. */
+int mc_container_tile_a=-1,mc_container_tile_b=-1,mc_container_rows=3;
+#ifdef MC10_WORLD_EDIT
+void mc_items_drop_player(struct MCItemStack *stack);
+void mc_tile_dirty(struct MCTile *t); /* TileEntity.onInventoryChanged */
+#endif
+
+int mc_container_grid_width(void){return mc_container_kind==MC_CONTAINER_WORKBENCH?3:2;}
+int mc_container_slots(void)
+{
+    if(mc_container_kind==MC_CONTAINER_CHEST)return mc_container_rows*9+36;
+    if(mc_container_kind==MC_CONTAINER_FURNACE)return 39;
+    return mc_container_kind==MC_CONTAINER_WORKBENCH?46:45;
+}
+/* GuiContainer.ySize: 166, or GuiChest's 114 + rows * 18. */
+int mc_container_height(void){return mc_container_kind==MC_CONTAINER_CHEST?114+mc_container_rows*18:166;}
+int mc_container_top(void){return (240-mc_container_height())/2;}
+/* Slot kind: 0 crafting result, 1 crafting grid, 2 armor, 3 player inventory,
+ * 4 a tile entity slot. index is the grid cell, the InventoryPlayer slot
+ * (armor 36..39) or the chest/furnace slot (a large chest's 0..53). */
+int mc_container_slot_kind(int slot,int *index)
+{
+    int n;
+    if(mc_container_kind==MC_CONTAINER_CHEST||mc_container_kind==MC_CONTAINER_FURNACE)
+    {
+        n=mc_container_kind==MC_CONTAINER_CHEST?mc_container_rows*9:3;
+        if(slot<n){*index=slot;return 4;}
+        *index=slot<n+27?slot-n+9:slot-n-27;return 3;
+    }
+    if(slot==0){*index=0;return 0;}
+    if(mc_container_kind==MC_CONTAINER_WORKBENCH)
+    {
+        if(slot<=9){*index=slot-1;return 1;}
+        *index=slot<37?slot-1:slot-37;return 3;
+    }
+    if(slot<=4){*index=slot-1;return 1;}
+    if(slot<9){*index=44-slot;return 2;}
+    *index=slot<36?slot:slot-36;return 3;
+}
+/* Slot.xDisplayPosition / yDisplayPosition, relative to the GUI corner. */
+void mc_container_slot_pos(int slot,int *x,int *y)
+{
+    int index,kind=mc_container_slot_kind(slot,&index),three=mc_container_kind==MC_CONTAINER_WORKBENCH,shift;
+    if(mc_container_kind==MC_CONTAINER_FURNACE)
+    {
+        if(kind==4){*x=index==2?116:56;*y=index==0?17:(index==1?53:35);return;}
+        if(index<9){*x=8+index*18;*y=142;return;}
+        *x=8+(index%9)*18;*y=84+(index/9-1)*18;return;
+    }
+    if(mc_container_kind==MC_CONTAINER_CHEST)
+    {
+        shift=(mc_container_rows-4)*18;
+        if(kind==4){*x=8+(index%9)*18;*y=18+(index/9)*18;return;}
+        if(index<9){*x=8+index*18;*y=161+shift;return;}
+        *x=8+(index%9)*18;*y=103+(index/9-1)*18+shift;return;
+    }
+    if(kind==0){*x=three?124:144;*y=three?35:36;return;}
+    if(kind==1)
+    {
+        if(three){*x=30+(index%3)*18;*y=17+(index/3)*18;}
+        else{*x=88+(index%2)*18;*y=26+(index/2)*18;}
+        return;
+    }
+    if(kind==2){*x=8;*y=8+(slot-5)*18;return;}
+    if(index<9){*x=8+index*18;*y=142;return;}
+    *x=8+(index%9)*18;*y=84+(index/9-1)*18;
+}
+struct MCItemStack *mc_container_stack(int slot)
+{
+    int index,kind=mc_container_slot_kind(slot,&index);
+    if(kind==0)return &mc_craft_result;
+    if(kind==1)return &mc_craft_grid[index];
+    if(kind==4)
+    {
+        if(index>=27)return &mc_tiles[mc_container_tile_b].items[index-27];
+        return &mc_tiles[mc_container_tile_a].items[index];
+    }
+    return &mc_inventory_slots[index];
+}
+/* Slot.onSlotChanged -> IInventory.onInventoryChanged */
+void mc_container_touch(int slot)
+{
+    int index,kind=mc_container_slot_kind(slot,&index);
+    if(kind>=2&&kind<=3)mc_inventory_changed=1;
+#ifdef MC10_WORLD_EDIT
+    if(kind==4)mc_tile_dirty(&mc_tiles[index>=27?mc_container_tile_b:mc_container_tile_a]);
+#endif
+}
+/* Slot/SlotCrafting/SlotArmor.isItemValid */
+int mc_container_valid(int slot,struct MCItemStack *stack)
+{
+    int index,kind=mc_container_slot_kind(slot,&index);
+    if(kind==0)return 0;
+    if(kind==4&&mc_container_kind==MC_CONTAINER_FURNACE&&index==2)return 0; /* SlotFurnace */
+    if(kind==2)return mc_item_armor_type(stack->id)==slot-5||(stack->id==86&&slot==5);
+    return 1;
+}
+/* getSlotStackLimit: SlotArmor 1, every inventory here 64. */
+int mc_container_limit(int slot)
+{int index;return mc_container_slot_kind(slot,&index)==2?1:64;}
+/* ContainerPlayer/ContainerWorkbench.onCraftMatrixChanged */
+void mc_container_matrix_changed(void)
+{mc_recipe_find(mc_craft_grid,mc_container_grid_width(),&mc_craft_result);}
+/* Slot.putStack; a null or empty stack clears the slot. */
+void mc_container_put(int slot,struct MCItemStack *stack)
+{
+    int index,kind=mc_container_slot_kind(slot,&index);struct MCItemStack *target=mc_container_stack(slot);
+    if(stack&&stack->count>0)mc_inventory_copy(target,stack);else mc_inventory_empty(target);
+    if(kind==1)mc_container_matrix_changed();
+    mc_container_touch(slot);
+}
+/* Slot.decrStackSize: InventoryCraftResult hands over its whole stack. */
+void mc_container_decr(int slot,int amount,struct MCItemStack *out)
+{
+    int index,kind=mc_container_slot_kind(slot,&index);struct MCItemStack *stack=mc_container_stack(slot);
+    mc_inventory_empty(out);
+    if(stack->count<=0)return;
+    mc_inventory_copy(out,stack);
+    if(kind==0||stack->count<=amount)mc_inventory_empty(stack);
+    else{out->count=amount;stack->count=stack->count-amount;}
+    if(kind==1)mc_container_matrix_changed();
+    mc_container_touch(slot);
+}
+/* Slot.onPickupFromSlot; SlotCrafting uses up one of every grid stack and
+ * leaves a filled bucket's empty bucket (Item.getContainerItem). */
+void mc_container_pickup(int slot)
+{
+    int index,kind=mc_container_slot_kind(slot,&index),i,id,size;struct MCItemStack taken,bucket;
+    if(kind!=0){mc_container_touch(slot);return;}
+    size=mc_container_grid_width();size=size*size;
+    for(i=0;i<size;i=i+1)
+    {
+        if(mc_craft_grid[i].count<=0)continue;
+        id=mc_craft_grid[i].id;
+        mc_container_decr(1+i,1,&taken);
+        if(id==326||id==327||id==335)
+        {bucket.id=325;bucket.count=1;bucket.damage=0;bucket.tag_offset=0;bucket.tag_bytes=0;mc_container_put(1+i,&bucket);}
+    }
+}
+/* Container.mergeItemStack */
+int mc_container_merge(struct MCItemStack *source,int first,int last,int reverse)
+{
+    int moved=0,i=reverse?last-1:first,total,limit=mc_item_limit(source->id);struct MCItemStack *target;
+    if(mc_item_stackable(source))
+        while(source->count>0&&(reverse?i>=first:i<last))
+        {
+            target=mc_container_stack(i);
+            if(target->count>0&&target->id==source->id&&(!mc_item_subtypes(source->id)||source->damage==target->damage))
+            {
+                total=target->count+source->count;
+                if(total<=limit){source->count=0;target->count=total;moved=1;mc_container_touch(i);}
+                else if(target->count<limit){source->count=source->count-(limit-target->count);target->count=limit;moved=1;mc_container_touch(i);}
+            }
+            i=reverse?i-1:i+1;
+        }
+    if(source->count>0)
+    {
+        i=reverse?last-1:first;
+        while(reverse?i>=first:i<last)
+        {
+            target=mc_container_stack(i);
+            if(target->count<=0){mc_container_put(i,source);source->count=0;moved=1;break;}
+            i=reverse?i-1:i+1;
+        }
+    }
+    return moved;
+}
+/* ContainerPlayer/ContainerWorkbench.transferStackInSlot. Returns 1 with the
+ * moved stack's original contents in copy, or 0 for Java's null. */
+int mc_container_transfer(int slot,struct MCItemStack *copy)
+{
+    struct MCItemStack *stack;int first,last,reverse=0,remaining,o=mc_container_kind==MC_CONTAINER_WORKBENCH;
+    mc_inventory_empty(copy);
+    if(slot<0||slot>=mc_container_slots())return 0;
+    stack=mc_container_stack(slot);
+    if(stack->count<=0)return 0;
+    mc_inventory_copy(copy,stack);
+    if(mc_container_kind==MC_CONTAINER_CHEST)
+    {
+        /* ContainerChest: no unchanged-stack test and no onPickupFromSlot. */
+        first=mc_container_rows*9;
+        if(slot<first){if(!mc_container_merge(stack,first,mc_container_slots(),1))return 0;}
+        else if(!mc_container_merge(stack,0,first,0))return 0;
+        if(stack->count==0)mc_container_put(slot,0);else mc_container_touch(slot);
+        return 1;
+    }
+    if(mc_container_kind==MC_CONTAINER_FURNACE)
+    {
+        if(slot==2){if(!mc_container_merge(stack,3,39,1))return 0;}
+        else if(slot>=3&&slot<30){if(!mc_container_merge(stack,30,39,0))return 0;}
+        else if(slot>=30&&slot<39){if(!mc_container_merge(stack,3,30,0))return 0;}
+        else if(!mc_container_merge(stack,3,39,0))return 0;
+        if(stack->count==0)mc_container_put(slot,0);else mc_container_touch(slot);
+        if(stack->count==copy->count)return 0;
+        mc_container_pickup(slot);
+        return 1;
+    }
+    /* Player: hotbar 36..44, main 9..35. Workbench: one slot later. */
+    if(slot==0){first=9+o;last=45+o;reverse=1;}
+    else if(slot>=9+o&&slot<36+o){first=36+o;last=45+o;}
+    else if(slot>=36+o&&slot<45+o){first=9+o;last=36+o;}
+    else{first=9+o;last=45+o;}
+    if(!mc_container_merge(stack,first,last,reverse))return 0;
+    remaining=stack->count;
+    if(remaining==0)mc_container_put(slot,0);
+    else if(slot>=9+o)mc_inventory_changed=1;
+    if(remaining==copy->count)return 0;
+    mc_container_pickup(slot);
+    return 1;
+}
+/* Container.slotClick: button 0 left, 1 right; slot -999 is outside. */
+void mc_container_click(int slot,int button,int shift)
+{
+    struct MCItemStack *held=&mc_inventory_carried,*target,taken,copy;int amount,limit;
+    if(button<0||button>1)return;
+    mc_inventory_error=0;
+    if(mc_container_kind<=MC_CONTAINER_WORKBENCH&&slot==0&&mc_craft_result.count>0&&mc_craft_result.id==358){mc_inventory_error=-5;return;}
+    if(slot==MC_CONTAINER_OUTSIDE)
+    {
+#ifdef MC10_WORLD_EDIT
+        if(held->count<=0)return;
+        mc_inventory_copy(&copy,held);
+        if(button==0)mc_inventory_empty(held);
+        else{copy.count=1;held->count=held->count-1;}
+        mc_items_drop_player(&copy);
+        if(held->count<=0)mc_inventory_empty(held);
+#endif
+        return;
+    }
+    if(shift)
+    {
+        /* func_35373_b repeats the click while the slot keeps the item. */
+        while(mc_container_transfer(slot,&copy))
+        {
+            target=mc_container_stack(slot);
+            if(target->count<=0||target->id!=copy.id)break;
+        }
+        return;
+    }
+    if(slot<0||slot>=mc_container_slots())return;
+    target=mc_container_stack(slot);
+    if(target->count<=0)
+    {
+        if(held->count<=0||!mc_container_valid(slot,held))return;
+        amount=button==0?held->count:1;
+        if(amount>mc_container_limit(slot))amount=mc_container_limit(slot);
+        mc_inventory_copy(&copy,held);copy.count=amount;held->count=held->count-amount;
+        mc_container_put(slot,&copy);
+        if(held->count<=0)mc_inventory_empty(held);
+    }
+    else if(held->count<=0)
+    {
+        amount=button==0?target->count:(target->count+1)/2;
+        mc_container_decr(slot,amount,&taken);
+        mc_inventory_copy(held,&taken);
+        mc_container_pickup(slot);
+    }
+    else if(mc_container_valid(slot,held))
+    {
+        if(target->id!=held->id||(mc_item_subtypes(target->id)&&target->damage!=held->damage))
+        {
+            if(held->count<=mc_container_limit(slot))
+            {mc_inventory_copy(&copy,target);mc_container_put(slot,held);mc_inventory_copy(held,&copy);}
+        }
+        else
+        {
+            amount=button==0?held->count:1;
+            limit=mc_container_limit(slot)-target->count;if(amount>limit)amount=limit;
+            limit=mc_item_limit(held->id)-target->count;if(amount>limit)amount=limit;
+            held->count=held->count-amount;
+            if(held->count==0)mc_inventory_empty(held);
+            target->count=target->count+amount;
+            mc_container_touch(slot);
+        }
+    }
+    else if(target->id==held->id&&mc_item_limit(held->id)>1&&(!mc_item_subtypes(target->id)||target->damage==held->damage))
+    {
+        amount=target->count;
+        if(amount>0&&amount+held->count<=mc_item_limit(held->id))
+        {
+            held->count=held->count+amount;target->count=target->count-amount;
+            if(target->count==0)mc_container_put(slot,0);
+            mc_container_pickup(slot);
+        }
+    }
+}
+/* Opening a screen: the workbench builds a fresh empty grid; the player's
+ * grid was emptied when its screen last closed. */
+void mc_container_open(int kind)
+{
+    int i;mc_container_kind=kind;
+    if(kind<=MC_CONTAINER_WORKBENCH){mc_container_tile_a=-1;mc_container_tile_b=-1;}
+    if(kind==MC_CONTAINER_CHEST)
+    {
+        /* ContainerChest's constructor: openChest on both halves. */
+        if(mc_container_tile_a>=0)mc_tiles[mc_container_tile_a].users=mc_tiles[mc_container_tile_a].users+1;
+        if(mc_container_tile_b>=0)mc_tiles[mc_container_tile_b].users=mc_tiles[mc_container_tile_b].users+1;
+    }
+    for(i=0;i<9;i=i+1)mc_inventory_empty(&mc_craft_grid[i]);
+    mc_container_matrix_changed();
+}
+/* Without item entities the held stack and grid cannot be dropped. */
+int mc_container_can_close(void)
+{
+#ifdef MC10_WORLD_EDIT
+    return 1;
+#else
+    int i;if(mc_inventory_carried.count>0){mc_inventory_error=-4;return 0;}
+    for(i=0;i<9;i=i+1)if(mc_craft_grid[i].count>0){mc_inventory_error=-4;return 0;}
+    return 1;
+#endif
+}
+/* Container.onCraftGuiClosed, then the ContainerPlayer/ContainerWorkbench
+ * override: drop the held stack, then each grid stack in slot order. */
+void mc_container_close(void)
+{
+    struct MCItemStack copy;int i,size=mc_container_grid_width();size=size*size;
+    if(mc_container_kind>MC_CONTAINER_WORKBENCH)size=0; /* chests and furnaces have no grid */
+#ifdef MC10_WORLD_EDIT
+    if(mc_inventory_carried.count>0)
+    {mc_inventory_copy(&copy,&mc_inventory_carried);mc_inventory_empty(&mc_inventory_carried);mc_items_drop_player(&copy);}
+    /* ContainerChest.onCraftGuiClosed: closeChest on both halves. */
+    if(mc_container_kind==MC_CONTAINER_CHEST)
+    {
+        if(mc_container_tile_a>=0)mc_tiles[mc_container_tile_a].users=mc_tiles[mc_container_tile_a].users-1;
+        if(mc_container_tile_b>=0)mc_tiles[mc_container_tile_b].users=mc_tiles[mc_container_tile_b].users-1;
+    }
+    for(i=0;i<size;i=i+1)
+        if(mc_craft_grid[i].count>0)
+        {mc_inventory_copy(&copy,&mc_craft_grid[i]);mc_inventory_empty(&mc_craft_grid[i]);mc_items_drop_player(&copy);}
+#endif
+    for(i=0;i<9;i=i+1)mc_inventory_empty(&mc_craft_grid[i]);
+    mc_inventory_empty(&mc_craft_result);
+    mc_container_kind=MC_CONTAINER_PLAYER;mc_container_tile_a=-1;mc_container_tile_b=-1;
+}
+
+/* ------------------------------------------------------------- furnace */
+/* TileEntityFurnace.getItemBurnTime */
+int mc_furnace_burn_time(struct MCItemStack *s)
+{
+    int id;
+    if(s->count<=0)return 0;
+    id=s->id;
+    if(id<256)return mc_blocks[id].present&&mc_blocks[id].material==MC_MATERIAL_WOOD?300:(id==6?100:0);
+    if(id==280)return 100;if(id==263)return 1600;if(id==327)return 20000;if(id==369)return 2400;
+    return 0;
+}
+/* FurnaceRecipes.getSmeltingResult (keyed by the item id alone). */
+int mc_furnace_result(int id,struct MCItemStack *out)
+{
+    int i;mc_inventory_empty(out);
+    for(i=0;i<MC_SMELT_COUNT;i=i+1)
+        if(mc_smelt_data[i*4]==id)
+        {out->id=mc_smelt_data[i*4+1];out->count=mc_smelt_data[i*4+2];out->damage=mc_smelt_data[i*4+3];return 1;}
+    return 0;
+}
+int mc_furnace_can_smelt(struct MCTile *t)
+{
+    struct MCItemStack result,*out=&t->items[2];
+    if(t->items[0].count<=0||!mc_furnace_result(t->items[0].id,&result))return 0;
+    if(out->count<=0)return 1;
+    if(out->id!=result.id||out->damage!=result.damage)return 0; /* isItemEqual */
+    if(out->count<64&&out->count<mc_item_limit(out->id))return 1;
+    return out->count<mc_item_limit(result.id);
+}
+void mc_furnace_smelt(struct MCTile *t)
+{
+    struct MCItemStack result;
+    if(!mc_furnace_can_smelt(t))return;
+    mc_furnace_result(t->items[0].id,&result);
+    if(t->items[2].count<=0)mc_inventory_copy(&t->items[2],&result);
+    else if(t->items[2].id==result.id)t->items[2].count=t->items[2].count+1;
+    t->items[0].count=t->items[0].count-1;
+    if(t->items[0].count<=0)mc_inventory_empty(&t->items[0]);
+}
+/* TileEntityFurnace.updateEntity. Bit 0: onInventoryChanged; bit 1: the
+ * burning state changed (BlockFurnace.updateFurnaceBlockState). */
+int mc_furnace_tick(struct MCTile *t)
+{
+    int was=t->burn>0,changed=0;
+    if(t->burn>0)t->burn=t->burn-1;
+    if(t->burn==0&&mc_furnace_can_smelt(t))
+    {
+        t->item_burn=t->burn=mc_furnace_burn_time(&t->items[1]);
+        if(t->burn>0)
+        {
+            changed=1;
+            if(t->items[1].count>0){t->items[1].count=t->items[1].count-1;if(t->items[1].count==0)mc_inventory_empty(&t->items[1]);}
+        }
+    }
+    if(t->burn>0&&mc_furnace_can_smelt(t))
+    {
+        t->cook=t->cook+1;
+        if(t->cook==200){t->cook=0;mc_furnace_smelt(t);changed=1;}
+    }
+    else t->cook=0;
+    if(was!=(t->burn>0))changed=3;
+    return changed;
+}
+/* getBurnTimeRemainingScaled sets an unknown item burn time to 200. */
+int mc_furnace_flame(struct MCTile *t,int scale)
+{if(t->item_burn==0)t->item_burn=200;return t->burn*scale/t->item_burn;}
+#endif
