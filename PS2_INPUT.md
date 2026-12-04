@@ -4,17 +4,54 @@
 
 | Signal | GPIO | PS/2 mini-DIN contact |
 | --- | ---: | ---: |
-| Mouse clock | 1 | 5 |
-| Mouse data | 26 | 1 |
+| Mouse clock | 45 | 5 |
+| Mouse data | 46 | 1 |
 | Mouse ground | GND | 3 |
 | Mouse supply | board 5 V | 4 |
 | Existing keyboard clock | 28 | 5 on keyboard connector |
 | Existing keyboard data | 27 | 1 on keyboard connector |
 
-GPIO1 and GPIO26 are dedicated to the mouse. GPU control and handshakes use
-GPIO35–40; GPIO9–15 and GPIO29–46 are not a continuous free range.
-GPIO1 is no longer available for UART0 RX,
-and GPIO26 is no longer available for Wire1 SDA without remapping those buses.
+GPIO45 and GPIO46 are dedicated to the mouse. GPU control and handshakes use
+GPIO35–40. The mouse pins are `PS2_MOUSE_CLOCK` and `PS2_MOUSE_DATA` near the
+top of `MPC-2350_Firmware.ino`; if clock and data are wired the other way
+round, swap the two values and rebuild. Compile-time checks reject GPIO47
+(PSRAM chip select), pins above 47 and pins already in use. Keyboard and
+mouse share PIO1, which sees one 32-GPIO window, so all four PS/2 pins must
+lie in GPIO0–31 or all in GPIO16–47; the transport selects the window.
+The previous mouse pins, GPIO1 and GPIO26, are free again.
+
+### Mouse power: use a strong 5 V source
+
+The mouse needs a solid 5 V supply. A weak supply makes it report motion
+that never happened, and no firmware change can remove that.
+
+Observed on the board (2026-11-08 to 2026-11-10), with an A4 TECH SWW-35
+PS/2 mouse and the board powered from a PC USB port:
+
+- The mouse supply measured **4.6 V** at connector contact 4.
+- With nobody touching it, the mouse sent about 120 reports per second
+  without stopping. Every report had dx = 0 and dy between about −14 and
+  +14, more of it upward. The cursor stayed pinned to the top of the screen
+  and barely followed the hand.
+- The PS/2 link itself was clean: 9.18 million bytes, 0 bad frames. The
+  decoded packets matched the raw bytes. Basic 3-byte mode
+  (`MOUSE_RECONNECT BASIC`) showed the same motion, so the packet format was
+  not the cause.
+- The same mouse worked normally on a Windows PC.
+
+Powering the board from a power bank instead of the PC USB port fixed it:
+the mouse then tracked smoothly every time. The PC port could not hold the
+rail up under the board's load, and the mouse supply comes from that rail.
+
+If the cursor drifts or ignores movement:
+
+1. Send `PS2_STATUS` twice a few seconds apart, without touching the mouse.
+   If `reports` keeps rising and the motion line shows counts, the mouse is
+   reporting false motion. A still mouse sends no reports.
+2. Measure the voltage between contacts 4 and 3 at the mouse connector. It
+   should be 4.75–5.25 V.
+3. Power the board from a stronger source, such as a power bank or a
+   dedicated 5 V supply, rather than a PC USB port.
 Use the connector's numbered contacts; front/rear views are mirrored. Clock
 and data are open-collector lines: use suitable pull-ups and the board's
 bidirectional voltage interface. Connect a PS/2-compatible mouse with power off.
@@ -34,25 +71,26 @@ noInterrupts()/interrupts() nesting stack. Each poll processes at most 31 bytes,
 including when new input arrives during decoding. Overflow/error recovery
 flushes uncertain queued input and releases latched keys on the next poll.
 
-The mouse initializes with reset/defaults, then tries the IntelliMouse
-200/100/80 sample-rate sequence and reads the device ID. ID 0 retains standard
-three-byte reports; ID 3 enables four-byte wheel reports. ID 4, if reported,
-uses wheel/extra-button packets. The firmware restores 100 Hz reporting before
-stream mode and enable reporting. Optional setup failure triggers a reset and
-basic-mode fallback, never an unconfirmed packet-length guess.
+The mouse initializes with reset, then tries the IntelliMouse
+200/100/80 sample-rate sequence and reads the device ID. The ID can arrive
+with or without a separate command acknowledgment. ID 0 uses standard
+three-byte reports. IDs 3 and 4 use four-byte wheel reports, with extra
+buttons on ID 4. The firmware enables reporting at the negotiated 80 Hz
+after reading the ID. Each new command waits at least 200 µs after the last
+byte so the device can finish the stop-bit clock.
 Its screen hotspot starts at
 (320, 240); each completed report immediately updates coordinates, clamped to
 x=0..639 and y=0..479. Mouse-up motion reduces screen y. Movement uses the
 header's ninth sign bit, so a valid positive delta of 200 stays positive.
 Zero axis bytes remain zero even with a retained sign bit; they must not
 produce spurious -256 movements. PIO marks frames that start after about
-3 ms of idle clock. At the configured 100 Hz rate, this lets the decoder
+3 ms of idle clock. This lets the decoder
 abandon a partial report at the next report boundary, even if the FIFO is
 drained in a batch. After a framing error it skips the remaining bytes
 until the next marked frame.
 
-If a standard report indicates overflow, the affected axis uses its signed
-limit. The other axis retains its decoded movement.
+Motion uses the signed values carried in the packet. An overflow flag does
+not replace either reported delta with a full-scale step.
 Button state and report count are available through mouse_runtime_get_state().
 The retained NARM API 1.13 input infrastructure defines interface 0x0101
 (mouse v1.0, capability bit 5) without
@@ -66,9 +104,22 @@ cursor. NARM launching uses the GPU firmware and input services remain
 available to the focused process.
 
 Command transmission uses bounded host-to-device transactions with interrupts
-enabled. An absent mouse gets three initialization attempts, then becomes
-quiet until a new power-on BAT/ID sequence or mouse_runtime_reconnect().
-No recurring 20 ms mouse probe runs indefinitely during normal rendering.
+enabled. An absent mouse gets three reset attempts, then becomes quiet until
+a new power-on BAT/ID sequence or a reconnect request. A successful power-on
+self-test and device ID start configuration directly, including when the pair
+arrives during the initial reset wait. If wheel setup fails,
+the firmware resets the mouse and retries wheel setup once. After a second
+failure it resets again and enables reporting in the reset-time packet format.
+
+Send `PS2_STATUS` over USB serial to check the connection, report count,
+coordinates and current buttons. Its motion line sums the input counts in
+each direction before screen clipping, since the previous successful status
+request (or startup). It counts invalid frames, standard packets with an
+overflow flag, and reports with a delta of at least 128 counts on either
+axis. When there was a jump, it prints the last such packet and its device ID.
+Send `MOUSE_RECONNECT` to restart
+initialization, or `MOUSE_RECONNECT BASIC` to skip wheel negotiation. Both
+commands queue the request for Core 1.
 
 Bad/partial frames and FIFO stalls request recovery and a brief clock inhibit.
 Before a flash erase/program parks Core 1, both PS/2 clocks are inhibited.
@@ -78,16 +129,15 @@ generated during an arbitrarily long flash operation.
 
 ## Display and resources
 
-The former CPU pixel cursor, saved background, timer and software presentation
-paths have been removed. Mouse coordinates and events still update. A GPU mouse
-cursor is deferred; the terminal underscore cursor is an ordinary glyph copy.
+The terminal draws a GPU cursor once the PS/2 mouse is connected. Its arrow
+is a resident RGB565 texture and moves using GPU copies. NARM apps draw
+their own cursor from the mouse state. The terminal underscore cursor is
+an ordinary glyph copy.
 
 | Block | State machines used | Instruction slots used |
 | --- | ---: | ---: |
-| PIO0 | 0 | 0/32 |
 | PIO1 PS/2 | 2 | 32/32 |
-| PIO2 I2S | 1 | 8/32 |
-| Nano GPU transport | 0 | GPIO only |
+| PIO2 Nano GPU transport | 1 | 31/32 |
 
 There is no video DMA or cursor hardware alarm. The GPU owns its scanout.
 

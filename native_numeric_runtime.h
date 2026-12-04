@@ -9,6 +9,15 @@
 #include <hardware/exception.h>
 #endif
 
+// NARMCC lowers every 64-bit division and modulo, and all binary64 arithmetic,
+// to this service: keep it in SRAM. Host tests compile this header alone.
+#if __has_include("sram_hot.h")
+#include "sram_hot.h"
+#endif
+#ifndef SRAM_HOT
+#define SRAM_HOT(name)
+#endif
+
 namespace narm_numeric {
 #if defined(__arm__) && defined(PICO_RP2350)
 static inline uint32_t suspend_preemption() {
@@ -75,9 +84,11 @@ static inline uint64_t quiet_nan(uint64_t a,uint64_t b) {
     if((b&magnitude)>infinity)return b|UINT64_C(0x8000000000000);
     return UINT64_C(0x7ff8000000000000);
 }
-// These rare-case helpers are ordinary firmware text. Avoid references to the
+// These rare-case helpers are ordinary firmware text. noinline keeps the
+// compiler from copying them into the SRAM-resident execute(), which would cost
+// about 5 KB of internal SRAM. Avoid references to the
 // toolchain's real __aeabi_df* helpers: the Arduino linker puts libgcc in SRAM.
-static inline uint64_t add_strict(uint64_t a,uint64_t b) {
+static __attribute__((noinline)) uint64_t add_strict(uint64_t a,uint64_t b) {
     const uint64_t infinity=UINT64_C(0x7ff0000000000000),magnitude=UINT64_C(0x7fffffffffffffff);
     uint64_t aa=a&magnitude,bb=b&magnitude;
     if(aa>infinity||bb>infinity)return quiet_nan(a,b);
@@ -95,7 +106,7 @@ static inline uint64_t add_strict(uint64_t a,uint64_t b) {
     bool same=((a^b)>>63)==0;uint64_t result=same?left+right:left-right;
     return pack_rounded(result?(a>>63)!=0:false,x.exponent,result);
 }
-static inline uint64_t multiply_strict(uint64_t a,uint64_t b) {
+static __attribute__((noinline)) uint64_t multiply_strict(uint64_t a,uint64_t b) {
     const uint64_t infinity=UINT64_C(0x7ff0000000000000),magnitude=UINT64_C(0x7fffffffffffffff);
     uint64_t aa=a&magnitude,bb=b&magnitude,sign=(a^b)&~magnitude;
     if(aa>infinity||bb>infinity)return quiet_nan(a,b);
@@ -113,7 +124,7 @@ static inline uint64_t multiply_strict(uint64_t a,uint64_t b) {
     if(lo&((UINT64_C(1)<<shift)-1u))extended|=1u;
     return pack_rounded(sign!=0,x.exponent+y.exponent+(shift==50u),extended);
 }
-static inline uint64_t divide_strict(uint64_t a,uint64_t b) {
+static __attribute__((noinline)) uint64_t divide_strict(uint64_t a,uint64_t b) {
     const uint64_t infinity=UINT64_C(0x7ff0000000000000),magnitude=UINT64_C(0x7fffffffffffffff);
     uint64_t aa=a&magnitude,bb=b&magnitude,sign=(a^b)&~magnitude;
     if(aa>infinity||bb>infinity)return quiet_nan(a,b);
@@ -184,7 +195,7 @@ static inline uint32_t narrow_double(uint64_t bits) {
     if(power>127)return sign|0x7f800000u;
     return sign|(significand<(UINT64_C(1)<<23)?0u:uint32_t(power+127)<<23)|((uint32_t)significand&0x7fffffu);
 }
-static inline uint64_t sqrt_strict(uint64_t bits) {
+static __attribute__((noinline)) uint64_t sqrt_strict(uint64_t bits) {
     uint64_t magnitude=bits&UINT64_C(0x7fffffffffffffff);
     if(!magnitude)return bits;
     if(magnitude>UINT64_C(0x7ff0000000000000))return bits|UINT64_C(0x8000000000000);
@@ -218,7 +229,7 @@ static inline bool dcp_domain(uint32_t op,uint64_t a,uint64_t b) {
 }
 // Keep the opaque, side-effecting call between the priority-mask operations.
 // SDK nesting protection alone cannot protect arbitrary non-LIFO task resumes.
-static __attribute__((noinline,noipa)) uint64_t dcp_compute(uint32_t op,uint64_t a,uint64_t b) {
+SRAM_HOT(narm_numeric_dcp) static __attribute__((noinline,noipa)) uint64_t dcp_compute(uint32_t op,uint64_t a,uint64_t b) {
     __asm__ __volatile__("" ::: "memory");
     double x=as_double(a),y=as_double(b),result;
     if(op==NARM_NUM_F64_SQRT)result=sqrt(x);
@@ -249,7 +260,7 @@ static inline uint64_t arithmetic(uint32_t op,uint64_t a,uint64_t b) {
     if(op==NARM_NUM_F64_MUL)return multiply_strict(a,b);
     return divide_strict(a,b);
 }
-static __attribute__((noinline)) bool execute(uint32_t op,uint32_t* record) {
+SRAM_HOT(narm_numeric_execute) static __attribute__((noinline)) bool execute(uint32_t op,uint32_t* record) {
     if(op>=NARM_NUM_OPERATION_COUNT)return false;
     uint64_t a=uint64_t(record[0])|(uint64_t(record[1])<<32),
              b=uint64_t(record[2])|(uint64_t(record[3])<<32),out=0;

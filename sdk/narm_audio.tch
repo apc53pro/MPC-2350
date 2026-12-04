@@ -1,0 +1,286 @@
+#ifndef NARM_AUDIO_TCH
+#define NARM_AUDIO_TCH
+
+// Helpers for audio interface 2.0 (narm.tch): a program owns an array of
+// struct NarmAudioVoice, registers it once with narm_audio_voices(), and
+// changes voices by writing their fields. The Core-1 mixer reads every voice
+// at each 2.67 ms block. These helpers only write fields; none calls the
+// firmware except aud_wav_open/aud_wav_pump/aud_wav_start (file reads).
+//
+//   struct NarmAudioVoice voices[8];
+//   narm_audio_voices(&voices[0], 8);                 // once
+//   aud_play(&voices[0], &boom[0], 9000, 1, 22050, 1.0f, 1.0f);
+//   aud_loop(&voices[1], &engine[0], 4410, 1, 44100, 0.6f, 0.6f);
+//   aud_set_pitch(&voices[1], 44100.0f * rpm / 3000.0f);   // every frame
+//
+// Include after narm.tch.
+
+// ---- Voices ---------------------------------------------------------------------------
+
+// Plays samples once (frames frames, 1 or 2 channels, recorded at source_hz).
+void aud_play(struct NarmAudioVoice *voice, const short *samples, unsigned frames,
+              unsigned channels, float source_hz, float gain_left, float gain_right)
+{
+    voice->samples = samples;
+    voice->frames = frames;
+    voice->channels = channels;
+    voice->loop_start = 0;
+    voice->loop_end = 0;
+    voice->rate = source_hz / (float)NARM_AUDIO_RATE_HZ;
+    voice->gain_left = gain_left;
+    voice->gain_right = gain_right;
+    voice->start_frame = 0;
+    voice->start = voice->start + 1;
+}
+
+// Plays samples in a loop over all its frames.
+void aud_loop(struct NarmAudioVoice *voice, const short *samples, unsigned frames,
+              unsigned channels, float source_hz, float gain_left, float gain_right)
+{
+    aud_play(voice, samples, frames, channels, source_hz, gain_left, gain_right);
+    voice->loop_end = frames;
+}
+
+// Stops the voice; it fades out over one mixer block.
+void aud_stop(struct NarmAudioVoice *voice)
+{
+    voice->stop = voice->stop + 1;
+}
+
+// Pitch as the rate the samples play at (source_hz plays them unchanged).
+void aud_set_pitch(struct NarmAudioVoice *voice, float hz)
+{
+    voice->rate = hz / (float)NARM_AUDIO_RATE_HZ;
+}
+
+void aud_set_gain(struct NarmAudioVoice *voice, float gain_left, float gain_right)
+{
+    voice->gain_left = gain_left;
+    voice->gain_right = gain_right;
+}
+
+// 1 while the voice plays or its start has not been applied yet.
+int aud_playing(const struct NarmAudioVoice *voice)
+{
+    if (voice->seen_start != voice->start) return 1;
+    return voice->state == NARM_AUDIO_VOICE_PLAYING;
+}
+
+// ---- WAV streaming ----------------------------------------------------------------------
+//
+// Streams an uncompressed PCM WAV file (8, 16, 24 or 32-bit integer, mono or
+// stereo) through one looping voice over a ring buffer the program provides.
+// Call aud_wav_pump() every frame: it tops the ring up from the file ahead of
+// the voice's position, one chunk per file read, and ends the voice after the
+// last frame. Each file read costs milliseconds, so a ring of 0.5-1 s and
+// chunks of several thousand frames keep reads rare. Pausing fades the voice
+// to silence and holds its position.
+
+struct AudWavStream {
+    const char *path;
+    unsigned storage;          // NARM_STORAGE_SD or NARM_STORAGE_FLASH
+    unsigned data_offset;      // file offset of the PCM data
+    unsigned frames;           // frames in the file
+    unsigned sample_rate;
+    unsigned channels;         // 1 or 2 (the ring has the same)
+    unsigned bytes_per_sample; // 1..4
+    short *ring;               // ring_frames * channels samples
+    unsigned ring_frames;
+    unsigned char *scratch;    // chunk_frames * channels * bytes_per_sample bytes
+    unsigned chunk_frames;
+    struct NarmAudioVoice *voice;
+    unsigned base_frame;       // file frame at ring frame 0 of the first lap
+    unsigned written;          // frames written into the ring since start
+    unsigned played;           // frames played since start
+    unsigned last_position;
+    unsigned next_frame;       // next file frame to read
+    int playing;
+    int paused;
+    float gain_left;
+    float gain_right;
+};
+
+unsigned aud_le32(const unsigned char *b)
+{
+    return (unsigned)b[0] | ((unsigned)b[1] << 8) | ((unsigned)b[2] << 16) | ((unsigned)b[3] << 24);
+}
+
+unsigned aud_le16(const unsigned char *b)
+{
+    return (unsigned)b[0] | ((unsigned)b[1] << 8);
+}
+
+// Parses the WAV header. scratch must hold at least 64 bytes and
+// chunk_frames * channels * bytes_per_sample bytes for the file's format
+// (4096 frames of 16-bit stereo: 16 KiB). Returns 1, or 0 for a missing or
+// unsupported file.
+int aud_wav_open(struct AudWavStream *stream, const char *path, unsigned storage,
+                 short *ring, unsigned ring_frames, unsigned char *scratch, unsigned chunk_frames)
+{
+    unsigned size = 0, offset = 12, format = 0, found_format = 0;
+    stream->path = path;
+    stream->storage = storage;
+    stream->ring = ring;
+    stream->ring_frames = ring_frames;
+    stream->scratch = scratch;
+    stream->chunk_frames = chunk_frames;
+    stream->playing = 0;
+    stream->paused = 0;
+    if (narm_file_size(path, storage, &size) < 0 || size < 44) return 0;
+    if (narm_file_read(path, scratch, 0, 12, storage) < 0) return 0;
+    if (scratch[0] != 'R' || scratch[1] != 'I' || scratch[2] != 'F' || scratch[3] != 'F' ||
+        scratch[8] != 'W' || scratch[9] != 'A' || scratch[10] != 'V' || scratch[11] != 'E')
+        return 0;
+    // Walk the chunks to "fmt " and "data".
+    while (offset + 8 <= size) {
+        if (narm_file_read(path, scratch, offset, 8, storage) < 0) return 0;
+        unsigned length = aud_le32(&scratch[4]);
+        if (scratch[0] == 'f' && scratch[1] == 'm' && scratch[2] == 't' && scratch[3] == ' ') {
+            if (length < 16 || narm_file_read(path, scratch, offset + 8, 16, storage) < 0) return 0;
+            format = aud_le16(&scratch[0]);
+            stream->channels = aud_le16(&scratch[2]);
+            stream->sample_rate = aud_le32(&scratch[4]);
+            stream->bytes_per_sample = aud_le16(&scratch[14]) / 8;
+            found_format = 1;
+        } else if (scratch[0] == 'd' && scratch[1] == 'a' && scratch[2] == 't' && scratch[3] == 'a') {
+            if (!found_format) return 0;
+            // PCM (1) or extensible (0xfffe) integer PCM only.
+            if ((format != 1 && format != 0xfffe) || stream->channels < 1 || stream->channels > 2 ||
+                stream->bytes_per_sample < 1 || stream->bytes_per_sample > 4 ||
+                stream->sample_rate < 1000 || stream->sample_rate > 192000)
+                return 0;
+            if (length > size - offset - 8) length = size - offset - 8;
+            stream->data_offset = offset + 8;
+            stream->frames = length / (stream->channels * stream->bytes_per_sample);
+            return stream->frames > 0;
+        }
+        offset += 8 + length + (length & 1);
+    }
+    return 0;
+}
+
+// Reads `count` frames starting at file frame `frame` into the ring at
+// ring frame `at` (contiguous), converting to 16 bits.
+int aud_wav_fill(struct AudWavStream *stream, unsigned frame, unsigned at, unsigned count)
+{
+    unsigned bps = stream->bytes_per_sample, channels = stream->channels;
+    unsigned samples = count * channels;
+    if (narm_file_read(stream->path, stream->scratch, stream->data_offset + frame * channels * bps,
+                       samples * bps, stream->storage) < 0)
+        return 0;
+    short *out = &stream->ring[at * channels];
+    const unsigned char *in = stream->scratch;
+    for (unsigned i = 0; i < samples; ++i) {
+        int value;
+        if (bps == 1) value = ((int)in[i] - 128) << 8;
+        else {
+            const unsigned char *s = &in[i * bps + bps - 2];   // the top 16 bits
+            value = (int)(short)((unsigned)s[0] | ((unsigned)s[1] << 8));
+        }
+        out[i] = (short)value;
+    }
+    return 1;
+}
+
+// Writes silence (after the end of the file) into the ring.
+void aud_wav_silence(struct AudWavStream *stream, unsigned at, unsigned count)
+{
+    short *out = &stream->ring[at * stream->channels];
+    for (unsigned i = 0; i < count * stream->channels; ++i) out[i] = 0;
+}
+
+// Tops the ring up to one chunk short of the voice's position. Call it
+// every frame while the stream plays. Returns 0 after a file read error.
+int aud_wav_pump(struct AudWavStream *stream)
+{
+    if (!stream->playing) return 1;
+    struct NarmAudioVoice *voice = stream->voice;
+    // Played frames: the voice loops over the ring, so count its laps.
+    if (voice->seen_start == voice->start) {
+        unsigned position = voice->position;
+        if (position < stream->last_position) stream->played += stream->ring_frames - stream->last_position + position;
+        else stream->played += position - stream->last_position;
+        stream->last_position = position;
+    }
+    if (stream->base_frame + stream->played >= stream->frames) {
+        aud_stop(voice);                           // the last frame has played
+        stream->playing = 0;
+        return 1;
+    }
+    while (stream->written - stream->played + stream->chunk_frames < stream->ring_frames) {
+        unsigned at = stream->written % stream->ring_frames;
+        unsigned count = stream->chunk_frames;
+        if (count > stream->ring_frames - at) count = stream->ring_frames - at;
+        if (stream->next_frame < stream->frames) {
+            if (count > stream->frames - stream->next_frame) count = stream->frames - stream->next_frame;
+            if (!aud_wav_fill(stream, stream->next_frame, at, count)) return 0;
+            stream->next_frame += count;
+        } else {
+            aud_wav_silence(stream, at, count);
+        }
+        stream->written += count;
+    }
+    return 1;
+}
+
+// Starts (or restarts, for seeking) playback at file frame `frame` on
+// `voice`: fills most of the ring, then starts the voice looping over it.
+int aud_wav_start(struct AudWavStream *stream, struct NarmAudioVoice *voice, unsigned frame,
+                  float gain_left, float gain_right)
+{
+    if (frame >= stream->frames) frame = stream->frames - 1;
+    stream->voice = voice;
+    stream->base_frame = frame;
+    stream->next_frame = frame;
+    stream->written = 0;
+    stream->played = 0;
+    stream->last_position = 0;
+    stream->paused = 0;
+    stream->gain_left = gain_left;
+    stream->gain_right = gain_right;
+    stream->playing = 1;
+    if (!aud_wav_pump(stream)) { stream->playing = 0; return 0; }
+    voice->samples = stream->ring;
+    voice->frames = stream->ring_frames;
+    voice->channels = stream->channels;
+    voice->loop_start = 0;
+    voice->loop_end = stream->ring_frames;
+    voice->rate = (float)stream->sample_rate / (float)NARM_AUDIO_RATE_HZ;
+    voice->gain_left = gain_left;
+    voice->gain_right = gain_right;
+    voice->start_frame = 0;
+    voice->start = voice->start + 1;
+    return 1;
+}
+
+// Pauses or resumes: a paused stream is faded to silence and holds still.
+void aud_wav_pause(struct AudWavStream *stream, int paused)
+{
+    if (!stream->playing || stream->paused == paused) return;
+    stream->paused = paused;
+    struct NarmAudioVoice *voice = stream->voice;
+    if (paused) {
+        voice->gain_left = 0.0f;
+        voice->gain_right = 0.0f;
+        voice->rate = 0.0f;
+    } else {
+        voice->rate = (float)stream->sample_rate / (float)NARM_AUDIO_RATE_HZ;
+        voice->gain_left = stream->gain_left;
+        voice->gain_right = stream->gain_right;
+    }
+}
+
+void aud_wav_stop(struct AudWavStream *stream)
+{
+    if (stream->playing) aud_stop(stream->voice);
+    stream->playing = 0;
+}
+
+// The file frame now playing (approximate to one pump interval).
+unsigned aud_wav_frame(const struct AudWavStream *stream)
+{
+    unsigned frame = stream->base_frame + stream->played;
+    return frame < stream->frames ? frame : stream->frames;
+}
+
+#endif

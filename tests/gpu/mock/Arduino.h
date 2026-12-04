@@ -27,6 +27,10 @@ inline unsigned read_rises = 0, status_refresh_rises = 4;
 inline bool latch_first_only = false, latched_since_reset = false;
 inline uint8_t latch_and = 0xff, latch_or = 0;
 inline uint8_t last_data_write = 0;
+// Every accepted data byte, a WREADY stall injected when packet_writes
+// reaches stall_at_write (stall_edges ignored edges), and WR_N releases.
+inline std::vector<uint8_t> data_log;
+inline unsigned stall_at_write = 0, stall_edges = 0, write_releases = 0;
 inline uint32_t now = 0;
 inline uint32_t sub_us_ticks = 0;
 inline uint32_t first_clock_us = UINT32_MAX, configuration_ready_us = 0;
@@ -59,6 +63,7 @@ inline void set_level(unsigned pin, bool value) {
   if (pin == 36) reset_writes.push_back(value);
   if (pin == 36 && !value) latched_since_reset = false;
   if (pin == 17 && !value && level[17]) write_assert_ticks = clock_ticks();
+  if (pin == 17 && value && !level[17]) ++write_releases;
   if (pin == 38 && !value && level[38]) { read_assert_ticks = clock_ticks(); read_rises = 0; }
   if (pin == 16 && value != level[16]) {
     const uint64_t ticks = clock_ticks();
@@ -95,7 +100,11 @@ inline void set_level(unsigned pin, bool value) {
           address = (uint8_t)((wire_byte(byte) & latch_and) | latch_or);
         latched_since_reset = true;
       }
-      else { last_data_write = wire_byte(byte); ++packet_writes; }
+      else {
+        last_data_write = wire_byte(byte);
+        data_log.push_back(last_data_write);
+        if (++packet_writes == stall_at_write) write_wait_edges = stall_edges;
+      }
     }
   }
   level[pin] = value;

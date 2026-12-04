@@ -1,0 +1,2011 @@
+#ifndef NARM_GPU_DRAW_TCH
+#define NARM_GPU_DRAW_TCH
+
+#include "narm_gpu.tch"
+
+// Opt-in on-chip SRAM for the per-frame drawing code and per-tile tables.
+// A program defines GD_HOT as __prefer_sram before including this file; by
+// default nothing moves, so other programs keep their SRAM budget.
+#ifndef GD_HOT
+#define GD_HOT
+#endif
+
+// Include after the GPU-enabled narm.tch. These arrays contain explicitly
+// indexed little-endian protocol words on the NARM target.
+#define GD_TABLE 0x280020u
+#define GD_LISTS 0x281000u
+#define GD_RECORDS 0x2a0000u
+#define GD_ASSETS 0x2f0000u
+#define GD_POINTER_BG 0x7fff00u
+#define GD_POINTER_ASSET 0x7fff80u
+#ifndef GD_MASK_CACHE_ENTRIES
+#define GD_MASK_CACHE_ENTRIES 1024u
+#endif
+#define GD_MASK_SLOT_BYTES 1024u
+#ifndef GD_MAX_RECORDS
+#define GD_MAX_RECORDS 512u
+#endif
+// At most 31444: the lists area holds that many plus one marker per tile.
+#ifndef GD_MAX_REFS
+#define GD_MAX_REFS 8192u
+#endif
+// The records of one pass share the 256 KB between GD_RECORDS and GD_MARKER
+// (65536 words). Together with GD_MAX_RECORDS this is what a pass holds: a
+// pass that would overrun either is sent and another one begun.
+#if GD_MAX_RECORDS * 80 > 65536
+#define GD_RECORD_WORDS 65536u
+#else
+#define GD_RECORD_WORDS (GD_MAX_RECORDS * 80u)
+#endif
+// Words of the record staging kept in on-chip SRAM (GD_HOT). A frame's
+// records are written, read back for binning and read again for the upload,
+// so in PSRAM they dominate the CPU time of a 3D frame. The first
+// GD_HOT_RECORD_WORDS words are in SRAM, the rest in PSRAM. 0 (the default):
+// all in PSRAM. With it, GD_HOT must be __prefer_sram to gain anything.
+#ifndef GD_HOT_RECORD_WORDS
+#define GD_HOT_RECORD_WORDS 0u
+#endif
+// The same for the first GD_HOT_REFS tile references: 4 bytes each of the
+// tile lists, plus 2 each of the binning list. Must be below GD_MAX_REFS.
+#ifndef GD_HOT_REFS
+#define GD_HOT_REFS 0u
+#endif
+
+// Records are packed with the wire length for each primitive kind.
+// gdRecordAt holds each record's word offset (its GPU address is
+// GD_RECORDS + 4 * offset).
+// Word offset w is gdRecordsHot[w] below GD_HOT_RECORD_WORDS, else gdRecords
+// [w - GD_HOT_RECORD_WORDS]; no record straddles the two.
+#if GD_HOT_RECORD_WORDS
+GD_HOT uint gdRecordsHot[GD_HOT_RECORD_WORDS];
+#endif
+uint gdRecords[GD_RECORD_WORDS - GD_HOT_RECORD_WORDS];
+GD_HOT unsigned short gdRecordAt[GD_MAX_RECORDS];
+uint gdRecordWords;
+// Each record's inclusive tile range, 5 bits each from bit 0: first tile
+// column and row, last tile column and row. Above them, from bit 20: the
+// tiles binning kept for it.
+GD_HOT uint gdBounds[GD_MAX_RECORDS];
+// Tile lists, with one extra slot per tile for a SKIP marker reference.
+// Reference f is gdListsHot[f] below GD_HOT_REFS, else gdLists
+// [f - GD_HOT_REFS].
+#if GD_HOT_REFS
+GD_HOT uint gdListsHot[GD_HOT_REFS];
+#endif
+uint gdLists[GD_MAX_REFS + 300 - GD_HOT_REFS];
+GD_HOT uint gdTileCount[300];
+GD_HOT uint gdTileFill[300];
+// The tiles binning kept, in record order (each record's count is in
+// gdBounds). The fill pass walks this list instead of revisiting every
+// record's bounds. With GD_HOT_REFS the first records' tiles are in SRAM,
+// all of those from record gdRefColdFrom on in PSRAM.
+#if GD_HOT_REFS
+GD_HOT unsigned short gdRefTileHot[GD_HOT_REFS];
+uint gdRefColdFrom;
+#endif
+unsigned short gdRefTile[GD_MAX_REFS];
+unsigned short *gdRefNext;
+uint gdRefKept;
+uint gdStatPasses, gdStatRecords, gdStatRefs;
+// Dirty tiles: per physical color buffer, the tiles that may differ from its
+// clear color (300 bits each). A clearing pass into a known buffer uses SKIP
+// and touches only tiles drawn now or drawn there before.
+uint gdDrawn[20];
+uint gdDrawnColor[2];
+int gdDrawnKnown[2];
+uint gdDrawnNow[10];
+// Color tiles that can differ from the other physical buffer. After a swap,
+// an incremental frame only needs to copy this damage from the new front.
+uint gdChanged[10];
+uint gdDamage[10];
+uint gdNowColor;
+int gdNowKnown;
+// A record that draws nothing (empty scissor). It makes SKIP clear a stale tile.
+#define GD_MARKER 0x2e0000u
+uint gdMarker[NARM_GPU_RECTANGLE_BYTES / 4];
+int gdMarkerResident;
+// Depth across the passes of one frame: a pass followed by more passes keeps
+// depth only when it has depth-tested records; the final pass discards it.
+int gdDepthUsed;
+int gdDepthStored;
+int gdFinalFlush;
+uint gdPresentToken;
+// Pipelined frames: the target of a frame submitted with
+// gpu_draw_submit_frame() and not yet presented, or -1.
+int gdSubmitted = -1;
+// A PRESENT sent by gpu_draw_submit_frame() whose reply is not yet read.
+// The firmware reads it before any command other than an upload or a pass
+// submit; gpu_draw_present_end() reads it explicitly.
+int gdPresentOpen;
+// A pass whose CPU half (gd_prepare_pass) is done and not yet sent.
+int gdPrepared;
+uint gdPreparedUsed;
+int gdPreparedStoreDepth, gdPreparedSkip;
+GD_HOT uint gdTable[600];
+uint gdCount;
+uint gdRefCount;
+uint gdPass[8];
+GD_HOT uint gdArgs[14];
+uint gdToken;
+uint gdClearColor;
+int gdClear = 1;
+int gdBack = -1;
+int gdFault;
+uint gdAssetChunk[236];
+struct GdMaskAsset {
+    uint shape;
+    uint color;
+    uint age;
+    uint mask[5];
+};
+struct GdMaskAsset gdMaskAssets[GD_MASK_CACHE_ENTRIES];
+uint gdMaskClock;
+int gdPointerResident;
+int gdPointerSaved, gdPointerX, gdPointerY;
+uint gdPointerBg[27];
+uint gdPointerUploadedBg[27];
+int gdPointerBgResident;
+uint gdPointerPixels[27];
+uint gdPointerWidths[9] = {1, 2, 3, 4, 5, 6, 6, 5, 2};
+
+// Drawing state. It applies to every later draw call until changed, across
+// frames; gpu_draw_clear() does not reset it.
+//
+// Clip rectangle, half-open pixels inside the screen: the GPU scissor of
+// every record, the tiles it is binned to, and the CPU clipping of copies.
+int gdClipX0 = 0;
+int gdClipY0 = 0;
+int gdClipX1 = 640;
+int gdClipY1 = 480;
+// Comparison of depth-tested draws: NARM_GPU_DEPTH_LESS, _LEQUAL or _ALWAYS.
+uint gdDepthFunction = 0;
+// Depth of 2D draws (rectangles, lines, masks, sprites, transformed
+// sprites): NARM_GPU_DEPTH_TEST and/or NARM_GPU_DEPTH_WRITE with one
+// constant D24 depth. 0 = no depth (the default).
+uint gd2dDepthFlags = 0;
+uint gd2dDepth = 0;
+
+// Resident images (gpu_draw_image_create). The SDK allocates them in GPU
+// memory [GD_IMAGE_BASE, GD_IMAGE_END); a program that places its own data
+// in that range defines these before including this file.
+#ifndef GD_IMAGE_BASE
+#define GD_IMAGE_BASE ((GD_ASSETS + GD_MASK_CACHE_ENTRIES * GD_MASK_SLOT_BYTES + 63u) & ~63u)
+#endif
+#ifndef GD_IMAGE_END
+#define GD_IMAGE_END GD_POINTER_BG
+#endif
+// A key argument that disables color keying.
+#define GPU_DRAW_NO_KEY 0xffffffffu
+// gpu_draw_triangle_ex() flag: draw nothing for a negative signed area
+// (X1-X0)(Y2-Y0)-(Y1-Y0)(X2-X0), a counterclockwise triangle on screen.
+#define GPU_DRAW_CULL 0x100000u
+
+// An RGB565 image kept in GPU memory: a sprite, texture or blit source.
+// Create it once with gpu_draw_image_create(); the SDK uploads it on its
+// first use, after gpu_draw_image_changed() and after the GPU memory was lost
+// (focus loss: gpu_draw_invalidate_assets()), never otherwise. Its address
+// stays the same until gpu_draw_free_images().
+struct GpuDrawImage {
+    uint base;          // GPU memory address
+    uint width;         // Image size in pixels, 1..1024
+    uint height;
+    uint tex_width;     // Power-of-two texture size; the padding repeats
+    uint tex_height;    // the last column and row
+    uint pitch;         // Bytes per row in GPU memory
+    const unsigned short *pixels; // width * height RGB565 values, row by row
+    uint epoch;         // Equal to gdAssetEpoch while resident
+    uint generation;    // Equal to gdImageGeneration while allocated
+    uint dirty_y0;      // Rows [dirty_y0, dirty_y1) to upload again
+    uint dirty_y1;
+};
+uint gdImageNext;
+uint gdImageGeneration = 1;
+uint gdAssetEpoch = 1;
+uint gdImageRow[512]; // One padded image row (up to 1024 texels).
+
+GD_HOT int gd_min(int a, int b) { return a < b ? a : b; }
+GD_HOT int gd_max(int a, int b) { return a > b ? a : b; }
+
+GD_HOT uint gpu_rgb332(uint c) {
+    return ((c >> 5) & 7u) * 255u / 7u |
+           (((c >> 2) & 7u) * 255u / 7u << 8) |
+           ((c & 3u) * 255u / 3u << 16);
+}
+
+GD_HOT uint gpu_rgb565(uint rgb) {
+    return ((rgb & 0xf8u) << 8) | ((rgb & 0xfc00u) >> 5) | ((rgb & 0xf80000u) >> 19);
+}
+
+GD_HOT int gd_call(uint command, uint words) {
+    if (gdFault) return 0;
+    // Other commands make the firmware read an open PRESENT's reply first.
+    if (command != NARM_GPU_WRITE_HEAP && command != NARM_GPU_SUBMIT_PASS) gdPresentOpen = 0;
+    if (narm_gpu_submit(command, gdArgs, words) < 0) {
+        gdFault = 1;
+        return 0;
+    }
+    return 1;
+}
+
+GD_HOT int gd_upload(uint address, const void *data, uint bytes) {
+    uint src = (uint)data;
+    while (bytes != 0u) {
+        uint count = bytes > 944u ? 944u : bytes;
+        gdArgs[0] = address;
+        gdArgs[1] = src;
+        gdArgs[2] = count;
+        if (!gd_call(NARM_GPU_WRITE_HEAP, 3)) return 0;
+        address += count;
+        src += count;
+        bytes -= count;
+    }
+    return 1;
+}
+
+void gd_fence() {
+    gdArgs[0] = ++gdToken;
+    gd_call(NARM_GPU_FENCE, 1);
+}
+
+void gd_mark_rect(int x0, int y0, int x1, int y1) {
+    // Exclusive pixel bounds; marks every tile they touch as dirty.
+    x0 = gd_max(0, x0); y0 = gd_max(0, y0);
+    x1 = gd_min(640, x1); y1 = gd_min(480, y1);
+    if (x0 >= x1 || y0 >= y1) return;
+    for (int ty = y0 / 32; ty <= (y1 - 1) / 32; ++ty)
+        for (int tx = x0 / 32; tx <= (x1 - 1) / 32; ++tx) {
+            uint t = (uint)(ty * 20 + tx);
+            uint bit = 1u << (t & 31u);
+            gdDrawnNow[t >> 5] |= bit;
+            gdChanged[t >> 5] |= bit;
+        }
+}
+
+// The frame in gdBack is complete: record what that buffer now contains.
+void gd_frame_done() {
+    uint b = (uint)gdBack;
+    for (uint i = 0; i < 10; ++i) {
+        gdDrawn[b * 10 + i] = gdDrawnNow[i];
+        gdDamage[i] = gdChanged[i];
+    }
+    gdDrawnKnown[b] = gdNowKnown;
+    gdDrawnColor[b] = gdNowColor;
+    gdDepthStored = 0;
+}
+
+void gd_copy(uint kind, uint source, uint base, uint w, uint h, uint pitch,
+             int x, int y, uint width, uint height) {
+    gdArgs[0] = kind;
+    gdArgs[1] = source;
+    gdArgs[2] = (uint)gdBack;
+    gdArgs[3] = 0; gdArgs[4] = 0;
+    gdArgs[5] = (uint)x; gdArgs[6] = (uint)y;
+    gdArgs[7] = width; gdArgs[8] = height;
+    gdArgs[9] = base; gdArgs[10] = w; gdArgs[11] = h;
+    gdArgs[12] = pitch; gdArgs[13] = 0;
+    gd_call(NARM_GPU_COPY_RECT, 14);
+    // Image copies change the back buffer outside any pass.
+    if (kind == 1) gd_mark_rect(x, y, x + (int)width, y + (int)height);
+}
+
+int gd_tile_damaged(int x, int y) {
+    uint t = (uint)(y * 20 + x);
+    return (gdDamage[t >> 5] & (1u << (t & 31u))) != 0;
+}
+
+void gd_copy_damage(uint front) {
+    // Combine contiguous runs into rectangles, including full-frame damage.
+    for (int y = 0; y < 15; ++y) {
+        for (int x = 0; x < 20;) {
+            if (!gd_tile_damaged(x, y)) { ++x; continue; }
+            int right = x + 1;
+            while (right < 20 && gd_tile_damaged(right, y)) ++right;
+            int bottom = y + 1;
+            while (bottom < 15) {
+                int col = x;
+                while (col < right && gd_tile_damaged(col, bottom)) ++col;
+                if (col != right) break;
+                for (col = x; col < right; ++col) {
+                    uint t = (uint)(bottom * 20 + col);
+                    gdDamage[t >> 5] &= ~(1u << (t & 31u));
+                }
+                ++bottom;
+            }
+            gdArgs[0] = 0;
+            gdArgs[1] = front;
+            gdArgs[2] = (uint)gdBack;
+            gdArgs[3] = (uint)x * 32u;
+            gdArgs[4] = (uint)y * 32u;
+            gdArgs[5] = gdArgs[3];
+            gdArgs[6] = gdArgs[4];
+            gdArgs[7] = (uint)(right - x) * 32u;
+            gdArgs[8] = (uint)(bottom - y) * 32u;
+            for (uint i = 9; i < 14; ++i) gdArgs[i] = 0;
+            if (!gd_call(NARM_GPU_COPY_RECT, 14)) return;
+            x = right;
+        }
+    }
+}
+
+void gd_invalidate_buffers() {
+    gdDrawnKnown[0] = 0;
+    gdDrawnKnown[1] = 0;
+    for (uint i = 0; i < 10; ++i) gdDamage[i] = 0xffffffffu;
+}
+
+int gd_restore_pointer() {
+    int changed = !gdPointerBgResident;
+    for (uint i = 0; i < 27; ++i)
+        if (gdPointerBg[i] != gdPointerUploadedBg[i]) changed = 1;
+    if (changed) {
+        if (!gd_upload(GD_POINTER_BG, gdPointerBg, 108)) return 0;
+        for (uint i = 0; i < 27; ++i) gdPointerUploadedBg[i] = gdPointerBg[i];
+        gdPointerBgResident = 1;
+    }
+    gd_copy(1, 0, GD_POINTER_BG, 6, 9, 12, gdPointerX, gdPointerY, 6, 9);
+    return !gdFault;
+}
+
+// The app heap can be overwritten while another NARM program has focus.
+void gpu_draw_invalidate_assets() {
+    ++gdAssetEpoch; // Every image uploads again on its next use.
+    for (uint i = 0; i < GD_MASK_CACHE_ENTRIES; ++i) gdMaskAssets[i].shape = 0;
+    gdMaskClock = 0;
+    gdPointerResident = 0;
+    gdPointerBgResident = 0;
+    gdPointerSaved = 0;
+    gdCount = 0;
+    gdRecordWords = 0;
+    gdRefCount = 0;
+    gdBack = -1;
+    gdClear = 1;
+    gdFault = 0;
+    gd_invalidate_buffers();
+    gdMarkerResident = 0;
+    gdDepthUsed = 0;
+    gdDepthStored = 0;
+    gdPresentToken = 0;
+    gdSubmitted = -1; // Its target belongs to the previous GPU session.
+    gdPresentOpen = 0;
+    gdPrepared = 0;
+}
+
+// Reads the reply of the PRESENT that gpu_draw_submit_frame() sent, waiting
+// for its swap if it has not happened yet. Optional: any later SDK call that
+// needs a reply reads it first.
+GD_HOT int gpu_draw_present_end() {
+    if (!gdPresentOpen) return !gdFault;
+    return gd_call(NARM_GPU_PRESENT_END, 0);
+}
+
+// Overlapped present of the submitted frame: the PRESENT goes out now and its
+// reply is read later, so uploads sent after it reach the GPU during its wait
+// for vertical blank. Firmware without NARM_GPU_PRESENT_BEGIN returns
+// NARM_SERVICE_ERR_UNKNOWN (-1): present with the blocking PRESENT instead.
+GD_HOT int gd_present_begin() {
+    if (gdFault) return 0;
+    gdArgs[0] = (uint)gdSubmitted;
+    gdArgs[1] = ++gdToken;
+    gdSubmitted = -1;
+    int r = narm_gpu_submit(NARM_GPU_PRESENT_BEGIN, gdArgs, 2);
+    if (r == -1) return gd_call(NARM_GPU_PRESENT, 2);
+    if (r < 0) { gdFault = 1; return 0; }
+    gdPresentOpen = 1;
+    return 1;
+}
+
+// Blocking presentation of the frame submitted with gpu_draw_submit_frame():
+// waits for its rendering and the swap at vertical blank. Without a
+// submitted frame it does nothing. See gpu_draw_submit_frame().
+GD_HOT int gpu_draw_present_submitted() {
+    if (gdSubmitted < 0) return !gdFault;
+    gdArgs[0] = (uint)gdSubmitted;
+    gdArgs[1] = ++gdToken;
+    gdSubmitted = -1;
+    return gd_call(NARM_GPU_PRESENT, 2);
+}
+
+// Dirty-tile state for a clearing frame drawn into the buffer after `front`.
+// Sends nothing to the GPU.
+GD_HOT void gd_begin_clear_state(uint front) {
+    int sameBase = gdDrawnKnown[front] && gdDrawnColor[front] == gdClearColor;
+    for (uint i = 0; i < 10; ++i) {
+        gdDrawnNow[i] = 0;
+        gdChanged[i] = sameBase ? gdDrawn[front * 10 + i] : 0xffffffffu;
+    }
+    gdNowKnown = 1;
+    gdNowColor = gdClearColor;
+    gdPointerSaved = 0;
+}
+
+int gd_begin() {
+    if (gdFault) return 0;
+    if (gdBack >= 0) return 1;
+    // The next back buffer exists only after the submitted frame's swap. A
+    // pass flushed while building the next frame (for example when the
+    // record buffer fills) presents the submitted frame first.
+    if (gdSubmitted >= 0 && !gpu_draw_present_submitted()) return 0;
+#ifdef GD_BEFORE_IO
+    GD_BEFORE_IO();
+    if (gdFault) return 0;
+#endif
+    gdPresentOpen = 0; // The firmware reads an open PRESENT's reply first.
+    gdBack = narm_gpu_submit(NARM_GPU_BACK_TARGET, gdArgs, 0);
+    if (gdBack < 0) {
+        gdFault = 1;
+        return 0;
+    }
+    uint front = (uint)(gdBack ^ 1);
+    if (!gdClear) {
+        for (uint i = 0; i < 10; ++i) {
+            gdDrawnNow[i] = gdDrawn[front * 10 + i];
+            gdChanged[i] = 0;
+        }
+        gdNowKnown = gdDrawnKnown[front];
+        gdNowColor = gdDrawnColor[front];
+        gd_copy_damage(front);
+        if (gdPointerSaved && !gd_restore_pointer()) return 0;
+        gdPointerSaved = 0;
+    } else {
+        gd_begin_clear_state(front);
+    }
+    return !gdFault;
+}
+
+// Exact triangle/tile overlap. The GPU walks every pixel of a record's
+// bounds in every listed tile, and seeds its planes by stepping from the
+// bounds corner, so a long thin triangle listed in every tile of its
+// bounding box costs far more GPU time than its pixels. A sample is inside
+// when each edge value A*(16x+8) + B*(16y+8) + C is positive (or zero with
+// its tie bit). Each edge's largest value over the tile's pixel centers is
+// at one corner; when it is negative no center of that tile can be inside.
+// Other record kinds always cover their clipped bounds.
+//
+// NARMCC keeps locals in memory and calls every helper, so this is written as
+// one call per record with the per-row terms hoisted. With |A|,|B| <= 16383,
+// |C| < 2^28 and centers below 16*640, every edge value fits 32 bits; any
+// record outside that range is kept in all its bounds tiles (conservative).
+GD_HOT int gd_edge_small(int a, int b, int c) {
+    return a >= -16383 && a <= 16383 && b >= -16383 && b <= 16383 &&
+           c > -268435456 && c < 268435456;
+}
+
+// The staged record at a word offset.
+GD_HOT uint *gd_record_at(uint at) {
+#if GD_HOT_RECORD_WORDS
+    if (at < GD_HOT_RECORD_WORDS) return &gdRecordsHot[at];
+    at -= GD_HOT_RECORD_WORDS;
+#endif
+    return &gdRecords[at];
+}
+
+// The staged tile-list entry f.
+GD_HOT uint *gd_list_at(uint f) {
+#if GD_HOT_REFS
+    if (f < GD_HOT_REFS) return &gdListsHot[f];
+    f -= GD_HOT_REFS;
+#endif
+    return &gdLists[f];
+}
+
+GD_HOT int gd_upload_lists(uint used) {
+#if GD_HOT_REFS
+    if (used > GD_HOT_REFS)
+        return gd_upload(GD_LISTS, gdListsHot, GD_HOT_REFS * 4) &&
+               gd_upload(GD_LISTS + GD_HOT_REFS * 4, gdLists, (used - GD_HOT_REFS) * 4);
+    return gd_upload(GD_LISTS, gdListsHot, used * 4);
+#else
+    return gd_upload(GD_LISTS, gdLists, used * 4);
+#endif
+}
+
+GD_HOT int gd_upload_records() {
+#if GD_HOT_RECORD_WORDS
+    if (gdRecordWords > GD_HOT_RECORD_WORDS)
+        return gd_upload(GD_RECORDS, gdRecordsHot, GD_HOT_RECORD_WORDS * 4) &&
+               gd_upload(GD_RECORDS + GD_HOT_RECORD_WORDS * 4, gdRecords,
+                         (gdRecordWords - GD_HOT_RECORD_WORDS) * 4);
+    return gd_upload(GD_RECORDS, gdRecordsHot, gdRecordWords * 4);
+#else
+    return gd_upload(GD_RECORDS, gdRecords, gdRecordWords * 4);
+#endif
+}
+
+GD_HOT void gd_bin_record(uint i) {
+    const uint *r = gd_record_at(gdRecordAt[i]);
+    uint b = gdBounds[i];
+    uint tx0 = b & 31u, ty0 = (b >> 5) & 31u;
+    uint tx1 = (b >> 10) & 31u, ty1 = (b >> 15) & 31u;
+#if GD_HOT_REFS
+    // The record whose tiles might not all fit in SRAM starts PSRAM's part.
+    if (gdRefColdFrom == GD_MAX_RECORDS &&
+        (uint)(gdRefNext - gdRefTileHot) + (tx1 - tx0 + 1) * (ty1 - ty0 + 1) > GD_HOT_REFS) {
+        gdRefColdFrom = i;
+        gdRefNext = gdRefTile;
+    }
+#endif
+    unsigned short *out = gdRefNext, *first = out;
+    uint kind = r[0] & 0xffu;
+    int exact = kind == 0u && (tx0 != tx1 || ty0 != ty1);
+    int a0 = 0, b0 = 0, c0 = 0, a1 = 0, b1 = 0, c1 = 0, a2 = 0, b2 = 0, c2 = 0;
+    int left = (int)r[8], top = (int)r[9];
+    int right = (int)r[10] - 1, bottom = (int)r[11] - 1;
+    if (exact) {
+        a0 = (int)r[26]; b0 = (int)r[27]; c0 = (int)r[28];
+        a1 = (int)r[30]; b1 = (int)r[31]; c1 = (int)r[32];
+        a2 = (int)r[34]; b2 = (int)r[35]; c2 = (int)r[36];
+        if (!(gd_edge_small(a0, b0, c0) && gd_edge_small(a1, b1, c1) &&
+              gd_edge_small(a2, b2, c2)))
+            exact = 0;
+    } else if (kind == NARM_GPU_KIND_VERTEX_TRIANGLE && (tx0 != tx1 || ty0 != ty1)) {
+        // Kind-4 vertex triangles: the GPU's own tile test (each edge at the
+        // window's pixel centre where it is largest), from the record's Q4
+        // vertices. A bounding box holds many tiles the triangle never
+        // touches (a diagonal sliver's is the whole screen); each would
+        // cost the GPU a reference and record fetch and the start of setup
+        // only to be rejected there. A triangle within one tile keeps its
+        // tile: the test would almost never reject it. Q4 positions (14 and
+        // 13 bits) keep every product and sum within 32 bits.
+        int x0 = (int)(r[3] & 0xffffu), y0 = (int)(r[3] >> 16);
+        int x1 = (int)(r[4] & 0xffffu), y1 = (int)(r[4] >> 16);
+        int x2 = (int)(r[5] & 0xffffu), y2 = (int)(r[5] >> 16);
+        int s = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0) > 0 ? 1 : -1;
+        a0 = (y0 - y1) * s; b0 = (x1 - x0) * s; c0 = -(a0 * x0 + b0 * y0);
+        a1 = (y1 - y2) * s; b1 = (x2 - x1) * s; c1 = -(a1 * x1 + b1 * y1);
+        a2 = (y2 - y0) * s; b2 = (x0 - x2) * s; c2 = -(a2 * x2 + b2 * y2);
+        left = (int)(r[9] & 0xffffu); right = (int)(r[9] >> 16) - 1;
+        top = (int)(r[10] & 0xffffu); bottom = (int)(r[10] >> 16) - 1;
+        exact = 1;
+    }
+    for (uint ty = ty0; ty <= ty1; ++ty) {
+        uint t = ty * 20u + tx0;
+        if (!exact) {
+            for (uint tx = tx0; tx <= tx1; ++tx) {
+                *out++ = (unsigned short)t;
+                ++gdTileCount[t];
+                ++t;
+            }
+            continue;
+        }
+        int y0 = (int)(ty * 32u), y1 = y0 + 31;
+        if (y0 < top) y0 = top;
+        if (y1 > bottom) y1 = bottom;
+        int cy0 = y0 * 16 + 8, cy1 = y1 * 16 + 8;
+        // Each edge's largest value over the row's centers, before x.
+        int e0 = c0 + b0 * (b0 > 0 ? cy1 : cy0);
+        int e1 = c1 + b1 * (b1 > 0 ? cy1 : cy0);
+        int e2 = c2 + b2 * (b2 > 0 ? cy1 : cy0);
+        for (uint tx = tx0; tx <= tx1; ++tx) {
+            int x0 = (int)(tx * 32u), x1 = x0 + 31;
+            if (x0 < left) x0 = left;
+            if (x1 > right) x1 = right;
+            int cx0 = x0 * 16 + 8, cx1 = x1 * 16 + 8;
+            if (e0 + a0 * (a0 > 0 ? cx1 : cx0) >= 0 &&
+                e1 + a1 * (a1 > 0 ? cx1 : cx0) >= 0 &&
+                e2 + a2 * (a2 > 0 ? cx1 : cx0) >= 0) {
+                *out++ = (unsigned short)t;
+                ++gdTileCount[t];
+            }
+            ++t;
+        }
+    }
+    uint kept = (uint)(out - first);
+    gdRefNext = out;
+    gdRefKept += kept;
+    gdBounds[i] = (b & 0xfffffu) | (kept << 20);
+}
+
+// A pass is built in two halves. gd_prepare_pass() does the CPU work
+// (binning, tile table, lists, pass descriptor) and sends nothing to the GPU.
+// gd_send_pass() uploads and submits it. gpu_draw_prepare_frame() runs the
+// first half before the previous frame is presented, in time the CPU would
+// otherwise spend waiting. A draw after preparing invalidates it.
+GD_HOT void gd_prepare_pass() {
+    uint back = (uint)gdBack;
+    // A pass followed by more passes of this frame stores depth when it has
+    // depth-tested records, or when it loads depth an earlier pass stored:
+    // DISCARDing loaded depth would leave SDRAM depth invalid while
+    // gdDepthStored still says LOAD, and the GPU faults on that later LOAD
+    // (two mid-frame flushes after 3D, e.g. glyph-cache evictions in a HUD).
+    // Otherwise depth is cleared and DISCARDed and never reaches SDRAM; the
+    // frame's last pass always discards it.
+    int storeDepth = (gdDepthUsed || gdDepthStored) && !gdFinalFlush;
+    // SKIP (bit3): a clearing pass into a buffer whose dirty tiles are known
+    // touches only tiles drawn now plus tiles that were dirty there. Kept
+    // depth would leave stale depth in untouched tiles, so it never SKIPs.
+    int skip = gdClear && gdDrawnKnown[back] && gdDrawnColor[back] == gdClearColor && !storeDepth;
+    // Bin by each record's tile range, keeping only tiles it can cover: work
+    // grows with references, not 300x.
+    memset(gdTileCount, 0, 1200);
+    gdRefKept = 0;
+#if GD_HOT_REFS
+    gdRefColdFrom = GD_MAX_RECORDS;
+    gdRefNext = gdRefTileHot;
+#else
+    gdRefNext = gdRefTile;
+#endif
+    for (uint i = 0; i < gdCount; ++i) gd_bin_record(i);
+    uint used = 0;
+    for (uint t = 0; t < 300; ++t) {
+        uint count = gdTileCount[t];
+        uint bit = 1u << (t & 31u);
+        if (count) {
+            gdDrawnNow[t >> 5] |= bit;
+            gdChanged[t >> 5] |= bit;
+        } else if (skip && (gdDrawn[back * 10 + (t >> 5)] & bit)) {
+            count = 1; // Room for the SKIP marker that clears this stale tile.
+            gdTileCount[t] = 1;
+        }
+        gdTable[t * 2] = count ? GD_LISTS + used * 4 : 0;
+        gdTable[t * 2 + 1] = count;
+        gdTileFill[t] = used;
+        used += count;
+    }
+#if GD_HOT_REFS
+    const unsigned short *tile = gdRefTileHot;
+#else
+    const unsigned short *tile = gdRefTile;
+#endif
+    for (uint i = 0; i < gdCount; ++i) {
+#if GD_HOT_REFS
+        if (i == gdRefColdFrom) tile = gdRefTile;
+#endif
+        uint address = GD_RECORDS + (uint)gdRecordAt[i] * 4u;
+        for (uint n = gdBounds[i] >> 20; n != 0u; --n) {
+            uint t = *tile++;
+            uint f = gdTileFill[t]++;
+#if GD_HOT_REFS
+            if (f < GD_HOT_REFS) gdListsHot[f] = address;
+            else gdLists[f - GD_HOT_REFS] = address;
+#else
+            gdLists[f] = address;
+#endif
+        }
+    }
+    if (skip) {
+        for (uint t = 0; t < 300; ++t)
+            if (gdTileCount[t] && gdTileFill[t] == (gdTable[t * 2] - GD_LISTS) / 4)
+                *gd_list_at(gdTileFill[t]++) = GD_MARKER;
+    }
+    gdPass[0] = 0x3153504eu;
+    gdPass[1] = back;
+    gdPass[2] = (gdClear ? 1u : 0u) | (gdDepthStored ? 0u : 2u) |
+                (storeDepth ? 0u : 4u) | (skip ? 8u : 0u);
+    gdPass[3] = gdClear ? gdClearColor : 0;
+    gdPass[4] = 0xffffffu;
+    gdPass[5] = GD_TABLE;
+    gdPass[6] = 300;
+    gdPass[7] = 0;
+    gdPreparedUsed = used;
+    gdPreparedStoreDepth = storeDepth;
+    gdPreparedSkip = skip;
+    gdPrepared = 1;
+}
+
+GD_HOT void gd_send_pass() {
+    gdPrepared = 0;
+    // An early-prepared pass targets the buffer the pending frame's swap
+    // frees: present that frame before anything of this pass reaches the GPU.
+    if (gdSubmitted >= 0 && !gpu_draw_present_submitted()) return;
+    uint used = gdPreparedUsed;
+    if (gdPreparedSkip && !gdMarkerResident) {
+        for (uint i = 0; i < NARM_GPU_RECTANGLE_BYTES / 4; ++i) gdMarker[i] = 0;
+        gdMarker[0] = 0x10001u | (NARM_GPU_RECORD_VERSION << 8); // Rect, color write; scissor and bounds empty.
+        if (!gd_upload(GD_MARKER, gdMarker, NARM_GPU_RECTANGLE_BYTES)) return;
+        gdMarkerResident = 1;
+    }
+    // Running totals for profiling builds; the SDK never resets them.
+    ++gdStatPasses;
+    gdStatRecords += gdCount;
+    gdStatRefs += used;
+    if (!gd_upload_records() ||
+        !gd_upload_lists(used) ||
+        !gd_upload(GD_TABLE, gdTable, 2400) ||
+        !gd_upload(NARM_GPU_USER_HEAP, gdPass, 32)) return;
+    gdArgs[0] = NARM_GPU_USER_HEAP;
+    // No fence: the GPU executes commands in order, so later uploads cannot
+    // overwrite this pass's records, lists or textures before it finishes.
+    gd_call(NARM_GPU_SUBMIT_PASS, 1);
+    if (gdPreparedStoreDepth) gdDepthStored = 1;
+    gdCount = 0;
+    gdRecordWords = 0;
+    gdRefCount = 0;
+    gdClear = 0;
+    gdDepthUsed = 0;
+}
+
+GD_HOT void gpu_draw_flush() {
+    if (!gdCount && !gdClear) return;
+    // A pass prepared early (gpu_draw_prepare_frame) is sent as prepared.
+    if (!gdPrepared) {
+        if (!gd_begin()) return;
+        gd_prepare_pass();
+    }
+    gd_send_pass();
+}
+
+void gpu_draw_clear(uint rgb) {
+    // Discard CPU-staged work and forget any partial drawing into the back.
+    gdPrepared = 0;
+    gdCount = 0;
+    gdRecordWords = 0;
+    gdRefCount = 0;
+    gdClearColor = gpu_rgb565(rgb);
+    gdClear = 1;
+    if (gdFault || gdBack >= 0) gd_invalidate_buffers();
+    gdFault = 0;
+    gdBack = -1;
+    gdDepthUsed = 0;
+    gdDepthStored = 0;
+    gdPresentToken = 0;
+}
+
+// Submit the frame's last pass; it discards depth.
+void gd_flush_final() {
+    gdFinalFlush = 1;
+    gpu_draw_flush();
+    gdFinalFlush = 0;
+}
+
+// Blocking presentation: waits for the swap at vertical blank.
+int gpu_draw_present() {
+    // A pending submitted frame comes first, so no frame is dropped.
+    if (gdSubmitted >= 0 && !gpu_draw_present_submitted()) return 0;
+    gd_flush_final();
+    if (!gdFault && gdBack < 0) return 1;
+    gdArgs[0] = (uint)gdBack;
+    gdArgs[1] = ++gdToken;
+    int ok = gd_call(NARM_GPU_PRESENT, 2);
+    if (ok) gd_frame_done();
+    gdBack = -1;
+    return ok;
+}
+
+// Pipelined frame loop: build the next frame on the CPU while the GPU
+// renders the current one. Each iteration:
+//
+//     update and draw frame N+1 (gpu_draw_clear(), draws ...)
+//     gpu_draw_prepare_frame();       // optional: bin N+1 before the swap
+//     gpu_draw_submit_frame();        // present frame N, send frame N+1
+//
+// gpu_draw_submit_frame() first presents the frame it submitted last time
+// (overlapped): the PRESENT goes out, then frame N+1's uploads and pass,
+// without waiting. The GPU runs those uploads while it waits for vertical
+// blank and starts the pass at the swap, so uploads cost no render time
+// whenever the wait is long enough. The PRESENT's reply is read by the next
+// SDK call that needs a reply, or by gpu_draw_present_end().
+//
+// Drawing only stages records in CPU memory, so it overlaps frame N's
+// rendering. The display shows each frame one iteration later than
+// gpu_draw_present() would. A pass that must flush mid-frame, or
+// gpu_draw_present(), presents the submitted frame first. Calling
+// gpu_draw_present_submitted() before gpu_draw_submit_frame(), the earlier
+// loop, still works: it presents with the blocking PRESENT, so uploads wait.
+GD_HOT int gpu_draw_submit_frame() {
+    if (gdSubmitted >= 0 && !gd_present_begin()) return 0;
+    gd_flush_final();
+    if (gdFault) return 0;
+    if (gdBack < 0) return 1; // Nothing was drawn.
+    // Its contents are fixed by the submitted commands: record them now.
+    gd_frame_done();
+    gdSubmitted = gdBack;
+    gdBack = -1;
+    return 1;
+}
+
+// Optional, after drawing a frame and before gpu_draw_submit_frame():
+// bins the frame's final pass and builds its tile table and lists while the
+// GPU is still rendering the previous frame, leaving only uploads for
+// gpu_draw_submit_frame(). Sends nothing to the GPU before the pending swap.
+// A clearing frame (gpu_draw_clear) needs no GPU state to prepare: after the
+// pending swap its back buffer is today's front buffer. An incremental frame
+// first copies changed tiles into that buffer, which is still on screen, so
+// it is prepared after the present. Drawing after this call is allowed; the
+// pass is just prepared again when it is sent.
+GD_HOT int gpu_draw_prepare_frame() {
+    if (gdFault) return 0;
+    if (!gdCount && !gdClear) return 1;
+    if (gdBack < 0) {
+        if (gdSubmitted >= 0) {
+            if (!gdClear) return 1; // Prepared after the present instead.
+            // After the pending frame's swap, its buffer is the front and the
+            // other one the back.
+            gdBack = gdSubmitted ^ 1;
+            gd_begin_clear_state((uint)gdSubmitted);
+        } else if (!gd_begin()) {
+            return 0;
+        }
+    }
+    gdFinalFlush = 1;
+    gd_prepare_pass();
+    gdFinalFlush = 0;
+    return !gdFault;
+}
+
+// Nonblocking frame loop (NARM_GPU.md): call gpu_draw_ready() and continue
+// only on 1 before drawing a frame; draw; gpu_draw_submit(); then call
+// gpu_draw_try_present() on later iterations until it returns 1. While a
+// presentation is pending, no other GPU call may be made. Negative = fault.
+int gpu_draw_ready() {
+    if (gdFault) return -1;
+    int r = narm_gpu_frame_ready();
+    if (r < 0) gdFault = 1;
+    return r;
+}
+
+int gpu_draw_submit() {
+    gd_flush_final();
+    return gdFault ? -1 : 1;
+}
+
+int gpu_draw_try_present() {
+    if (gdFault) return -1;
+    if (gdBack < 0) return 1;
+    if (!gdPresentToken) gdPresentToken = ++gdToken;
+    int r = narm_gpu_try_present((uint)gdBack, gdPresentToken);
+    if (r < 0) { gdFault = 1; return -1; }
+    if (r == 0) return 0;
+    gd_frame_done();
+    gdBack = -1;
+    gdPresentToken = 0;
+    return 1;
+}
+
+int gd_draw_pointer(int x, int y) {
+    if (x >= 0 && x < 640 && y >= 0 && y < 480) {
+        // Read a small clean patch so the next back-buffer copy can erase
+        // this cursor without redrawing the application scene.
+        int w = gd_min(6, 640 - x), h = gd_min(9, 480 - y);
+        for (int row = 0; row < h; ++row) {
+            gdArgs[0] = (uint)gdBack * 0x96000u + (uint)((y + row) * 640 + x) * 2;
+            gdArgs[1] = (uint)(w * 2);
+            gdArgs[2] = (uint)&gdPointerBg[row * 3];
+            if (!gd_call(NARM_GPU_READ_MEMORY, 3)) return 0;
+        }
+        if (!gdPointerResident) {
+            for (int i = 0; i < 27; ++i) gdPointerPixels[i] = 0;
+            for (uint row = 2; row <= 6; ++row) {
+                uint fill = row == 6 ? 3 : row;
+                for (uint col = 1; col < fill; ++col) {
+                    uint pixel = row * 6 + col;
+                    gdPointerPixels[pixel / 2] |= 0xffffu << ((pixel & 1u) * 16);
+                }
+            }
+            if (!gd_upload(GD_POINTER_ASSET, gdPointerPixels, 108)) return 0;
+            gdPointerResident = 1;
+        }
+        gdArgs[0] = 1; gdArgs[1] = 0; gdArgs[2] = (uint)gdBack; gdArgs[3] = 0;
+        gdArgs[5] = (uint)x; gdArgs[8] = 1;
+        gdArgs[9] = GD_POINTER_ASSET; gdArgs[10] = 6; gdArgs[11] = 9; gdArgs[12] = 12; gdArgs[13] = 0;
+        for (uint row = 0; row < (uint)h; ++row) {
+            gdArgs[4] = row; gdArgs[6] = (uint)y + row; gdArgs[7] = gdPointerWidths[row];
+            if (!gd_call(NARM_GPU_COPY_RECT, 14)) return 0;
+        }
+        gd_mark_rect(x, y, x + w, y + h);
+        gdPointerX = x; gdPointerY = y;
+        gdPointerSaved = 1;
+    }
+    return !gdFault;
+}
+
+int gpu_draw_present_pointer(int x, int y, int visible) {
+    if (!gd_begin()) return 0;
+    gd_flush_final();
+    if (visible && !gd_draw_pointer(x, y)) return 0;
+    return gpu_draw_present();
+}
+
+// The word offset of the next record: the one that would cross out of SRAM
+// starts in PSRAM.
+GD_HOT uint gd_next_record(uint words) {
+#if GD_HOT_RECORD_WORDS
+    if (gdRecordWords < GD_HOT_RECORD_WORDS && gdRecordWords + words > GD_HOT_RECORD_WORDS)
+        return GD_HOT_RECORD_WORDS;
+#endif
+    return gdRecordWords;
+}
+
+// Allocate a record of `words` words binned to pixel bounds [x0,x1)x[y0,y1);
+// zeroed when `zero` is set, otherwise the caller writes every word.
+GD_HOT uint *gd_alloc_record(int x0, int y0, int x1, int y1, uint words, int zero) {
+    // Only tiles inside the clip rectangle can show the record.
+    if (x0 < gdClipX0) x0 = gdClipX0;
+    if (y0 < gdClipY0) y0 = gdClipY0;
+    if (x1 > gdClipX1) x1 = gdClipX1;
+    if (y1 > gdClipY1) y1 = gdClipY1;
+    if (gdFault || x0 >= x1 || y0 >= y1) return 0;
+    gdPrepared = 0; // A new record changes the binning.
+    uint tx0 = (uint)x0 / 32, ty0 = (uint)y0 / 32;
+    uint tx1 = (uint)(x1 - 1) / 32, ty1 = (uint)(y1 - 1) / 32;
+    uint refs = (tx1 - tx0 + 1) * (ty1 - ty0 + 1);
+    uint at = gd_next_record(words);
+    if (gdCount == GD_MAX_RECORDS || at + words > GD_RECORD_WORDS ||
+        gdRefCount + refs > GD_MAX_REFS) {
+        gpu_draw_flush();
+        at = gd_next_record(words);
+    }
+    if (gdFault) return 0;
+    gdBounds[gdCount] = tx0 | (ty0 << 5) | (tx1 << 10) | (ty1 << 15);
+    uint *r = gd_record_at(at);
+    gdRecordAt[gdCount] = (unsigned short)at;
+    ++gdCount;
+    gdRecordWords = at + words;
+    gdRefCount += refs;
+    if (zero) memset(r, 0, words * 4);
+    return r;
+}
+
+GD_HOT uint *gd_record(int x0, int y0, int x1, int y1, uint flags, uint mode, uint rgb) {
+    uint kind = flags & 255u;
+    uint bytes = kind == NARM_GPU_KIND_TRIANGLE ? NARM_GPU_TRIANGLE_BYTES :
+                 kind == NARM_GPU_KIND_LINE ? NARM_GPU_LINE_BYTES : NARM_GPU_RECTANGLE_BYTES;
+    uint *r = gd_alloc_record(x0, y0, x1, y1, bytes / 4, 1);
+    if (!r) return 0;
+    r[0] = flags | (NARM_GPU_RECORD_VERSION << 8);
+    r[1] = mode;
+    r[2] = rgb;
+    r[4] = (uint)gdClipX0;
+    r[5] = (uint)gdClipY0;
+    r[6] = (uint)gdClipX1;
+    r[7] = (uint)gdClipY1;
+    return r;
+}
+
+// The mode word and constant depth of a 2D record under the 2D depth state.
+GD_HOT uint gd_2d_mode(uint mode) {
+    return (gd2dDepthFlags & NARM_GPU_DEPTH_TEST) ? mode | (gdDepthFunction << 8) : mode;
+}
+GD_HOT void gd_2d_depth(uint *r) {
+    if (!gd2dDepthFlags) return;
+    r[16] = gd2dDepth;
+    gdDepthUsed = 1;
+}
+
+// Clip rectangle: draws and copies change only pixels x..x+width-1,
+// y..y+height-1 (intersected with the screen). An empty one draws nothing.
+void gpu_draw_set_clip(int x, int y, int width, int height) {
+    // Bounded first, so the sums cannot overflow.
+    x = gd_max(-4096, gd_min(640, x));
+    y = gd_max(-4096, gd_min(480, y));
+    width = gd_max(0, gd_min(8192, width));
+    height = gd_max(0, gd_min(8192, height));
+    gdClipX0 = gd_max(0, x);
+    gdClipY0 = gd_max(0, y);
+    gdClipX1 = gd_max(gdClipX0, gd_min(640, x + width));
+    gdClipY1 = gd_max(gdClipY0, gd_min(480, y + height));
+}
+
+void gpu_draw_reset_clip() {
+    gdClipX0 = 0; gdClipY0 = 0;
+    gdClipX1 = 640; gdClipY1 = 480;
+}
+
+// Depth comparison of depth-tested draws, 3D and 2D: NARM_GPU_DEPTH_LESS
+// (the default), NARM_GPU_DEPTH_LEQUAL (draws an equal depth again, for
+// coplanar overlays) or NARM_GPU_DEPTH_ALWAYS.
+void gpu_draw_set_depth_function(uint function) {
+    if (function <= NARM_GPU_DEPTH_ALWAYS) gdDepthFunction = function;
+}
+
+// Depth of 2D draws: flags NARM_GPU_DEPTH_TEST and/or NARM_GPU_DEPTH_WRITE
+// (0 turns depth off, the default), with one D24 depth code (0 = nearest,
+// 0xFFFFFF = the clear depth) for all their pixels.
+void gpu_draw_set_2d_depth(uint flags, uint depth) {
+    gd2dDepthFlags = flags & (NARM_GPU_DEPTH_TEST | NARM_GPU_DEPTH_WRITE);
+    gd2dDepth = depth & 0xffffffu;
+}
+
+// GPU-setup flat triangle (record kind 4, 64 bytes). The GPU derives edges
+// and the depth plane, orients the winding and, with cull, drops a negative
+// signed area (X1-X0)(Y2-Y0)-(Y1-Y0)(X2-X0). Positions are Q4 within
+// 0..16383 x 0..8191 (the viewport is 0..10240 x 0..7680); depths are D24
+// codes * 256. The record carries the pixel-center bounds, cut to the clip
+// rectangle. flags combine NARM_GPU_COLOR_WRITE, NARM_GPU_DEPTH_TEST and
+// NARM_GPU_DEPTH_WRITE; depth testing uses gpu_draw_set_depth_function()
+// (LESS by default). rgb is 0xBBGGRR.
+GD_HOT void gpu_draw_vertex_triangle(int x0, int y0, uint z0, int x1, int y1, uint z1,
+                              int x2, int y2, uint z2, uint flags, uint rgb, int cull) {
+    // Drop what the GPU would drop before binning: a culled triangle would
+    // still cost a record upload and a fetch and setup in every tile it
+    // overlaps. Same signed area and rule as the GPU; Q4 positions (14 and 13
+    // bits) keep both products within 32 bits.
+    int area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+    if (!area || (area < 0 && cull)) return;
+    int minX = x0, maxX = x0, minY = y0, maxY = y0;
+    if (x1 < minX) minX = x1;
+    if (x1 > maxX) maxX = x1;
+    if (x2 < minX) minX = x2;
+    if (x2 > maxX) maxX = x2;
+    if (y1 < minY) minY = y1;
+    if (y1 > maxY) maxY = y1;
+    if (y2 < minY) minY = y2;
+    if (y2 > maxY) maxY = y2;
+    // Pixel-center bounds: the tiles to bin, and the record's drawing rectangle.
+    int left = (minX + 7) >> 4, top = (minY + 7) >> 4;
+    int right = (maxX + 8) >> 4, bottom = (maxY + 8) >> 4;
+    if (right > 640) right = 640;   // Guard-band vertices bin within the viewport.
+    if (bottom > 480) bottom = 480;
+    // The bounds act as the record's scissor.
+    if (left < gdClipX0) left = gdClipX0;
+    if (top < gdClipY0) top = gdClipY0;
+    if (right > gdClipX1) right = gdClipX1;
+    if (bottom > gdClipY1) bottom = gdClipY1;
+    uint *r = gd_alloc_record(left, top, right, bottom, NARM_GPU_VERTEX_TRIANGLE_BYTES / 4, 0);
+    if (!r) return;
+    // Every word is written: a helper memset costs more than these stores.
+    r[0] = NARM_GPU_KIND_VERTEX_TRIANGLE | (NARM_GPU_RECORD_VERSION << 8) |
+           (flags & 0x70000u) | (cull ? 0x100000u : 0u);
+    r[1] = (flags & NARM_GPU_DEPTH_TEST) ? gdDepthFunction << 8 : 0u;
+    r[2] = rgb;
+    r[3] = (uint)x0 | ((uint)y0 << 16);
+    r[4] = (uint)x1 | ((uint)y1 << 16);
+    r[5] = (uint)x2 | ((uint)y2 << 16);
+    r[6] = z0; r[7] = z1; r[8] = z2;
+    r[9] = (uint)left | ((uint)right << 16);
+    r[10] = (uint)top | ((uint)bottom << 16);
+    r[11] = 0; r[12] = 0; r[13] = 0; r[14] = 0; r[15] = 0;
+    if (flags & (NARM_GPU_DEPTH_TEST | NARM_GPU_DEPTH_WRITE)) gdDepthUsed = 1;
+}
+
+GD_HOT void gd_rect_bounds(uint *r, int x0, int y0, int x1, int y1) {
+    r[8] = (uint)x0; r[9] = (uint)y0; r[10] = (uint)x1; r[11] = (uint)y1;
+}
+
+// Inclusive application rectangle coordinates.
+GD_HOT void gpu_draw_rect(int x0, int y0, int x1, int y1, uint rgb) {
+    int left = gd_max(0, gd_min(x0, x1)), top = gd_max(0, gd_min(y0, y1));
+    int right = gd_min(639, gd_max(x0, x1)) + 1;
+    int bottom = gd_min(479, gd_max(y0, y1)) + 1;
+    uint *r = gd_record(left, top, right, bottom, 0x10001u | gd2dDepthFlags, gd_2d_mode(0), rgb);
+    if (!r) return;
+    gd_rect_bounds(r, left, top, right, bottom);
+    gd_2d_depth(r);
+}
+
+int gd_outcode(int x, int y) {
+    return (x < 0 ? 1 : x > 639 ? 2 : 0) | (y < 0 ? 4 : y > 479 ? 8 : 0);
+}
+
+void gpu_draw_line(int x0, int y0, int x1, int y1, uint rgb) {
+    // Clip the global line once, then give its original sequence to all tiles.
+    for (int i = 0; i < 8; ++i) {
+        int a = gd_outcode(x0, y0), b = gd_outcode(x1, y1);
+        if (a & b) return;
+        if (!(a | b)) {
+            uint *r = gd_record(gd_min(x0, x1), gd_min(y0, y1),
+                                gd_max(x0, x1) + 1, gd_max(y0, y1) + 1,
+                                0x10002u | gd2dDepthFlags, gd_2d_mode(0), rgb);
+            if (r) {
+                r[17] = (uint)x0; r[18] = (uint)y0;
+                r[20] = (uint)x1; r[21] = (uint)y1;
+                gd_2d_depth(r);
+            }
+            return;
+        }
+        int mask = a ? a : b;
+        int x, y;
+        if (mask & 12) {
+            y = mask & 4 ? 0 : 479;
+            x = (int)((float)x0 + ((float)x1 - (float)x0) *
+                      ((float)y - (float)y0) / ((float)y1 - (float)y0));
+        } else {
+            x = mask & 1 ? 0 : 639;
+            y = (int)((float)y0 + ((float)y1 - (float)y0) *
+                      ((float)x - (float)x0) / ((float)x1 - (float)x0));
+        }
+        if (a) { x0 = x; y0 = y; }
+        else { x1 = x; y1 = y; }
+    }
+}
+
+// Cache exact glyph content, including size and RGB565 color. Text position
+// and draw-list flushes never change a resident sprite's address.
+GD_HOT uint gd_mask_asset(int width, int height, const uint *mask, uint words,
+                   int scale, uint color, uint tw, uint th) {
+    uint shape = ((uint)width << 16) | ((uint)height << 8) | (uint)scale;
+    uint hash = (shape ^ color) * 16777619u;
+    for (uint i = 0; i < words; ++i) hash = (hash ^ mask[i]) * 16777619u;
+    uint slot = hash % GD_MASK_CACHE_ENTRIES;
+    uint oldest = slot;
+    uint age = 0;
+    uint now = ++gdMaskClock;
+    for (uint i = 0; i < GD_MASK_CACHE_ENTRIES; ++i) {
+        struct GdMaskAsset *asset = &gdMaskAssets[slot];
+        if (!asset->shape) break;
+        if (asset->shape == shape && asset->color == color) {
+            uint j = 0;
+            while (j < words && asset->mask[j] == mask[j]) ++j;
+            if (j == words) {
+                asset->age = now;
+                return GD_ASSETS + slot * GD_MASK_SLOT_BYTES;
+            }
+        }
+        if (now - asset->age > age) { oldest = slot; age = now - asset->age; }
+        slot = (slot + 1) % GD_MASK_CACHE_ENTRIES;
+    }
+    if (gdMaskAssets[slot].shape) {
+        // Only capacity pressure can replace a texture. Fence all its users.
+        gpu_draw_flush();
+        if (gdFault) return 0;
+        slot = oldest;
+    }
+
+#ifdef GD_BEFORE_IO
+    GD_BEFORE_IO();
+    if (gdFault) return 0;
+#endif
+    uint address = GD_ASSETS + slot * GD_MASK_SLOT_BYTES;
+    int w = width * scale, h = height * scale;
+    uint used = 0, at = address;
+    for (uint row = 0; row < th; ++row) {
+        for (uint col = 0; col < tw; col += 2) {
+            uint word = 0;
+            for (uint p = 0; p < 2; ++p) {
+                uint value = 1; // RGB565 key outside the RGB332 palette.
+                if ((int)row < h && (int)(col + p) < w) {
+                    uint bit = (row / (uint)scale) * (uint)width + (col + p) / (uint)scale;
+                    if (mask[bit / 32] & (0x80000000u >> (bit % 32))) value = color;
+                }
+                word |= value << (16 * p);
+            }
+            gdAssetChunk[used++] = word;
+            if (used == 236) {
+                if (!gd_upload(at, gdAssetChunk, used * 4)) return 0;
+                at += used * 4;
+                used = 0;
+            }
+        }
+    }
+    if (!gd_upload(at, gdAssetChunk, used * 4)) return 0;
+    struct GdMaskAsset *asset = &gdMaskAssets[slot];
+    asset->shape = shape;
+    asset->color = color;
+    asset->age = now;
+    for (uint i = 0; i < words; ++i) asset->mask[i] = mask[i];
+    return address;
+}
+
+GD_HOT void gpu_draw_mask(int x, int y, int width, int height, const uint *mask,
+                   int scale, uint rgb) {
+    if (gdFault || width <= 0 || height <= 0 || width > 160 || height > 160 ||
+        width * height > 160 || scale <= 0 || scale > 16) return;
+    int w = width * scale, h = height * scale;
+    int left = gd_max(0, x), top = gd_max(0, y);
+    int right = gd_min(640, x + w), bottom = gd_min(480, y + h);
+    if (left >= right || top >= bottom) return;
+    uint words = ((uint)(width * height) + 31) / 32;
+    uint usedBits = 0;
+    for (uint i = 0; i < words; ++i) usedBits |= mask[i];
+    if (!usedBits) return;
+    uint tw = 2, th = 1;
+    while ((int)tw < w) tw *= 2;
+    while ((int)th < h) th *= 2;
+    if (tw * th * 2 > GD_MASK_SLOT_BYTES) return;
+    uint address = gd_mask_asset(width, height, mask, words, scale, gpu_rgb565(rgb), tw, th);
+    if (!address) return;
+    uint *r = gd_record(left, top, right, bottom, 0x90003u | gd2dDepthFlags, gd_2d_mode(0x40002u), 0);
+    if (!r) return;
+    gd_rect_bounds(r, left, top, right, bottom);
+    r[3] = 1;
+    r[12] = address; r[13] = tw; r[14] = th; r[15] = tw * 2;
+    r[17] = (uint)(left - x); r[18] = (uint)(top - y);
+    gd_2d_depth(r);
+}
+
+// ---- Resident images, sprites and copies ----------------------------------
+
+GD_HOT uint gd_pow2(uint n) {
+    uint p = 1;
+    while (p < n) p <<= 1;
+    return p;
+}
+
+// Allocates GPU memory for a width x height RGB565 image, each 1..1024. The
+// program keeps `pixels` (width * height values, row by row) in memory for as
+// long as the image is used. Returns 1, or 0 for an invalid size or when the
+// image area is full. Uploads nothing: the first draw does.
+int gpu_draw_image_create(struct GpuDrawImage *image, const unsigned short *pixels,
+                          int width, int height) {
+    image->base = 0;
+    image->generation = 0;
+    image->epoch = 0;
+    if (!pixels || width < 1 || height < 1 || width > 1024 || height > 1024) return 0;
+    uint tw = gd_pow2((uint)width), th = gd_pow2((uint)height);
+    uint pitch = tw < 2u ? 4u : tw * 2u;
+    uint bytes = pitch * th;
+    if (!gdImageNext) gdImageNext = GD_IMAGE_BASE;
+    if (gdImageNext > GD_IMAGE_END || bytes > GD_IMAGE_END - gdImageNext) return 0;
+    image->base = gdImageNext;
+    gdImageNext = (gdImageNext + bytes + 63u) & ~63u;
+    image->width = (uint)width;
+    image->height = (uint)height;
+    image->tex_width = tw;
+    image->tex_height = th;
+    image->pitch = pitch;
+    image->pixels = pixels;
+    image->generation = gdImageGeneration;
+    image->dirty_y0 = 0;
+    image->dirty_y1 = (uint)height;
+    return 1;
+}
+
+// The program changed rows y..y+rows-1 of the image's pixels (or pointed
+// image->pixels at new ones: then mark every row). Only those rows upload,
+// on the next draw that uses the image. Draws of this frame that are not
+// yet flushed show the new content too.
+void gpu_draw_image_changed(struct GpuDrawImage *image, int y, int rows) {
+    if (y < 0) { rows += y; y = 0; }
+    if (rows <= 0 || y >= (int)image->height) return;
+    uint y0 = (uint)y;
+    uint y1 = y0 + (uint)gd_min(rows, (int)image->height - y);
+    if (image->dirty_y0 >= image->dirty_y1) {
+        image->dirty_y0 = y0;
+        image->dirty_y1 = y1;
+    } else {
+        if (y0 < image->dirty_y0) image->dirty_y0 = y0;
+        if (y1 > image->dirty_y1) image->dirty_y1 = y1;
+    }
+}
+
+// One texture row in GPU layout: the image row, then its last pixel repeated
+// to the power-of-two width. Clamped sampling just past the image's right or
+// bottom edge (scaled and rotated sprites) then repeats the edge.
+GD_HOT void gd_image_row(const struct GpuDrawImage *image, uint y) {
+    unsigned short *row = (unsigned short *)gdImageRow;
+    const unsigned short *src = image->pixels + y * image->width;
+    uint w = image->width, n = image->pitch / 2u;
+    for (uint x = 0; x < w; ++x) row[x] = src[x];
+    unsigned short edge = src[w - 1u];
+    for (uint x = w; x < n; ++x) row[x] = edge;
+}
+
+GD_HOT int gd_image_upload(const struct GpuDrawImage *image, uint y0, uint y1) {
+    uint pitch = image->pitch;
+    if (image->width == image->tex_width && pitch == image->width * 2u) {
+        // The rows are already in GPU layout: one contiguous upload.
+        if (!gd_upload(image->base + y0 * pitch, image->pixels + y0 * image->width,
+                       (y1 - y0) * pitch)) return 0;
+    } else {
+        for (uint y = y0; y < y1; ++y) {
+            gd_image_row(image, y);
+            if (!gd_upload(image->base + y * pitch, gdImageRow, pitch)) return 0;
+        }
+    }
+    if (y1 == image->height && image->tex_height > image->height) {
+        // The padding rows repeat the last row.
+        gd_image_row(image, image->height - 1u);
+        for (uint y = image->height; y < image->tex_height; ++y)
+            if (!gd_upload(image->base + y * pitch, gdImageRow, pitch)) return 0;
+    }
+    return 1;
+}
+
+// Makes the image resident: uploads it if it never was, if the GPU memory
+// was lost since, or its changed rows. Otherwise sends nothing. Draws call
+// it; call it directly to upload ahead of time. Returns 0 for an image that
+// was not created or was freed, or on a GPU fault.
+GD_HOT int gpu_draw_image_resident(struct GpuDrawImage *image) {
+    if (gdFault || !image->base || image->generation != gdImageGeneration) return 0;
+    uint y0 = image->dirty_y0, y1 = image->dirty_y1;
+    if (image->epoch != gdAssetEpoch) { y0 = 0; y1 = image->height; }
+    if (y0 < y1 && !gd_image_upload(image, y0, y1)) return 0;
+    image->epoch = gdAssetEpoch;
+    image->dirty_y0 = 0;
+    image->dirty_y1 = 0;
+    return 1;
+}
+
+// Releases every image. It first submits staged draws and waits for the GPU
+// to finish all work that may read them; existing GpuDrawImage values become
+// invalid. Typically called between levels or screens, not every frame.
+void gpu_draw_free_images() {
+    if (gdCount) gpu_draw_flush();
+    gd_fence();
+    gdImageNext = GD_IMAGE_BASE;
+    ++gdImageGeneration;
+}
+
+// Draws pixels (src_x, src_y)..(src_x+width-1, src_y+height-1) of the image
+// 1:1 with their top-left corner at screen (x, y). key is the RGB565 value
+// drawn as transparent, or GPU_DRAW_NO_KEY. Uses the clip rectangle and the
+// 2D depth state. Returns 1 when queued, 0 when invisible or invalid.
+GD_HOT int gpu_draw_sprite_part(struct GpuDrawImage *image, int src_x, int src_y,
+                                int width, int height, int x, int y, uint key) {
+    if (src_x < 0 || src_y < 0 || width <= 0 || height <= 0 ||
+        src_x > (int)image->width - width || src_y > (int)image->height - height) return 0;
+    if (x >= gdClipX1 || y >= gdClipY1 || x <= gdClipX0 - width || y <= gdClipY0 - height) return 0;
+    int left = gd_max(x, gdClipX0), top = gd_max(y, gdClipY0);
+    int right = gd_min(x + width, gdClipX1), bottom = gd_min(y + height, gdClipY1);
+    if (!gpu_draw_image_resident(image)) return 0;
+    int keyed = key != GPU_DRAW_NO_KEY;
+    uint *r = gd_record(left, top, right, bottom,
+                        0x10003u | gd2dDepthFlags | (keyed ? NARM_GPU_COLOR_KEY : 0u),
+                        gd_2d_mode(0x40002u), 0);
+    if (!r) return 0;
+    gd_rect_bounds(r, left, top, right, bottom);
+    if (keyed) r[3] = key & 0xffffu;
+    r[12] = image->base; r[13] = image->tex_width; r[14] = image->tex_height; r[15] = image->pitch;
+    r[17] = (uint)(src_x + left - x); r[18] = (uint)(src_y + top - y);
+    gd_2d_depth(r);
+    return 1;
+}
+
+// The whole image 1:1 at (x, y). See gpu_draw_sprite_part().
+GD_HOT int gpu_draw_sprite(struct GpuDrawImage *image, int x, int y, uint key) {
+    return gpu_draw_sprite_part(image, 0, 0, (int)image->width, (int)image->height, x, y, key);
+}
+
+// A copy clipped to the clip rectangle, its source moved with it.
+int gdCopySx, gdCopySy, gdCopyX, gdCopyY, gdCopyW, gdCopyH;
+
+int gd_clip_copy(int sx, int sy, int width, int height, int x, int y) {
+    if (width <= 0 || height <= 0 || width > 4096 || height > 4096 ||
+        x < -16384 || x > 16384 || y < -16384 || y > 16384) return 0;
+    int d = gdClipX0 - x;
+    if (d > 0) { sx += d; width -= d; x = gdClipX0; }
+    d = gdClipY0 - y;
+    if (d > 0) { sy += d; height -= d; y = gdClipY0; }
+    width = gd_min(width, gdClipX1 - x);
+    height = gd_min(height, gdClipY1 - y);
+    if (width <= 0 || height <= 0) return 0;
+    gdCopySx = sx; gdCopySy = sy; gdCopyX = x; gdCopyY = y;
+    gdCopyW = width; gdCopyH = height;
+    return 1;
+}
+
+void gd_copy_rect(uint kind, uint source, uint base, uint w, uint h, uint pitch) {
+    gdArgs[0] = kind;
+    gdArgs[1] = source;
+    gdArgs[2] = (uint)gdBack;
+    gdArgs[3] = (uint)gdCopySx; gdArgs[4] = (uint)gdCopySy;
+    gdArgs[5] = (uint)gdCopyX; gdArgs[6] = (uint)gdCopyY;
+    gdArgs[7] = (uint)gdCopyW; gdArgs[8] = (uint)gdCopyH;
+    gdArgs[9] = base; gdArgs[10] = w; gdArgs[11] = h;
+    gdArgs[12] = pitch; gdArgs[13] = 0;
+    // Copies change the back buffer outside any pass.
+    if (gd_call(NARM_GPU_COPY_RECT, 14))
+        gd_mark_rect(gdCopyX, gdCopyY, gdCopyX + gdCopyW, gdCopyY + gdCopyH);
+}
+
+// Copies image pixels (src_x, src_y)..+(width, height) into the frame at
+// (x, y): a raw RGB565 copy without key or depth, clipped to the clip
+// rectangle. Copies are separate GPU commands, so this first submits the
+// draws staged so far (a pass): they stay below the copy, later draws go on
+// top. Fine for large images or a few copies per frame; for many small
+// images use sprites, which are batched. Returns 0 on invalid arguments or a
+// fault.
+int gpu_draw_blit(struct GpuDrawImage *image, int src_x, int src_y, int width, int height,
+                  int x, int y) {
+    if (src_x < 0 || src_y < 0 || width <= 0 || height <= 0 ||
+        src_x > (int)image->width - width || src_y > (int)image->height - height) return 0;
+    if (!gd_clip_copy(src_x, src_y, width, height, x, y)) return !gdFault;
+    if (!gpu_draw_image_resident(image) || !gd_begin()) return 0;
+    gpu_draw_flush();
+    gd_copy_rect(1, 0, image->base, image->width, image->height, image->pitch);
+    return !gdFault;
+}
+
+// Copies a rectangle of the frame on screen (the last one presented) into
+// the frame being drawn at (x, y), for scrolling and for keeping unchanged
+// parts. The source is clipped to the screen and the destination to the clip
+// rectangle. Ordered with other draws as gpu_draw_blit() is.
+int gpu_draw_copy_screen(int src_x, int src_y, int width, int height, int x, int y) {
+    if (!gd_clip_copy(src_x, src_y, width, height, x, y)) return !gdFault;
+    if (!gd_begin()) return 0;
+    gpu_draw_flush();
+    gd_copy_rect(0, (uint)(gdBack ^ 1), 0, 0, 0, 0);
+    return !gdFault;
+}
+
+// ---- Triangle plane setup ---------------------------------------------------
+// Each attribute plane is seed + (x-x0)*step_x + (y-y0)*step_y at pixel
+// centers from the record's bounds corner (x0, y0), in signed 64-bit integer
+// units (GPU_CONTROL.md section 6). Vertex values come in as Q16 integers.
+// The default setup divides in binary32 and keeps the cross products exact; it
+// falls back to the exact rational setup for ill-conditioned slivers. Define
+// GD_EXACT_SETUP for the exact setup always (64-bit divisions, each a numeric
+// service call), whose planes match the GPU reference setup bit for bit. Both
+// are the setups demo_3d_engine9 uses.
+
+GD_HOT int gd_round_even(float value) {
+    // Callers keep values in the signed 32-bit range.
+    int integer = (int)value;
+    float remainder = value - (float)integer;
+    if (remainder > 0.5f || (remainder == 0.5f && (integer & 1))) ++integer;
+    if (remainder < -0.5f || (remainder == -0.5f && (integer & 1))) --integer;
+    return integer;
+}
+
+GD_HOT long long gd_q16(float value) {
+    // Split before scaling; |value| < 2^31.
+    int integer = (int)value;
+    return (long long)integer * 65536 + gd_round_even((value - (float)integer) * 65536.0f);
+}
+
+GD_HOT void gd_store64(uint *p, long long value) {
+    unsigned long long bits = (unsigned long long)value;
+    p[0] = (uint)bits;
+    p[1] = (uint)(bits >> 32);
+}
+
+GD_HOT int gd_round_remainder(int base, int remainder, int area) {
+    int magnitude = remainder < 0 ? -remainder : remainder;
+    if (magnitude * 2 > area || (magnitude * 2 == area && (base & 1)))
+        return remainder < 0 ? -1 : 1;
+    return 0;
+}
+
+GD_HOT long long gd_step(long long quotient, int remainder, int area) {
+    // The viewport determinant is at most 640*480*256, so the scaled
+    // remainder fits signed 32 bits.
+    int extra = (remainder * 16) / area;
+    int tail = remainder * 16 - extra * area;
+    return quotient * 16 + extra + gd_round_remainder(extra, tail, area);
+}
+
+GD_HOT long long gd_divide(long long value, int area) {
+    int low = (int)value;
+    if ((long long)low == value) return low / area;
+    return value / area;
+}
+
+GD_HOT int gd_plane_exact(uint *p, long long a, long long b, long long c,
+                          int dx1, int dy1, int dx2, int dy2, int sx, int sy, int area) {
+    long long nx = (b - a) * dy2 - (c - a) * dy1;
+    long long ny = (c - a) * dx1 - (b - a) * dx2;
+    long long qx = gd_divide(nx, area);
+    long long qy = gd_divide(ny, area);
+    long long limit = 140737488355328ll; // 2^47
+    if (qx <= -limit || qx >= limit || qy <= -limit || qy >= limit) return 0;
+    int rx = (int)(nx - qx * area);
+    int ry = (int)(ny - qy * area);
+    long long n = (long long)rx * sx + (long long)ry * sy;
+    int q = (int)gd_divide(n, area);
+    long long seed = a + qx * sx + qy * sy + q;
+    seed += gd_round_remainder((int)seed, (int)(n - (long long)q * area), area);
+    gd_store64(p, seed);
+    gd_store64(p + 2, gd_step(qx, rx, area));
+    gd_store64(p + 4, gd_step(qy, ry, area));
+    return 1;
+}
+
+GD_HOT float gd_i64_float(long long value) {
+    // |value| < 2^55: both halves convert exactly; the sum rounds once.
+    return (float)(int)(value >> 24) * 16777216.0f + (float)(int)(value & 0xffffff);
+}
+
+GD_HOT float gd_absf(float value) { return value < 0.0f ? -value : value; }
+GD_HOT int gd_absi(int value) { return value < 0 ? -value : value; }
+
+// ---- 64-bit plane values in two 32-bit words ----------------------------------
+// The per-triangle setup keeps its 64-bit values as word pairs w[0] (low) and
+// w[1] (high, two's complement). NARMCC compiles a function that uses long long
+// with its basic emitter (no register allocation or inlining), which made the
+// setup most of a 3D frame's CPU time. These helpers compute exactly what the
+// long long expressions they replace compute (gd_q16, gd_i64_float, products
+// and sums); only the rare exact setup still uses long long.
+
+GD_HOT long long gd_w_get(const uint *w) {
+    return (long long)(((unsigned long long)(uint)w[1] << 32) | (unsigned long long)w[0]);
+}
+
+// w = gd_q16(value)
+GD_HOT void gd_w_q16(uint *w, float value) {
+    int integer = (int)value;
+    int fraction = gd_round_even((value - (float)integer) * 65536.0f);
+    uint lo = (uint)integer << 16;
+    uint sum = lo + (uint)fraction;
+    w[0] = sum;
+    w[1] = (uint)(integer >> 16) + (fraction < 0 ? 0xffffffffu : 0u) + (sum < lo ? 1u : 0u);
+}
+
+// w = a - b
+GD_HOT void gd_w_sub(uint *w, const uint *a, const uint *b) {
+    uint lo = a[0] - b[0];
+    w[1] = a[1] - b[1] - (a[0] < b[0] ? 1u : 0u);
+    w[0] = lo;
+}
+
+// w = a + b
+GD_HOT void gd_w_add(uint *w, const uint *a, const uint *b) {
+    uint lo = a[0] + b[0];
+    w[1] = a[1] + b[1] + (lo < a[0] ? 1u : 0u);
+    w[0] = lo;
+}
+
+// w = a * k (modulo 2^64) for |k| < 65536.
+GD_HOT void gd_w_mul(uint *w, const uint *a, int k) {
+    uint m = k < 0 ? (uint)-k : (uint)k;
+    uint t0 = (a[0] & 0xffffu) * m, t1 = (a[0] >> 16) * m;
+    uint lo = t0 + (t1 << 16);
+    uint hi = a[1] * m + (t1 >> 16) + (lo < t0 ? 1u : 0u);
+    if (k < 0) {
+        hi = ~hi + (lo == 0u ? 1u : 0u);
+        lo = 0u - lo;
+    }
+    w[0] = lo;
+    w[1] = hi;
+}
+
+// gd_i64_float(w) for |w| < 2^55.
+GD_HOT float gd_w_float(const uint *w) {
+    return (float)(int)((w[0] >> 24) | (w[1] << 8)) * 16777216.0f + (float)(int)(w[0] & 0xffffffu);
+}
+
+uint gdExactFallbacks; // Planes that took the exact setup (slivers).
+
+// The exact setup for word-pair vertex values (64-bit, rarely used).
+int gd_plane_exact_w(uint *p, const uint *a, const uint *b, const uint *c,
+                     int dx1, int dy1, int dx2, int dy2, int sx, int sy, int area) {
+    return gd_plane_exact(p, gd_w_get(a), gd_w_get(b), gd_w_get(c), dx1, dy1, dx2, dy2, sx, sy, area);
+}
+
+// Plane through the vertex values a, b, c (word pairs, Q16): seed and X/Y
+// steps as three 64-bit values at p[0..5].
+GD_HOT int gd_plane_fast(uint *p, const uint *a, const uint *b, const uint *c,
+                         int dx1, int dy1, int dx2, int dy2, int sx, int sy, int area) {
+    if (gd_absi(dx1) > 65535 || gd_absi(dy1) > 65535 || gd_absi(dx2) > 65535 || gd_absi(dy2) > 65535 ||
+        gd_absi(sx) > 65535 || gd_absi(sy) > 65535)
+        return gd_plane_exact_w(p, a, b, c, dx1, dy1, dx2, dy2, sx, sy, area); // Not reachable for kind 0.
+    uint d1[2], d2[2], m1[2], m2[2], nx[2], ny[2];
+    gd_w_sub(d1, b, a);
+    gd_w_sub(d2, c, a);
+    gd_w_mul(m1, d1, dy2);
+    gd_w_mul(m2, d2, dy1);
+    gd_w_sub(nx, m1, m2);
+    gd_w_mul(m1, d2, dx1);
+    gd_w_mul(m2, d1, dx2);
+    gd_w_sub(ny, m1, m2);
+    float scale = 1.0f / ((float)area * 65536.0f);
+    float gx = gd_w_float(nx) * scale, gy = gd_w_float(ny) * scale;
+    float stepX = gx * 16.0f, stepY = gy * 16.0f;
+    // A sliver's large gradient nearly cancels along it; binary32 would lose
+    // too much there, so such planes take the exact setup.
+    int ex = gd_absi(dx1) > gd_absi(dx2) ? gd_absi(dx1) : gd_absi(dx2);
+    int ey = gd_absi(dy1) > gd_absi(dy2) ? gd_absi(dy1) : gd_absi(dy2);
+    float growth = (gd_absf(stepX) * (float)ex + gd_absf(stepY) * (float)ey) * 0.0625f;
+    float span1 = gd_absf(gd_w_float(d1)), span2 = gd_absf(gd_w_float(d2));
+    float span = (span1 > span2 ? span1 : span2) * (1.0f / 65536.0f);
+    if (growth > span * 8.0f + 1048576.0f) {
+        ++gdExactFallbacks;
+        return gd_plane_exact_w(p, a, b, c, dx1, dy1, dx2, dy2, sx, sy, area);
+    }
+    float limit = 1073741824.0f; // 2^30
+    if (stepX <= -limit || stepX >= limit || stepY <= -limit || stepY >= limit) return 0;
+    uint qx[2], qy[2];
+    gd_w_q16(qx, stepX);
+    gd_w_q16(qy, stepY);
+    // Extrapolate the seed from vertex 0 with the stored integer steps, so
+    // the plane passes through vertex 0 exactly:
+    // seed = a + ((qx * sx + qy * sy + 8) >> 4).
+    gd_w_mul(m1, qx, sx);
+    gd_w_mul(m2, qy, sy);
+    gd_w_add(m1, m1, m2);
+    uint lo = m1[0] + 8u;
+    uint hi = m1[1] + (lo < 8u ? 1u : 0u);
+    m1[0] = (lo >> 4) | (hi << 28);
+    m1[1] = (uint)((int)hi >> 4);
+    gd_w_add(p, a, m1);
+    p[2] = qx[0]; p[3] = qx[1];
+    p[4] = qy[0]; p[5] = qy[1];
+    return 1;
+}
+
+#ifdef GD_EXACT_SETUP
+#define gd_plane_setup gd_plane_exact_w
+#else
+#define gd_plane_setup gd_plane_fast
+#endif
+
+GD_HOT void gd_edge(uint *r, int x, int y, int nextX, int nextY) {
+    int dx = nextX - x, dy = nextY - y;
+    r[0] = (uint)-dy;
+    r[1] = (uint)dx;
+    r[2] = (uint)(dy * x - dx * y);
+    r[3] = dy < 0 || (dy == 0 && dx > 0);
+}
+
+// The firmware's sine and cosine services on the RP2350; the C library in
+// host test builds.
+#ifdef __NARM__
+#define gd_sinf(value) narm_sin(value)
+#define gd_cosf(value) narm_cos(value)
+#else
+#define gd_sinf(value) sinf(value)
+#define gd_cosf(value) cosf(value)
+#endif
+
+GD_HOT float gd_floorf(float value) {
+    // At 2^30 and above binary32 holds only integers.
+    if (!(value > -1073741824.0f && value < 1073741824.0f)) return value;
+    float t = (float)(int)value;
+    return t > value ? t - 1.0f : t;
+}
+
+// Whole texture periods to subtract from all three coordinates of a repeating
+// axis, centering their range on the first period.
+GD_HOT float gd_repeat_shift(float a, float b, float c, float period) {
+    float low = a, high = a;
+    if (b < low) low = b;
+    if (c < low) low = c;
+    if (b > high) high = b;
+    if (c > high) high = c;
+    // Only the range's middle is moved into [0, period): the coordinates keep
+    // their differences.
+    return gd_floorf((low + high) * 0.5f / period) * period;
+}
+
+// ---- General triangles --------------------------------------------------------
+
+// One vertex of gpu_draw_triangle_ex().
+struct GpuDrawVertex {
+    int x;      // Screen position in Q4: pixels * 16 (pixel centers at 16x+8)
+    int y;
+    uint z;     // D24 depth code * 256, for depth test/write (0 = nearest)
+    uint rgb;   // 0xBBGGRR, for the Gouraud shade modes
+    float u;    // Texture coordinates in texels: texel i covers [i, i+1)
+    float v;
+    float q;    // Perspective weight 1/w (> 0); 1.0 for flat 2D mapping
+};
+
+// A vertex during screen clipping: position, depth (Q16 D24), color,
+// weight and the screen-linear products u*q and v*q.
+struct GdTriVertex {
+    float x;
+    float y;
+    int ix;
+    int iy;
+    uint z16[2]; // Q16 D24 depth as a word pair (low, high)
+    float r;
+    float g;
+    float b;
+    float q;
+    float uq;
+    float vq;
+};
+// Ordinary memory: unused globals are not removed, and on-chip SRAM is
+// scarce in programs that never draw these triangles.
+struct GdTriVertex gdTri[2][8];
+struct GpuDrawVertex gdQuad[4];
+
+GD_HOT void gd_tri_copy(struct GdTriVertex *out, const struct GdTriVertex *in) {
+    out->x = in->x; out->y = in->y; out->ix = in->ix; out->iy = in->iy;
+    out->z16[0] = in->z16[0]; out->z16[1] = in->z16[1]; out->r = in->r; out->g = in->g; out->b = in->b;
+    out->q = in->q; out->uq = in->uq; out->vq = in->vq;
+}
+
+// Kind-0 records need vertices inside the viewport, X 0..10240 and Y 0..7680
+// in Q4. Distance inside one of its four edges.
+GD_HOT float gd_tri_distance(const struct GdTriVertex *v, int plane) {
+    if (plane == 0) return v->x;
+    if (plane == 1) return 10240.0f - v->x;
+    if (plane == 2) return v->y;
+    return 7680.0f - v->y;
+}
+
+GD_HOT int gd_tri_clip(const struct GdTriVertex *in, int count, struct GdTriVertex *out, int plane) {
+    int used = 0;
+    const struct GdTriVertex *prev = &in[count - 1];
+    float before = gd_tri_distance(prev, plane);
+    for (int i = 0; i < count; ++i) {
+        const struct GdTriVertex *next = &in[i];
+        float after = gd_tri_distance(next, plane);
+        if ((before < 0.0f && after > 0.0f) || (before > 0.0f && after < 0.0f)) {
+            // Always interpolate from the inside endpoint, so an edge two
+            // triangles share (a sprite's diagonal) gets the same new vertex.
+            const struct GdTriVertex *a = prev, *b = next;
+            float t = before / (before - after);
+            if (before < 0.0f) {
+                a = next; b = prev;
+                t = after / (after - before);
+            }
+            struct GdTriVertex *v = &out[used++];
+            v->x = a->x + (b->x - a->x) * t;
+            v->y = a->y + (b->y - a->y) * t;
+            if (plane == 0) v->x = 0.0f;
+            if (plane == 1) v->x = 10240.0f;
+            if (plane == 2) v->y = 0.0f;
+            if (plane == 3) v->y = 7680.0f;
+            v->ix = gd_round_even(v->x);
+            v->iy = gd_round_even(v->y);
+            uint dz[2], step[2];
+            gd_w_sub(dz, b->z16, a->z16);
+            gd_w_q16(step, gd_w_float(dz) * (1.0f / 65536.0f) * t);
+            gd_w_add(v->z16, a->z16, step);
+            v->r = a->r + (b->r - a->r) * t;
+            v->g = a->g + (b->g - a->g) * t;
+            v->b = a->b + (b->b - a->b) * t;
+            v->q = a->q + (b->q - a->q) * t;
+            v->uq = a->uq + (b->uq - a->uq) * t;
+            v->vq = a->vq + (b->vq - a->vq) * t;
+        }
+        if (after >= 0.0f) gd_tri_copy(&out[used++], next);
+        prev = next;
+        before = after;
+    }
+    return used;
+}
+
+// The GPU's 8-bit code of the color plane value gd_q16(value).
+GD_HOT uint gd_color_code(float value) {
+    uint w[2];
+    gd_w_q16(w, value);
+    if ((int)w[1] < 0) return 0u;
+    if (w[1] != 0u || w[0] >= (255u << 16) + 0x8000u) return 255u;
+    uint code = w[0] >> 16, rest = w[0] & 0xffffu;
+    if (rest > 0x8000u || (rest == 0x8000u && (code & 1u))) ++code;
+    return code;
+}
+
+// 1 when the three vertices' color plane values (gd_q16) are equal.
+GD_HOT int gd_tri_same_color(const struct GdTriVertex *p0, const struct GdTriVertex *p1,
+                             const struct GdTriVertex *p2) {
+    uint a[2], b[2], c[2];
+    gd_w_q16(a, p0->r); gd_w_q16(b, p1->r); gd_w_q16(c, p2->r);
+    if (a[0] != b[0] || a[0] != c[0] || a[1] != b[1] || a[1] != c[1]) return 0;
+    gd_w_q16(a, p0->g); gd_w_q16(b, p1->g); gd_w_q16(c, p2->g);
+    if (a[0] != b[0] || a[0] != c[0] || a[1] != b[1] || a[1] != c[1]) return 0;
+    gd_w_q16(a, p0->b); gd_w_q16(b, p1->b); gd_w_q16(c, p2->b);
+    return a[0] == b[0] && a[0] == c[0] && a[1] == b[1] && a[1] == c[1];
+}
+
+// One clipped triangle as a kind-0 record.
+GD_HOT int gd_tri_emit(const struct GdTriVertex *p0, const struct GdTriVertex *p1,
+                       const struct GdTriVertex *p2, uint flags, uint shade, uint rgb,
+                       const struct GpuDrawImage *texture, uint addressing, uint key, int sample) {
+    int area = (p1->ix - p0->ix) * (p2->iy - p0->iy) - (p1->iy - p0->iy) * (p2->ix - p0->ix);
+    if (!area) return 0;
+    if (area < 0) {
+        const struct GdTriVertex *swap = p1; p1 = p2; p2 = swap;
+        area = -area;
+    }
+    int x0 = p0->ix, y0 = p0->iy, x1 = p1->ix, y1 = p1->iy, x2 = p2->ix, y2 = p2->iy;
+    // Pixel-center bounds, cut to the clip rectangle; their corner anchors
+    // the planes.
+    int left = gd_max(gdClipX0, (gd_min(x0, gd_min(x1, x2)) + 7) / 16);
+    int top = gd_max(gdClipY0, (gd_min(y0, gd_min(y1, y2)) + 7) / 16);
+    int right = gd_min(gdClipX1, (gd_max(x0, gd_max(x1, x2)) + 8) / 16);
+    int bottom = gd_min(gdClipY1, (gd_max(y0, gd_max(y1, y2)) + 8) / 16);
+    if (left >= right || top >= bottom) return 0;
+    int dx1 = x1 - x0, dy1 = y1 - y0, dx2 = x2 - x0, dy2 = y2 - y0;
+    int sx = left * 16 + 8 - x0, sy = top * 16 + 8 - y0;
+    // Every plane is ready before the record is allocated, so a plane out of
+    // range leaves no partial record.
+    uint planes[42];
+    int depth = (flags & (NARM_GPU_DEPTH_TEST | NARM_GPU_DEPTH_WRITE)) != 0;
+    if (depth && !gd_plane_setup(planes, p0->z16, p1->z16, p2->z16,
+                                 dx1, dy1, dx2, dy2, sx, sy, area)) return 0;
+    int gouraud = (shade == NARM_GPU_SHADE_GOURAUD || shade == NARM_GPU_SHADE_TEXTURE_GOURAUD_MODULATE) &&
+                  (flags & NARM_GPU_COLOR_WRITE);
+    uint w0[2], w1[2], w2[2];
+    if (gouraud && gd_tri_same_color(p0, p1, p2)) {
+        // One color at all three vertices: the color planes would be
+        // constant, so the flat shade draws the same pixels with three planes
+        // fewer to set up and send. The GPU's color code of a plane value v
+        // is v / 65536 rounded half to even, clamped to 0..255.
+        rgb = gd_color_code(p0->r) | (gd_color_code(p0->g) << 8) | (gd_color_code(p0->b) << 16);
+        shade = shade == NARM_GPU_SHADE_GOURAUD ? NARM_GPU_SHADE_FLAT : NARM_GPU_SHADE_TEXTURE_FLAT_MODULATE;
+        gouraud = 0;
+    }
+    if (gouraud) {
+        gd_w_q16(w0, p0->r); gd_w_q16(w1, p1->r); gd_w_q16(w2, p2->r);
+        if (!gd_plane_setup(planes + 6, w0, w1, w2, dx1, dy1, dx2, dy2, sx, sy, area)) return 0;
+        gd_w_q16(w0, p0->g); gd_w_q16(w1, p1->g); gd_w_q16(w2, p2->g);
+        if (!gd_plane_setup(planes + 12, w0, w1, w2, dx1, dy1, dx2, dy2, sx, sy, area)) return 0;
+        gd_w_q16(w0, p0->b); gd_w_q16(w1, p1->b); gd_w_q16(w2, p2->b);
+        if (!gd_plane_setup(planes + 18, w0, w1, w2, dx1, dy1, dx2, dy2, sx, sy, area)) return 0;
+    }
+    if (sample) {
+        // Normalize the weights to a peak of 1/2; the GPU supports a ratio
+        // of 64 between them within a triangle.
+        float peak = p0->q;
+        if (p1->q > peak) peak = p1->q;
+        if (p2->q > peak) peak = p2->q;
+        float k = 0.5f / peak;
+        float q0 = p0->q * k, q1 = p1->q * k, q2 = p2->q * k;
+        if (!(q0 >= 0.0078125f && q1 >= 0.0078125f && q2 >= 0.0078125f)) return 0;
+        float u0 = p0->uq / p0->q, u1 = p1->uq / p1->q, u2 = p2->uq / p2->q;
+        float v0 = p0->vq / p0->q, v1 = p1->vq / p1->q, v2 = p2->vq / p2->q;
+        // A repeating axis moves all three by the same whole number of
+        // texture periods into the supported range.
+        if (addressing & NARM_GPU_U_REPEAT) {
+            float shift = gd_repeat_shift(u0, u1, u2, (float)texture->tex_width);
+            u0 -= shift; u1 -= shift; u2 -= shift;
+        }
+        if (addressing & NARM_GPU_V_REPEAT) {
+            float shift = gd_repeat_shift(v0, v1, v2, (float)texture->tex_height);
+            v0 -= shift; v1 -= shift; v2 -= shift;
+        }
+        if (!(gd_absf(u0) <= 1024.0f && gd_absf(u1) <= 1024.0f && gd_absf(u2) <= 1024.0f &&
+              gd_absf(v0) <= 1024.0f && gd_absf(v1) <= 1024.0f && gd_absf(v2) <= 1024.0f)) return 0;
+        // q has 37 fraction bits and U = u*q, V = v*q have 27 (Q16 inputs).
+        gd_w_q16(w0, q0 * 2097152.0f); gd_w_q16(w1, q1 * 2097152.0f); gd_w_q16(w2, q2 * 2097152.0f);
+        if (!gd_plane_setup(planes + 24, w0, w1, w2, dx1, dy1, dx2, dy2, sx, sy, area)) return 0;
+        gd_w_q16(w0, u0 * q0 * 2048.0f); gd_w_q16(w1, u1 * q1 * 2048.0f); gd_w_q16(w2, u2 * q2 * 2048.0f);
+        if (!gd_plane_setup(planes + 30, w0, w1, w2, dx1, dy1, dx2, dy2, sx, sy, area)) return 0;
+        gd_w_q16(w0, v0 * q0 * 2048.0f); gd_w_q16(w1, v1 * q1 * 2048.0f); gd_w_q16(w2, v2 * q2 * 2048.0f);
+        if (!gd_plane_setup(planes + 36, w0, w1, w2, dx1, dy1, dx2, dy2, sx, sy, area)) return 0;
+    }
+    uint mode = shade;
+    if (sample) mode |= 0x40000u | (addressing << 16);
+    if (flags & NARM_GPU_DEPTH_TEST) mode |= gdDepthFunction << 8;
+    uint color = (shade == NARM_GPU_SHADE_FLAT || shade == NARM_GPU_SHADE_TEXTURE_FLAT_MODULATE)
+                 ? rgb & 0xffffffu : 0u;
+    uint *r = gd_record(left, top, right, bottom, flags & 0xf0000u, mode, color);
+    if (!r) return 0;
+    if (flags & NARM_GPU_COLOR_KEY) r[3] = key & 0xffffu;
+    gd_rect_bounds(r, left, top, right, bottom);
+    if (sample) {
+        r[12] = texture->base; r[13] = texture->tex_width;
+        r[14] = texture->tex_height; r[15] = texture->pitch;
+    }
+    r[20] = (uint)x0; r[21] = (uint)y0; r[22] = (uint)x1;
+    r[23] = (uint)y1; r[24] = (uint)x2; r[25] = (uint)y2;
+    gd_edge(r + 26, x0, y0, x1, y1);
+    gd_edge(r + 30, x1, y1, x2, y2);
+    gd_edge(r + 34, x2, y2, x0, y0);
+    if (depth) {
+        for (int i = 0; i < 6; ++i) r[38 + i] = planes[i];
+        gdDepthUsed = 1;
+    }
+    if (gouraud)
+        for (int i = 0; i < 18; ++i) r[44 + i] = planes[6 + i];
+    if (sample)
+        for (int i = 0; i < 18; ++i) r[62 + i] = planes[24 + i];
+    return 1;
+}
+
+GD_HOT void gd_tri_load(struct GdTriVertex *out, const struct GpuDrawVertex *in, int sample) {
+    out->ix = in->x; out->iy = in->y;
+    out->x = (float)in->x; out->y = (float)in->y;
+    out->z16[0] = in->z << 8;
+    out->z16[1] = in->z >> 24;
+    out->r = (float)(in->rgb & 255u);
+    out->g = (float)((in->rgb >> 8) & 255u);
+    out->b = (float)((in->rgb >> 16) & 255u);
+    out->q = sample ? in->q : 1.0f;
+    out->uq = sample ? in->u * in->q : 0.0f;
+    out->vq = sample ? in->v * in->q : 0.0f;
+}
+
+// Sign (-1, 0, 1) of twice the signed area. The 64-bit product is needed only
+// for positions more than 16384 Q4 units apart, which the SDK must clip anyway.
+int gd_area_sign_wide(const struct GpuDrawVertex *a, const struct GpuDrawVertex *b,
+                      const struct GpuDrawVertex *c) {
+    long long area = (long long)(b->x - a->x) * (c->y - a->y) - (long long)(b->y - a->y) * (c->x - a->x);
+    return area > 0 ? 1 : area < 0 ? -1 : 0;
+}
+
+GD_HOT int gd_area_sign(const struct GpuDrawVertex *a, const struct GpuDrawVertex *b,
+                        const struct GpuDrawVertex *c) {
+    int dx1 = b->x - a->x, dy1 = b->y - a->y, dx2 = c->x - a->x, dy2 = c->y - a->y;
+    if (gd_absi(dx1) > 16384 || gd_absi(dy1) > 16384 || gd_absi(dx2) > 16384 || gd_absi(dy2) > 16384)
+        return gd_area_sign_wide(a, b, c);
+    int area = dx1 * dy2 - dy1 * dx2; // |area| < 2^29
+    return area > 0 ? 1 : area < 0 ? -1 : 0;
+}
+
+GD_HOT int gd_q4_inside(const struct GpuDrawVertex *v) {
+    return v->x >= 0 && v->x <= 10240 && v->y >= 0 && v->y <= 7680;
+}
+
+// Any triangle the GPU can draw. flags combine NARM_GPU_COLOR_WRITE,
+// NARM_GPU_DEPTH_TEST, NARM_GPU_DEPTH_WRITE, NARM_GPU_COLOR_KEY (textured
+// shades only) and GPU_DRAW_CULL. shade is one of NARM_GPU_SHADE_*: FLAT
+// uses rgb, GOURAUD the vertex colors, TEXTURE_REPLACE the texture,
+// TEXTURE_FLAT_MODULATE texture * rgb and TEXTURE_GOURAUD_MODULATE texture *
+// vertex colors. texture is a GpuDrawImage (for NARM_GPU_U_REPEAT or
+// NARM_GPU_V_REPEAT addressing its size on that axis must be a power of two;
+// the default is clamp) and key the RGB565 value color keying drops.
+// Positions may lie outside the screen (within +-65536 pixels): the SDK clips
+// the triangle to the screen. The weights q of one triangle may differ by up
+// to 64 times. Depth testing uses gpu_draw_set_depth_function(); the clip
+// rectangle applies. A flat triangle on or right/below the screen becomes a
+// GPU-setup vertex triangle. Returns 1 when something was queued.
+GD_HOT int gpu_draw_triangle_ex(const struct GpuDrawVertex *a, const struct GpuDrawVertex *b,
+                                const struct GpuDrawVertex *c, uint flags, uint shade, uint rgb,
+                                struct GpuDrawImage *texture, uint addressing, uint key) {
+    if (gdFault || shade > NARM_GPU_SHADE_TEXTURE_GOURAUD_MODULATE ||
+        (flags & ~(0xf0000u | GPU_DRAW_CULL)) || (addressing & ~3u)) return 0;
+    int textured = shade >= NARM_GPU_SHADE_TEXTURE_REPLACE;
+    if ((flags & NARM_GPU_COLOR_KEY) && !textured) return 0;
+    int sample = textured && (flags & (NARM_GPU_COLOR_WRITE | NARM_GPU_COLOR_KEY)) != 0;
+    if (gd_absi(a->x) > 1048576 || gd_absi(a->y) > 1048576 || gd_absi(b->x) > 1048576 ||
+        gd_absi(b->y) > 1048576 || gd_absi(c->x) > 1048576 || gd_absi(c->y) > 1048576) return 0;
+    int area = gd_area_sign(a, b, c);
+    if (!area || (area < 0 && (flags & GPU_DRAW_CULL))) return 0;
+    flags &= 0xf0000u;
+    if (sample) {
+        if (!texture || !(a->q > 0.0f && b->q > 0.0f && c->q > 0.0f)) return 0;
+        if ((addressing & NARM_GPU_U_REPEAT) && texture->width != texture->tex_width) return 0;
+        if ((addressing & NARM_GPU_V_REPEAT) && texture->height != texture->tex_height) return 0;
+        if (!gpu_draw_image_resident(texture)) return 0;
+    }
+    if (shade == NARM_GPU_SHADE_FLAT && a->x >= 0 && a->y >= 0 && b->x >= 0 && b->y >= 0 &&
+        c->x >= 0 && c->y >= 0 && a->x <= 16383 && b->x <= 16383 && c->x <= 16383 &&
+        a->y <= 8191 && b->y <= 8191 && c->y <= 8191) {
+        // The GPU orients and sets up flat triangles from the vertices.
+        gpu_draw_vertex_triangle(a->x, a->y, a->z, b->x, b->y, b->z, c->x, c->y, c->z,
+                                 flags, rgb, 0);
+        return !gdFault;
+    }
+    gd_tri_load(&gdTri[0][0], a, sample);
+    gd_tri_load(&gdTri[0][1], b, sample);
+    gd_tri_load(&gdTri[0][2], c, sample);
+    if (gd_q4_inside(a) && gd_q4_inside(b) && gd_q4_inside(c))
+        return gd_tri_emit(&gdTri[0][0], &gdTri[0][1], &gdTri[0][2], flags, shade, rgb,
+                           texture, addressing, key, sample);
+    int count = 3, src = 0;
+    for (int plane = 0; plane < 4 && count >= 3; ++plane) {
+        count = gd_tri_clip(gdTri[src], count, gdTri[src ^ 1], plane);
+        src ^= 1;
+    }
+    int drawn = 0;
+    for (int i = 1; i + 1 < count; ++i)
+        drawn |= gd_tri_emit(&gdTri[src][0], &gdTri[src][i], &gdTri[src][i + 1], flags, shade,
+                             rgb, texture, addressing, key, sample);
+    return drawn;
+}
+
+// Draws image pixels (src_x, src_y)..+(width, height) scaled by
+// (scale_x, scale_y) (negative flips), rotated by angle radians (clockwise on
+// screen) about their center, which lands at screen point (cx, cy); pixel
+// (x, y) covers [x, x+1). rgb 0xFFFFFF draws the image as is, another value
+// multiplies it (a tint). key is the RGB565 value drawn as transparent, or
+// GPU_DRAW_NO_KEY. Sampling is nearest-texel. Two textured triangles: uses
+// the clip rectangle and the 2D depth state. Returns 1 when queued.
+GD_HOT int gpu_draw_sprite_transform(struct GpuDrawImage *image, int src_x, int src_y,
+                                     int width, int height, float cx, float cy, float angle,
+                                     float scale_x, float scale_y, uint key, uint rgb) {
+    if (src_x < 0 || src_y < 0 || width <= 0 || height <= 0 ||
+        src_x > (int)image->width - width || src_y > (int)image->height - height) return 0;
+    if (!(scale_x != 0.0f && scale_y != 0.0f)) return 0;
+    float c = 1.0f, s = 0.0f;
+    if (angle != 0.0f) {
+        c = gd_cosf(angle);
+        s = gd_sinf(angle);
+    }
+    float hx = 0.5f * (float)width * scale_x, hy = 0.5f * (float)height * scale_y;
+    float ax = hx * c, ay = hx * s;   // Half the sprite's X axis on screen
+    float bx = -hy * s, by = hy * c;  // Half its Y axis
+    float px0 = cx - ax - bx, py0 = cy - ay - by;
+    float px1 = cx + ax - bx, py1 = cy + ay - by;
+    float px2 = cx + ax + bx, py2 = cy + ay + by;
+    float px3 = cx - ax + bx, py3 = cy - ay + by;
+    float limit = 65536.0f;
+    if (!(gd_absf(px0) < limit && gd_absf(py0) < limit && gd_absf(px1) < limit &&
+          gd_absf(py1) < limit && gd_absf(px2) < limit && gd_absf(py2) < limit &&
+          gd_absf(px3) < limit && gd_absf(py3) < limit)) return 0;
+    gdQuad[0].x = gd_round_even(px0 * 16.0f); gdQuad[0].y = gd_round_even(py0 * 16.0f);
+    gdQuad[1].x = gd_round_even(px1 * 16.0f); gdQuad[1].y = gd_round_even(py1 * 16.0f);
+    gdQuad[2].x = gd_round_even(px2 * 16.0f); gdQuad[2].y = gd_round_even(py2 * 16.0f);
+    gdQuad[3].x = gd_round_even(px3 * 16.0f); gdQuad[3].y = gd_round_even(py3 * 16.0f);
+    float u0 = (float)src_x, u1 = (float)(src_x + width);
+    float v0 = (float)src_y, v1 = (float)(src_y + height);
+    for (int i = 0; i < 4; ++i) {
+        gdQuad[i].z = gd2dDepth << 8;
+        gdQuad[i].rgb = 0;
+        gdQuad[i].q = 1.0f;
+        gdQuad[i].u = (i == 1 || i == 2) ? u1 : u0;
+        gdQuad[i].v = i >= 2 ? v1 : v0;
+    }
+    int keyed = key != GPU_DRAW_NO_KEY;
+    uint flags = NARM_GPU_COLOR_WRITE | gd2dDepthFlags | (keyed ? NARM_GPU_COLOR_KEY : 0u);
+    uint shade = (rgb & 0xffffffu) == 0xffffffu ? NARM_GPU_SHADE_TEXTURE_REPLACE
+                                                : NARM_GPU_SHADE_TEXTURE_FLAT_MODULATE;
+    int first = gpu_draw_triangle_ex(&gdQuad[0], &gdQuad[1], &gdQuad[2], flags, shade, rgb,
+                                     image, 0, key);
+    int second = gpu_draw_triangle_ex(&gdQuad[0], &gdQuad[2], &gdQuad[3], flags, shade, rgb,
+                                      image, 0, key);
+    return first | second;
+}
+
+// The whole image, scaled and rotated about its center. See
+// gpu_draw_sprite_transform().
+GD_HOT int gpu_draw_sprite_ex(struct GpuDrawImage *image, float cx, float cy, float angle,
+                              float scale_x, float scale_y, uint key, uint rgb) {
+    return gpu_draw_sprite_transform(image, 0, 0, (int)image->width, (int)image->height,
+                                     cx, cy, angle, scale_x, scale_y, key, rgb);
+}
+
+#endif

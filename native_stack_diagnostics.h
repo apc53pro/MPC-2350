@@ -4,9 +4,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// PendSV/SVC save r4-r11 (32 bytes), plus s16-s31 (64 bytes) when
-// FP is active. They store through r1, so PSPLIM cannot protect those
-// stores. Keep this much memory below the architectural stack limit.
+// Memory kept below the architectural stack limit (PSPLIM). The context
+// switch now saves r4-r11 and s16-s31 in firmware memory, so this is spare
+// headroom; it stays so stack sizes and diagnostics keep their meaning.
 static const uint32_t NARM_STACK_CONTEXT_RESERVE_BYTES = 96u;
 static const uint8_t NARM_STACK_FILL_BYTE = 0xcdu;
 

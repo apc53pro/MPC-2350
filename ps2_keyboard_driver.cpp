@@ -1,22 +1,19 @@
 #include "globals.h"
 #include "ps2_keyboard_driver.h"
-#include "mms.h"
 #include "native_runtime.h"
 #include "keyboard_runtime.h"
 #include "ps2_pio_transport.h"
 #include "mouse_runtime.h"
+#include "screenshot.h"
 #include "pico/time.h"
-
-static volatile uint16_t event_packet = 0;
-static volatile uint8_t key_byte = 0;
-
-static volatile bool event_packetReady = false;
 
 static uint8_t key_bytes[10] = {0 , 0 , 0 , 0 , 0 , 0 , 0 , 0};
 static uint8_t volatile key_byteCount = 0;
 static uint8_t volatile make_break_size = 0;
 
-uint16_t non_ext_make_LUT[256][2];
+// Set-2 scan code to character (or 20000+ special key) translation, rebuilt
+// for the current Shift/NumLock state before each key event is published.
+static uint16_t non_ext_make_LUT[256];
 
 static volatile bool ext_key = false;
 static volatile bool releasing = false;
@@ -41,10 +38,13 @@ static uint32_t ps2_poll_stage = PS2_POLL_IDLE;
 static uint32_t ps2_parsed_bytes = 0u;
 static uint32_t ps2_recoveries = 0u;
 static uint32_t ps2_last_transition = 0u;
-static uint32_t ps2_shortcut_presses[3] = {};
+static uint32_t ps2_shortcut_presses[5] = {};
 static constexpr uint8_t PS2_SHORTCUT_F2 = 1u << 0;
 static constexpr uint8_t PS2_SHORTCUT_F3 = 1u << 1;
 static constexpr uint8_t PS2_SHORTCUT_F4 = 1u << 2;
+static constexpr uint8_t PS2_SHORTCUT_F5 = 1u << 3;
+static constexpr uint8_t PS2_SHORTCUT_F6 = 1u << 4;
+static constexpr uint8_t PS2_SHORTCUT_PRINT_SCREEN = 1u << 5;
 
 // The keyboard ISR and ps2_keyboard_poll() form a single-producer/single-consumer queue
 // on Core 1.  Keeping complete bytes here prevents a new PS/2 frame from
@@ -81,7 +81,6 @@ void __not_in_flash_func(ps2_keyboard_receive_byte)(uint8_t byte, bool valid, bo
   {
     ps2_rx_queue[head] = byte;
     __atomic_store_n(&ps2_rx_head, next, __ATOMIC_RELEASE);
-    event_packetReady = true;
   }
   else
   {
@@ -92,144 +91,144 @@ void __not_in_flash_func(ps2_keyboard_receive_byte)(uint8_t byte, bool valid, bo
 
 static void ps2_update_legacy_translation_lut()
 {
-  non_ext_make_LUT[0x1C][0] = 'a';
-  non_ext_make_LUT[0x32][0] = 'b';
-  non_ext_make_LUT[0x21][0] = 'c';
-  non_ext_make_LUT[0x23][0] = 'd';
-  non_ext_make_LUT[0x24][0] = 'e';
-  non_ext_make_LUT[0x2b][0] = 'f';
-  non_ext_make_LUT[0x34][0] = 'g';
-  non_ext_make_LUT[0x33][0] = 'h';
-  non_ext_make_LUT[0x43][0] = 'i';
-  non_ext_make_LUT[0x3b][0] = 'j';
-  non_ext_make_LUT[0x42][0] = 'k';
-  non_ext_make_LUT[0x4b][0] = 'l';
-  non_ext_make_LUT[0x3a][0] = 'm';
-  non_ext_make_LUT[0x31][0] = 'n';
-  non_ext_make_LUT[0x44][0] = 'o';
-  non_ext_make_LUT[0x4d][0] = 'p';
-  non_ext_make_LUT[0x15][0] = 'q';
-  non_ext_make_LUT[0x2d][0] = 'r';
-  non_ext_make_LUT[0x1b][0] = 's';
-  non_ext_make_LUT[0x2c][0] = 't';
-  non_ext_make_LUT[0x3c][0] = 'u';
-  non_ext_make_LUT[0x2a][0] = 'v';
-  non_ext_make_LUT[0x1d][0] = 'w';
-  non_ext_make_LUT[0x22][0] = 'x';
-  non_ext_make_LUT[0x35][0] = 'y';
-  non_ext_make_LUT[0x1a][0] = 'z';
+  non_ext_make_LUT[0x1C] = 'a';
+  non_ext_make_LUT[0x32] = 'b';
+  non_ext_make_LUT[0x21] = 'c';
+  non_ext_make_LUT[0x23] = 'd';
+  non_ext_make_LUT[0x24] = 'e';
+  non_ext_make_LUT[0x2b] = 'f';
+  non_ext_make_LUT[0x34] = 'g';
+  non_ext_make_LUT[0x33] = 'h';
+  non_ext_make_LUT[0x43] = 'i';
+  non_ext_make_LUT[0x3b] = 'j';
+  non_ext_make_LUT[0x42] = 'k';
+  non_ext_make_LUT[0x4b] = 'l';
+  non_ext_make_LUT[0x3a] = 'm';
+  non_ext_make_LUT[0x31] = 'n';
+  non_ext_make_LUT[0x44] = 'o';
+  non_ext_make_LUT[0x4d] = 'p';
+  non_ext_make_LUT[0x15] = 'q';
+  non_ext_make_LUT[0x2d] = 'r';
+  non_ext_make_LUT[0x1b] = 's';
+  non_ext_make_LUT[0x2c] = 't';
+  non_ext_make_LUT[0x3c] = 'u';
+  non_ext_make_LUT[0x2a] = 'v';
+  non_ext_make_LUT[0x1d] = 'w';
+  non_ext_make_LUT[0x22] = 'x';
+  non_ext_make_LUT[0x35] = 'y';
+  non_ext_make_LUT[0x1a] = 'z';
 
-  non_ext_make_LUT[0x0D][0] = '\t'; // tab
-  non_ext_make_LUT[0x29][0] = ' '; //space
+  non_ext_make_LUT[0x0D] = '\t'; // tab
+  non_ext_make_LUT[0x29] = ' '; //space
 
   //CapsLock                                 NUMLOCK                                   SHIFT                                             ESC                       BACKSPACE                                     ALT
-  non_ext_make_LUT[0x58][0] = 20000;       non_ext_make_LUT[0x77][0] = 20011;    non_ext_make_LUT[0x12][0] = 20012;        non_ext_make_LUT[0x76][0] = 20014;      non_ext_make_LUT[0x66][0] = 20013;         non_ext_make_LUT[0x11][0] = 20027; 
+  non_ext_make_LUT[0x58] = 20000;       non_ext_make_LUT[0x77] = 20011;    non_ext_make_LUT[0x12] = 20012;        non_ext_make_LUT[0x76] = 20014;      non_ext_make_LUT[0x66] = 20013;         non_ext_make_LUT[0x11] = 20027; 
 
-  non_ext_make_LUT[0x05][0] = 20015; //F1   
-  non_ext_make_LUT[0x06][0] = 20016; //F2
-  non_ext_make_LUT[0x04][0] = 20017; //F3
-  non_ext_make_LUT[0x0c][0] = 20018; //F4
-  non_ext_make_LUT[0x03][0] = 20019; //F5
-  non_ext_make_LUT[0x0b][0] = 20020; //F6
-  non_ext_make_LUT[0x83][0] = 20021; //F7
-  non_ext_make_LUT[0x0a][0] = 20022; //F8
-  non_ext_make_LUT[0x01][0] = 20023; //F9
-  non_ext_make_LUT[0x09][0] = 20024; //F10
-  non_ext_make_LUT[0x78][0] = 20025; //F11
-  non_ext_make_LUT[0x07][0] = 20026; //F12
+  non_ext_make_LUT[0x05] = 20015; //F1   
+  non_ext_make_LUT[0x06] = 20016; //F2
+  non_ext_make_LUT[0x04] = 20017; //F3
+  non_ext_make_LUT[0x0c] = 20018; //F4
+  non_ext_make_LUT[0x03] = 20019; //F5
+  non_ext_make_LUT[0x0b] = 20020; //F6
+  non_ext_make_LUT[0x83] = 20021; //F7
+  non_ext_make_LUT[0x0a] = 20022; //F8
+  non_ext_make_LUT[0x01] = 20023; //F9
+  non_ext_make_LUT[0x09] = 20024; //F10
+  non_ext_make_LUT[0x78] = 20025; //F11
+  non_ext_make_LUT[0x07] = 20026; //F12
 
   if(shift == false)
   {
-    non_ext_make_LUT[0x45][0] = '0';
-    non_ext_make_LUT[0x16][0] = '1';
-    non_ext_make_LUT[0x1e][0] = '2';
-    non_ext_make_LUT[0x26][0] = '3';
-    non_ext_make_LUT[0x25][0] = '4';
-    non_ext_make_LUT[0x2e][0] = '5';
-    non_ext_make_LUT[0x36][0] = '6';
-    non_ext_make_LUT[0x3d][0] = '7';
-    non_ext_make_LUT[0x3e][0] = '8';
-    non_ext_make_LUT[0x46][0] = '9';
+    non_ext_make_LUT[0x45] = '0';
+    non_ext_make_LUT[0x16] = '1';
+    non_ext_make_LUT[0x1e] = '2';
+    non_ext_make_LUT[0x26] = '3';
+    non_ext_make_LUT[0x25] = '4';
+    non_ext_make_LUT[0x2e] = '5';
+    non_ext_make_LUT[0x36] = '6';
+    non_ext_make_LUT[0x3d] = '7';
+    non_ext_make_LUT[0x3e] = '8';
+    non_ext_make_LUT[0x46] = '9';
 
-    non_ext_make_LUT[0x4E][0] = '-';
-    non_ext_make_LUT[0x55][0] = '=';
-    non_ext_make_LUT[0x0E][0] = '\'';
-    non_ext_make_LUT[0x61][0] = '\\';
-    non_ext_make_LUT[0x5B][0] = '[';
-    non_ext_make_LUT[0x5D][0] = ']';
-    non_ext_make_LUT[0x4A][0] = ';';
-    non_ext_make_LUT[0x51][0] = '/';
-    non_ext_make_LUT[0x41][0] = ',';
-    non_ext_make_LUT[0x49][0] = '.';
-    non_ext_make_LUT[0x52][0] = '~';
+    non_ext_make_LUT[0x4E] = '-';
+    non_ext_make_LUT[0x55] = '=';
+    non_ext_make_LUT[0x0E] = '\'';
+    non_ext_make_LUT[0x61] = '\\';
+    non_ext_make_LUT[0x5B] = '[';
+    non_ext_make_LUT[0x5D] = ']';
+    non_ext_make_LUT[0x4A] = ';';
+    non_ext_make_LUT[0x51] = '/';
+    non_ext_make_LUT[0x41] = ',';
+    non_ext_make_LUT[0x49] = '.';
+    non_ext_make_LUT[0x52] = '~';
   }else
   {
-    non_ext_make_LUT[0x45][0] = ')';
-    non_ext_make_LUT[0x16][0] = '!';
-    non_ext_make_LUT[0x1e][0] = '@';
-    non_ext_make_LUT[0x26][0] = '#';
-    non_ext_make_LUT[0x25][0] = '$';
-    non_ext_make_LUT[0x2e][0] = '%';
-    non_ext_make_LUT[0x36][0] = '^';
-    non_ext_make_LUT[0x3d][0] = '&';
-    non_ext_make_LUT[0x3e][0] = '*';
-    non_ext_make_LUT[0x46][0] = '(';
+    non_ext_make_LUT[0x45] = ')';
+    non_ext_make_LUT[0x16] = '!';
+    non_ext_make_LUT[0x1e] = '@';
+    non_ext_make_LUT[0x26] = '#';
+    non_ext_make_LUT[0x25] = '$';
+    non_ext_make_LUT[0x2e] = '%';
+    non_ext_make_LUT[0x36] = '^';
+    non_ext_make_LUT[0x3d] = '&';
+    non_ext_make_LUT[0x3e] = '*';
+    non_ext_make_LUT[0x46] = '(';
 
-    non_ext_make_LUT[0x4E][0] = '_';
-    non_ext_make_LUT[0x55][0] = '+';
-    non_ext_make_LUT[0x0E][0] = '"';
-    non_ext_make_LUT[0x61][0] = '|';
-    non_ext_make_LUT[0x5B][0] = '{';
-    non_ext_make_LUT[0x5D][0] = '}';
-    non_ext_make_LUT[0x4A][0] = ':';
-    non_ext_make_LUT[0x51][0] = '?';
-    non_ext_make_LUT[0x41][0] = '<';
-    non_ext_make_LUT[0x49][0] = '>';
-    non_ext_make_LUT[0x52][0] = '^';
+    non_ext_make_LUT[0x4E] = '_';
+    non_ext_make_LUT[0x55] = '+';
+    non_ext_make_LUT[0x0E] = '"';
+    non_ext_make_LUT[0x61] = '|';
+    non_ext_make_LUT[0x5B] = '{';
+    non_ext_make_LUT[0x5D] = '}';
+    non_ext_make_LUT[0x4A] = ':';
+    non_ext_make_LUT[0x51] = '?';
+    non_ext_make_LUT[0x41] = '<';
+    non_ext_make_LUT[0x49] = '>';
+    non_ext_make_LUT[0x52] = '^';
   }
 
   if(numLock == false)
   {
     //U ARROW                            D ARROW                                L ARROW                             R ARROW           
-    non_ext_make_LUT[0x75][0] = 20001;    non_ext_make_LUT[0x72][0] = 20002;    non_ext_make_LUT[0x6b][0] = 20003;   non_ext_make_LUT[0x74][0] = 20004; 
+    non_ext_make_LUT[0x75] = 20001;    non_ext_make_LUT[0x72] = 20002;    non_ext_make_LUT[0x6b] = 20003;   non_ext_make_LUT[0x74] = 20004; 
 
     //INSERT                //END                   //PG DN
-    non_ext_make_LUT[0x70][0] = 20005;    non_ext_make_LUT[0x69][0] = 20006;    non_ext_make_LUT[0x7a][0] = 20007;  non_ext_make_LUT[0x73][0] = '5';  
+    non_ext_make_LUT[0x70] = 20005;    non_ext_make_LUT[0x69] = 20006;    non_ext_make_LUT[0x7a] = 20007;  non_ext_make_LUT[0x73] = '5';  
     
     //HOME                       //PG UP                 
-    non_ext_make_LUT[0x6c][0] = 20008;    non_ext_make_LUT[0x7d][0] = 20009;     non_ext_make_LUT[0x7c][0] = '*';   non_ext_make_LUT[0x7b][0] = '-';      
+    non_ext_make_LUT[0x6c] = 20008;    non_ext_make_LUT[0x7d] = 20009;     non_ext_make_LUT[0x7c] = '*';   non_ext_make_LUT[0x7b] = '-';      
     //                                                                                 //ENTER
-    non_ext_make_LUT[0x79][0] = '+';    non_ext_make_LUT[0x6d][0] = '.';   non_ext_make_LUT[0x5a][0] = 13;
+    non_ext_make_LUT[0x79] = '+';    non_ext_make_LUT[0x6d] = '.';   non_ext_make_LUT[0x5a] = 13;
 
     if(ext_key == true)
     {
-      non_ext_make_LUT[0x4a][0] = '/';
+      non_ext_make_LUT[0x4a] = '/';
     }else if(shift == false)
     {
-      non_ext_make_LUT[0x4a][0] = ';';
+      non_ext_make_LUT[0x4a] = ';';
     }else if(shift == true)
     {
-      non_ext_make_LUT[0x4a][0] = ':';
+      non_ext_make_LUT[0x4a] = ':';
     }
 
     //DEL
-    non_ext_make_LUT[0x71][0] = 20010;
+    non_ext_make_LUT[0x71] = 20010;
   }else
   {
-    non_ext_make_LUT[0x70][0] = '0';    non_ext_make_LUT[0x69][0] = '1';    non_ext_make_LUT[0x72][0] = '2';   non_ext_make_LUT[0x7a][0] = '3';
-    non_ext_make_LUT[0x6b][0] = '4';    non_ext_make_LUT[0x73][0] = '5';    non_ext_make_LUT[0x74][0] = '6';   non_ext_make_LUT[0x6c][0] = '7';
-    non_ext_make_LUT[0x75][0] = '8';    non_ext_make_LUT[0x7d][0] = '9';    non_ext_make_LUT[0x7c][0] = '*';   non_ext_make_LUT[0x7b][0] = '-';    
-    non_ext_make_LUT[0x79][0] = '+';    non_ext_make_LUT[0x6d][0] = '.';    non_ext_make_LUT[0x5a][0] = 13;    non_ext_make_LUT[0x71][0] = ',';
+    non_ext_make_LUT[0x70] = '0';    non_ext_make_LUT[0x69] = '1';    non_ext_make_LUT[0x72] = '2';   non_ext_make_LUT[0x7a] = '3';
+    non_ext_make_LUT[0x6b] = '4';    non_ext_make_LUT[0x73] = '5';    non_ext_make_LUT[0x74] = '6';   non_ext_make_LUT[0x6c] = '7';
+    non_ext_make_LUT[0x75] = '8';    non_ext_make_LUT[0x7d] = '9';    non_ext_make_LUT[0x7c] = '*';   non_ext_make_LUT[0x7b] = '-';    
+    non_ext_make_LUT[0x79] = '+';    non_ext_make_LUT[0x6d] = '.';    non_ext_make_LUT[0x5a] = 13;    non_ext_make_LUT[0x71] = ',';
 
     if(ext_key == true)
     {
-      non_ext_make_LUT[0x4a][0] = '/';
+      non_ext_make_LUT[0x4a] = '/';
     }else if(shift == false)
     {
-      non_ext_make_LUT[0x4a][0] = ';';
+      non_ext_make_LUT[0x4a] = ';';
     }else if(shift == true)
     {
-      non_ext_make_LUT[0x4a][0] = ':';
+      non_ext_make_LUT[0x4a] = ':';
     }
   }
   
@@ -248,13 +247,32 @@ static bool ps2_handle_system_shortcut(uint8_t scan_code,
     return false;
   }
 
-  // Set-2 F2/F3/F4 make codes. They are normally non-extended, but accepting
+  // Print Screen belongs to the firmware: it saves a screenshot and never
+  // reaches a program. Its make is E0 12 E0 7C (just E0 7C with Shift or
+  // Ctrl held; E0 12 alone decodes to no key); with Alt held the keyboard
+  // sends SysRq, 84, instead. One screenshot per press, not per repeat.
+  if ((extended && scan_code == 0x7cu) || (!extended && scan_code == 0x84u))
+  {
+    if (released)
+      ps2_system_shortcut_latch &= (uint8_t)~PS2_SHORTCUT_PRINT_SCREEN;
+    else if ((ps2_system_shortcut_latch & PS2_SHORTCUT_PRINT_SCREEN) == 0u)
+    {
+      ps2_system_shortcut_latch |= PS2_SHORTCUT_PRINT_SCREEN;
+      screenshot_request();
+    }
+    return true;
+  }
+
+  // Set-2 F2..F6 make codes. They are normally non-extended, but accepting
   // an extended prefix as well costs nothing and tolerates keyboard adapters
   // which incorrectly add E0 to function keys.
   uint8_t latch = 0u;
-  if (scan_code == 0x06u) latch = PS2_SHORTCUT_F2;
-  else if (scan_code == 0x04u) latch = PS2_SHORTCUT_F3;
-  else if (scan_code == 0x0cu) latch = PS2_SHORTCUT_F4;
+  uint32_t index = 0u;
+  if (scan_code == 0x06u) { latch = PS2_SHORTCUT_F2; index = 0u; }
+  else if (scan_code == 0x04u) { latch = PS2_SHORTCUT_F3; index = 1u; }
+  else if (scan_code == 0x0cu) { latch = PS2_SHORTCUT_F4; index = 2u; }
+  else if (scan_code == 0x03u) { latch = PS2_SHORTCUT_F5; index = 3u; }
+  else if (scan_code == 0x0bu) { latch = PS2_SHORTCUT_F6; index = 4u; }
   else return false;
 
   if (released)
@@ -265,15 +283,17 @@ static bool ps2_handle_system_shortcut(uint8_t scan_code,
   }
 
   if (ps2_system_alt_mask == 0u) return false;
-  if ((ps2_system_shortcut_latch & latch) != 0u) return true;
+  // Volume keys honour typematic repeat, so holding Alt+F5/F6 keeps stepping.
+  // Focus, mode and close fire once per press.
+  const bool volume = latch == PS2_SHORTCUT_F5 || latch == PS2_SHORTCUT_F6;
+  if (!volume && (ps2_system_shortcut_latch & latch) != 0u) return true;
   ps2_system_shortcut_latch |= latch;
 
-  const uint32_t index = latch == PS2_SHORTCUT_F2 ? 0u :
-                          latch == PS2_SHORTCUT_F3 ? 1u : 2u;
   __atomic_fetch_add(&ps2_shortcut_presses[index], 1u, __ATOMIC_RELAXED);
   if (latch == PS2_SHORTCUT_F2) native_request_focus_next();
   else if (latch == PS2_SHORTCUT_F3) native_request_toggle_mode();
-  else native_request_stop();
+  else if (latch == PS2_SHORTCUT_F4) native_request_stop();
+  else native_request_volume_step(latch == PS2_SHORTCUT_F6 ? 1 : -1);
   return true;
 }
 
@@ -296,24 +316,6 @@ static void ps2_publish_decoded_event()
   {
     keybyte = 0;
   }
-
-  /*if(key_bytes[keybyte] == 0x12 && releasing == false)
-  {
-    shift = true;
-  }else if(key_bytes[keybyte] == 0x12 && releasing == true)
-  {
-    shift = false;
-  }
-
-  if(key_bytes[keybyte] == 0x58 && releasing == false)
-  {
-    caps = !caps;
-  }
-
-  if(key_bytes[keybyte] == 0x77 && releasing == false)
-  {
-    numLock = !numLock;
-  }*/
 
   const uint8_t scan_code = key_bytes[keybyte];
   __atomic_store_n(&ps2_last_transition,
@@ -339,63 +341,22 @@ static void ps2_publish_decoded_event()
      {
       is_printable = false;
      }
-  
-
-  /*if(1)
-  {
-
-    if(releasing == true)
-    {
-      Serial.print("\nRELEASING");
-    }else
-    {
-      Serial.print("\nPRESSING");
-    }
-
-    if(ext_key == true)
-    {
-      Serial.print(" SPECIAL");
-    }
-
-    Serial.print(" KEY ");
-
-    Serial.print(key_bytes[keybyte], HEX);
-
-    if(is_printable == true)
-    {
-      Serial.print(" or ");
-
-      if(isAlpha(non_ext_make_LUT[key_bytes[keybyte]]))
-      {
-        if(shift == true || caps == true)
-        {
-          Serial.print((char)toupper(non_ext_make_LUT[key_bytes[keybyte]]));
-        }else
-        {
-          Serial.print((char)non_ext_make_LUT[key_bytes[keybyte]]);
-        }
-      }else
-      {
-        Serial.print((char)non_ext_make_LUT[key_bytes[keybyte]]);
-      }
-    }
-  }*/
 
   uint32_t character;
-  if(isAlpha((char)non_ext_make_LUT[scan_code][0]))
+  if(isAlpha((char)non_ext_make_LUT[scan_code]))
   {
     if(shift != caps)
     {
-      character = (uint8_t)toupper(non_ext_make_LUT[scan_code][0]);
-      
+      character = (uint8_t)toupper(non_ext_make_LUT[scan_code]);
+
     }else
     {
-      character = non_ext_make_LUT[scan_code][0];
+      character = non_ext_make_LUT[scan_code];
     }
 
   }else
   {
-    character = non_ext_make_LUT[scan_code][0];
+    character = non_ext_make_LUT[scan_code];
   }
 
   if (!system_shortcut)
@@ -410,7 +371,6 @@ static uint8_t ps2_ignore_bytes = 0;
 
 static void ps2_reset_make_break_state(bool clear_pressed_keys)
 {
-  key_byte = 0;
   key_byteCount = 0;
   make_break_size = 0;
   ext_key = false;
@@ -437,15 +397,12 @@ static void ps2_reset_make_break_state(bool clear_pressed_keys)
 
 static void make_break_assembler(uint8_t scan_byte)
 {
-  key_byte = scan_byte;
-
   // Pause/Break is the only Set 2 sequence beginning with E1.  This firmware
   // does not expose it, but consuming the whole sequence prevents its bytes
   // from being mistaken for Ctrl, NumLock, and break prefixes.
   if (ps2_ignore_bytes != 0)
   {
     ps2_ignore_bytes--;
-    key_byte = 0;
     return;
   }
   if (scan_byte == 0xE1)
@@ -500,12 +457,10 @@ static void make_break_assembler(uint8_t scan_byte)
     ext_key = false;
     releasing = false;
   }
-
-  key_byte = 0;
-  event_packet = 0;
 }
 
-void ps2_keyboard_poll()
+// Runs on every pass of loop1(): kept in SRAM (see loop1()).
+void __not_in_flash_func(ps2_keyboard_poll)()
 {
   __atomic_fetch_add(&ps2_poll_count, 1u, __ATOMIC_RELAXED);
   __atomic_store_n(&ps2_poll_stage, PS2_POLL_TRANSPORT, __ATOMIC_RELAXED);
@@ -522,7 +477,6 @@ void ps2_keyboard_poll()
     // Release/acquire publication needs no Arduino IRQ-stack bookkeeping.
     const uint8_t head = __atomic_load_n(&ps2_rx_head, __ATOMIC_ACQUIRE);
     __atomic_store_n(&ps2_rx_tail, head, __ATOMIC_RELEASE);
-    event_packetReady = false;
     __atomic_fetch_add(&ps2_recoveries, 1u, __ATOMIC_RELAXED);
     ps2_reset_make_break_state(true);
   }
@@ -533,15 +487,10 @@ void ps2_keyboard_poll()
   {
     __atomic_store_n(&ps2_poll_stage, PS2_POLL_QUEUE, __ATOMIC_RELAXED);
     const uint8_t tail = __atomic_load_n(&ps2_rx_tail, __ATOMIC_RELAXED);
-    if (tail == __atomic_load_n(&ps2_rx_head, __ATOMIC_ACQUIRE))
-    {
-      event_packetReady = false;
-      break;
-    }
+    if (tail == __atomic_load_n(&ps2_rx_head, __ATOMIC_ACQUIRE)) break;
     const uint8_t scan_byte = ps2_rx_queue[tail];
     const uint8_t next = (uint8_t)((tail + 1u) & PS2_RX_QUEUE_MASK);
     __atomic_store_n(&ps2_rx_tail, next, __ATOMIC_RELEASE);
-    event_packetReady = (next != __atomic_load_n(&ps2_rx_head, __ATOMIC_ACQUIRE));
     __atomic_fetch_add(&ps2_parsed_bytes, 1u, __ATOMIC_RELAXED);
     __atomic_store_n(&ps2_poll_stage, PS2_POLL_DECODE, __ATOMIC_RELAXED);
 
@@ -574,7 +523,7 @@ void ps2_keyboard_get_diagnostics(Ps2KeyboardDiagnostics &diagnostics)
   diagnostics.received_bytes = __atomic_load_n(&ps2_received_bytes, __ATOMIC_ACQUIRE);
   diagnostics.recoveries = __atomic_load_n(&ps2_recoveries, __ATOMIC_ACQUIRE);
   diagnostics.last_transition = __atomic_load_n(&ps2_last_transition, __ATOMIC_ACQUIRE);
-  for (uint32_t i = 0; i < 3u; ++i)
+  for (uint32_t i = 0; i < 5u; ++i)
     diagnostics.shortcut_presses[i] =
         __atomic_load_n(&ps2_shortcut_presses[i], __ATOMIC_ACQUIRE);
 }

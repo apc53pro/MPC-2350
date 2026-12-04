@@ -14,7 +14,7 @@ struct Ps2KeyboardDiagnostics
   uint32_t received_bytes;
   uint32_t recoveries;
   uint32_t last_transition;
-  uint32_t shortcut_presses[3]; // Alt+F2, Alt+F3, Alt+F4
+  uint32_t shortcut_presses[5]; // Alt+F2, Alt+F3, Alt+F4, Alt+F5, Alt+F6
   uint32_t clock_edges; // PIO: eleven sampled bits per validated frame.
   uint32_t invalid_frames;
   uint32_t queue_overflows;

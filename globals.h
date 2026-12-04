@@ -6,7 +6,52 @@
 #include "Arduino.h"
 #include "SDmgr.h"
 
-extern SdFat SD;
+#if SDFAT_FILE_TYPE == 1
+using FirmwareVolume = FatVolume;
+#elif SDFAT_FILE_TYPE == 2
+using FirmwareVolume = ExFatVolume;
+#else
+using FirmwareVolume = FsVolume;
+#endif
+
+// SdFat's own SdFat class with only the SPI card. The stock class also holds an
+// RP2040 PIO SDIO card, whose driver costs about 2.3 KB of internal SRAM here
+// even though the SD card is wired for SPI.
+class FirmwareSd : public FirmwareVolume
+{
+public:
+  bool begin(SdSpiConfig config)
+  {
+    card_.begin(config);
+    started_ = true;
+    return !card_.errorCode() &&
+           (FirmwareVolume::begin(&card_) || FirmwareVolume::begin(&card_, true, 0));
+  }
+
+  // Null until the first begin(), as in SdFat.
+  SdSpiCard *card() { return started_ ? &card_ : nullptr; }
+
+  void end()
+  {
+    FirmwareVolume::end();
+    if(started_) card_.end();
+  }
+
+  uint32_t freeClusterCount()
+  {
+    const bool switch_spi = started_ && card_.hasDedicatedSpi() && !card_.isDedicatedSpi();
+    if(switch_spi && !card_.setDedicatedSpi(true)) return 0;
+    const uint32_t count = FirmwareVolume::freeClusterCount();
+    if(switch_spi && !card_.setDedicatedSpi(false)) return 0;
+    return count;
+  }
+
+private:
+  SdSpiCard card_;
+  bool started_ = false;
+};
+
+extern FirmwareSd SD;
 
 #if SDFAT_FILE_TYPE == 1
 using FirmwareFile = File32;
@@ -17,8 +62,6 @@ using FirmwareFile = FsFile;
 #endif
 
 static constexpr oflag_t FIRMWARE_FILE_READ = O_RDONLY;
-static constexpr oflag_t FIRMWARE_FILE_WRITE = O_RDWR | O_CREAT | O_AT_END;
-static constexpr oflag_t FIRMWARE_FILE_RW = O_RDWR;
 
 static inline String firmwareFileName(FirmwareFile& file)
 {
@@ -54,75 +97,17 @@ static inline uint64_t firmwareSdVolumeUsedBytes()
   return (uint64_t)(cluster_count - free_cluster_count) * (uint64_t)SD.bytesPerCluster();
 }
 
-
-typedef enum{USER, SYSTEM, VACANT} partition_typ;
-
-#define DOUBLE_SIZE 16
-#define INT64_SIZE 16
-#define INT32_SIZE 12
-#define INT16_SIZE 10
-#define INT8_SIZE 9
-#define BOOL_SIZE 9
-#define CHAR_SIZE 9
-
-#define RED   0b11100000
-#define GREEN 0b00011100
-#define BLUE  0b00000011
-#define BLACK 0b00000000
-#define WHITE 0b11111111
-
-extern const uint16_t font[128][16];
-
 extern int leftBorder; //terminal left border
 extern int rightBorder; //terminal right border
-
-extern uint8_t PS2_CLOCK;
-extern uint8_t PS2_DATA;
 
 // This board/card path becomes unreliable above 15 MHz: 18.5 MHz can mount
 // but later produces read failures, and higher clocks may not initialize.
 #define SD_SPI_TARGET_HZ 15000000UL
 extern bool sdInitialized;
 
-
-extern volatile int readCount;
-extern volatile bool extChar;
-extern volatile bool release;
-extern volatile bool readCountSet;
-extern volatile uint8_t key_code;
-
-// Legacy PS/2-to-character translation table. Key state and normalized events
-// live in keyboard_runtime; column 1 is retained only for source compatibility.
-extern uint16_t non_ext_make_LUT[256][2];
-
 PSRAM extern char gridBuffer_char[40][60];
 
-
 extern int char_grid_buffer_V_draw_offset;
-
-typedef struct
-{
-  uint32_t value;
-
-}var;
-
-typedef struct
-{
-  partition_typ partition_type = VACANT;
-  String partition_name; //manually make the limit 20 chars long
-  uint32_t start_addr;
-  uint32_t end_addr;
-}partition;
-
-#define partition_amount 256 //max amount of memory partitions
-extern partition partitions[partition_amount];
-#define partition_name_max 50
-
-// Small general-purpose terminal MALLOC arena, counted in words. Font and
-// display attachments live in the GPU; no graphics partitions are allocated.
-#define memory_size (16u * 1024u) // 64 KiB
-
-PSRAM extern var memory[memory_size];
 
 struct line_pointer
 {
@@ -150,9 +135,6 @@ struct terminal_aspects
 
 extern struct terminal_aspects terminal_aspects;
 
-extern bool run_program;
-
 extern String line;
-extern bool terminal_on;
 
 #endif

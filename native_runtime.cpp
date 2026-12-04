@@ -1,8 +1,10 @@
 #include "native_runtime.h"
+#include "sram_hot.h"
 #include "native_scheduler_arch.h"
 #include "native_stack_diagnostics.h"
 #include "native_live_diagnostics.h"
 #include "native_fault_capture.h"
+#include "native_mpu.h"
 
 #include "SDmgr.h"
 #include "globals.h"
@@ -69,13 +71,36 @@ narm_xip_cache_maintain(uintptr_t start_offset,
   __isb();
 }
 
+struct NativeArena;
+
 struct NativeAllocation
 {
   void *raw;
   uint8_t *aligned;
-  uint32_t bytes;
-  bool internal_sram;
+  uint32_t bytes;         // Requested size.
+  uint32_t region_bytes;  // Reserved size, whole 32-byte MPU granules.
+  NativeArena *arena;
 };
+
+// The only firmware-provided data a process can read: its context and its
+// copies of the API tables, whose function pointers are SVC gate stubs. The
+// page is mapped read-only for the running process and is never written while
+// that process's regions are loaded.
+struct alignas(NARM_MPU_GRANULE) NativeProcessShared
+{
+  NativeContextV1 context;
+  // Target of context.yield_requested. NARMCC safepoints poll it; it stays
+  // zero because PendSV now preempts process code at any instruction.
+  uint32_t control_word;
+  NativeApiV1 api;
+  NativeKeyboardApiV1 keyboard;
+  NativeMouseApiV1 mouse;
+  NativeAudioApiV2 audio;
+  NativeFileApiV1 file;
+  NativeGpuApiV1 gpu;
+};
+static_assert(sizeof(NativeProcessShared) % NARM_MPU_GRANULE == 0,
+              "The context page must fill whole MPU granules");
 
 struct NativeProcess
 {
@@ -84,13 +109,16 @@ struct NativeProcess
   NativeProcessState state;
   NativeRunMode selected_mode;
   NativeRunMode default_mode;
-  NativeArchContext arch;
   uintptr_t entry;
   uint32_t wake_deadline_ms;
   uint32_t cpu_slices;
   uint32_t system_events[8];
   uint8_t system_event_read;
   uint8_t system_event_write;
+  NativeSystemEvent focus_event;
+  bool close_event_pending;
+  bool focus_poll_deferred;
+  bool has_used_gpu;
   bool started;
   bool focused;
   bool close_requested;
@@ -102,13 +130,15 @@ struct NativeProcess
   NativeAllocation text;
   NativeAllocation data;
   NativeAllocation stack;
+  NativeAllocation fast_text;
+  NativeAllocation fast_data;
   uintptr_t lowest_hardware_psp;
-  NativeContextV1 context;
-  uint8_t audio_voice_slot;  // Physical channel plus one. Zero means unallocated.
-  uint8_t audio_voice_handle;
-  bool audio_manual_paused;
-  bool audio_has_playback;
-  bool audio_releasing;
+  NativeProcessShared *shared;
+  // A voice table is registered in the mixer slot of this process (its index).
+  bool audio_registered;
+  // The program's volume over its whole voice table. Only the firmware sets
+  // it (Alt+F5/F6, AUDIO_VOLUME); programs set each voice's own gains.
+  uint8_t program_volume_percent;
   uint32_t parent_pid;
   // Up to 255 input bytes, a leading slash if needed, and the terminator.
   char program_path[257];
@@ -121,7 +151,7 @@ struct NativeProcess
   char name[64];
 };
 
-static const uint32_t NARM_ARENA_MAX_ALLOCATIONS = NARM_MAX_PROCESSES * 3u;
+static const uint32_t NARM_ARENA_MAX_ALLOCATIONS = NARM_MAX_PROCESSES * 5u;
 
 struct NativeArenaAllocation
 {
@@ -139,13 +169,16 @@ struct NativeArena
 
 // These ordinary globals reserve NARM capacity at firmware link time while
 // allowing the Arduino core to keep generating the linker script. Program
-// text, data, heap and stacks are suballocated from these two private pools;
+// text, data, heap and stacks are suballocated from these private pools;
 // the general firmware malloc/pmalloc heaps can never consume them.
 PSRAM __attribute__((aligned(4096)))
 uint8_t narm_psram_storage[NARM_PSRAM_ARENA_BYTES];
 
-__attribute__((aligned(4096)))
-uint8_t narm_sram_storage[NARM_SRAM_ARENA_BYTES];
+// The MPU granule is all these two need (aligned_native_allocate() aligns each
+// allocation). A coarser alignment only leaves an unused gap in SRAM.
+alignas(NARM_MPU_GRANULE) uint8_t narm_sram_storage[NARM_SRAM_ARENA_BYTES];
+
+alignas(NARM_MPU_GRANULE) uint8_t narm_fast_sram_storage[NARM_FAST_SRAM_BYTES != 0u ? NARM_FAST_SRAM_BYTES : 1u];
 
 NativeArena narm_psram_arena = {
   narm_psram_storage,
@@ -159,11 +192,45 @@ NativeArena narm_sram_arena = {
   {}
 };
 
+NativeArena narm_fast_sram_arena = {
+  narm_fast_sram_storage,
+  NARM_FAST_SRAM_BYTES,
+  {}
+};
+
 PSRAM NativeProcess processes[NARM_MAX_PROCESSES];
+// A process's audio mixer slot is its index in processes[].
+uint8_t audio_slot(const NativeProcess &process)
+{
+  return (uint8_t)(&process - processes);
+}
+// Per-process pages in internal SRAM. process_shared[i] is mapped read-only
+// into process i; process_arch[i] is firmware-only saved register state that
+// the context-switch handlers touch on every switch.
+NativeProcessShared process_shared[NARM_MAX_PROCESSES];
+NativeArchContext process_arch[NARM_MAX_PROCESSES];
+
+// Always inlined: the SRAM-resident service path must not call into flash.
+inline __attribute__((always_inline)) NativeArchContext &arch_of(NativeProcess &process)
+{
+  return process_arch[&process - processes];
+}
+
+inline __attribute__((always_inline)) const NativeArchContext &arch_of(const NativeProcess &process)
+{
+  return process_arch[&process - processes];
+}
+
+inline uint32_t &control_flags_of(NativeProcess &process);
 // Control words are shared between the keyboard core, the timer ISR, and
 // generated native code. Keep their atomic read/modify/write operations in
 // internal SRAM, independently of the larger process records in PSRAM.
 uint32_t process_control_flags[NARM_MAX_PROCESSES] = {};
+
+inline __attribute__((always_inline)) uint32_t &control_flags_of(NativeProcess &process)
+{
+  return process_control_flags[&process - processes];
+}
 uint32_t *volatile scheduler_active_control_flags = nullptr;
 bool process_table_initialized = false;
 NarmStatus last_status = NARM_OK;
@@ -171,7 +238,6 @@ int32_t last_exit_status = 0;
 NativeProcess *volatile active_process = nullptr;
 NativeProcess *volatile focused_process = nullptr;
 uint32_t scheduler_focused_pid = 0u;
-NativeProcess *audio_voice_owners[AUDIO_VOICE_CHANNELS] = {};
 bool terminal_has_focus = true;
 uint32_t scheduler_cursor = 0;
 uint8_t foreground_budget = 0;
@@ -198,10 +264,16 @@ critical_section_t scheduler_command_lock;
 uint32_t scheduler_close_requested_pid = 0u;
 uint32_t scheduler_mode_requested_pid = 0u;
 volatile int32_t scheduler_doorbell = -1;
-static const uint32_t SCHEDULER_COMMAND_FOCUS_NEXT = 1u << 0;
+uint32_t scheduler_focus_steps = 0u;
 static const uint32_t SCHEDULER_COMMAND_TOGGLE_MODE = 1u << 1;
 static const uint32_t SCHEDULER_COMMAND_CLOSE_FOCUSED = 1u << 2;
+static const uint32_t SCHEDULER_COMMAND_VOLUME = 1u << 3;
+// Net Alt+F6 minus Alt+F5 presses since the scheduler last looked.
+int32_t scheduler_volume_steps = 0;
 uint64_t terminal_background_due_us = 0u;
+bool focus_switch_pending = false;
+uint32_t focus_switch_deadline_ms = 0u;
+constexpr uint32_t FOCUS_BOUNDARY_GRACE_MS = 250u;
 
 extern "C"
 {
@@ -209,10 +281,7 @@ volatile NativeArchContext *narm_arch_current_context = nullptr;
 volatile uint32_t narm_arch_firmware_exc_return = 0xfffffff9u;
 volatile uint32_t narm_arch_firmware_control = 0u;
 volatile uint32_t narm_arch_switch_reason = NARM_ARCH_SWITCH_NONE;
-volatile uint32_t narm_arch_requested_reason = NARM_ARCH_SWITCH_YIELD;
-volatile int32_t narm_arch_exit_status = 0;
-volatile uintptr_t narm_arch_text_begin = 0u;
-volatile uintptr_t narm_arch_text_end = 0u;
+volatile NativeArchFaultInfo narm_arch_fault_info = {};
 // Core 1 publishes commands here. Core 0 applies them only after a native
 // timeslice or a cooperative service-entry checkpoint has returned safely.
 volatile uint32_t narm_arch_scheduler_commands = 0u;
@@ -239,7 +308,8 @@ uint32_t native_arena_free_bytes(const NativeArena &arena)
 uint32_t native_arena_total_free_bytes()
 {
   return native_arena_free_bytes(narm_psram_arena) +
-         native_arena_free_bytes(narm_sram_arena);
+         native_arena_free_bytes(narm_sram_arena) +
+         native_arena_free_bytes(narm_fast_sram_arena);
 }
 
 void *native_arena_allocate(NativeArena &arena,
@@ -332,27 +402,26 @@ bool native_arena_release(NativeArena &arena, void *address)
 
 void release_allocation(NativeAllocation &allocation)
 {
-  if (allocation.raw)
-  {
-    NativeArena &arena = allocation.internal_sram
-                           ? narm_sram_arena
-                           : narm_psram_arena;
-    native_arena_release(arena, allocation.raw);
-  }
-  allocation.raw = nullptr;
-  allocation.aligned = nullptr;
-  allocation.bytes = 0;
-  allocation.internal_sram = false;
+  if (allocation.arena) native_arena_release(*allocation.arena, allocation.raw);
+  allocation = {};
 }
 
 void release_process(NativeProcess &process)
 {
+  // Returns once Core 1 can no longer read the table or its samples.
+  audio_set_table(audio_slot(process), nullptr, 0u, nullptr, 0u);
   mouse_input_release(process.pid);
   release_allocation(process.stack);
   release_allocation(process.data);
   release_allocation(process.text);
+  release_allocation(process.fast_data);
+  release_allocation(process.fast_text);
   __atomic_store_n(&process_control_flags[&process - processes], 0u,
                    __ATOMIC_RELEASE);
+  // The scheduler unloads a process's MPU regions before it can be released,
+  // so its read-only context page is writable again here.
+  memset(&process_shared[&process - processes], 0, sizeof(NativeProcessShared));
+  memset(&arch_of(process), 0, sizeof(NativeArchContext));
   uint32_t generation = process.generation;
   memset(&process, 0, sizeof(process));
   process.generation = generation;
@@ -361,48 +430,49 @@ void release_process(NativeProcess &process)
 
 bool aligned_native_allocate(uint32_t bytes,
                              uint32_t alignment,
-                             bool prefer_internal_sram,
+                             NativeArena *preferred_arena,
                              NativeAllocation &allocation)
 {
-  allocation.raw = nullptr;
-  allocation.aligned = nullptr;
-  allocation.bytes = 0;
-  allocation.internal_sram = false;
+  allocation = {};
 
   if (bytes == 0)
   {
     return true;
   }
-  if (alignment < 8u)
+  // Every allocation starts and ends on a 32-byte MPU granule, so a region
+  // covering it can never expose a neighbouring allocation.
+  if (alignment < NARM_MPU_GRANULE)
   {
-    alignment = 8u;
+    alignment = NARM_MPU_GRANULE;
   }
   if ((alignment & (alignment - 1u)) != 0 || alignment > 4096u ||
-      bytes > UINT32_MAX - (alignment - 1u))
+      bytes > UINT32_MAX - (alignment - 1u) ||
+      bytes > UINT32_MAX - (NARM_MPU_GRANULE - 1u))
   {
     return false;
   }
+  const uint32_t region_bytes = (uint32_t)align_up(bytes, NARM_MPU_GRANULE);
 
-  void *raw = nullptr;
-  if (prefer_internal_sram)
-  {
-    raw = native_arena_allocate(narm_sram_arena, bytes, alignment);
-    allocation.internal_sram = raw != nullptr;
-  }
+  NativeArena *arena = preferred_arena;
+  void *raw = arena ? native_arena_allocate(*arena, region_bytes, alignment) : nullptr;
   if (!raw)
   {
-    raw = native_arena_allocate(narm_psram_arena, bytes, alignment);
-    allocation.internal_sram = false;
-  }
-  if (!raw)
-  {
-    return false;
+    arena = &narm_psram_arena;
+    raw = native_arena_allocate(*arena, region_bytes, alignment);
+    if (!raw) return false;
   }
 
   allocation.raw = raw;
   allocation.aligned = (uint8_t *)raw;
   allocation.bytes = bytes;
+  allocation.region_bytes = region_bytes;
+  allocation.arena = arena;
   return true;
+}
+
+bool allocation_in_sram(const NativeAllocation &allocation)
+{
+  return allocation.arena && allocation.arena != &narm_psram_arena;
 }
 
 uint32_t maximum_data_alignment(const NarmImageHeader &header)
@@ -442,6 +512,10 @@ NativeProcess *claim_process()
       processes[i].pid = (processes[i].generation << 8) | (i + 1u);
       processes[i].selected_mode = NARM_RUN_MODE_AUTO;
       processes[i].default_mode = NARM_RUN_MODE_FOREGROUND;
+      processes[i].program_volume_percent = 100u;
+      audio_set_table(i, nullptr, 0u, nullptr, 0u);
+      audio_set_table_volume(i, AUDIO_TABLE_VOLUME_UNITY);
+      audio_set_table_paused(i, false);
       processes[i].state = NATIVE_PROCESS_LOADING;
       return &processes[i];
     }
@@ -456,18 +530,34 @@ NativeRunMode effective_mode(const NativeProcess &process)
            : process.selected_mode;
 }
 
+// A foreground-only program's voices pause while it is unfocused.
 void update_process_audio_pause(NativeProcess &process)
 {
-  if (process.audio_voice_slot == 0u) return;
-
   const bool unfocused = !process.focused &&
                          effective_mode(process) == NARM_RUN_MODE_FOREGROUND;
-  audio_set_voice_paused(process.audio_voice_slot - 1u,
-                        unfocused || process.audio_manual_paused);
+  audio_set_table_paused(audio_slot(process), unfocused);
+}
+
+// Push the program's volume to its mixer slot.
+void apply_process_volume(NativeProcess &process)
+{
+  audio_set_table_volume(audio_slot(process), (float)process.program_volume_percent * 0.01f);
 }
 
 void push_system_event(NativeProcess &process, NativeSystemEvent event)
 {
+  if (event == NARM_EVENT_CLOSE_REQUESTED)
+  {
+    process.close_event_pending = true;
+    return;
+  }
+  // A suspended app cannot observe focus changes. Deliver the latest one
+  // first, so a single poll before drawing sees that its GPU state is stale.
+  if (event == NARM_EVENT_FOCUS_GAINED || event == NARM_EVENT_FOCUS_LOST)
+  {
+    process.focus_event = event;
+    return;
+  }
   const uint8_t next = (uint8_t)((process.system_event_write + 1u) & 7u);
   if (next == process.system_event_read)
   {
@@ -477,8 +567,19 @@ void push_system_event(NativeProcess &process, NativeSystemEvent event)
   process.system_event_write = next;
 }
 
-uint32_t pop_system_event(NativeProcess &process)
+SRAM_HOT(narm_pop_system_event) uint32_t pop_system_event(NativeProcess &process)
 {
+  if (process.close_event_pending)
+  {
+    process.close_event_pending = false;
+    return NARM_EVENT_CLOSE_REQUESTED;
+  }
+  if (process.focus_event != NARM_EVENT_NONE)
+  {
+    const NativeSystemEvent event = process.focus_event;
+    process.focus_event = NARM_EVENT_NONE;
+    return event;
+  }
   if (process.system_event_read == process.system_event_write)
     return NARM_EVENT_NONE;
   const uint32_t event = process.system_events[process.system_event_read];
@@ -488,6 +589,9 @@ uint32_t pop_system_event(NativeProcess &process)
 
 bool service_supported(void *, uint32_t service_id, uint16_t minimum_version)
 {
+  // Images built for audio interface 1.x no longer load.
+  if (service_id == NARM_INTERFACE_AUDIO)
+    return minimum_version == NARM_AUDIO_INTERFACE_MAJOR;
   if (minimum_version > 1)
   {
     return false;
@@ -516,7 +620,6 @@ bool service_supported(void *, uint32_t service_id, uint16_t minimum_version)
     case NARM_INTERFACE_KEYBOARD:
     case NARM_INTERFACE_MOUSE:
     case NARM_INTERFACE_FILE_IO:
-    case NARM_INTERFACE_AUDIO:
     case NARM_INTERFACE_GPU:
       return true;
     default:
@@ -545,7 +648,7 @@ bool allocation_contains_bytes(const NativeAllocation &allocation,
 
 bool valid_native_context(NativeContextV1 *context);
 
-bool valid_service_arguments(NativeContextV1 *context,
+SRAM_HOT(narm_valid_service_arguments) bool valid_service_arguments(NativeContextV1 *context,
                              const uint32_t *args,
                              uint32_t arg_words)
 {
@@ -559,65 +662,45 @@ bool valid_service_arguments(NativeContextV1 *context,
   if (arg_words > UINT32_MAX / sizeof(uint32_t)) return false;
   NativeProcess *process = (NativeProcess *)context->process_handle;
   const uint32_t bytes = arg_words * sizeof(uint32_t);
-  return allocation_contains_bytes(process->data, args, bytes, alignof(uint32_t)) ||
-         allocation_contains_bytes(process->stack, args, bytes, alignof(uint32_t));
+  return (allocation_contains_bytes(process->data, args, bytes, alignof(uint32_t)) ||
+          allocation_contains_bytes(process->fast_data, args, bytes, alignof(uint32_t)) ||
+          allocation_contains_bytes(process->stack, args, bytes, alignof(uint32_t))) &&
+         narm_mpu_user_access(args, bytes, false);
 }
 
-bool valid_native_context(NativeContextV1 *context)
+// Services run only from the SVC dispatcher, for the process that is
+// scheduled. The context the process passes in r0 is accepted only if it is
+// that process's own context page; no field of an untrusted pointer is read.
+SRAM_HOT(narm_valid_native_context) bool valid_native_context(NativeContextV1 *context)
 {
-  if (!context || !context->process_handle)
-  {
-    return false;
-  }
-  NativeProcess *process = (NativeProcess *)context->process_handle;
-  return &process->context == context;
+  NativeProcess *process = __atomic_load_n(&active_process, __ATOMIC_ACQUIRE);
+  return context && process && process->shared &&
+         context == &process->shared->context;
 }
 
-void terminate_native(NativeContextV1 *context, int32_t status) __attribute__((noreturn));
+// How the dispatcher continues after the service now executing returns.
+enum ServiceDisposition : uint8_t
+{
+  SERVICE_CONTINUE,   // resume the process at once
+  SERVICE_END_SLICE,  // return to the scheduler; resume later
+  SERVICE_EXIT        // the process has terminated
+};
+ServiceDisposition service_disposition = SERVICE_CONTINUE;
+
+void request_end_slice()
+{
+  if (service_disposition == SERVICE_CONTINUE) service_disposition = SERVICE_END_SLICE;
+}
+
 void terminate_native(NativeContextV1 *context, int32_t status)
 {
   NativeProcess *process = (NativeProcess *)context->process_handle;
   process->exit_status = status;
   process->exit_requested = true;
-  narm_arch_abort(status);
+  service_disposition = SERVICE_EXIT;
 }
 
-void abort_if_stop_requested(NativeContextV1 *context, bool allow_yield = true)
-{
-  if (!valid_native_context(context) || !context->yield_requested)
-  {
-    return;
-  }
-
-  NativeProcess *process = (NativeProcess *)context->process_handle;
-  uint32_t flags = __atomic_load_n(context->yield_requested, __ATOMIC_ACQUIRE);
-  if ((flags & NARM_CONTROL_STOP_REQUESTED) != 0 ||
-      (process->close_requested &&
-       (int32_t)(millis() - process->close_deadline_ms) >= 0))
-  {
-    terminate_native(context, NARM_EXIT_USER_TERMINATED);
-  }
-
-  // This checkpoint runs before the ABI service acquires shared resources.
-  // Never suspend a firmware service halfway through a filesystem or draw
-  // operation merely because the keyboard core requested a focus change.
-  if (allow_yield && (flags & NARM_CONTROL_YIELD_REQUESTED) != 0u)
-  {
-    __atomic_fetch_and(context->yield_requested,
-                       ~((uint32_t)NARM_CONTROL_YIELD_REQUESTED),
-                       __ATOMIC_ACQ_REL);
-    narm_arch_yield(NARM_ARCH_SWITCH_YIELD);
-    flags = __atomic_load_n(context->yield_requested, __ATOMIC_ACQUIRE);
-    if ((flags & NARM_CONTROL_STOP_REQUESTED) != 0u ||
-        (process->close_requested &&
-         (int32_t)(millis() - process->close_deadline_ms) >= 0))
-      terminate_native(context, NARM_EXIT_USER_TERMINATED);
-  }
-
-  audio_core0_poll_if_due();
-}
-
-bool has_capability(const NativeContextV1 *context, uint64_t capability)
+SRAM_HOT(narm_has_capability) bool has_capability(const NativeContextV1 *context, uint64_t capability)
 {
   if (!context)
   {
@@ -628,15 +711,21 @@ bool has_capability(const NativeContextV1 *context, uint64_t capability)
   return (granted & capability) == capability;
 }
 
-bool native_pointer_valid(NativeContextV1 *context,
+SRAM_HOT(narm_pointer_valid) bool native_pointer_valid(NativeContextV1 *context,
                           const void *address,
                           uint32_t bytes,
                           uint32_t alignment = 4u)
 {
   if (!valid_native_context(context) || bytes == 0u) return false;
   NativeProcess *process = (NativeProcess *)context->process_handle;
-  return allocation_contains_bytes(process->data, address, bytes, alignment) ||
-         allocation_contains_bytes(process->stack, address, bytes, alignment);
+  // The allocation check keeps the ABI contract (data, fast data or stack).
+  // The TTT check makes the MPU itself the final authority: the firmware
+  // never touches memory on a process's behalf that the process could not
+  // write directly.
+  return (allocation_contains_bytes(process->data, address, bytes, alignment) ||
+          allocation_contains_bytes(process->fast_data, address, bytes, alignment) ||
+          allocation_contains_bytes(process->stack, address, bytes, alignment)) &&
+         narm_mpu_user_access(address, bytes, true);
 }
 
 bool native_c_string_valid(NativeContextV1 *context,
@@ -646,7 +735,7 @@ bool native_c_string_valid(NativeContextV1 *context,
   if (!valid_native_context(context) || !text || maximum_bytes == 0u)
     return false;
   NativeProcess *process = (NativeProcess *)context->process_handle;
-  const NativeAllocation *allocations[] = {&process->data, &process->stack};
+  const NativeAllocation *allocations[] = {&process->data, &process->fast_data, &process->stack};
   const uintptr_t address = (uintptr_t)text;
   for (const NativeAllocation *allocation : allocations)
   {
@@ -656,6 +745,7 @@ bool native_c_string_valid(NativeContextV1 *context,
       continue;
     uint32_t available = (uint32_t)(end - address);
     if (available > maximum_bytes) available = maximum_bytes;
+    if (!narm_mpu_user_access(text, available, false)) return false;
     return memchr(text, 0, available) != nullptr;
   }
   return false;
@@ -670,7 +760,7 @@ bool native_owns_audio(NativeContextV1 *context)
          __atomic_load_n(&active_process, __ATOMIC_ACQUIRE) == process;
 }
 
-bool native_owns_gpu(NativeContextV1 *context)
+SRAM_HOT(narm_owns_gpu) bool native_owns_gpu(NativeContextV1 *context)
 {
   NativeProcess *process = (NativeProcess *)context->process_handle;
   return get_core_num() == 0u && process->state == NATIVE_PROCESS_RUNNING &&
@@ -684,7 +774,7 @@ const NativeGpuApiV1 native_gpu_api = {
   sizeof(NativeGpuApiV1), 1u, 1u, native_gpu_submit
 };
 
-int32_t api_invoke(NativeContextV1 *context,
+SRAM_HOT(narm_api_invoke) int32_t api_invoke(NativeContextV1 *context,
                    uint32_t service_id,
                    const uint32_t *args,
                    uint32_t arg_words)
@@ -693,17 +783,13 @@ int32_t api_invoke(NativeContextV1 *context,
   {
     return NARM_SERVICE_ERR_ARGUMENTS;
   }
-  abort_if_stop_requested(context, service_id != NARM_SERVICE_YIELD);
   native_fault_checkpoint(NARM_PHASE_INVOKE | service_id);
 
   switch (service_id)
   {
     case NARM_SERVICE_YIELD:
       if (arg_words != 0) return NARM_SERVICE_ERR_ARGUMENTS;
-      __atomic_fetch_and(context->yield_requested,
-                         ~((uint32_t)NARM_CONTROL_YIELD_REQUESTED),
-                         __ATOMIC_ACQ_REL);
-      narm_arch_yield(NARM_ARCH_SWITCH_YIELD);
+      request_end_slice();
       return NARM_SERVICE_OK;
     case NARM_SERVICE_MILLIS:
       if (arg_words != 0) return NARM_SERVICE_ERR_ARGUMENTS;
@@ -718,8 +804,7 @@ int32_t api_invoke(NativeContextV1 *context,
       if (arg_words != 1 || args[0] > 60000u) return NARM_SERVICE_ERR_ARGUMENTS;
       ((NativeProcess *)context->process_handle)->wake_deadline_ms = millis() + args[0];
       ((NativeProcess *)context->process_handle)->state = NATIVE_PROCESS_WAITING;
-      narm_arch_yield(NARM_ARCH_SWITCH_YIELD);
-      abort_if_stop_requested(context);
+      request_end_slice();
       return NARM_SERVICE_OK;
     case NARM_SERVICE_CHAIN_EXEC:
     {
@@ -737,6 +822,7 @@ int32_t api_invoke(NativeContextV1 *context,
       process->launch_storage = args[1];
       process->launch_requested = true;
       terminate_native(context, NARM_EXIT_CHAIN_EXEC);
+      return NARM_SERVICE_OK;
     }
     case NARM_SERVICE_SPAWN_PROGRAM:
     {
@@ -755,11 +841,10 @@ int32_t api_invoke(NativeContextV1 *context,
       process->launch_storage = args[1];
       process->spawn_result = NARM_SERVICE_ERR_BUSY;
       process->spawn_requested = true;
-      // The loader must run on the firmware stack, with no caller service
-      // holding filesystem or graphics resources. The scheduler completes
-      // this request after the context switch and preserves the parent.
-      narm_arch_yield(NARM_ARCH_SWITCH_YIELD);
-      abort_if_stop_requested(context);
+      // The dispatcher runs the loader once this service has returned, so no
+      // service holds filesystem or graphics resources, and then returns the
+      // child's PID (or the error) to the parent.
+      request_end_slice();
       return process->spawn_result;
     }
     case NARM_SERVICE_USB_STORAGE_ENABLE:
@@ -867,7 +952,6 @@ int32_t native_keyboard_key_down(NativeContextV1 *context, uint32_t key)
 {
   if (!valid_native_context(context) || key > 0xffu)
     return NARM_SERVICE_ERR_ARGUMENTS;
-  abort_if_stop_requested(context);
   if (!has_capability(context, NARM_CAP_KEYBOARD))
     return NARM_SERVICE_ERR_CAPABILITY;
   if (__atomic_load_n(&focused_process, __ATOMIC_ACQUIRE) !=
@@ -881,7 +965,6 @@ int32_t native_keyboard_ps2_key_down(NativeContextV1 *context,
 {
   if (!valid_native_context(context) || scan_code > 0xffu || extended > 1u)
     return NARM_SERVICE_ERR_ARGUMENTS;
-  abort_if_stop_requested(context);
   if (!has_capability(context, NARM_CAP_KEYBOARD))
     return NARM_SERVICE_ERR_CAPABILITY;
   if (__atomic_load_n(&focused_process, __ATOMIC_ACQUIRE) !=
@@ -895,7 +978,6 @@ int32_t native_keyboard_poll_event(NativeContextV1 *context,
   if (!valid_service_arguments(context, (const uint32_t *)event,
                                sizeof(*event) / sizeof(uint32_t)))
     return NARM_SERVICE_ERR_ARGUMENTS;
-  abort_if_stop_requested(context);
   if (!has_capability(context, NARM_CAP_KEYBOARD))
     return NARM_SERVICE_ERR_CAPABILITY;
   if (__atomic_load_n(&focused_process, __ATOMIC_ACQUIRE) !=
@@ -915,7 +997,6 @@ int32_t native_keyboard_poll_event(NativeContextV1 *context,
 uint32_t native_keyboard_dropped_events(NativeContextV1 *context)
 {
   if (!valid_native_context(context)) return 0;
-  abort_if_stop_requested(context);
   if (!has_capability(context, NARM_CAP_KEYBOARD)) return 0;
   return keyboard_dropped_events();
 }
@@ -934,280 +1015,67 @@ const NativeKeyboardApiV1 native_keyboard_api = {
 
 uint32_t native_audio_status(NativeContextV1 *context)
 {
-  if (!valid_native_context(context)) return 0u;
-  abort_if_stop_requested(context);
-  if (!has_capability(context, NARM_CAP_AUDIO)) return 0u;
+  if (!valid_native_context(context) || !has_capability(context, NARM_CAP_AUDIO)) return 0u;
   uint32_t status = 0u;
   if (audio_runtime_ready()) status |= NARM_AUDIO_RUNTIME_READY;
   if (audio_output_ready()) status |= NARM_AUDIO_OUTPUT_READY;
   return status;
 }
 
-int32_t reserve_audio_voice(NativeProcess &process, int32_t legacy_handle)
+// Registers the program's voice table (count 0 unregisters). The table must
+// lie in the program's data or fast data; its samples may be anywhere in its
+// text, data or fast data, which the mixer checks at every block.
+int32_t native_audio_voices(NativeContextV1 *context, NativeAudioVoiceV2 *table, uint32_t count)
 {
-  if (process.audio_voice_slot != 0u)
-    return process.audio_releasing ? NARM_SERVICE_ERR_BUSY
-                                   : process.audio_voice_handle;
-  if (!audio_runtime_ready()) return NARM_SERVICE_ERR_BUSY;
-
-  for (uint8_t voice = 0; voice < AUDIO_VOICE_CHANNELS; ++voice)
-  {
-    if (audio_voice_owners[voice] || !audio_voice_commands_idle(voice) ||
-        voice_channel_active(voice))
-      continue;
-
-    audio_voice_owners[voice] = &process;
-    process.audio_voice_slot = voice + 1u;
-    process.audio_voice_handle = legacy_handle < 0 ? voice : (uint8_t)legacy_handle;
-    update_process_audio_pause(process);
-    return process.audio_voice_handle;
-  }
-  return NARM_SERVICE_ERR_BUSY;
-}
-
-int32_t owned_audio_voice(const NativeProcess &process, uint32_t handle)
-{
-  if (process.audio_voice_slot == 0u || process.audio_voice_handle != handle)
-    return NARM_SERVICE_ERR_BUSY;
-  return process.audio_voice_slot - 1u;
-}
-
-int32_t audio_voice_for_playback(NativeProcess &process, int32_t handle)
-{
-  if (process.audio_releasing) return NARM_SERVICE_ERR_BUSY;
-  if (handle < 0)
-    return process.audio_voice_slot == 0u ? NARM_SERVICE_ERR_BUSY
-                                         : (int32_t)process.audio_voice_slot - 1;
-  // Older images supply a private channel number on their first play call.
-  // Assign a mixer slot for it without requiring changes to their binaries.
-  if (process.audio_voice_slot == 0u &&
-      process.image.api_minor < NARM_AUDIO_ALLOCATION_API_MINOR)
-    reserve_audio_voice(process, handle);
-  return owned_audio_voice(process, (uint32_t)handle);
-}
-
-bool try_release_audio_voice(NativeProcess &process)
-{
-  if (process.audio_voice_slot == 0u) return true;
-
-  const uint8_t voice = process.audio_voice_slot - 1u;
-  if (!audio_voice_commands_idle(voice) || voice_channel_active(voice))
-  {
-    if (!process.audio_releasing && stop_voice_channel(voice))
-      process.audio_releasing = true;
-    return false;
-  }
-
-  audio_set_voice_paused(voice, false);
-  audio_voice_owners[voice] = nullptr;
-  process.audio_voice_slot = 0u;
-  process.audio_manual_paused = false;
-  process.audio_has_playback = false;
-  process.audio_releasing = false;
-  return true;
-}
-
-bool wait_for_audio_release(NativeProcess &process, NativeContextV1 *context)
-{
-  const uint32_t deadline = millis() + 250u;
-  while (!try_release_audio_voice(process))
-  {
-    if ((int32_t)(deadline - millis()) <= 0) return false;
-    if (context) abort_if_stop_requested(context);
-    delay(1);
-  }
-  return true;
-}
-
-int32_t native_audio_submit(NativeContextV1 *context,
-                            uint32_t command,
-                            const uint32_t *args,
-                            uint32_t arg_words)
-{
-  if (!valid_service_arguments(context, args, arg_words))
-    return NARM_SERVICE_ERR_ARGUMENTS;
-  abort_if_stop_requested(context);
-  native_fault_checkpoint(NARM_PHASE_AUDIO_API | command);
-  if (!has_capability(context, NARM_CAP_AUDIO))
-    return NARM_SERVICE_ERR_CAPABILITY;
+  if (!valid_native_context(context)) return NARM_SERVICE_ERR_ARGUMENTS;
+  native_fault_checkpoint(NARM_PHASE_AUDIO_API | count);
+  if (!has_capability(context, NARM_CAP_AUDIO)) return NARM_SERVICE_ERR_CAPABILITY;
   if (!native_owns_audio(context)) return NARM_SERVICE_ERR_BUSY;
-
-  NativeProcess *process = (NativeProcess *)context->process_handle;
-
-  switch (command)
+  NativeProcess &process = *(NativeProcess *)context->process_handle;
+  const uint8_t slot = audio_slot(process);
+  if (count == 0u)
   {
-    case NARM_AUDIO_ALLOCATE_VOICE:
-      if (arg_words != 0u) return NARM_SERVICE_ERR_ARGUMENTS;
-      return reserve_audio_voice(*process, -1);
-    case NARM_AUDIO_DEALLOCATE_VOICE:
-      if (arg_words != 1u || args[0] >= AUDIO_VOICE_CHANNELS)
-        return NARM_SERVICE_ERR_ARGUMENTS;
-      if (owned_audio_voice(*process, args[0]) < 0)
-        return NARM_SERVICE_ERR_BUSY;
-      return wait_for_audio_release(*process, context)
-               ? NARM_SERVICE_OK : NARM_SERVICE_ERR_BUSY;
-    case NARM_AUDIO_PLAY_WAV:
-    case NARM_AUDIO_PLAY_WAV_FROM:
-    case NARM_AUDIO_PLAY_OWNED_WAV:
-    case NARM_AUDIO_PLAY_OWNED_WAV_FROM:
-    {
-      const bool indexed = command == NARM_AUDIO_PLAY_WAV ||
-                           command == NARM_AUDIO_PLAY_WAV_FROM;
-      const bool from_frame = command == NARM_AUDIO_PLAY_WAV_FROM ||
-                              command == NARM_AUDIO_PLAY_OWNED_WAV_FROM;
-      if (arg_words != (from_frame ? 2u : 1u) + (indexed ? 1u : 0u) ||
-          (indexed && args[0] >= AUDIO_VOICE_CHANNELS))
-        return NARM_SERVICE_ERR_ARGUMENTS;
-      const int32_t handle = indexed ? (int32_t)args[0] : -1;
-      const uint32_t *play_args = args + (indexed ? 1u : 0u);
-      const char *path = (const char *)(uintptr_t)play_args[0];
-      if (!native_c_string_valid(context, path, 256u) || path[0] == 0)
-        return NARM_SERVICE_ERR_ARGUMENTS;
-      const uint32_t start_frame = from_frame ? play_args[1] : 0u;
-      const int32_t voice = audio_voice_for_playback(*process, handle);
-      if (voice < 0) return voice;
-      if (!play_sound_SD_from_frame((uint8_t)voice, String(path), start_frame))
-        return NARM_SERVICE_ERR_BUSY;
-      process->audio_has_playback = true;
-      process->audio_manual_paused = false;
-      update_process_audio_pause(*process);
-      return NARM_SERVICE_OK;
-    }
-    case NARM_AUDIO_PLAY_PCM:
-    case NARM_AUDIO_PLAY_PCM_FROM:
-    case NARM_AUDIO_PLAY_OWNED_PCM:
-    case NARM_AUDIO_PLAY_OWNED_PCM_FROM:
-    {
-      const bool indexed = command == NARM_AUDIO_PLAY_PCM ||
-                           command == NARM_AUDIO_PLAY_PCM_FROM;
-      const bool from_frame = command == NARM_AUDIO_PLAY_PCM_FROM ||
-                              command == NARM_AUDIO_PLAY_OWNED_PCM_FROM;
-      if (arg_words != (from_frame ? 5u : 4u) + (indexed ? 1u : 0u) ||
-          (indexed && args[0] >= AUDIO_VOICE_CHANNELS))
-        return NARM_SERVICE_ERR_ARGUMENTS;
-      const int32_t handle = indexed ? (int32_t)args[0] : -1;
-      const uint32_t *play_args = args + (indexed ? 1u : 0u);
-      const uint32_t frame_count = play_args[1];
-      const uint32_t start_frame = from_frame ? play_args[2] : 0u;
-      const uint32_t sample_rate = from_frame ? play_args[3] : play_args[2];
-      const uint32_t channel_count = from_frame ? play_args[4] : play_args[3];
-      if (frame_count == 0u || start_frame >= frame_count ||
-          (channel_count != 1u && channel_count != 2u) ||
-          sample_rate < 8000u || sample_rate > 192000u)
-        return NARM_SERVICE_ERR_ARGUMENTS;
-      const uint64_t sample_count = (uint64_t)frame_count * channel_count;
-      const uint64_t byte_count = sample_count * sizeof(int16_t);
-      if (byte_count == 0u || byte_count > UINT32_MAX)
-        return NARM_SERVICE_ERR_ARGUMENTS;
-      const int16_t *samples = (const int16_t *)(uintptr_t)play_args[0];
-      if (!native_pointer_valid(context, samples, (uint32_t)byte_count,
-                                alignof(int16_t)))
-        return NARM_SERVICE_ERR_ARGUMENTS;
-      const int32_t voice = audio_voice_for_playback(*process, handle);
-      if (voice < 0) return voice;
-      if (!play_sound_array_from_frame((uint8_t)voice, samples, frame_count,
-                                       start_frame, sample_rate,
-                                       (uint8_t)channel_count))
-        return NARM_SERVICE_ERR_BUSY;
-      process->audio_has_playback = true;
-      process->audio_manual_paused = false;
-      update_process_audio_pause(*process);
-      return NARM_SERVICE_OK;
-    }
-    case NARM_AUDIO_STOP_VOICE:
-    {
-      if (arg_words != 1u || args[0] >= AUDIO_VOICE_CHANNELS)
-        return NARM_SERVICE_ERR_ARGUMENTS;
-      const int32_t voice = owned_audio_voice(*process, args[0]);
-      if (voice < 0) return voice;
-      return stop_voice_channel((uint8_t)voice)
-               ? NARM_SERVICE_OK : NARM_SERVICE_ERR_BUSY;
-    }
-    case NARM_AUDIO_STOP_ALL:
-      if (arg_words != 0u) return NARM_SERVICE_ERR_ARGUMENTS;
-      return process->audio_voice_slot == 0u ||
-             stop_voice_channel(process->audio_voice_slot - 1u)
-               ? NARM_SERVICE_OK : NARM_SERVICE_ERR_BUSY;
-    case NARM_AUDIO_PAUSE:
-      if (arg_words != 2u || args[0] >= AUDIO_VOICE_CHANNELS || args[1] > 1u)
-        return NARM_SERVICE_ERR_ARGUMENTS;
-      if (owned_audio_voice(*process, args[0]) < 0)
-        return NARM_SERVICE_ERR_BUSY;
-      process->audio_manual_paused = args[1] != 0u;
-      update_process_audio_pause(*process);
-      return NARM_SERVICE_OK;
-    case NARM_AUDIO_POSITION:
-    {
-      if (arg_words != 5u || args[0] >= AUDIO_VOICE_CHANNELS)
-        return NARM_SERVICE_ERR_ARGUMENTS;
-      uint32_t *outputs[4];
-      for (uint32_t i = 0; i < 4u; ++i)
-      {
-        outputs[i] = (uint32_t *)(uintptr_t)args[i + 1u];
-        if (!native_pointer_valid(context, outputs[i], sizeof(uint32_t)))
-          return NARM_SERVICE_ERR_ARGUMENTS;
-      }
-      const int32_t voice = owned_audio_voice(*process, args[0]);
-      if (voice < 0) return voice;
-      // A newly reserved channel may still contain a previous owner's snapshot.
-      // Only return a track position after this process queues its own playback.
-      if (!audio_voice_commands_idle((uint8_t)voice)) return NARM_SERVICE_ERR_BUSY;
-      AudioVoicePosition position{};
-      if (process->audio_has_playback &&
-          !audio_get_voice_position((uint8_t)voice, position))
-        return NARM_SERVICE_ERR_BUSY;
-      *outputs[0] = position.current_frame;
-      *outputs[1] = position.total_frames;
-      *outputs[2] = position.sample_rate;
-      *outputs[3] = (position.active ? NARM_AUDIO_POSITION_ACTIVE : 0u) |
-                    (position.paused ? NARM_AUDIO_POSITION_PAUSED : 0u);
-      return NARM_SERVICE_OK;
-    }
-    default:
-      return NARM_SERVICE_ERR_UNKNOWN;
+    audio_set_table(slot, nullptr, 0u, nullptr, 0u);
+    process.audio_registered = false;
+    return NARM_SERVICE_OK;
   }
-}
-
-int32_t native_audio_voice_active(NativeContextV1 *context,
-                                  uint32_t voice_channel)
-{
-  if (!valid_native_context(context) || voice_channel >= AUDIO_VOICE_CHANNELS)
+  const uint32_t bytes = count * (uint32_t)sizeof(NativeAudioVoiceV2);
+  if (count > NARM_AUDIO_MAX_VOICES ||
+      !(allocation_contains_bytes(process.data, table, bytes, alignof(uint32_t)) ||
+        allocation_contains_bytes(process.fast_data, table, bytes, alignof(uint32_t))) ||
+      !narm_mpu_user_access(table, bytes, true))
     return NARM_SERVICE_ERR_ARGUMENTS;
-  abort_if_stop_requested(context);
-  if (!has_capability(context, NARM_CAP_AUDIO))
-    return NARM_SERVICE_ERR_CAPABILITY;
-  NativeProcess *process = (NativeProcess *)context->process_handle;
-  const int32_t voice = owned_audio_voice(*process, voice_channel);
-  if (voice < 0) return 0;
-  return !audio_voice_commands_idle((uint8_t)voice) ||
-         voice_channel_active((uint8_t)voice) ? 1 : 0;
+  AudioMemoryRange ranges[AUDIO_TABLE_RANGES];
+  uint32_t range_count = 0u;
+  const NativeAllocation *sources[AUDIO_TABLE_RANGES] = {&process.text, &process.data,
+                                                         &process.fast_data};
+  for (const NativeAllocation *allocation : sources)
+  {
+    if (!allocation->aligned || allocation->bytes == 0u) continue;
+    ranges[range_count].begin = (uint32_t)(uintptr_t)allocation->aligned;
+    ranges[range_count].end = (uint32_t)(uintptr_t)allocation->aligned + allocation->bytes;
+    ++range_count;
+  }
+  apply_process_volume(process);
+  update_process_audio_pause(process);
+  audio_set_table(slot, table, count, ranges, range_count);
+  process.audio_registered = true;
+  return NARM_SERVICE_OK;
 }
 
-uint32_t native_audio_output_underflows(NativeContextV1 *context)
+uint32_t native_audio_underruns(NativeContextV1 *context)
 {
-  if (!valid_native_context(context)) return 0u;
-  abort_if_stop_requested(context);
-  if (!has_capability(context, NARM_CAP_AUDIO)) return 0u;
+  if (!valid_native_context(context) || !has_capability(context, NARM_CAP_AUDIO)) return 0u;
   return audio_output_underflow_count();
 }
 
-uint32_t native_audio_stream_starvations(NativeContextV1 *context)
-{
-  if (!valid_native_context(context)) return 0u;
-  abort_if_stop_requested(context);
-  if (!has_capability(context, NARM_CAP_AUDIO)) return 0u;
-  return audio_stream_starvation_count();
-}
-
-const NativeAudioApiV1 native_audio_api = {
-  sizeof(NativeAudioApiV1),
-  1,
-  3,
+const NativeAudioApiV2 native_audio_api = {
+  sizeof(NativeAudioApiV2),
+  NARM_AUDIO_INTERFACE_MAJOR,
+  0,
   native_audio_status,
-  native_audio_submit,
-  native_audio_voice_active,
-  native_audio_output_underflows,
-  native_audio_stream_starvations
+  native_audio_voices,
+  native_audio_underruns
 };
 
 int32_t native_file_submit(NativeContextV1 *context,
@@ -1217,7 +1085,6 @@ int32_t native_file_submit(NativeContextV1 *context,
 {
   if (!valid_service_arguments(context, args, arg_words))
     return NARM_SERVICE_ERR_ARGUMENTS;
-  abort_if_stop_requested(context);
   native_fault_checkpoint(NARM_PHASE_FILE | command);
   if (!has_capability(context, NARM_CAP_FILE_IO))
     return NARM_SERVICE_ERR_CAPABILITY;
@@ -1323,7 +1190,6 @@ const void *api_get_interface(NativeContextV1 *context,
   {
     return nullptr;
   }
-  abort_if_stop_requested(context);
   if (interface_id == NARM_INTERFACE_KEYBOARD)
   {
     if (interface_major != native_keyboard_api.interface_major ||
@@ -1368,15 +1234,8 @@ const void *api_get_interface(NativeContextV1 *context,
 
 void api_yield(NativeContextV1 *context, uint32_t)
 {
-  if (!valid_native_context(context) || !context->yield_requested)
-  {
-    return;
-  }
-  abort_if_stop_requested(context, false);
-  __atomic_fetch_and(context->yield_requested,
-                     ~((uint32_t)NARM_CONTROL_YIELD_REQUESTED),
-                     __ATOMIC_ACQ_REL);
-  narm_arch_yield(NARM_ARCH_SWITCH_YIELD);
+  if (!valid_native_context(context)) return;
+  request_end_slice();
 }
 
 void api_exit(NativeContextV1 *context, int32_t status)
@@ -1440,28 +1299,40 @@ bool apply_relocations(const NarmReader &reader, NativeProcess &process)
       case NARM_RELOC_DATA_PTR32:
         value = (uint32_t)(uintptr_t)(process.data.aligned + relocation.target_addend);
         break;
+      case NARM_RELOC_FAST_DATA_PTR32:
+        value = (uint32_t)(uintptr_t)(process.fast_data.aligned + relocation.target_addend);
+        break;
       case NARM_RELOC_TEXT_PTR32:
         value = (uint32_t)(uintptr_t)(process.text.aligned + relocation.target_addend);
         break;
       case NARM_RELOC_THUMB_FUNC32:
         value = (uint32_t)(uintptr_t)(process.text.aligned + relocation.target_addend) | 1u;
         break;
+      case NARM_RELOC_FAST_THUMB_FUNC32:
+        value = (uint32_t)(uintptr_t)(process.fast_text.aligned + relocation.target_addend) | 1u;
+        break;
       case NARM_RELOC_CONTEXT_PTR32:
-        value = (uint32_t)(uintptr_t)&process.context;
+        value = (uint32_t)(uintptr_t)&process.shared->context;
         break;
       default:
         return false;
     }
-    memcpy(process.data.aligned + relocation.patch_data_offset, &value, sizeof(value));
+    const NativeAllocation &destination = (relocation.flags & NARM_RELOC_PATCH_FAST_DATA)
+                                             ? process.fast_data : process.data;
+    memcpy(destination.aligned + relocation.patch_data_offset, &value, sizeof(value));
   }
   return true;
 }
 
 bool synchronize_executable_text(const NativeAllocation &text)
 {
-  if (!text.aligned || text.bytes == 0)
+  if (text.bytes == 0) return true;
+  if (!text.aligned) return false;
+  if (allocation_in_sram(text))
   {
-    return false;
+    __dsb();
+    __isb();
+    return true;
   }
 
   uintptr_t start = (uintptr_t)text.aligned & ~(NARM_XIP_CACHE_LINE_SIZE - 1u);
@@ -1503,6 +1374,100 @@ void print_failure(const char *stage,
   Serial.println(native_arena_free_bytes(narm_sram_arena));
 }
 
+uintptr_t gate_address(uint32_t gate)
+{
+  return (uintptr_t)narm_gate_begin + gate * NARM_GATE_STUB_BYTES;
+}
+
+template <typename Function>
+Function gate_function(uint32_t gate)
+{
+  return reinterpret_cast<Function>(gate_address(gate) | 1u);
+}
+
+// Fill the process's read-only context page. Function pointers handed to the
+// process are SVC gate stubs; the firmware implementations stay unreachable.
+void populate_process_shared(NativeProcess &process)
+{
+  NativeProcessShared &shared = *process.shared;
+  memset(&shared, 0, sizeof(shared));
+
+  shared.api = native_api;
+  shared.api.invoke = gate_function<NativeInvokeFn>(NARM_GATE_INVOKE);
+  shared.api.yield_fn = gate_function<NativeYieldFn>(NARM_GATE_YIELD);
+  shared.api.exit_fn = gate_function<NativeExitFn>(NARM_GATE_EXIT);
+  shared.api.get_interface = gate_function<NativeGetInterfaceFn>(NARM_GATE_GET_INTERFACE);
+
+  shared.keyboard = native_keyboard_api;
+  shared.keyboard.key_down = gate_function<NativeKeyboardKeyDownFn>(NARM_GATE_KEY_DOWN);
+  shared.keyboard.poll_event = gate_function<NativeKeyboardPollEventFn>(NARM_GATE_KEY_POLL_EVENT);
+  shared.keyboard.dropped_events =
+      gate_function<NativeKeyboardDroppedEventsFn>(NARM_GATE_KEY_DROPPED_EVENTS);
+  shared.keyboard.ps2_key_down = gate_function<NativeKeyboardPs2KeyDownFn>(NARM_GATE_PS2_KEY_DOWN);
+
+  shared.mouse = native_mouse_api;
+  shared.mouse.get_state =
+      gate_function<decltype(shared.mouse.get_state)>(NARM_GATE_MOUSE_GET_STATE);
+  shared.mouse.poll_event =
+      gate_function<decltype(shared.mouse.poll_event)>(NARM_GATE_MOUSE_POLL_EVENT);
+  shared.mouse.read_motion =
+      gate_function<decltype(shared.mouse.read_motion)>(NARM_GATE_MOUSE_READ_MOTION);
+  shared.mouse.set_cursor_visible =
+      gate_function<decltype(shared.mouse.set_cursor_visible)>(NARM_GATE_MOUSE_SET_CURSOR_VISIBLE);
+  shared.mouse.set_relative_mode =
+      gate_function<decltype(shared.mouse.set_relative_mode)>(NARM_GATE_MOUSE_SET_RELATIVE_MODE);
+  shared.mouse.dropped_events =
+      gate_function<decltype(shared.mouse.dropped_events)>(NARM_GATE_MOUSE_DROPPED_EVENTS);
+
+  shared.audio = native_audio_api;
+  shared.audio.status = gate_function<NativeAudioStatusFn>(NARM_GATE_AUDIO_STATUS);
+  shared.audio.voices = gate_function<NativeAudioVoicesFn>(NARM_GATE_AUDIO_VOICES);
+  shared.audio.underruns = gate_function<NativeAudioCounterFn>(NARM_GATE_AUDIO_UNDERRUNS);
+
+  shared.file = native_file_api;
+  shared.file.submit = gate_function<NativeFileSubmitFn>(NARM_GATE_FILE_SUBMIT);
+
+  shared.gpu = native_gpu_api;
+  shared.gpu.submit = gate_function<NativeGpuSubmitFn>(NARM_GATE_GPU_SUBMIT);
+
+  NativeContextV1 &context = shared.context;
+  const uint32_t capabilities = process.image.capabilities_low;
+  context.struct_bytes = sizeof(NativeContextV1);
+  context.abi_major = NARM_ABI_MAJOR;
+  context.abi_minor = NARM_ABI_MINOR;
+  context.api = &shared.api;
+  // Opaque to the process; the firmware reads it only after confirming the
+  // context is the scheduled process's own read-only page.
+  context.process_handle = &process;
+  context.text_base = process.text.aligned;
+  context.text_bytes = process.image.text_bytes;
+  context.data_base = process.data.aligned;
+  context.data_bytes = process.layout.data_arena_bytes;
+  context.heap_base = process.data.aligned
+                        ? process.data.aligned + process.layout.heap_runtime_offset
+                        : nullptr;
+  context.heap_bytes = process.image.heap_bytes;
+  context.yield_requested = &shared.control_word;
+  context.granted_capabilities_low = process.image.capabilities_low;
+  context.granted_capabilities_high = process.image.capabilities_high;
+  context.keyboard_api = (capabilities & (uint32_t)NARM_CAP_KEYBOARD) ? &shared.keyboard : nullptr;
+  context.gpu_api = (capabilities & (uint32_t)NARM_CAP_GPU) ? &shared.gpu : nullptr;
+  context.audio_api = (capabilities & (uint32_t)NARM_CAP_AUDIO) ? &shared.audio : nullptr;
+  context.file_api = (capabilities & (uint32_t)NARM_CAP_FILE_IO) ? &shared.file : nullptr;
+}
+
+// Translate a firmware interface table into the process's gate copy.
+const void *process_interface(NativeProcess &process, const void *table)
+{
+  NativeProcessShared &shared = *process.shared;
+  if (table == &native_keyboard_api) return &shared.keyboard;
+  if (table == &native_mouse_api) return &shared.mouse;
+  if (table == &native_audio_api) return &shared.audio;
+  if (table == &native_file_api) return &shared.file;
+  if (table == &native_gpu_api) return &shared.gpu;
+  return nullptr;
+}
+
 bool initialize_process_context(NativeProcess &process)
 {
   uintptr_t top = (uintptr_t)(process.stack.aligned + process.image.stack_bytes);
@@ -1512,22 +1477,25 @@ bool initialize_process_context(NativeProcess &process)
 
   uint32_t *hardware_frame = (uint32_t *)top - 8;
   memset(hardware_frame, 0, 8u * sizeof(uint32_t));
-  hardware_frame[0] = (uint32_t)(uintptr_t)&process.context;
-  hardware_frame[5] = (uint32_t)(uintptr_t)narm_arch_task_return | 1u;
+  hardware_frame[0] = (uint32_t)(uintptr_t)&process.shared->context;
+  // Returning from the entry function enters the task-return gate, which
+  // reports r0 as the exit status.
+  hardware_frame[5] = (uint32_t)(gate_address(NARM_GATE_TASK_RETURN) | 1u);
   hardware_frame[6] = (uint32_t)process.entry & ~1u;
   hardware_frame[7] = 0x01000000u;
 
-  uint32_t *software_frame = hardware_frame - 8;
-  memset(software_frame, 0, 8u * sizeof(uint32_t));
-  software_frame[4] = (uint32_t)(uintptr_t)process.text.aligned; // r8
-  software_frame[5] = (uint32_t)(uintptr_t)process.data.aligned; // r9
-  software_frame[6] = (uint32_t)(uintptr_t)&process.context;     // r10
-
-  process.arch.saved_psp = software_frame;
-  process.arch.exception_return = 0xfffffffdu;
-  process.arch.control = 0u;
-  process.arch.psplim = (uint32_t)(uintptr_t)process.stack.aligned +
-                       NARM_STACK_CONTEXT_RESERVE_BYTES;
+  NativeArchContext &arch = arch_of(process);
+  memset(&arch, 0, sizeof(arch));
+  arch.r4_r11[4] = (uint32_t)(uintptr_t)process.text.aligned;            // r8
+  arch.r4_r11[5] = (uint32_t)(uintptr_t)process.data.aligned;            // r9
+  arch.r4_r11[6] = (uint32_t)(uintptr_t)&process.shared->context;      // r10
+  arch.r4_r11[7] = (uint32_t)(uintptr_t)process.fast_data.aligned;       // r11
+  arch.saved_psp = hardware_frame;
+  arch.exception_return = 0xfffffffdu;
+  // nPRIV: the process runs unprivileged, confined by its MPU regions.
+  arch.control = 1u;
+  arch.psplim = (uint32_t)(uintptr_t)process.stack.aligned +
+                NARM_STACK_CONTEXT_RESERVE_BYTES;
   process.lowest_hardware_psp = (uintptr_t)hardware_frame;
   return true;
 }
@@ -1583,18 +1551,22 @@ NarmStatus load_process(const NarmReader &reader,
 
   if (!aligned_native_allocate(process->image.text_bytes,
                                process->image.text_alignment,
-                               false,
+                               nullptr,
                                process->text) ||
       // Allocate the hottest region first. Generated calls and any remaining
       // expression spills hit the native stack continuously.
       !aligned_native_allocate(process->image.stack_bytes,
                                8u,
-                               true,
+                               &narm_sram_arena,
                                process->stack) ||
       !aligned_native_allocate(process->layout.data_arena_bytes,
                                maximum_data_alignment(process->image),
-                               true,
-                               process->data))
+                               &narm_sram_arena,
+                               process->data) ||
+      !aligned_native_allocate(process->image.fast_text_bytes, 16u,
+                               &narm_fast_sram_arena, process->fast_text) ||
+      !aligned_native_allocate(process->layout.fast_data_arena_bytes, 8u,
+                               &narm_fast_sram_arena, process->fast_data))
   {
     diagnostic.code = NARM_ERR_NO_MEMORY;
     diagnostic.field_offset = 0x14u;
@@ -1608,6 +1580,10 @@ NarmStatus load_process(const NarmReader &reader,
   if (process->layout.data_arena_bytes)
   {
     memset(process->data.aligned, 0, process->layout.data_arena_bytes);
+  }
+  if (process->fast_data.bytes)
+  {
+    memset(process->fast_data.aligned, 0, process->fast_data.bytes);
   }
   memset(process->stack.aligned, NARM_STACK_FILL_BYTE, process->image.stack_bytes);
 
@@ -1629,7 +1605,15 @@ NarmStatus load_process(const NarmReader &reader,
       !copy_from_reader(reader,
                         process->image.data_file_offset,
                         data_destination,
-                        process->image.data_bytes))
+                        process->image.data_bytes) ||
+      !copy_from_reader(reader,
+                        process->image.fast_text_file_offset,
+                        process->fast_text.aligned,
+                        process->image.fast_text_bytes) ||
+      !copy_from_reader(reader,
+                        process->image.fast_data_file_offset,
+                        process->fast_data.aligned,
+                        process->image.fast_data_bytes))
   {
     diagnostic.code = NARM_ERR_IO;
     diagnostic.field_offset = 0x1cu;
@@ -1655,34 +1639,8 @@ NarmStatus load_process(const NarmReader &reader,
     return NARM_ERR_IO;
   }
 
-  process->context.struct_bytes = sizeof(NativeContextV1);
-  process->context.abi_major = NARM_ABI_MAJOR;
-  process->context.abi_minor = NARM_ABI_MINOR;
-  process->context.api = &native_api;
-  process->context.process_handle = process;
-  process->context.text_base = process->text.aligned;
-  process->context.text_bytes = process->image.text_bytes;
-  process->context.data_base = process->data.aligned;
-  process->context.data_bytes = process->layout.data_arena_bytes;
-  process->context.heap_base = process->data.aligned
-                                 ? process->data.aligned + process->layout.heap_runtime_offset
-                                 : nullptr;
-  process->context.heap_bytes = process->image.heap_bytes;
-  process->context.yield_requested = &process_control_flags[process - processes];
-  process->context.granted_capabilities_low = process->image.capabilities_low;
-  process->context.granted_capabilities_high = process->image.capabilities_high;
-  process->context.keyboard_api =
-      (process->image.capabilities_low & (uint32_t)NARM_CAP_KEYBOARD)
-        ? &native_keyboard_api : nullptr;
-  process->context.gpu_api =
-      (process->image.capabilities_low & (uint32_t)NARM_CAP_GPU)
-        ? &native_gpu_api : nullptr;
-  process->context.audio_api =
-      (process->image.capabilities_low & (uint32_t)NARM_CAP_AUDIO)
-        ? &native_audio_api : nullptr;
-  process->context.file_api =
-      (process->image.capabilities_low & (uint32_t)NARM_CAP_FILE_IO)
-        ? &native_file_api : nullptr;
+  process->shared = &process_shared[process - processes];
+  populate_process_shared(*process);
 
   if (!apply_relocations(reader, *process))
   {
@@ -1694,7 +1652,8 @@ NarmStatus load_process(const NarmReader &reader,
     release_process(*process);
     return NARM_ERR_RELOCATION;
   }
-  if (!synchronize_executable_text(process->text))
+  if (!synchronize_executable_text(process->text) ||
+      !synchronize_executable_text(process->fast_text))
   {
     diagnostic.code = NARM_ERR_CACHE;
     diagnostic.field_offset = 0x1cu;
@@ -1726,9 +1685,9 @@ NarmStatus load_process(const NarmReader &reader,
   Serial.print(process->name[0] ? process->name : "<unnamed>");
   Serial.print(" TEXT=0x");
   Serial.print((uint32_t)(uintptr_t)process->text.aligned, HEX);
-  Serial.print(process->data.internal_sram ? " DATA(SRAM)=0x" : " DATA(PSRAM)=0x");
+  Serial.print(allocation_in_sram(process->data) ? " DATA(SRAM)=0x" : " DATA(PSRAM)=0x");
   Serial.print((uint32_t)(uintptr_t)process->data.aligned, HEX);
-  Serial.print(process->stack.internal_sram ? " STACK(SRAM)=0x" : " STACK(PSRAM)=0x");
+  Serial.print(allocation_in_sram(process->stack) ? " STACK(SRAM)=0x" : " STACK(PSRAM)=0x");
   Serial.println((uint32_t)(uintptr_t)(process->stack.aligned +
                                       process->image.stack_bytes), HEX);
   loaded_process = process;
@@ -1740,8 +1699,8 @@ bool sd_read_at(void *user, uint32_t offset, void *destination, uint32_t bytes)
   native_fault_checkpoint(NARM_PHASE_LOADER);
   // The NARM file remains open while the native process runs, but the SD bus
   // must only be owned while a loader read is actually in progress.  Holding
-  // the bus for the lifetime of load_and_run() prevents Core 1 from refilling
-  // streamed audio after its startup ring has drained.
+  // the bus for the lifetime of load_and_run() would block the program's own
+  // file I/O.
   SdBusGuard sdBusGuard;
   FirmwareFile *file = (FirmwareFile *)user;
   const bool result = file->seekSet(offset) && file->read(destination, bytes) == (int)bytes;
@@ -1762,6 +1721,7 @@ void set_process_focus(NativeProcess *next)
 {
   NativeProcess *previous = __atomic_load_n(&focused_process, __ATOMIC_ACQUIRE);
   if (previous == next && terminal_has_focus == (next == nullptr)) return;
+  gpu_display_client().change_display_owner();
   if (previous)
   {
     previous->focused = false;
@@ -1785,9 +1745,9 @@ void set_process_focus(NativeProcess *next)
     if (next->state == NATIVE_PROCESS_SUSPENDED)
       next->state = NATIVE_PROCESS_READY;
     push_system_event(*next, NARM_EVENT_FOCUS_GAINED);
-    system_overlay_show_focus(next->pid, next->name);
+    system_overlay_show_focus(next->pid, next->name, effective_mode(*next));
   }
-  else system_overlay_show_focus(0u, "TERMINAL");
+  else system_overlay_show_focus(0u, "TERMINAL", NARM_RUN_MODE_FOREGROUND);
 }
 
 bool scheduler_timer_callback(repeating_timer_t *)
@@ -1877,19 +1837,22 @@ void scheduler_request_active_safepoint(uint32_t flags)
 
 bool scheduler_preemption_selftest()
 {
+  // The probe runs privileged (CONTROL.nPRIV clear) because it is firmware
+  // code; it checks timer preemption and register save/restore, not the MPU.
   alignas(8) uint32_t stack[128] = {};
-  uint32_t *hardware_frame = stack + 128u - 8u;
-  hardware_frame[5] = (uint32_t)(uintptr_t)narm_arch_task_return | 1u;
-  hardware_frame[6] = (uint32_t)(uintptr_t)narm_arch_probe_entry & ~1u;
-  hardware_frame[7] = 0x01000000u;
-  NativeArchContext probe = {hardware_frame - 8u, 0xfffffffdu, 0u,
-                             (uint32_t)(uintptr_t)stack +
-                             NARM_STACK_CONTEXT_RESERVE_BYTES};
-  narm_arch_text_begin = (uintptr_t)narm_arch_probe_entry & ~(uintptr_t)1u;
-  narm_arch_text_end = (uintptr_t)narm_arch_probe_end;
   bool passed = true;
   for (uint32_t attempt = 0; attempt < 2u && passed; ++attempt)
   {
+    memset(stack, 0, sizeof(stack));
+    uint32_t *hardware_frame = stack + 128u - 8u;
+    hardware_frame[5] = (uint32_t)(gate_address(NARM_GATE_TASK_RETURN) | 1u);
+    hardware_frame[6] = (uint32_t)(uintptr_t)narm_arch_probe_entry & ~1u;
+    hardware_frame[7] = 0x01000000u;
+    NativeArchContext probe = {};
+    probe.saved_psp = hardware_frame;
+    probe.exception_return = 0xfffffffdu;
+    probe.control = 0u;
+    probe.psplim = (uint32_t)(uintptr_t)stack + NARM_STACK_CONTEXT_RESERVE_BYTES;
     __atomic_store_n(&narm_arch_current_context, &probe, __ATOMIC_RELEASE);
     const uint32_t reason = narm_arch_resume(&probe);
     __atomic_store_n(&narm_arch_current_context,
@@ -1897,15 +1860,14 @@ bool scheduler_preemption_selftest()
     passed = reason == NARM_ARCH_SWITCH_TIMESLICE &&
              (probe.exception_return & 0x10u) == 0u;
     if (!passed) break;
-    const uint32_t *saved = probe.saved_psp;
     for (uint32_t reg = 0; reg < 8u; ++reg)
-      passed = passed && saved[reg] == 0x44u + reg * 0x11u;
-    // Eight integer + sixteen software-saved FP registers precede the
-    // hardware core frame. s0 follows its eight core registers on Armv8-M.
-    passed = passed && saved[8] == 0x3f800000u &&
-             saved[23] == 0x3f800000u && saved[32] == 0x3f800000u;
+      passed = passed && probe.r4_r11[reg] == 0x44u + reg * 0x11u;
+    // s16 and s31 were saved to firmware memory; s0 follows the eight core
+    // words of the extended hardware frame on Armv8-M.
+    passed = passed && probe.s16_s31[0] == 0x3f800000u &&
+             probe.s16_s31[15] == 0x3f800000u &&
+             probe.saved_psp[8] == 0x3f800000u;
   }
-  narm_arch_text_begin = narm_arch_text_end = 0u;
   narm_arch_switch_reason = NARM_ARCH_SWITCH_NONE;
   return passed && scheduler_timer_core == 0u;
 }
@@ -1926,44 +1888,60 @@ bool process_runnable(NativeProcess &process)
   return process.focused || effective_mode(process) == NARM_RUN_MODE_BACKGROUND;
 }
 
-void finish_process(NativeProcess &process, int32_t status)
+bool process_is_live(const NativeProcess &process)
 {
-  const bool was_focused = process.focused;
-  const uint32_t parent_pid = process.parent_pid;
-  process.exit_status = status;
-  process.state = NATIVE_PROCESS_EXITED;
-  last_exit_status = status;
-  const bool audio_released = wait_for_audio_release(process, nullptr);
-  Serial.print("NARM EXIT PID=");
-  Serial.print(process.pid);
-  Serial.print(" STATUS=");
-  Serial.println(status);
-  if (was_focused) set_process_focus(nullptr);
-  // Keep the process memory alive if Core 1 has yet to acknowledge the stop.
-  if (audio_released) release_process(process);
-  if (was_focused && parent_pid != 0u)
-  {
-    for (uint32_t i = 0; i < NARM_MAX_PROCESSES; ++i)
-    {
-      NativeProcess &parent = processes[i];
-      if (parent.pid == parent_pid &&
-          (parent.state == NATIVE_PROCESS_READY ||
-           parent.state == NATIVE_PROCESS_WAITING ||
-           parent.state == NATIVE_PROCESS_SUSPENDED))
-      {
-        set_process_focus(&parent);
-        break;
-      }
-    }
-  }
+  return process.state == NATIVE_PROCESS_READY ||
+         process.state == NATIVE_PROCESS_RUNNING ||
+         process.state == NATIVE_PROCESS_WAITING ||
+         process.state == NATIVE_PROCESS_SUSPENDED;
 }
 
 NativeProcess *find_process_by_pid(uint32_t pid)
 {
+  if (pid == 0u) return nullptr;
   for (uint32_t i = 0; i < NARM_MAX_PROCESSES; ++i)
-    if (processes[i].state != NATIVE_PROCESS_EMPTY && processes[i].pid == pid)
+    if (processes[i].pid == pid && process_is_live(processes[i]))
       return &processes[i];
   return nullptr;
+}
+
+NativeProcess *next_live_process(const NativeProcess *current)
+{
+  const uint32_t start = current ? (uint32_t)(current - processes) + 1u : 0u;
+  for (uint32_t i = start; i < NARM_MAX_PROCESSES; ++i)
+    if (process_is_live(processes[i]) && !processes[i].close_requested)
+      return &processes[i];
+  return nullptr;
+}
+
+void finish_process(NativeProcess &process, int32_t status)
+{
+  process.exit_status = status;
+  process.state = NATIVE_PROCESS_EXITED;
+  last_exit_status = status;
+  Serial.print("NARM EXIT PID=");
+  Serial.print(process.pid);
+  Serial.print(" STATUS=");
+  Serial.println(status);
+  const bool failed = status != 0 && status != NARM_EXIT_USER_TERMINATED &&
+                      status != NARM_EXIT_CHAIN_EXEC;
+  if (failed && status != NARM_EXIT_FAULT)
+    echo_message(String("=>PID ") + String(process.pid) + " EXIT STATUS=" + String(status));
+
+  if (process.focused)
+  {
+    NativeProcess *next = nullptr;
+    // Keep access to terminal commands while USB storage owns the volume.
+    if (!usb_storage_active())
+    {
+      next = find_process_by_pid(process.parent_pid);
+      if (!next || next->close_requested) next = next_live_process(&process);
+      if (!next) next = next_live_process(nullptr);
+    }
+    set_process_focus(next);
+    if (next && failed) system_overlay_show_exit(process.pid, process.name, status);
+  }
+  release_process(process);
 }
 
 void print_native_memory_diagnostics(bool to_terminal)
@@ -1980,7 +1958,8 @@ void print_native_memory_diagnostics(bool to_terminal)
   Serial.print(" PSRAM_HEAP_FREE="); Serial.print(psram_free);
   Serial.print(" FW_STACK_FREE="); Serial.print(firmware_stack_free);
   Serial.print(" NATIVE_SRAM_FREE="); Serial.print(native_sram_free);
-  Serial.print(" NATIVE_PSRAM_FREE="); Serial.println(native_psram_free);
+  Serial.print(" NATIVE_PSRAM_FREE="); Serial.print(native_psram_free);
+  Serial.print(" FAST_SRAM_FREE="); Serial.println(native_arena_free_bytes(narm_fast_sram_arena));
   const uint32_t psram_timing = qmi_hw->m[1].timing;
   Serial.print("NARM-QMI R5 SYS_HZ="); Serial.print(clock_get_hz(clk_sys));
   Serial.print(" FLASH_DIV=");
@@ -2008,6 +1987,7 @@ void print_native_memory_diagnostics(bool to_terminal)
   Serial.print(" SLICES="); Serial.print(scheduler_timeslices);
   Serial.print(" YIELDS="); Serial.print(scheduler_yields);
   Serial.print(" COMMANDS="); Serial.print(scheduler_commands_applied);
+  Serial.print(" FOCUS_QUEUED="); Serial.print(__atomic_load_n(&scheduler_focus_steps, __ATOMIC_ACQUIRE));
   Serial.print(" PENDING=0x"); Serial.print((uint32_t)__atomic_load_n(&narm_arch_scheduler_commands, __ATOMIC_ACQUIRE), HEX);
   Serial.print(" USB="); Serial.println(usb_storage_status());
   Serial.print("NARM-CORE1 LOOPS="); Serial.print(core1_loops);
@@ -2108,14 +2088,14 @@ void print_native_memory_diagnostics(bool to_terminal)
     Serial.print(" BYTES="); Serial.print(process.stack.bytes);
     Serial.print(" DATA_BYTES="); Serial.print(process.data.bytes);
     Serial.print(" DATA_LOCATION=");
-    Serial.print(process.data.internal_sram ? "SRAM" : "PSRAM");
+    Serial.print(allocation_in_sram(process.data) ? "SRAM" : "PSRAM");
     Serial.print(" PSP_HEADROOM="); Serial.print(headroom);
     Serial.print(" FILL_HEADROOM="); Serial.print(untouched);
     Serial.print(" STACK_LOCATION=");
-    Serial.println(process.stack.internal_sram ? "SRAM" : "PSRAM");
+    Serial.println(allocation_in_sram(process.stack) ? "SRAM" : "PSRAM");
     uint32_t pc = 0u;
     const bool pc_valid = narm_saved_pc(process.stack.aligned, process.stack.bytes,
-                                      process.arch, pc);
+                                      arch_of(process), pc);
     Serial.print("NARM-TASK PID="); Serial.print(process.pid);
     Serial.print(" STATE="); Serial.print((uint32_t)process.state);
     Serial.print(" FOCUSED="); Serial.print(process.focused ? 1u : 0u);
@@ -2126,10 +2106,279 @@ void print_native_memory_diagnostics(bool to_terminal)
     Serial.print(" PC=0x"); Serial.print(pc, HEX);
     Serial.print(" TEXT_BASE=0x"); Serial.print((uintptr_t)process.text.aligned, HEX);
     Serial.print(" TEXT_BYTES="); Serial.println(process.text.bytes);
+    if (process.fast_text.bytes || process.fast_data.bytes)
+    {
+      Serial.print("NARM-FAST PID="); Serial.print(process.pid);
+      Serial.print(" TEXT="); Serial.print(process.fast_text.bytes);
+      Serial.print(process.fast_text.bytes ? (allocation_in_sram(process.fast_text) ? " SRAM" : " PSRAM") : "");
+      Serial.print(" DATA="); Serial.print(process.fast_data.bytes);
+      Serial.println(process.fast_data.bytes ? (allocation_in_sram(process.fast_data) ? " SRAM" : " PSRAM") : "");
+    }
     if (to_terminal)
       echo_message(" PID " + String(process.pid) + " STACK=" + String(process.stack.bytes) +
                    " PSP_FREE=" + String(headroom) + " FILL_FREE=" + String(untouched));
   }
+}
+
+NarmMpuRegion allocation_region(const NativeAllocation &allocation, NarmMpuAccess access)
+{
+  return {(uintptr_t)allocation.aligned,
+          allocation.aligned ? allocation.region_bytes : 0u,
+          access};
+}
+
+// The complete set of memory a process may touch while it runs.
+void process_regions(const NativeProcess &process,
+                     NarmMpuRegion (&regions)[NARM_MPU_PROCESS_REGIONS])
+{
+  regions[0] = {(uintptr_t)process.shared, (uint32_t)sizeof(NativeProcessShared),
+                NARM_MPU_READ_ONLY};
+  regions[1] = allocation_region(process.text, NARM_MPU_CODE);
+  regions[2] = allocation_region(process.fast_text, NARM_MPU_CODE);
+  regions[3] = allocation_region(process.data, NARM_MPU_DATA);
+  regions[4] = allocation_region(process.fast_data, NARM_MPU_DATA);
+  regions[5] = allocation_region(process.stack, NARM_MPU_DATA);
+}
+
+enum DispatchOutcome : uint8_t
+{
+  DISPATCH_CONTINUE,
+  DISPATCH_YIELD,
+  DISPATCH_TIMESLICE,
+  DISPATCH_FOCUS_BOUNDARY,
+  DISPATCH_EXIT,
+  DISPATCH_FAULT
+};
+
+// Run the service a process requested through an SVC gate. Called on the
+// firmware stack with the process's MPU regions still loaded, so pointer
+// checks see exactly what the process itself may access. In SRAM because it
+// runs on every API call.
+SRAM_HOT(narm_dispatch_service) DispatchOutcome dispatch_service(NativeProcess &process,
+                                                                 int32_t &exit_status,
+                                                                 const char *&fault)
+{
+  uint32_t *frame = arch_of(process).saved_psp;
+  // The core stacked this frame using the process's own unprivileged rights.
+  // Confirm that before the firmware reads arguments or writes the result.
+  if (!narm_mpu_user_access(frame, 8u * sizeof(uint32_t), true))
+  {
+    fault = "SERVICE CALL WITH AN INVALID STACK";
+    return DISPATCH_FAULT;
+  }
+  // The stacked PC follows the SVC instruction. Only the gate's own stubs may
+  // request a service; an SVC anywhere else in the process is a fault.
+  const uintptr_t gate = (uintptr_t)narm_gate_begin;
+  const uintptr_t pc = frame[6];
+  const uintptr_t offset = pc - gate;
+  if (pc < gate || (offset % NARM_GATE_STUB_BYTES) != 2u ||
+      offset / NARM_GATE_STUB_BYTES >= NARM_GATE_COUNT)
+  {
+    fault = "SVC OUTSIDE THE SERVICE GATE";
+    return DISPATCH_FAULT;
+  }
+  const uint32_t gate_index = (uint32_t)(offset / NARM_GATE_STUB_BYTES);
+
+  // The stop/close checks formerly made at every API entry.
+  const uint32_t flags = __atomic_load_n(&control_flags_of(process), __ATOMIC_ACQUIRE);
+  if ((flags & NARM_CONTROL_STOP_REQUESTED) != 0u ||
+      (process.close_requested &&
+       (int32_t)(millis() - process.close_deadline_ms) >= 0))
+  {
+    exit_status = NARM_EXIT_USER_TERMINATED;
+    return DISPATCH_EXIT;
+  }
+  if (gate_index == NARM_GATE_TASK_RETURN)
+  {
+    exit_status = (int32_t)frame[0];
+    return DISPATCH_EXIT;
+  }
+
+  // Only the process's own context page is accepted as the context argument;
+  // anything else becomes nullptr and the service rejects it.
+  NativeContextV1 *const own_context = &process.shared->context;
+  NativeContextV1 *context =
+      (NativeContextV1 *)(uintptr_t)frame[0] == own_context ? own_context : nullptr;
+  const uint32_t a1 = frame[1];
+  const uint32_t a2 = frame[2];
+  const uint32_t a3 = frame[3];
+  if (focus_switch_pending && process.focused && process.has_used_gpu &&
+      gate_index == NARM_GATE_INVOKE && a1 == NARM_SERVICE_POLL_SYSTEM_EVENT &&
+      a3 == 0u && context)
+  {
+    // Finish this poll when the app next runs, after the focus event is
+    // available. Its original SVC frame stays parked with the process.
+    process.focus_poll_deferred = true;
+    return DISPATCH_FOCUS_BOUNDARY;
+  }
+  void *const p1 = (void *)(uintptr_t)a1;
+  const uint32_t *const words2 = (const uint32_t *)(uintptr_t)a2;
+
+  service_disposition = SERVICE_CONTINUE;
+  bool has_result = true;
+  int32_t result = 0;
+  switch (gate_index)
+  {
+    case NARM_GATE_INVOKE: result = api_invoke(context, a1, words2, a3); break;
+    case NARM_GATE_YIELD: api_yield(context, a1); has_result = false; break;
+    case NARM_GATE_EXIT: api_exit(context, (int32_t)a1); has_result = false; break;
+    case NARM_GATE_GET_INTERFACE:
+    {
+      const void *table = api_get_interface(context, a1, (uint16_t)a2, (uint16_t)a3);
+      result = (int32_t)(uintptr_t)(table ? process_interface(process, table) : nullptr);
+      break;
+    }
+    case NARM_GATE_KEY_DOWN: result = native_keyboard_key_down(context, a1); break;
+    case NARM_GATE_KEY_POLL_EVENT:
+      result = native_keyboard_poll_event(context, (NativeKeyboardEventV1 *)p1);
+      break;
+    case NARM_GATE_KEY_DROPPED_EVENTS:
+      result = (int32_t)native_keyboard_dropped_events(context);
+      break;
+    case NARM_GATE_PS2_KEY_DOWN: result = native_keyboard_ps2_key_down(context, a1, a2); break;
+    case NARM_GATE_MOUSE_GET_STATE:
+      result = native_mouse_get_state(context, (NativeMouseStateV1 *)p1);
+      break;
+    case NARM_GATE_MOUSE_POLL_EVENT:
+      result = native_mouse_poll_event(context, (NativeMouseEventV1 *)p1);
+      break;
+    case NARM_GATE_MOUSE_READ_MOTION:
+      result = native_mouse_read_motion(context, (NativeMouseMotionV1 *)p1);
+      break;
+    case NARM_GATE_MOUSE_SET_CURSOR_VISIBLE:
+      result = native_mouse_set_cursor_visible(context, a1);
+      break;
+    case NARM_GATE_MOUSE_SET_RELATIVE_MODE:
+      result = native_mouse_set_relative_mode(context, a1);
+      break;
+    case NARM_GATE_MOUSE_DROPPED_EVENTS:
+      result = (int32_t)native_mouse_dropped_events(context);
+      break;
+    case NARM_GATE_AUDIO_STATUS: result = (int32_t)native_audio_status(context); break;
+    case NARM_GATE_AUDIO_VOICES:
+      result = native_audio_voices(context, (NativeAudioVoiceV2 *)a1, a2);
+      break;
+    case NARM_GATE_AUDIO_UNDERRUNS: result = (int32_t)native_audio_underruns(context); break;
+    case NARM_GATE_FILE_SUBMIT: result = native_file_submit(context, a1, words2, a3); break;
+    case NARM_GATE_GPU_SUBMIT:
+      result = native_gpu_submit(context, a1, words2, a3);
+      if (result >= 0) process.has_used_gpu = true;
+      break;
+    default:
+      fault = "UNKNOWN SERVICE GATE";
+      return DISPATCH_FAULT;
+  }
+  if (has_result) frame[0] = (uint32_t)result;
+
+  if (service_disposition == SERVICE_EXIT)
+  {
+    exit_status = process.exit_status;
+    return DISPATCH_EXIT;
+  }
+  if (service_disposition == SERVICE_END_SLICE) return DISPATCH_YIELD;
+  // The timer marks the end of each 5 ms slice here while a service runs;
+  // PendSV only preempts process code.
+  if ((__atomic_load_n(&control_flags_of(process), __ATOMIC_ACQUIRE) &
+       NARM_CONTROL_YIELD_REQUESTED) != 0u)
+    return DISPATCH_TIMESLICE;
+  return DISPATCH_CONTINUE;
+}
+
+// Resume the process until its slice ends. Services it requests through the
+// gate run here, on the firmware stack, between resumes. In SRAM with
+// dispatch_service and the trampoline, so each API call's round trip never
+// fetches from flash.
+SRAM_HOT(narm_run_slice) DispatchOutcome run_slice(NativeProcess &process,
+                                                   int32_t &exit_status,
+                                                   const char *&fault,
+                                                   bool &cpu_fault)
+{
+  NativeArchContext &arch = arch_of(process);
+  if (process.focus_poll_deferred)
+  {
+    // The dispatcher checked this frame before parking the SVC. The app
+    // has not run or changed its stack since then.
+    arch.saved_psp[0] = pop_system_event(process);
+    process.focus_poll_deferred = false;
+  }
+  for (;;)
+  {
+    native_fault_checkpoint(NARM_PHASE_NATIVE);
+    narm_arch_switch_reason = NARM_ARCH_SWITCH_NONE;
+    __atomic_store_n(&narm_arch_current_context, &arch, __ATOMIC_RELEASE);
+    const uint32_t reason = narm_arch_resume(&arch);
+    __atomic_store_n(&narm_arch_current_context,
+                     (NativeArchContext *)nullptr, __ATOMIC_RELEASE);
+    native_fault_checkpoint(NARM_PHASE_SCHEDULER);
+    if (reason == NARM_ARCH_SWITCH_SVC)
+    {
+      if ((uintptr_t)arch.saved_psp < scheduler_lowest_hardware_psp &&
+          (uintptr_t)arch.saved_psp >= scheduler_stack_begin)
+        scheduler_lowest_hardware_psp = (uintptr_t)arch.saved_psp;
+      const DispatchOutcome outcome = dispatch_service(process, exit_status, fault);
+      if (outcome == DISPATCH_CONTINUE) continue;
+      return outcome;
+    }
+    if (reason == NARM_ARCH_SWITCH_TIMESLICE) return DISPATCH_TIMESLICE;
+    cpu_fault = reason == NARM_ARCH_SWITCH_FAULT;
+    fault = "UNEXPECTED CONTEXT SWITCH";
+    return DISPATCH_FAULT;
+  }
+}
+
+const char *describe_cpu_fault(uint32_t cfsr, uint32_t hfsr)
+{
+  if (cfsr & (1u << 0)) return "EXECUTED OUTSIDE ITS CODE";
+  if (cfsr & (1u << 1)) return "ACCESSED MEMORY OR A PERIPHERAL IT DOES NOT OWN";
+  if (cfsr & ((1u << 3) | (1u << 4) | (1u << 5))) return "INVALID STACK POINTER";
+  if (cfsr & (1u << 20)) return "STACK OVERFLOW";
+  if (cfsr & (1u << 19)) return "USED A PRIVILEGED COPROCESSOR";
+  if (cfsr & (1u << 16)) return "UNDEFINED INSTRUCTION";
+  if (cfsr & ((1u << 17) | (1u << 18))) return "INVALID EXECUTION STATE";
+  if (cfsr & (1u << 24)) return "UNALIGNED ACCESS";
+  if (cfsr & (1u << 25)) return "DIVIDE BY ZERO";
+  if (cfsr & 0xff00u) return "BUS ERROR";
+  if (hfsr & (1u << 31)) return "BREAKPOINT";
+  return "HARD FAULT";
+}
+
+// Report a crashed process. Runs while its MPU regions are still loaded so the
+// stacked PC is read only if the process itself could read it.
+void report_process_fault(NativeProcess &process, const char *what, bool cpu_fault)
+{
+  NativeArchFaultInfo info = {};
+  if (cpu_fault)
+  {
+    info.cfsr = narm_arch_fault_info.cfsr;
+    info.hfsr = narm_arch_fault_info.hfsr;
+    info.mmfar = narm_arch_fault_info.mmfar;
+    info.bfar = narm_arch_fault_info.bfar;
+    info.psp = narm_arch_fault_info.psp;
+    info.exc_return = narm_arch_fault_info.exc_return;
+    what = describe_cpu_fault(info.cfsr, info.hfsr);
+  }
+  const uint32_t *frame = cpu_fault ? (const uint32_t *)(uintptr_t)info.psp
+                                    : arch_of(process).saved_psp;
+  const bool frame_valid = narm_mpu_user_access(frame, 8u * sizeof(uint32_t), false);
+  const uint32_t pc = frame_valid ? frame[6] : 0u;
+
+  Serial.print("\nNARM FAULT PID="); Serial.print(process.pid);
+  Serial.print(" NAME="); Serial.print(process.name[0] ? process.name : "<unnamed>");
+  Serial.print(" CAUSE="); Serial.print(what);
+  Serial.print(" PC=");
+  if (frame_valid) { Serial.print("0x"); Serial.print(pc, HEX); }
+  else Serial.print("UNAVAILABLE");
+  if (cpu_fault)
+  {
+    Serial.print(" CFSR=0x"); Serial.print(info.cfsr, HEX);
+    Serial.print(" HFSR=0x"); Serial.print(info.hfsr, HEX);
+    if (info.cfsr & (1u << 7)) { Serial.print(" MMFAR=0x"); Serial.print(info.mmfar, HEX); }
+    if (info.cfsr & (1u << 15)) { Serial.print(" BFAR=0x"); Serial.print(info.bfar, HEX); }
+    Serial.print(" PSP=0x"); Serial.print(info.psp, HEX);
+  }
+  Serial.print(" TEXT=0x"); Serial.println((uint32_t)(uintptr_t)process.text.aligned, HEX);
+  echo_message(String("=>PID ") + String(process.pid) + " " +
+               (process.name[0] ? process.name : "PROGRAM") + " CRASHED: " + what);
 }
 
 } // namespace
@@ -2150,9 +2399,31 @@ bool native_serial_dispatch(const char *line)
   return true;
 }
 
-bool native_audio_voice_reserved(uint8_t voice)
+bool native_audio_program(uint32_t index, uint32_t &pid, const char *&name,
+                          uint32_t &voices, uint32_t &playing, uint32_t &volume)
 {
-  return voice < AUDIO_VOICE_CHANNELS && audio_voice_owners[voice] != nullptr;
+  if (index >= NARM_MAX_PROCESSES) return false;
+  NativeProcess &process = processes[index];
+  if (process.state == NATIVE_PROCESS_EMPTY || !process.audio_registered) return false;
+  pid = process.pid;
+  name = process.name;
+  voices = audio_table_voice_count((uint8_t)index);
+  playing = audio_table_playing((uint8_t)index);
+  volume = process.program_volume_percent;
+  return true;
+}
+
+bool native_audio_set_program_volume(uint32_t pid, uint32_t percent)
+{
+  if (percent > 100u) return false;
+  for (NativeProcess &process : processes)
+  {
+    if (process.state == NATIVE_PROCESS_EMPTY || process.pid != pid) continue;
+    process.program_volume_percent = (uint8_t)percent;
+    apply_process_volume(process);
+    return true;
+  }
+  return false;
 }
 
 NarmStatus native_run_sd(const String &path)
@@ -2250,13 +2521,7 @@ uint32_t native_running_processes()
   uint32_t count = 0;
   for (uint32_t i = 0; i < NARM_MAX_PROCESSES; ++i)
   {
-    if (processes[i].state == NATIVE_PROCESS_RUNNING ||
-        processes[i].state == NATIVE_PROCESS_READY ||
-        processes[i].state == NATIVE_PROCESS_WAITING ||
-        processes[i].state == NATIVE_PROCESS_SUSPENDED)
-    {
-      ++count;
-    }
+    if (process_is_live(processes[i])) ++count;
   }
   return count;
 }
@@ -2280,9 +2545,7 @@ bool native_request_stop()
 bool native_request_focus_next()
 {
   __atomic_fetch_add(&scheduler_command_requests[0], 1u, __ATOMIC_RELAXED);
-  __atomic_fetch_or(&narm_arch_scheduler_commands,
-                    SCHEDULER_COMMAND_FOCUS_NEXT,
-                    __ATOMIC_ACQ_REL);
+  __atomic_fetch_add(&scheduler_focus_steps, 1u, __ATOMIC_RELEASE);
   scheduler_request_active_safepoint(
       (uint32_t)NARM_CONTROL_YIELD_REQUESTED);
   scheduler_signal_core0();
@@ -2302,6 +2565,19 @@ bool native_request_toggle_mode()
   critical_section_exit(&scheduler_command_lock);
   scheduler_request_active_safepoint(
       (uint32_t)NARM_CONTROL_YIELD_REQUESTED);
+  scheduler_signal_core0();
+  return true;
+}
+
+bool native_request_volume_step(int direction)
+{
+  // Keyboard core. Steps accumulate, so fast repeats are not lost; Core 0
+  // applies them to whichever program is focused when it next schedules.
+  if (__atomic_load_n(&scheduler_focused_pid, __ATOMIC_ACQUIRE) == 0u) return false;
+  __atomic_fetch_add(&scheduler_volume_steps, direction > 0 ? 1 : -1, __ATOMIC_ACQ_REL);
+  __atomic_fetch_or(&narm_arch_scheduler_commands, SCHEDULER_COMMAND_VOLUME,
+                    __ATOMIC_ACQ_REL);
+  scheduler_request_active_safepoint((uint32_t)NARM_CONTROL_YIELD_REQUESTED);
   scheduler_signal_core0();
   return true;
 }
@@ -2346,20 +2622,50 @@ void native_scheduler_begin()
   Serial.print("NARM MT-R3: scheduler self-test ");
   Serial.println(result);
   echo_message(String("=>NARM MT-R3: scheduler self-test ") + result);
+
+  // Fail closed: without hardware isolation no NARM program is loaded.
+  const bool isolated = narm_mpu_begin((uintptr_t)narm_gate_begin, (uintptr_t)narm_gate_end) &&
+                        (uintptr_t)(narm_gate_end - narm_gate_begin) >=
+                          NARM_GATE_COUNT * NARM_GATE_STUB_BYTES;
+  scheduler_selftest_passed = scheduler_selftest_passed && isolated;
+  Serial.print("NARM ISOLATION: ");
+  Serial.print(isolated ? "MPU ON" : "UNAVAILABLE; NARM PROGRAMS DISABLED");
+  Serial.print(" REGIONS="); Serial.print(narm_mpu_region_count());
+  Serial.print(" GATE=0x"); Serial.println((uint32_t)(uintptr_t)narm_gate_begin, HEX);
+  echo_message(isolated ? "=>NARM ISOLATION: MPU ON"
+                        : "=>NARM ISOLATION UNAVAILABLE; PROGRAMS DISABLED");
   Serial.println("NARM LIVE-R2: core/input/task trace; serial NARM DIAG/FOCUS/CLOSE");
   Serial.println("NARM FAULT-R7: retained context; NARM CAPTURE TEST intentionally reboots");
   native_fault_print_report();
 }
 
+void apply_pending_focus_switch()
+{
+  __atomic_fetch_sub(&scheduler_focus_steps, 1u, __ATOMIC_ACQ_REL);
+  focus_switch_pending = false;
+  ++scheduler_commands_applied;
+  native_focus_next();
+}
+
+void poll_focus_switch()
+{
+  if (__atomic_load_n(&scheduler_focus_steps, __ATOMIC_ACQUIRE) == 0u) return;
+  if (!focus_switch_pending)
+  {
+    focus_switch_pending = true;
+    focus_switch_deadline_ms = millis() + FOCUS_BOUNDARY_GRACE_MS;
+  }
+  const NativeProcess *outgoing = __atomic_load_n(&focused_process, __ATOMIC_ACQUIRE);
+  // An overlapped present or a sleep can be in the middle of a prepared
+  // frame. Prefer the app's system-event poll over either of those points.
+  if (!outgoing || !outgoing->has_used_gpu || usb_storage_active() ||
+      (int32_t)(millis() - focus_switch_deadline_ms) >= 0)
+    apply_pending_focus_switch();
+}
+
 void native_scheduler_poll()
 {
   native_scheduler_begin();
-  for (NativeProcess &process : processes)
-  {
-    if (process.state == NATIVE_PROCESS_EXITED && try_release_audio_voice(process))
-      release_process(process);
-  }
-
   native_fault_heartbeat();
   if (memory_trace_enabled && Serial &&
       (int32_t)(millis() - memory_trace_deadline_ms) >= 0)
@@ -2378,7 +2684,8 @@ void native_scheduler_poll()
   scheduler_close_requested_pid = scheduler_mode_requested_pid = 0u;
   critical_section_exit(&scheduler_command_lock);
   if (commands != 0u) ++scheduler_commands_applied;
-  if ((commands & SCHEDULER_COMMAND_FOCUS_NEXT) != 0u) native_focus_next();
+  NanoGpu &gpu = gpu_display_client();
+  poll_focus_switch();
   if ((commands & SCHEDULER_COMMAND_TOGGLE_MODE) != 0u)
   {
     NativeProcess *changing = find_process_by_pid(mode_pid);
@@ -2402,6 +2709,34 @@ void native_scheduler_poll()
       }
     }
   }
+  if ((commands & SCHEDULER_COMMAND_VOLUME) != 0u)
+  {
+    const int32_t steps = __atomic_exchange_n(&scheduler_volume_steps, 0, __ATOMIC_ACQ_REL);
+    NativeProcess *target = __atomic_load_n(&focused_process, __ATOMIC_ACQUIRE);
+    if (target && steps != 0)
+    {
+      int32_t percent = (int32_t)target->program_volume_percent +
+                        steps * (int32_t)NARM_PROGRAM_VOLUME_STEP_PERCENT;
+      if (percent < 0) percent = 0;
+      if (percent > 100) percent = 100;
+      target->program_volume_percent = (uint8_t)percent;
+      apply_process_volume(*target);
+      system_overlay_show_volume(target->pid, target->name, (uint32_t)percent,
+                                 target->audio_registered);
+    }
+  }
+  // The previous owner's swap can still have an unread reply. Keep polling
+  // it while letting the terminal and background work continue; the newly
+  // focused app starts only after the GPU reply stream is ready.
+  const bool display_handoff_busy = gpu.handoff_pending() &&
+                                    gpu.frame_ready() == NanoGpu::FrameBusy;
+  // When the banner leaves, programs that redraw only changed areas would
+  // otherwise keep its pixels. Ask the focused program for a full repaint.
+  if (system_overlay_poll())
+  {
+    NativeProcess *repaint = __atomic_load_n(&focused_process, __ATOMIC_ACQUIRE);
+    if (repaint) push_system_event(*repaint, NARM_EVENT_REDRAW_REQUESTED);
+  }
   NativeProcess *focused = __atomic_load_n(&focused_process, __ATOMIC_ACQUIRE);
   NativeProcess *selected = nullptr;
   const bool storage_mode = usb_storage_active();
@@ -2411,7 +2746,8 @@ void native_scheduler_poll()
     return !storage_mode || (storage_owner != 0u && process.pid == storage_owner);
   };
 
-  if (focused && storage_allows(*focused) && process_runnable(*focused) &&
+  if (focused && !display_handoff_busy && storage_allows(*focused) &&
+      process_runnable(*focused) &&
       foreground_budget < 4u)
   {
     selected = focused;
@@ -2435,53 +2771,69 @@ void native_scheduler_poll()
         break;
       }
     }
-    if (!selected && focused && storage_allows(*focused) &&
-        process_runnable(*focused)) selected = focused;
+    if (!selected && focused && !display_handoff_busy &&
+        storage_allows(*focused) && process_runnable(*focused)) selected = focused;
   }
   if (!selected) return;
 
   selected->state = NATIVE_PROCESS_RUNNING;
-  __atomic_store_n(&scheduler_active_control_flags,
-                   &process_control_flags[selected - processes],
+  uint32_t &control_flags = control_flags_of(*selected);
+  // Start the slice with a clear timeslice bit; the timer sets it again
+  // within 5 ms.
+  __atomic_fetch_and(&control_flags, ~((uint32_t)NARM_CONTROL_YIELD_REQUESTED),
+                     __ATOMIC_ACQ_REL);
+  __atomic_store_n(&scheduler_active_control_flags, &control_flags,
                    __ATOMIC_RELEASE);
   __atomic_store_n(&active_process, selected, __ATOMIC_RELEASE);
   scheduler_stack_begin = (uintptr_t)selected->stack.aligned;
   scheduler_stack_end = scheduler_stack_begin + selected->stack.bytes;
   scheduler_lowest_hardware_psp = selected->lowest_hardware_psp;
-  __atomic_store_n(&narm_arch_current_context, &selected->arch, __ATOMIC_RELEASE);
-  narm_arch_text_begin = (uintptr_t)selected->text.aligned;
-  narm_arch_text_end = narm_arch_text_begin + selected->text.bytes;
-  narm_arch_requested_reason = NARM_ARCH_SWITCH_YIELD;
-  narm_arch_switch_reason = NARM_ARCH_SWITCH_NONE;
   ++selected->cpu_slices;
   native_fault_process(selected->pid);
-  native_fault_checkpoint(NARM_PHASE_NATIVE);
-  const uint32_t reason = narm_arch_resume(&selected->arch);
+
+  NativeArchContext &arch = arch_of(*selected);
+  NarmMpuRegion regions[NARM_MPU_PROCESS_REGIONS];
+  process_regions(*selected, regions);
+  DispatchOutcome outcome = DISPATCH_FAULT;
+  int32_t exit_status = 0;
+  const char *fault = "MPU REGIONS COULD NOT BE LOADED";
+  bool cpu_fault = false;
+  if (narm_mpu_load_process(regions, NARM_MPU_PROCESS_REGIONS))
+    outcome = run_slice(*selected, exit_status, fault, cpu_fault);
+  // Diagnose while the regions are loaded, then return the MPU to the
+  // firmware-only map before any process memory can be released or reused.
+  if (outcome == DISPATCH_FAULT) report_process_fault(*selected, fault, cpu_fault);
+  narm_mpu_clear_process();
   native_fault_process(0u);
-  native_fault_checkpoint(NARM_PHASE_SCHEDULER);
   __atomic_store_n(&scheduler_active_control_flags, (uint32_t *)nullptr,
                    __ATOMIC_RELEASE);
-  __atomic_store_n(&narm_arch_current_context,
-                   (NativeArchContext *)nullptr,
-                   __ATOMIC_RELEASE);
   __atomic_store_n(&active_process, (NativeProcess *)nullptr, __ATOMIC_RELEASE);
-  // saved_psp includes the software context. Convert back to the hardware
-  // frame address before comparing it with the timer's PSP samples.
-  const uintptr_t hardware_psp = (uintptr_t)selected->arch.saved_psp +
-      32u + ((selected->arch.exception_return & 0x10u) == 0u ? 64u : 0u);
-  selected->lowest_hardware_psp = scheduler_lowest_hardware_psp;
-  if (hardware_psp < selected->lowest_hardware_psp)
-    selected->lowest_hardware_psp = hardware_psp;
-  if (reason == NARM_ARCH_SWITCH_TIMESLICE) ++scheduler_timeslices;
-  else if (reason == NARM_ARCH_SWITCH_YIELD) ++scheduler_yields;
+  if (outcome != DISPATCH_FAULT)
+  {
+    // saved_psp is the hardware frame itself; compare it with the timer's
+    // PSP samples.
+    const uintptr_t hardware_psp = (uintptr_t)arch.saved_psp;
+    selected->lowest_hardware_psp = scheduler_lowest_hardware_psp;
+    if (hardware_psp >= scheduler_stack_begin &&
+        hardware_psp < selected->lowest_hardware_psp)
+      selected->lowest_hardware_psp = hardware_psp;
+  }
+  if (outcome == DISPATCH_TIMESLICE) ++scheduler_timeslices;
+  else if (outcome == DISPATCH_YIELD) ++scheduler_yields;
 
   if (!focused && selected != focused)
     terminal_background_due_us = time_us_64() + 20000u;
 
-  if (reason == NARM_ARCH_SWITCH_EXIT)
+  if (outcome == DISPATCH_FAULT)
+  {
+    // Only this process ends; the firmware and every other process continue.
+    finish_process(*selected, NARM_EXIT_FAULT);
+    return;
+  }
+  if (outcome == DISPATCH_EXIT)
   {
     const bool chain = selected->launch_requested &&
-                       narm_arch_exit_status == NARM_EXIT_CHAIN_EXEC;
+                       exit_status == NARM_EXIT_CHAIN_EXEC;
     String chain_path;
     uint32_t chain_storage = 0u;
     if (chain)
@@ -2489,7 +2841,7 @@ void native_scheduler_poll()
       chain_path = String(selected->launch_path);
       chain_storage = selected->launch_storage;
     }
-    finish_process(*selected, narm_arch_exit_status);
+    finish_process(*selected, exit_status);
     if (chain && chain_path.length() != 0u)
     {
       if (chain_storage == 1u) native_run_sd(chain_path);
@@ -2503,6 +2855,7 @@ void native_scheduler_poll()
     finish_process(*selected, NARM_EXIT_USER_TERMINATED);
     return;
   }
+  if (outcome == DISPATCH_FOCUS_BOUNDARY) apply_pending_focus_switch();
   if (selected->spawn_requested)
   {
     selected->spawn_requested = false;
@@ -2517,6 +2870,9 @@ void native_scheduler_poll()
     }
     else selected->spawn_result = status == NARM_OK
         ? NARM_SERVICE_ERR_BUSY : (int32_t)status;
+    // The parent is suspended inside its spawn call. Its frame was checked
+    // against its MPU regions when the call was dispatched.
+    arch.saved_psp[0] = (uint32_t)selected->spawn_result;
   }
   if (selected->state == NATIVE_PROCESS_RUNNING)
     selected->state = (!selected->focused &&
@@ -2529,20 +2885,9 @@ bool native_focus_next()
 {
   if (usb_storage_active()) return false;
   NativeProcess *current = __atomic_load_n(&focused_process, __ATOMIC_ACQUIRE);
-  int32_t start = -1;
-  if (current) start = (int32_t)(current - processes);
-  for (int32_t i = start + 1; i < (int32_t)NARM_MAX_PROCESSES; ++i)
-  {
-    if (processes[i].state != NATIVE_PROCESS_EMPTY &&
-        processes[i].state != NATIVE_PROCESS_EXITED &&
-        processes[i].state != NATIVE_PROCESS_FAULTED)
-    {
-      set_process_focus(&processes[i]);
-      return true;
-    }
-  }
-  if (!current) system_overlay_show_focus(0u, "TERMINAL");
-  else set_process_focus(nullptr);
+  NativeProcess *next = next_live_process(current);
+  if (current || next) set_process_focus(next);
+  else system_overlay_show_focus(0u, "TERMINAL", NARM_RUN_MODE_FOREGROUND);
   return true;
 }
 
@@ -2632,15 +2977,15 @@ bool native_task_info(uint32_t index, NativeTaskInfo &info)
   for (uint32_t i = 0; i < NARM_MAX_PROCESSES; ++i)
   {
     NativeProcess &process = processes[i];
-    if (process.state == NATIVE_PROCESS_EMPTY || process.state == NATIVE_PROCESS_EXITED)
-      continue;
+    if (!process_is_live(process)) continue;
     if (seen++ != index) continue;
     info.pid = process.pid;
     info.state = process.state;
     info.selected_mode = process.selected_mode;
     info.effective_mode = effective_mode(process);
     info.focused = process.focused;
-    info.memory_bytes = process.text.bytes + process.data.bytes + process.stack.bytes;
+    info.memory_bytes = process.text.bytes + process.data.bytes + process.stack.bytes +
+                        process.fast_text.bytes + process.fast_data.bytes;
     info.cpu_slices = process.cpu_slices;
     memcpy(info.name, process.name, sizeof(info.name));
     return true;

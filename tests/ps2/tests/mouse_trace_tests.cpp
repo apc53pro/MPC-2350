@@ -9,6 +9,15 @@ static void verify(const MouseTraceSnapshot &trace)
   assert(trace.byte_count <= MOUSE_TRACE_BYTES && trace.packet_count <= MOUSE_TRACE_PACKETS);
   assert(trace.invalid == (trace.received + 16u) / 17u);
   assert(trace.reports <= trace.received && trace.received - trace.reports <= 1u);
+  const uint32_t motion_sum = trace.reports ? (uint32_t)((uint64_t)trace.reports * (trace.reports - 1u) / 2u) : 0;
+  assert(trace.motion.left == motion_sum && trace.motion.down == motion_sum);
+  assert(trace.motion.right == 0 && trace.motion.up == 0 && trace.motion.overflows == 0);
+  if(trace.reports > 128u)
+  {
+    assert(trace.motion.jumps == trace.reports - 128u);
+    assert(trace.motion.last_jump_raw == trace.reports - 1u && trace.motion.last_jump_id == 3);
+  }
+  else assert(trace.motion.jumps == 0);
   for(uint32_t i = 0; i < trace.byte_count; ++i)
   {
     const auto &byte = trace.bytes[i];
@@ -34,6 +43,13 @@ int main()
   MouseTraceBuffer buffer;
   MouseTraceSnapshot trace = {};
   assert(buffer.snapshot(trace) && trace.received == 0 && trace.reports == 0);
+  buffer.record_packet({0, 0x018148, 0, 129, -1, 0, 639, 0});
+  buffer.record_packet({1, 0x0002c8, 3, 2, 0, 0, 639, 0});
+  assert(buffer.snapshot(trace));
+  assert(trace.motion.right == 131 && trace.motion.up == 1);
+  assert(trace.motion.overflows == 1 && trace.motion.jumps == 1);
+  assert(trace.motion.last_jump_raw == 0x018148 && trace.motion.last_jump_id == 0);
+  buffer.reset();
   std::atomic<bool> running{true};
   std::thread writer([&]() {
     for(uint32_t i = 0; i < 100000u; ++i)

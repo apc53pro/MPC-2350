@@ -1,6 +1,5 @@
 // Production keyboard parser + queue, with hardware/Arduino boundaries stubbed.
 #define GLOBALS_H
-#define MY_FUNCTIONS_H
 #define NATIVE_RUNTIME_H
 #define __not_in_flash_func(name) name
 #include "ps2_keyboard_driver.h"
@@ -34,6 +33,7 @@ bool native_request_focus_next()
 }
 bool native_request_toggle_mode() { ++shortcut_calls; return true; }
 bool native_request_stop() { ++shortcut_calls; return true; }
+bool native_request_volume_step(int) { ++shortcut_calls; return true; }
 
 #include "ps2_keyboard_driver.cpp"
 

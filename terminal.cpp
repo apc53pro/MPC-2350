@@ -9,9 +9,8 @@ struct terminal_aspects terminal_aspects;
 
 int lastInputLine = 3;
 
-const int inputHistoryAmount = 5;
-String inputHistoryStr[inputHistoryAmount];
-int inputHistoryPtr = 0;
+// Same limit as a USB serial command line.
+static constexpr int kMaxInputChars = 256;
 
 int leftBorder = 2;
 int rightBorder = 39;
@@ -37,6 +36,24 @@ void scroll_terminal_up(int times)
 }
 
 int textLinePtr = 0;
+
+// Move the cursor to the start of the next row. Row 58 is the last input row:
+// from there the grid scrolls instead, so the cursor never leaves the buffer.
+static void cursor_next_row()
+{
+  terminal_aspects.cur.locationX = leftBorder;
+  if(terminal_aspects.cur.locationY < 58)
+  {
+    terminal_aspects.cur.locationY++;
+    return;
+  }
+
+  scroll_terminal_up(1);
+  if(terminal_aspects.cur.locationY > 30 + char_grid_buffer_V_draw_offset - 2 && char_grid_buffer_V_draw_offset < 30)
+  {
+    char_grid_buffer_V_draw_offset = terminal_aspects.cur.locationY - 30 + 2;
+  }
+}
 
 void draw_line_pointer(int x, int y, bool show_line_pointer)
 {
@@ -117,44 +134,35 @@ void userInput()
   if(terminal_key_event.character != 0 &&
      terminal_key_event.action != KEYBOARD_ACTION_RELEASE)
   {
-       char c = (char)terminal_key_event.character;
-
-       terminal_write_grid(gridBuffer_char, terminal_aspects.cur.locationX, terminal_aspects.cur.locationY, String(c));
-    
-       if(textLinePtr >= line.length())
+       if(textLinePtr < kMaxInputChars)
        {
-         line.concat(" ");
-       }
-       line.setCharAt(textLinePtr, c);
+         char c = (char)terminal_key_event.character;
 
-       textLinePtr++;
+         terminal_write_grid(gridBuffer_char, terminal_aspects.cur.locationX, terminal_aspects.cur.locationY, String(c));
 
-       terminal_aspects.cur.locationX++;
-
-       if(terminal_aspects.cur.locationX > rightBorder)
-       {
-         terminal_aspects.cur.locationX = leftBorder;
-         terminal_aspects.cur.locationY++;
-       }
-
-       if(terminal_aspects.cur.locationY > 58)
-       {
-         terminal_aspects.cur.locationY--;
-         terminal_aspects.cur.locationX = leftBorder;
-
-         scroll_terminal_up(1);
-         if(terminal_aspects.cur.locationY > 30 + char_grid_buffer_V_draw_offset - 2 && char_grid_buffer_V_draw_offset < 30)
+         if(textLinePtr >= (int)line.length())
          {
-           char_grid_buffer_V_draw_offset = terminal_aspects.cur.locationY - 30 + 2;
+           line.concat(" ");
+         }
+         line.setCharAt(textLinePtr, c);
+
+         textLinePtr++;
+
+         terminal_aspects.cur.locationX++;
+
+         if(terminal_aspects.cur.locationX > rightBorder)
+         {
+           cursor_next_row();
          }
        }
 
        terminalKeyEventConsume();
-       
+
   }else if(terminal_key_event.action != KEYBOARD_ACTION_RELEASE &&
            terminal_key_event.key == KEYBOARD_KEY_BACKSPACE)
   {
-       if(terminal_aspects.cur.locationX > leftBorder || terminal_aspects.cur.locationY > lastInputLine)
+       if(textLinePtr > 0 &&
+          (terminal_aspects.cur.locationX > leftBorder || terminal_aspects.cur.locationY > lastInputLine))
        {
          textLinePtr--;
          line.setCharAt(textLinePtr, ' ');
@@ -194,7 +202,6 @@ void userInput()
       }
     }else
     {
-      gridBuffer_char[terminal_aspects.cur.locationX][terminal_aspects.cur.locationY] = textChar;
       scroll_terminal_up(1);
 
       if(terminal_aspects.cur.locationY > 30 + char_grid_buffer_V_draw_offset - 2 && char_grid_buffer_V_draw_offset < 30)
@@ -209,11 +216,6 @@ void userInput()
     lastInputLine = terminal_aspects.cur.locationY;
     terminal_aspects.cur.locationX = leftBorder;
     terminal_funcs(line);
-
-    /*for(int j = inputHistoryAmount; j > 0; j--;)
-    {
-      inputHistoryStr[j] = inputHistoryStr[j-1];
-    }*/
 
     line = "";
     textLinePtr = 0;
@@ -298,19 +300,21 @@ void controls()
 
   if (key == KEYBOARD_KEY_RIGHT)
   {
-    if(textLinePtr >= line.length())
+    if(textLinePtr < kMaxInputChars)
     {
-      line.concat(" ");
-    }
+      if(textLinePtr >= (int)line.length())
+      {
+        line.concat(" ");
+      }
 
-    gridBuffer_char[terminal_aspects.cur.locationX][terminal_aspects.cur.locationY] = textChar;
-    terminal_aspects.cur.locationX++;
-    textLinePtr++;
+      gridBuffer_char[terminal_aspects.cur.locationX][terminal_aspects.cur.locationY] = textChar;
+      terminal_aspects.cur.locationX++;
+      textLinePtr++;
 
-    if(terminal_aspects.cur.locationX > rightBorder)
-    {
-      terminal_aspects.cur.locationY++;
-      terminal_aspects.cur.locationX = leftBorder;
+      if(terminal_aspects.cur.locationX > rightBorder)
+      {
+        cursor_next_row();
+      }
     }
 
     terminalKeyEventConsume();

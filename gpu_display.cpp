@@ -2,6 +2,7 @@
 #include "gpu_bus.pio.h"
 #include "gpu_ui.h"
 #include "nano_gpu.h"
+#include "sram_hot.h"
 #include "globals.h"
 #include "font.h"
 #include "audio_runtime.h"
@@ -10,6 +11,20 @@
 #include <hardware/clocks.h>
 #include <hardware/gpio.h>
 #include <initializer_list>
+// DMA-fed packet writes (see dma_bytes). To compare with, or fall back to,
+// the CPU-fed byte loop, define GPU_BUS_DMA as 0 before this point.
+// The host tests compile this file against mock PIO headers without DMA;
+// they keep exercising the CPU-fed write path.
+#ifndef GPU_BUS_DMA
+#if __has_include(<hardware/dma.h>)
+#define GPU_BUS_DMA 1
+#else
+#define GPU_BUS_DMA 0
+#endif
+#endif
+#if GPU_BUS_DMA
+#include <hardware/dma.h>
+#endif
 
 namespace {
 constexpr unsigned kClock = 16, kWrite = 17, kData = 18;
@@ -21,10 +36,14 @@ constexpr uint32_t kConfigurationWaitMs = 1000;
 // keeps re-checking the capability fingerprint until this deadline.
 constexpr uint32_t kConfigurationDeadlineMs = 10000;
 constexpr uint32_t kConfigurationRetryMs = 100;
-// Edit this one value to set the GPU HCLK burst rate in Hz.
-constexpr uint32_t kHostClockHz = 250000;
-static_assert(kHostClockHz > 0 && kHostClockHz <= 25000000,
-              "GPU HCLK must be between 1 Hz and 25 MHz");
+// Preserve the startup rate. Use the terminal's GPU_CLOCK command to trial
+// another rate after boot, with rollback if initialization fails.
+constexpr uint32_t kHostClockHz = 18750000;
+uint32_t active_host_clock_hz = kHostClockHz;
+constexpr uint32_t kMinTrialHostClockHz = 250000;
+constexpr uint32_t kMaxHostClockHz = 25000000;
+static_assert(kHostClockHz >= kMinTrialHostClockHz && kHostClockHz <= kMaxHostClockHz,
+              "GPU HCLK must be between 250 kHz and 25 MHz");
 // GPIO-only reset and diagnostic pulses use whole microseconds per phase.
 constexpr uint32_t kDiagnosticPhaseUs = (500000u + kHostClockHz - 1) / kHostClockHz;
 constexpr uint64_t kIdlePins = (1ull << kWrite) | (1ull << kAddress) | (1ull << kRead);
@@ -50,6 +69,28 @@ bool drive_held = false;
 bool read_pre_valid = false;
 unsigned read_edges = 0;
 
+#if GPU_BUS_DMA
+// DMA-fed write bursts (gpu_bus.pio). write_block() copies a block of packet
+// bytes into one of two SRAM buffers, queues the burst header, and starts a
+// DMA channel that feeds the bytes into the TX FIFO, one byte-wide write each.
+// It returns as soon as the transfer starts, so the CPU encodes the next
+// packet while this one is on the wire. Each burst returns one completion
+// word. One block is in flight at most; every other bus operation first waits
+// for it (dma_finish), and a transfer that stops progressing for kTimeoutUs
+// fails that next operation.
+constexpr uint32_t kDmaBytes = 1040; // A 16-byte header or a 1024-byte packet.
+uint8_t dma_bytes[2][kDmaBytes];
+int dma_tx = -1;
+unsigned dma_next = 0;
+bool dma_busy = false;
+
+void dma_abort() {
+  if (!dma_busy) return;
+  dma_channel_abort((uint)dma_tx);
+  dma_busy = false;
+}
+#endif
+
 uint8_t read_data_pins() {
   uint8_t byte = 0;
   for (unsigned bit = 0; bit < 8; ++bit)
@@ -57,8 +98,8 @@ uint8_t read_data_pins() {
   return byte;
 }
 
-void service() {
-  if ((++service_counter & 31u) == 0) { usb_storage_poll(); audio_core0_poll(); }
+SRAM_HOT(bus_service) void service() {
+  if ((++service_counter & 31u) == 0) { usb_storage_poll(); }
 }
 void low() { digitalWrite(kClock, LOW); delayMicroseconds(kDiagnosticPhaseUs); }
 void high() { digitalWrite(kClock, HIGH); delayMicroseconds(kDiagnosticPhaseUs); }
@@ -74,12 +115,15 @@ void write_data(uint8_t byte) {
   }
 }
 void release_bus() {
+#if GPU_BUS_DMA
+  dma_abort(); // Stop feeding the state machine before disabling it.
+#endif
   if (pio_active) {
     pio_sm_set_enabled(kPio, (uint)pio_sm, false);
     pio_active = false;
     // A timeout can interrupt a high phase. Allow a full target period.
     if (digitalRead(kClock) == HIGH)
-      delayMicroseconds((1000000u + kHostClockHz - 1) / kHostClockHz);
+      delayMicroseconds((1000000u + active_host_clock_hz - 1) / active_host_clock_hz);
   }
   // Preload the SIO latches before switching away from PIO. Raise the
   // strobes first so an interrupted transfer cannot cause contention.
@@ -127,9 +171,13 @@ constexpr uint32_t pio_divider_for_hclk(uint32_t system_hz, uint32_t host_hz) {
   return divider <= 0xffffffu ? (uint32_t)divider : 0;
 }
 
-bool enable_pio() {
+constexpr uint32_t actual_hclk_hz(uint32_t system_hz, uint32_t divider) {
+  return divider ? (uint64_t)system_hz * 256u / (divider * gpu_bus_clock_cycles) : 0u;
+}
+
+SRAM_HOT(bus_enable_pio) bool enable_pio() {
   if (pio_active) return true;
-  const uint32_t divider = pio_divider_for_hclk(clock_get_hz(clk_sys), kHostClockHz);
+  const uint32_t divider = pio_divider_for_hclk(clock_get_hz(clk_sys), active_host_clock_hz);
   if (!divider) {
     Serial.println("GPU PIO: HCLK target is below the divider range.");
     return false;
@@ -164,7 +212,7 @@ bool enable_pio() {
   return true;
 }
 
-bool receive_word(uint32_t &word, uint32_t start) {
+SRAM_HOT(bus_receive_word) bool receive_word(uint32_t &word, uint32_t start) {
   while (pio_sm_is_rx_fifo_empty(kPio, (uint)pio_sm)) {
     if ((uint32_t)(micros() - start) >= kTimeoutUs) return false;
   }
@@ -172,17 +220,60 @@ bool receive_word(uint32_t &word, uint32_t start) {
   return true;
 }
 
-bool write_cycle(uint8_t byte, bool address) {
-  if (!enable_pio()) return false;
-  if (address) address_sent = byte;
-  const uint32_t command = ((uint32_t)byte << gpu_bus_write_data_shift) |
-                           (0xffu << gpu_bus_write_dirs_shift) |
-                           ((uint32_t)address << gpu_bus_write_address_shift);
-  // Each transfer waits for its completion, so the TX FIFO has room.
+// First TX word of a transaction (gpu_bus.pio): the absolute entry address
+// and, for a write burst, its byte count minus one.
+uint32_t bus_header(uint entry, uint32_t count) {
+  return (pio_offset + entry) | ((count - 1u) << gpu_bus_count_shift);
+}
+
+// Queue one TX word. The deadline runs while the FIFO stays full, i.e. from
+// the last byte the FPGA accepted.
+SRAM_HOT(bus_put_word) bool put_word(uint32_t word) {
   const uint32_t start = micros();
-  pio_sm_put(kPio, (uint)pio_sm, command);
+  while (pio_sm_is_tx_fifo_full(kPio, (uint)pio_sm))
+    if ((uint32_t)(micros() - start) >= kTimeoutUs) return false;
+  pio_sm_put(kPio, (uint)pio_sm, word);
+  return true;
+}
+
+// Wait for the DMA-fed burst in flight, if any. Its failure surfaces here,
+// in the next bus operation after the write_block() that started it.
+SRAM_HOT(bus_dma_finish) bool dma_finish() {
+#if GPU_BUS_DMA
+  if (!dma_busy) return true;
+  uint32_t left = dma_channel_hw_addr((uint)dma_tx)->transfer_count;
+  uint32_t since = micros();
+  unsigned polls = 0;
+  while (dma_channel_is_busy((uint)dma_tx)) {
+    const uint32_t now_left = dma_channel_hw_addr((uint)dma_tx)->transfer_count;
+    if (now_left != left) {
+      left = now_left;
+      since = micros();
+    } else if ((uint32_t)(micros() - since) >= kTimeoutUs) {
+      release_bus(); // WREADY stayed LOW: abort, as the CPU-fed path does.
+      return false;
+    }
+    if ((++polls & 1023u) == 0) { usb_storage_poll(); }
+  }
+  dma_busy = false;
+  // The last bytes leave the FIFO, then the burst's completion word arrives.
   uint32_t pads;
-  if (!receive_word(pads, start)) {
+  if (!receive_word(pads, micros())) {
+    release_bus();
+    return false;
+  }
+#endif
+  return true;
+}
+
+SRAM_HOT(bus_write_cycle) bool write_cycle(uint8_t byte, bool address) {
+  if (!dma_finish() || !enable_pio()) return false;
+  if (address) address_sent = byte;
+  // A one-byte burst: an address-select write or a single data byte.
+  const uint32_t start = micros();
+  const uint entry = address ? gpu_bus_offset_address_write : gpu_bus_offset_data_write;
+  uint32_t pads;
+  if (!put_word(bus_header(entry, 1)) || !put_word(byte) || !receive_word(pads, start)) {
     if (address) address_sensed = read_data_pins();
     release_bus();
     return false;
@@ -192,18 +283,65 @@ bool write_cycle(uint8_t byte, bool address) {
   return true;
 }
 
-bool select(unsigned address) {
+SRAM_HOT(bus_select) bool select(unsigned address) {
   if ((int)address == selected_address) return true;
   if (!write_cycle((uint8_t)address, true)) return false;
   selected_address = (int)address; return true;
 }
-bool write_byte(void *, uint8_t byte) {
+SRAM_HOT(bus_write_byte) bool write_byte(void *, uint8_t byte) {
   return select(0) && write_cycle(byte, false);
 }
-bool read_at(unsigned address, uint8_t *out) {
-  if (!select(address)) return false;
+// Data-register bytes as write bursts (gpu_bus.pio): WR_N stays LOW and the
+// FPGA takes one byte per HCLK edge, with WREADY still sampled before every
+// edge. On the board the bytes go by DMA (see dma_bytes); without DMA the CPU
+// feeds the same bursts. Either way the deadline runs from the last progress.
+SRAM_HOT(bus_write_block) bool write_block(void *, const uint8_t *data, uint32_t count) {
+  if (!count) return true;
+#if GPU_BUS_DMA
+  if (count <= kDmaBytes) {
+    if (dma_tx < 0) dma_tx = dma_claim_unused_channel(false);
+    if (dma_tx >= 0) {
+      // Copy into the idle buffer while the previous burst may still be on
+      // the wire, then wait for it.
+      uint8_t *bytes = dma_bytes[dma_next];
+      memcpy(bytes, data, count);
+      if (!dma_finish() || !select(0) || !enable_pio()) return false;
+      const uint sm = (uint)pio_sm;
+      // The state machine is idle, so the TX FIFO has room for the header.
+      pio_sm_put(kPio, sm, bus_header(gpu_bus_offset_data_write, count));
+      dma_channel_config tx = dma_channel_get_default_config((uint)dma_tx);
+      channel_config_set_transfer_data_size(&tx, DMA_SIZE_8);
+      channel_config_set_read_increment(&tx, true);
+      channel_config_set_write_increment(&tx, false);
+      channel_config_set_dreq(&tx, pio_get_dreq(kPio, sm, true));
+      dma_channel_configure((uint)dma_tx, &tx, &kPio->txf[sm], bytes, count, true);
+      dma_busy = true;
+      dma_next ^= 1u;
+      return true;
+    }
+  }
+  if (!dma_finish()) return false;
+#endif
+  if (!select(0) || !enable_pio()) return false;
+  while (count) {
+    const uint32_t burst = count > 1024u ? 1024u : count;
+    const uint32_t start = micros();
+    if (!put_word(bus_header(gpu_bus_offset_data_write, burst))) { release_bus(); return false; }
+    for (uint32_t i = 0; i < burst; ++i) {
+      if (!put_word(data[i])) { release_bus(); return false; }
+      service();
+    }
+    uint32_t pads;
+    if (!receive_word(pads, start)) { release_bus(); return false; }
+    data += burst;
+    count -= burst;
+  }
+  return true;
+}
+SRAM_HOT(bus_read_at) bool read_at(unsigned address, uint8_t *out) {
+  if (!dma_finish() || !select(address)) return false;
   const uint32_t start = micros();
-  pio_sm_put(kPio, (uint)pio_sm, 1u);
+  pio_sm_put(kPio, (uint)pio_sm, bus_header(gpu_bus_offset_read, 1));
   uint32_t pre, result;
   if (!receive_word(pre, start) || !receive_word(result, start)) {
     release_bus();
@@ -216,7 +354,7 @@ bool read_at(unsigned address, uint8_t *out) {
   service();
   return true;
 }
-bool read_byte(void *, uint8_t *out) { return read_at(0, out); }
+SRAM_HOT(bus_read_byte) bool read_byte(void *, uint8_t *out) { return read_at(0, out); }
 // Offline diagnostics never run while the client is online or a hold is active.
 bool refuse_diagnostic(const char *name) {
   if (gpu.ready()) {
@@ -233,12 +371,12 @@ void pulse_gpu_reset() {
   digitalWrite(kReset, HIGH);
   for (unsigned i = 0; i < 64; ++i) { high(); low(); }
 }
-bool read_register(void *, uint8_t address, uint8_t *out) { return read_at(address, out); }
-uint32_t now_ms(void *) { return millis(); }
+SRAM_HOT(bus_read_register) bool read_register(void *, uint8_t address, uint8_t *out) { return read_at(address, out); }
+SRAM_HOT(bus_now_ms) uint32_t now_ms(void *) { return millis(); }
 // The immutable sideband prefix answers only from the configured GPU image.
 // An unconfigured FPGA reads back pulled levels (all FF) or times out.
 bool configured_fingerprint() {
-  constexpr uint8_t prefix[4] = {0, 2, 8, 32};
+  constexpr uint8_t prefix[4] = {NanoGpu::kProtocolMajor, NanoGpu::kProtocolMinor, 8, 32};
   for (unsigned i = 0; i < 4; ++i) {
     uint8_t byte;
     if (!read_at(64 + i, &byte) || byte != prefix[i]) return false;
@@ -256,7 +394,7 @@ void await_configured_gpu(uint32_t start_ms) {
     // No PIO: no transfer can ever succeed, so waiting longer cannot help.
     if (pio_sm < 0) return;
     if ((uint32_t)(millis() - start_ms) >= kConfigurationDeadlineMs) return;
-    usb_storage_poll(); audio_core0_poll();
+    usb_storage_poll();
     delay(kConfigurationRetryMs);
   }
 }
@@ -283,23 +421,70 @@ bool gpu_display_begin() {
   const uint32_t start_ms = millis();
   delay(kConfigurationWaitMs);
   await_configured_gpu(start_ms);
-  const bool ok = gpu.begin({nullptr, write_byte, read_byte, read_register, now_ms}, font);
+  const bool ok = gpu.begin({nullptr, write_byte, read_byte, read_register, now_ms, write_block}, font);
   if (!ok) release_bus();
   gpu_display_diagnostics();
   if (!ok) gpu_display_probe();
   return ok;
 }
 
-void gpu_display_present() {
-  if (!gpu.ready()) return;
-  if (gpu.present_pending() && gpu.frame_ready() != NanoGpu::FrameReady) return;
+namespace {
+bool terminal_recovery_attempted = false;
+bool recover_terminal_gpu();
+
+bool draw_terminal_frame() {
   gpu_ui_prepare_terminal(gpu);
-  if (!gpu.terminal_present(gridBuffer_char, char_grid_buffer_V_draw_offset)) {
+  return gpu.terminal_present(gridBuffer_char, char_grid_buffer_V_draw_offset, true);
+}
+}
+
+bool gpu_display_trial_clock(uint32_t requested_hz) {
+  if (requested_hz < kMinTrialHostClockHz || requested_hz > kMaxHostClockHz ||
+      !pio_divider_for_hclk(clock_get_hz(clk_sys), requested_hz)) {
+    Serial.println("GPU CLOCK: enter a rate from 250000 to 25000000 Hz.");
+    return false;
+  }
+  if (requested_hz == active_host_clock_hz && gpu.ready()) return true;
+
+  const uint32_t previous_hz = active_host_clock_hz;
+  release_bus();
+  active_host_clock_hz = requested_hz;
+  // Initialization verifies capabilities and fences the font upload. Also
+  // require a complete terminal swap before accepting the new rate.
+  if (gpu_display_begin() && draw_terminal_frame()) {
+    Serial.println("GPU CLOCK: trial passed through the first terminal swap.");
+    return true;
+  }
+
+  Serial.print("GPU CLOCK: trial failed (");
+  Serial.print(gpu.error());
+  Serial.print("); restoring ");
+  Serial.print(previous_hz);
+  Serial.println(" Hz.");
+  release_bus();
+  active_host_clock_hz = previous_hz;
+  if (gpu_display_begin() && draw_terminal_frame()) {
+    Serial.println("GPU CLOCK: previous rate restored.");
+  } else {
+    release_bus();
+    Serial.print("GPU CLOCK: previous rate also failed: ");
+    Serial.println(gpu.error());
+  }
+  return false;
+}
+
+void gpu_display_present() {
+  if (!gpu.ready() && !recover_terminal_gpu()) return;
+  if ((gpu.present_pending() || gpu.handoff_pending()) &&
+      gpu.frame_ready() != NanoGpu::FrameReady) return;
+  if (draw_terminal_frame()) {
+    terminal_recovery_attempted = false;
+  } else {
     release_bus(); gpu_display_diagnostics(); gpu_display_regs();
   }
 }
 
-NanoGpu &gpu_display_client() { return gpu; }
+SRAM_HOT(bus_client) NanoGpu &gpu_display_client() { return gpu; }
 
 bool gpu_display_abort() {
   if (!gpu.can_resume()) return false;
@@ -342,6 +527,23 @@ void print_status_snapshot(const char *label, const uint8_t s[64]) {
   Serial.print("; present="); Serial.print(le32(s + 36));
   Serial.print("; link_fault="); Serial.println(s[56]);
 }
+
+bool recover_terminal_gpu() {
+  if (terminal_recovery_attempted || !gpu.can_resume() || read_held || drive_held) return false;
+  terminal_recovery_attempted = true;
+  uint8_t status[64];
+  if (!read_status_snapshot(status) || !(status[1] & 0x88u)) {
+    release_bus();
+    return false;
+  }
+
+  // Preserve the live failure details before the abort clears the GPU latches.
+  print_status_snapshot("before terminal recovery", status);
+  const bool recovered = gpu_display_abort();
+  Serial.println(recovered ? "GPU: terminal abort recovered the command link." :
+                             "GPU: terminal abort recovery failed.");
+  return recovered;
+}
 }
 
 bool gpu_display_link_status(uint8_t out[64]) {
@@ -371,7 +573,11 @@ void gpu_display_diagnostics() {
   Serial.print("NANO GPU: "); Serial.print(gpu.ready() ? "READY" : "OFFLINE");
   Serial.print("; "); Serial.print(gpu.error());
   Serial.print("; presents="); Serial.print(gpu.presents());
-  Serial.print("; hclk_target_hz="); Serial.print(kHostClockHz);
+  Serial.print("; fps="); Serial.print(gpu.frames_per_second());
+  const uint32_t system_hz = clock_get_hz(clk_sys);
+  const uint32_t divider = pio_divider_for_hclk(system_hz, active_host_clock_hz);
+  Serial.print("; hclk_target_hz="); Serial.print(active_host_clock_hz);
+  Serial.print("; hclk_burst_hz="); Serial.print(actual_hclk_hz(system_hz, divider));
   Serial.print("; reply_wait_ms="); Serial.print(gpu.last_reply_wait_ms());
   Serial.print("/"); Serial.print(gpu.max_reply_wait_ms());
   Serial.print("; RESET_N="); Serial.print(digitalRead(kReset));
@@ -467,7 +673,8 @@ void gpu_display_latchtest() {
   for (unsigned i = 0; i < 4; ++i) { Serial.print(" "); Serial.print(values[i], HEX); }
   Serial.print("; edges=");
   for (unsigned i = 0; i < 4; ++i) { if (i) Serial.print(" "); Serial.print(edges[i]); }
-  Serial.println("; expected=2 8 20 2");
+  Serial.print("; expected="); Serial.print(NanoGpu::kProtocolMinor, HEX);
+  Serial.print(" 8 20 "); Serial.println(NanoGpu::kProtocolMinor, HEX);
   release_bus();
 }
 
@@ -517,7 +724,8 @@ void gpu_display_hold() {
   // Deliberately keep the read active, even for bad data or missing RVALID,
   // so a meter can measure stable control/data levels at both boards.
   read_held = true;
-  Serial.print("GPU HOLD: register=0x41; expected=0x02; ");
+  Serial.print("GPU HOLD: register=0x41; expected=0x0");
+  Serial.print(NanoGpu::kProtocolMinor, HEX); Serial.print("; ");
   Serial.println(valid ? "read held; use GPU_RELEASE to end." :
                          "RVALID timeout; read held; use GPU_RELEASE to end.");
   gpu_display_diagnostics();

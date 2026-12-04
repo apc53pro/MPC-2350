@@ -12,8 +12,10 @@
 
 struct Bus {
   nano_gpu::hw::SystemModel model;
-  unsigned writes = 0;
+  unsigned writes = 0, blocks = 0;
   bool write_timeout = false, read_timeout = false, corrupt_reply = false;
+  bool expect_reply_stream = false;
+  uint8_t last_read_address = 0;
   // Reply-wait fault injection on status register 1: hide "reply available"
   // (with a clock that jumps 1 s per call) or report a transport fault.
   bool hide_reply = false, fake_fault = false;
@@ -47,6 +49,11 @@ struct Bus {
   }
   bool read(uint8_t address, uint8_t *byte) {
     if (!address && read_timeout) return false;
+    if (!address && expect_reply_stream) {
+      assert(last_read_address == 1);
+      expect_reply_stream = false;
+    }
+    last_read_address = address;
     align();
     const auto start = model.system_statistics().core_cycles;
     nano_gpu::hw::HostPins pins; pins.read = true; pins.register_address = address;
@@ -66,7 +73,14 @@ struct Bus {
       [](void *p, uint8_t b) { return static_cast<Bus *>(p)->write(b); },
       [](void *p, uint8_t *b) { return static_cast<Bus *>(p)->read(0, b); },
       [](void *p, uint8_t a, uint8_t *b) { return static_cast<Bus *>(p)->read(a, b); },
-      [](void *p) { return static_cast<Bus *>(p)->now_ms(); }};
+      [](void *p) { return static_cast<Bus *>(p)->now_ms(); },
+      [](void *p, const uint8_t *data, uint32_t count) {
+        // The firmware pipelines these bytes; the model accepts them in order.
+        Bus *bus = static_cast<Bus *>(p);
+        ++bus->blocks;
+        for (uint32_t i = 0; i < count; ++i) if (!bus->write(data[i])) return false;
+        return true;
+      }};
   }
   void boot() {
     const auto start = model.system_statistics().core_cycles;
@@ -116,6 +130,7 @@ int main() {
     Bus bus; bus.boot(); NanoGpu gpu;
     assert(gpu.begin(bus.transport(), font));
     assert(bus.model.system_statistics().uploaded_bytes == 65536);
+    assert(bus.blocks > 0); // Packets use the block-write transport.
     char grid[40][60]; memset(grid, ' ', sizeof(grid));
     memcpy(grid[0], "A", 1); grid[1][0] = 'B'; grid[39][29] = 'Z';
     assert(gpu.terminal_present(grid, 0)); verify(bus, gpu, grid, 0);
@@ -165,7 +180,7 @@ int main() {
     // Exercise the same session a focused application uses. Present its
     // cleared back buffer, then let the terminal take the display again.
     uint8_t bank[64];
-    assert(gpu.get_caps(bank) && bank[1] == 2);
+    assert(gpu.get_caps(bank) && bank[1] == 3);
     assert(gpu.get_status(bank) && bank[14] == bus.model.front_id());
     const uint32_t heap = NanoGpu::kUserHeap, table = heap + 32;
     const uint32_t target = gpu.back_target();
@@ -182,6 +197,16 @@ int main() {
     write_words(gpu, sample, {0x12341234u});
     const uint32_t copy[14] = {1, 0, gpu.back_target(), 0, 0, 0, 0, 1, 1, sample, 2, 1, 4, 0};
     assert(gpu.copy_rect(copy));
+    // The GPU faults on unclipped copies; the firmware clips. This one hangs
+    // off the image's left and the screen's right edge: only source pixel 0
+    // lands, at x=639. A copy with nothing left is not sent at all.
+    const uint32_t edge[14] = {1, 0, gpu.back_target(), 0xffffffffu, 0, 638, 0, 4, 1, sample, 2, 1, 4, 0};
+    assert(gpu.copy_rect(edge) && gpu.fence(104) && gpu.ready());
+    assert(gpu.read_memory(gpu.back_target() * 0x96000u + 639u * 2u, 2, bytes) &&
+           bytes[0] == 0x34 && bytes[1] == 0x12);
+    const auto clipped_writes = bus.writes;
+    const uint32_t outside[14] = {1, 0, gpu.back_target(), 5, 0, 0, 0, 4, 1, sample, 2, 1, 4, 0};
+    assert(gpu.copy_rect(outside) && bus.writes == clipped_writes && gpu.ready());
     grid[0][23] = 'Y';
     assert(gpu.terminal_present(grid, 23)); verify(bus, gpu, grid, 23);
     // An accepted asynchronous present leaves the host free while the GPU
@@ -190,6 +215,7 @@ int main() {
     const auto before_async = gpu.presents();
     const auto async_target = gpu.back_target();
     assert(gpu.try_present(async_target, 102) == NanoGpu::FrameReady);
+    bus.expect_reply_stream = true;
     const auto async_writes = bus.writes;
     assert(gpu.present_pending() && gpu.back_target() == async_target);
     assert(gpu.try_present(async_target, 103) == NanoGpu::FrameBusy);
@@ -202,13 +228,33 @@ int main() {
       bus.check(start);
     } while (frame == NanoGpu::FrameBusy);
     assert(frame == NanoGpu::FrameReady && !gpu.present_pending());
+    assert(!bus.expect_reply_stream);
     assert(gpu.back_target() == (async_target ^ 1u) && bus.model.front_id() == (int)async_target);
     assert(gpu.presents() == before_async + 1);
     assert(gpu.get_status(bank) && bank[36] == 102);
+    {
+      // Overlapped present: an upload and a pass for the next back buffer
+      // follow the PRESENT before its reply is read with the blocking path.
+      const auto swap_target = gpu.back_target(), next = swap_target ^ 1u;
+      const auto before = gpu.presents();
+      assert(gpu.present_begin(swap_target, 104) && gpu.present_overlapped());
+      assert(!gpu.present_begin(swap_target, 105) && gpu.ready()); // One at a time.
+      assert(gpu.write_heap(table, empty_tiles, sizeof(empty_tiles)));
+      write_words(gpu, heap, {0x3153504eu, next, 3, 0x4321, 0xffffff, table, 300, 0});
+      assert(gpu.submit_pass(heap) && gpu.present_overlapped());
+      assert(gpu.present_finish() && !gpu.present_pending() && gpu.presents() == before + 1);
+      assert(gpu.back_target() == next && bus.model.front_id() == (int)swap_target);
+      assert(gpu.fence(106) && gpu.read_memory(next * 0x96000u, 2, bytes) &&
+             bytes[0] == 0x21 && bytes[1] == 0x43);
+      assert(gpu.get_status(bank) && bank[36] == 104);
+      assert(gpu.present_finish()); // None open: nothing to do.
+    }
     const auto &host = bus.model.host_statistics();
     assert(!host.setup_violations && !host.hold_violations &&
            !host.unstable_writes && !host.protocol_faults);
     // A failed transport is latched; it cannot publish a half-finished frame.
+    gpu.set_overlay("AFTER RECOVERY");
+    gpu.note_app_frame_open(); // The interrupted app will never present this frame.
     bus.write_timeout = true; grid[3][30] = 'X';
     const auto presents = gpu.presents();
     assert(!gpu.terminal_present(grid, 30) && !gpu.ready());
@@ -219,6 +265,10 @@ int main() {
     assert(gpu.can_resume() && gpu.resume_after_abort());
     assert(gpu.ready() && gpu.last_sequence() == 0 && gpu.back_target() == (bus.model.front_id() ^ 1u));
     assert(gpu.get_status(bank) && bank[2] == 2 && gpu.last_sequence() == 1);
+    assert(gpu.overlay_present_idle() && gpu.presents() == presents + 1);
+    gpu.set_overlay(nullptr);
+    assert(gpu.terminal_present(grid, 30));
+    verify(bus, gpu, grid, 30);
     for (unsigned mode = 0; mode < 2; ++mode) {
       Bus bad; bad.boot(); NanoGpu client;
       bad.read_timeout = mode == 0; bad.corrupt_reply = mode == 1;
@@ -236,10 +286,26 @@ int main() {
       assert(!strcmp(client.error(), mode == 0 ? "reply wait timeout" : "GPU fault while awaiting reply"));
       assert(client.awaited_opcode() == 6); // The frame's fence.
     }
+    {
+      Bus meter; meter.boot(); NanoGpu client;
+      assert(client.begin(meter.transport(), font));
+      char text[40][60]; memset(text, ' ', sizeof(text));
+      assert(client.terminal_present(text, 0, true) && client.presents() == 1);
+      meter.skew_ms += 1000;
+      assert(client.terminal_present(text, 0, true) && client.presents() == 2);
+      meter.skew_ms += 1000;
+      assert(client.terminal_present(text, 0, true) && client.presents() == 3);
+      meter.skew_ms += 1000;
+      const auto idle_writes = meter.writes;
+      assert(client.terminal_present(text, 0, true) && meter.writes == idle_writes);
+      const char zero_badge[] = "FPS  0";
+      for (unsigned i = 0; i < 6; ++i) text[34 + i][0] = zero_badge[i];
+      verify(meter, client, text, 0);
+    }
     std::cout << "PASS firmware GPU client: font upload, full terminal, unchanged frame, "
                  "edits across swaps, scroll, glyph fallback, packet readback, latched failures, "
                  "status-polled reply deadline and fault stop, per-buffer glyph tracking "
                  "(zero-copy text cursor toggle), one-copy line scroll, mouse pointer, "
-                 "GPU commands, asynchronous presentation, abort recovery, and terminal restore.\n";
+                 "GPU commands, terminal restore, and idle FPS badge.\n";
   } catch (const std::exception &e) { std::cerr << e.what() << '\n'; return 1; }
 }

@@ -23,7 +23,6 @@ struct TestSerial {
 char gridBuffer_char[40][60];
 int char_grid_buffer_V_draw_offset = 0;
 void usb_storage_poll() {}
-void audio_core0_poll() {}
 
 #include "../../gpu_display.cpp"
 void gpu_ui_prepare_terminal(NanoGpu &) {}
@@ -33,9 +32,14 @@ static_assert(pio_divider_for_hclk(375000000, 1000000) == 31 * 256 + 64);
 static_assert(pio_divider_for_hclk(375000000, 25000000) == 320);
 static_assert(pio_divider_for_hclk(375000000, 24000000) == 342);
 static_assert(pio_divider_for_hclk(375000000, 100) == 0);
+static_assert(pio_divider_for_hclk(375000000, 21500000) == 384);
+static_assert(pio_divider_for_hclk(375000000, 20000000) == 406);
+static_assert(actual_hclk_hz(375000000, 384) == 20833333);
+static_assert(actual_hclk_hz(375000000, 406) == 19704433);
 
 void reset_fixture(bool ready, bool valid) {
   mock_pio2 = {};
+  active_host_clock_hz = kHostClockHz;
   pio_sm = -1; pio_active = false; selected_address = -1;
   memset(mock_gpio::level, 0, sizeof(mock_gpio::level));
   memset(mock_gpio::output, 0, sizeof(mock_gpio::output));
@@ -46,10 +50,11 @@ void reset_fixture(bool ready, bool valid) {
   memset(mock_gpio::pio_mux, 0, sizeof(mock_gpio::pio_mux));
   memset(mock_gpio::drive, 0, sizeof(mock_gpio::drive));
   memset(mock_gpio::status, 0, sizeof(mock_gpio::status));
-  mock_gpio::status[65] = 2; mock_gpio::status[66] = 8; mock_gpio::status[67] = 32;
+  mock_gpio::status[65] = 3; mock_gpio::status[66] = 8; mock_gpio::status[67] = 32;
   mock_gpio::ready = ready; mock_gpio::valid = valid;
   mock_gpio::valid_follows_clock = false; mock_gpio::clock_rises = 0;
   mock_gpio::write_wait_edges = 0; mock_gpio::packet_writes = 0;
+  mock_gpio::data_log.clear(); mock_gpio::stall_at_write = mock_gpio::stall_edges = 0;
   mock_gpio::swap_d5_d6 = false; mock_gpio::read_rises = 0;
   mock_gpio::latch_first_only = false; mock_gpio::latched_since_reset = false;
   mock_gpio::latch_and = 0xff; mock_gpio::latch_or = 0;
@@ -151,10 +156,10 @@ int main() {
   memset(mock_gpio::status + 1, 0xff, 63);
   assert(!gpu_display_begin()); check_failure_state();
   assert(std::string(gpu.error()) == "all-ones startup readback");
-  mock_gpio::status[64] = 0; mock_gpio::status[65] = 2;
+  mock_gpio::status[64] = 0; mock_gpio::status[65] = 3;
   mock_gpio::status[66] = 8; mock_gpio::status[67] = 32;
   gpu_display_probe(); check_failure_state();
-  assert(Serial.text.find("GPU CAPS: 0 2 8 20") != std::string::npos);
+  assert(Serial.text.find("GPU CAPS: 0 3 8 20") != std::string::npos);
   assert(address_sent == 0x23 && address_sensed == 0x23);
   reset_fixture(true, true);
   memset(mock_gpio::status + 64, 0, 16);
@@ -182,11 +187,34 @@ int main() {
   assert(mock_gpio::min_clock_phase_ticks >= 6);
   assert(mock_gpio::min_write_setup_ticks >= 7 && mock_gpio::min_write_setup_ticks != UINT64_MAX);
   assert(mock_gpio::min_read_setup_ticks >= 8 && mock_gpio::min_read_setup_ticks != UINT64_MAX);
+  {
+    // A write burst: WR_N stays LOW, the FPGA takes one byte per rising edge,
+    // and every byte arrives in order, also across WREADY stalls at the first
+    // byte and mid-burst (each stalled cycle is one ignored edge).
+    uint8_t burst[600];
+    for (unsigned i = 0; i < sizeof(burst); ++i) burst[i] = (uint8_t)(i * 37u + 11u);
+    assert(select(0)); // Count only the burst's own edges.
+    mock_gpio::data_log.clear();
+    const unsigned rises = mock_gpio::clock_rises, releases = mock_gpio::write_releases;
+    mock_gpio::write_wait_edges = 2;
+    mock_gpio::stall_at_write = mock_gpio::packet_writes + 300;
+    mock_gpio::stall_edges = 5;
+    assert(write_block(nullptr, burst, sizeof(burst)));
+    assert(mock_gpio::data_log.size() == sizeof(burst));
+    for (unsigned i = 0; i < sizeof(burst); ++i) assert(mock_gpio::data_log[i] == burst[i]);
+    assert(mock_gpio::clock_rises == rises + sizeof(burst) + 2 + 5);
+    assert(mock_gpio::write_releases == releases + 1);
+    for (unsigned pin = 18; pin < 26; ++pin) assert(!mock_gpio::output[pin]);
+    assert(mock_gpio::level[17] && mock_gpio::level[37] && mock_gpio::level[38]);
+    mock_gpio::stall_at_write = 0;
+  }
+  assert(mock_gpio::min_clock_period_ticks >= 15);
+  assert(mock_gpio::min_clock_phase_ticks >= 6);
   const uint8_t previous_packet_byte = mock_gpio::last_data_write;
-  mock_gpio::status[65] = 2;
+  mock_gpio::status[65] = 3;
   unsigned edges = mock_gpio::clock_rises;
   gpu_display_hold();
-  assert(read_held && !gpu.ready() && mock_gpio::address == 65 && data_pins == 2);
+  assert(read_held && !gpu.ready() && mock_gpio::address == 65 && data_pins == 3);
   assert(!pio_active && !mock_pio2.enabled);
   assert(mock_gpio::clock_rises == edges + 3); // Idle check, address, read.
   assert(mock_gpio::level[16] && !mock_gpio::level[38]);
@@ -234,7 +262,7 @@ int main() {
   mock_gpio::valid = true;
   mock_gpio::status[1] = 1; mock_gpio::status[2] = 1;
   memset(mock_gpio::status + 32, 0, 16);
-  mock_gpio::status[65] = 2; mock_gpio::status[67] = 0x20;
+  mock_gpio::status[65] = 3; mock_gpio::status[67] = 0x20;
   Serial.text.clear();
   gpu_display_swaptest();
   assert(Serial.text.find("GPU SWAPTEST: 1 0 0; flags=0x1; edges=4 1 1 1; pre=0 0 0 0\n") != std::string::npos);
@@ -243,7 +271,7 @@ int main() {
   Serial.text.clear();
   gpu_display_probe();
   assert(Serial.text.find("GPU CAPS: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0") != std::string::npos);
-  assert(Serial.text.find("GPU SWAPTEST: 1 2 40; flags=0x1; edges=4 1 1 1; pre=0 0 0 0\n") != std::string::npos);
+  assert(Serial.text.find("GPU SWAPTEST: 1 3 40; flags=0x1; edges=4 1 1 1; pre=0 0 0 0\n") != std::string::npos);
   assert(address_sent == 0x23 && address_sensed == 0x23 && mock_gpio::address == 0x43);
   assert(mock_gpio::last_data_write == previous_packet_byte);
   mock_gpio::swap_d5_d6 = false; mock_gpio::status[2] = 0;
@@ -259,7 +287,7 @@ int main() {
   assert(Serial.text.find("GPU CAPS: 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0") != std::string::npos);
   assert(Serial.text.find("GPU SWAPTEST: 0 0 0; flags=0x0; edges=1 1 1 1; pre=0 0 0 0\n") != std::string::npos);
   mock_gpio::valid_follows_clock = false;
-  mock_gpio::status[65] = 2; mock_gpio::status[66] = 8; mock_gpio::status[67] = 0x20;
+  mock_gpio::status[65] = 3; mock_gpio::status[66] = 8; mock_gpio::status[67] = 0x20;
   mock_gpio::valid = false;
   gpu_display_swaptest();
   assert(Serial.text.find("GPU SWAPTEST: timeout at register 0x1") != std::string::npos);
@@ -277,7 +305,7 @@ int main() {
   const unsigned latch_reset_edges = mock_gpio::reset_clock_edges;
   Serial.text.clear();
   gpu_display_latchtest();
-  assert(Serial.text.find("GPU LATCHTEST: 2 8 20 2; edges=1 1 1 1; expected=2 8 20 2\n") != std::string::npos);
+  assert(Serial.text.find("GPU LATCHTEST: 3 8 20 3; edges=1 1 1 1; expected=3 8 20 3\n") != std::string::npos);
   assert(mock_gpio::reset_clock_edges == latch_reset_edges + 32);
   assert(!mock_gpio::reset_writes.empty() && mock_gpio::reset_writes.back());
   assert(mock_gpio::level[38] && !mock_gpio::level[16] && mock_gpio::level[36]);
@@ -286,7 +314,7 @@ int main() {
   mock_gpio::latch_first_only = true; // Only the first latch after reset lands.
   Serial.text.clear();
   gpu_display_latchtest();
-  assert(Serial.text.find("GPU LATCHTEST: 2 2 2 2;") != std::string::npos);
+  assert(Serial.text.find("GPU LATCHTEST: 3 3 3 3;") != std::string::npos);
   mock_gpio::latch_first_only = false;
   mock_gpio::latch_and = 0x80; mock_gpio::latch_or = 0x40; // FPGA always sees 0x40.
   Serial.text.clear();
@@ -364,20 +392,39 @@ int main() {
   assert(!gpu_display_begin()); // RESET also ends a drive hold.
   assert(!drive_held && mock_gpio::level[17] && mock_gpio::level[37]);
   for (unsigned pin = 18; pin < 26; ++pin) assert(!mock_gpio::output[pin]);
-  // Isolate both retry loops and verify the configured HCLK period.
-  const uint32_t divider = pio_divider_for_hclk(clock_get_hz(clk_sys), kHostClockHz);
-  const uint32_t period = divider * gpu_bus_clock_cycles / 256;
-  assert(select(0));
-  assert(mock_pio2.config.divider == divider);
-  mock_gpio::last_rise_ticks = mock_gpio::min_clock_period_ticks = UINT64_MAX;
-  mock_gpio::write_wait_edges = 4;
-  assert(write_byte(nullptr, 0xa5));
-  assert(mock_gpio::min_clock_period_ticks >= period && mock_gpio::min_clock_period_ticks <= period + 1);
-  assert(select(1));
-  mock_gpio::last_rise_ticks = mock_gpio::min_clock_period_ticks = UINT64_MAX;
-  uint8_t flags;
-  assert(read_at(1, &flags) && read_edges == 4);
-  assert(mock_gpio::min_clock_period_ticks >= period && mock_gpio::min_clock_period_ticks <= period + 1);
+  // Verify both read/write retry loops at the startup and requested clocks.
+  for (const uint32_t rate : {kHostClockHz, 20000000u}) {
+    release_bus();
+    active_host_clock_hz = rate;
+    const uint32_t divider = pio_divider_for_hclk(clock_get_hz(clk_sys), rate);
+    const uint32_t period = divider * gpu_bus_clock_cycles / 256;
+    assert(select(0));
+    assert(mock_pio2.config.divider == divider);
+    mock_gpio::last_rise_ticks = mock_gpio::min_clock_period_ticks = UINT64_MAX;
+    mock_gpio::write_wait_edges = 4;
+    assert(write_byte(nullptr, 0xa5));
+    assert(mock_gpio::min_clock_period_ticks >= period && mock_gpio::min_clock_period_ticks <= period + 1);
+    assert(select(1));
+    mock_gpio::last_rise_ticks = mock_gpio::min_clock_period_ticks = UINT64_MAX;
+    uint8_t flags;
+    assert(read_at(1, &flags) && read_edges == 4);
+    assert(mock_gpio::min_clock_period_ticks >= period && mock_gpio::min_clock_period_ticks <= period + 1);
+  }
+  // Reject invalid rates without touching pins. A rejected startup handshake
+  // must make exactly one restoration attempt at the previous rate.
+  reset_fixture(true, true);
+  assert(!gpu_display_trial_clock(25000001));
+  assert(active_host_clock_hz == kHostClockHz && mock_gpio::clock_rises == 0);
+  mock_gpio::status[1] = 9;
+  mock_gpio::status[2] = 1;
+  mock_gpio::status[32] = 8;
+  assert(!gpu_display_trial_clock(20000000));
+  assert(active_host_clock_hz == kHostClockHz && mock_gpio::reset_clock_edges == 64);
+  assert(mock_pio2.config.divider == 427);
+  assert(!gpu.ready() && !pio_active);
+  assert(Serial.text.find("hclk_target_hz=20000000; hclk_burst_hz=19704433") != std::string::npos);
+  assert(Serial.text.find("restoring 18750000 Hz.") != std::string::npos);
+  assert(Serial.text.find("hclk_target_hz=18750000; hclk_burst_hz=18735362") != std::string::npos);
   std::cout << "PASS PIO transport and GPIO diagnostics: 256 write/read byte patterns, WREADY retry, PIO allocation failure, configuration startup wait, late cold-power-up configuration retry, reset pulse, timeouts, "
                "startup fault and malformed reply leave reset HIGH and data released; "
                "startup diagnostics, address echo, capability probe, held reads, idle handshake check, "

@@ -8,18 +8,17 @@ inline bool narm_saved_pc(const uint8_t *stack, uint32_t bytes,
                           const NativeArchContext &arch, uint32_t &pc)
 {
   pc = 0u;
+  // saved_psp is the hardware exception frame; r4-r11 and s16-s31 are kept
+  // in firmware memory, not on the process stack.
   const uintptr_t base = (uintptr_t)stack;
   const uintptr_t saved = (uintptr_t)arch.saved_psp;
   const bool fp = (arch.exception_return & 0x10u) == 0u;
-  const uint32_t software_bytes = fp ? 96u : 32u;
-  const uint32_t hardware_bytes = fp ? 104u : 32u;
-  const uint32_t frame_bytes = software_bytes + hardware_bytes;
+  const uint32_t frame_bytes = fp ? 104u : 32u;
   if (!stack || !arch.saved_psp || base > UINTPTR_MAX - bytes ||
       bytes < frame_bytes || (saved & 3u) != 0u ||
       saved < base || saved > base + bytes - frame_bytes)
     return false;
-  const uint32_t *hardware = (const uint32_t *)(saved + software_bytes);
-  pc = hardware[6];
+  pc = arch.saved_psp[6];
   return true;
 }
 

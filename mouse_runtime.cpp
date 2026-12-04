@@ -12,14 +12,14 @@ namespace
 constexpr uint8_t kResponseQueueSize = 16;
 constexpr uint8_t kResponseQueueMask = kResponseQueueSize - 1;
 constexpr uint32_t kRetryUs = 2000000;
-constexpr uint32_t kAckTimeoutUs = 250000;
+constexpr uint32_t kAckTimeoutUs = 500000;
 constexpr uint32_t kSelfTestTimeoutUs = 1500000;
+constexpr uint32_t kCommandTurnaroundUs = 200;
 constexpr uint8_t kMaxResetAttempts = 3;
 
 enum class InitState : uint8_t { RetryWait, Quiet, NeedSend, AwaitAck, AwaitBat, AwaitId, AwaitWheelId, Ready };
 enum class Command : uint8_t {
-  Reset = 0xff, Defaults = 0xf6, SetRate = 0xf3, RateValue = 0,
-  ReadId = 0xf2, Stream = 0xea, Enable = 0xf4
+  Reset = 0xff, SetRate = 0xf3, RateValue = 0, ReadId = 0xf2, Enable = 0xf4
 };
 constexpr uint8_t kWheelRates[] = {200, 100, 80};
 
@@ -49,6 +49,8 @@ ReceivedByte g_responses[kResponseQueueSize] = {};
 uint8_t g_response_head = 0;
 uint8_t g_response_tail = 0;
 uint8_t g_response_error = 0;
+uint8_t g_reconnect_requested = 0;
+uint32_t g_last_rx_us = 0;
 bool g_initialized = false;
 bool g_polling = false;
 InitState g_init_state = InitState::RetryWait;
@@ -59,7 +61,7 @@ bool g_wake_bat_pending = false;
 uint32_t g_wake_deadline_us = 0;
 uint32_t g_deadline_us = 0;
 bool g_skip_wheel_probe = false;
-bool g_probing_wheel = false;
+bool g_wheel_retry_used = false;
 uint8_t g_wheel_rate_step = 0;
 MouseInputState g_input;
 MouseTraceBuffer g_trace;
@@ -129,7 +131,7 @@ void discard_responses()
   restore_interrupts(irq_state);
 }
 
-bool pop_response(ReceivedByte &byte)
+bool __not_in_flash_func(pop_response)(ReceivedByte &byte)
 {
   const uint8_t tail = __atomic_load_n(&g_response_tail, __ATOMIC_RELAXED);
   if(tail == __atomic_load_n(&g_response_head, __ATOMIC_ACQUIRE)) return false;
@@ -141,15 +143,13 @@ bool pop_response(ReceivedByte &byte)
 void retry_later(uint32_t now_us)
 {
   // The rate sequence can change packet length even if its ID reply is lost.
-  // Reset to a known format before falling back, with no repeated probing.
-  if(g_command == Command::SetRate || g_command == Command::RateValue ||
-     g_command == Command::ReadId)
+  // Reset before retrying the probe or falling back to the reset-time format.
+  if(!g_skip_wheel_probe && g_command != Command::Reset)
   {
-    if(!g_skip_wheel_probe && g_reset_attempts >= kMaxResetAttempts)
-      g_reset_attempts = kMaxResetAttempts - 1u; // Reserve one basic fallback.
-    g_skip_wheel_probe = true;
+    g_reset_attempts = 0;
+    g_skip_wheel_probe = g_wheel_retry_used;
+    g_wheel_retry_used = true;
   }
-  g_probing_wheel = false;
   g_wheel_rate_step = 0;
   const uint32_t irq_state = save_and_disable_interrupts();
   __atomic_store_n(&g_streaming, 0u, __ATOMIC_RELEASE);
@@ -188,9 +188,22 @@ void enable_streaming()
   g_init_state = InitState::Ready;
 }
 
+bool is_mouse_id(uint8_t byte)
+{
+  return byte == 0 || byte == 3 || byte == 4;
+}
+
+void configure_after_self_test(uint8_t id)
+{
+  g_decoder.set_device_id(id);
+  // A successful self-test already selected stream mode and disabled reporting.
+  g_wheel_rate_step = 0;
+  next_command(g_skip_wheel_probe ? Command::Enable : Command::SetRate);
+}
+
 void process_response(uint8_t byte, uint32_t now_us)
 {
-  if(g_init_state == InitState::Quiet)
+  if(g_init_state == InitState::RetryWait || g_init_state == InitState::Quiet)
   {
     if(byte == 0xaau)
     {
@@ -198,18 +211,38 @@ void process_response(uint8_t byte, uint32_t now_us)
       g_wake_deadline_us = now_us + kAckTimeoutUs;
     }
     else if(g_wake_bat_pending && (int32_t)(now_us - g_wake_deadline_us) < 0 &&
-            (byte == 0 || byte == 3 || byte == 4))
+            is_mouse_id(byte))
     {
+      if(g_init_state == InitState::Quiet)
+      {
+        g_skip_wheel_probe = false;
+        g_wheel_retry_used = false;
+      }
       g_wake_bat_pending = false;
       g_reset_attempts = 0;
-      g_skip_wheel_probe = false;
-      next_command(Command::Reset);
+      configure_after_self_test(byte);
     }
     else g_wake_bat_pending = false;
   }
+  else if(g_init_state == InitState::AwaitWheelId ||
+          (g_init_state == InitState::AwaitAck && g_command == Command::ReadId && is_mouse_id(byte)))
+  {
+    // Some mice reply to Get ID with the ID byte alone.
+    if(is_mouse_id(byte))
+    {
+      g_decoder.set_device_id(byte);
+      next_command(Command::Enable);
+    }
+    else retry_later(now_us);
+  }
   else if(g_init_state == InitState::AwaitAck)
   {
-    if(byte == 0xfeu)
+    if(g_command == Command::Reset && byte == 0xaau)
+    {
+      g_init_state = InitState::AwaitId;
+      g_deadline_us = now_us + kAckTimeoutUs;
+    }
+    else if(byte == 0xfeu)
     {
       if(g_command_resends++ < 2) g_init_state = InitState::NeedSend;
       else retry_later(now_us);
@@ -226,26 +259,15 @@ void process_response(uint8_t byte, uint32_t now_us)
           g_init_state = InitState::AwaitBat;
           g_deadline_us = now_us + kSelfTestTimeoutUs;
           break;
-        case Command::Defaults:
-          if(g_skip_wheel_probe) next_command(Command::Stream);
-          else
-          {
-            g_probing_wheel = true;
-            g_wheel_rate_step = 0;
-            next_command(Command::SetRate);
-          }
-          break;
         case Command::SetRate: next_command(Command::RateValue); break;
         case Command::RateValue:
-          if(!g_probing_wheel) next_command(Command::Stream);
-          else if(++g_wheel_rate_step < sizeof(kWheelRates)) next_command(Command::SetRate);
+          if(++g_wheel_rate_step < sizeof(kWheelRates)) next_command(Command::SetRate);
           else next_command(Command::ReadId);
           break;
         case Command::ReadId:
           g_init_state = InitState::AwaitWheelId;
           g_deadline_us = now_us + kAckTimeoutUs;
           break;
-        case Command::Stream: next_command(Command::Enable); break;
         case Command::Enable: enable_streaming(); break;
       }
     }
@@ -261,23 +283,7 @@ void process_response(uint8_t byte, uint32_t now_us)
   }
   else if(g_init_state == InitState::AwaitId)
   {
-    if(byte == 0 || byte == 3 || byte == 4)
-    {
-      g_decoder.set_device_id(byte);
-      next_command(Command::Defaults);
-    }
-    else retry_later(now_us);
-  }
-  else if(g_init_state == InitState::AwaitWheelId)
-  {
-    if(byte == 0 || byte == 3 || byte == 4)
-    {
-      // ID 0: basic; ID 3: wheel; ID 4: wheel with extra buttons.
-      // Select the actual post-negotiation format, not the reset-time ID.
-      g_decoder.set_device_id(byte);
-      g_probing_wheel = false;
-      next_command(Command::SetRate); // Restore normal 100 Hz reporting.
-    }
+    if(is_mouse_id(byte)) configure_after_self_test(byte);
     else retry_later(now_us);
   }
 }
@@ -296,33 +302,32 @@ void mouse_runtime_init()
   g_command_resends = 0;
   g_reset_attempts = 0;
   g_wake_bat_pending = false;
-  g_skip_wheel_probe = g_probing_wheel = false;
+  g_skip_wheel_probe = g_wheel_retry_used = false;
   g_wheel_rate_step = 0;
   g_init_state = InitState::RetryWait;
   // Allow the mouse's power-on self-test before requesting a known reset.
-  g_deadline_us = time_us_32() + 500000u;
+  g_last_rx_us = time_us_32();
+  g_deadline_us = g_last_rx_us + 500000u;
   g_initialized = true;
   publish_state();
   restore_interrupts(irq_state);
 }
 
-void mouse_runtime_reconnect()
+void mouse_runtime_reconnect(bool basic)
 {
-  if(!g_initialized) return;
-  g_reset_attempts = 0;
-  retry_later(time_us_32());
-  g_skip_wheel_probe = false; // Reconnect may attach a different mouse.
-  g_deadline_us = time_us_32();
+  __atomic_store_n(&g_reconnect_requested, basic ? 2u : 1u, __ATOMIC_RELEASE);
 }
 
 void __not_in_flash_func(mouse_runtime_receive)(uint8_t byte, bool valid, bool after_idle)
 {
+  const uint32_t now = time_us_32();
+  __atomic_store_n(&g_last_rx_us, now, __ATOMIC_RELAXED);
   const uint32_t trace_status = (uint32_t)g_decoder.count | ((uint32_t)g_decoder.device_id << 8) |
       (g_decoder.recovering ? 1u << 16 : 0u) |
       (__atomic_load_n(&g_streaming, __ATOMIC_ACQUIRE) ? 1u << 17 : 0u) |
       (after_idle ? 1u << 18 : 0u) |
       ((uint32_t)g_init_state << 24);
-  g_trace.record_byte(time_us_32(), byte, valid, trace_status);
+  g_trace.record_byte(now, byte, valid, trace_status);
   if(!valid)
   {
     if(__atomic_load_n(&g_streaming, __ATOMIC_ACQUIRE))
@@ -357,11 +362,21 @@ void __not_in_flash_func(mouse_runtime_receive)(uint8_t byte, bool valid, bool a
   __atomic_store_n(&g_response_head, next, __ATOMIC_RELEASE);
 }
 
-void mouse_runtime_poll()
+// Runs on every pass of loop1(): kept in SRAM (see loop1()).
+void __not_in_flash_func(mouse_runtime_poll)()
 {
   if(!g_initialized || g_polling) return;
   g_polling = true;
   const uint32_t now_us = time_us_32();
+  const uint8_t reconnect = __atomic_exchange_n(&g_reconnect_requested, 0u, __ATOMIC_ACQ_REL);
+  if(reconnect)
+  {
+    retry_later(now_us);
+    g_reset_attempts = 0;
+    g_skip_wheel_probe = reconnect == 2u;
+    g_wheel_retry_used = false;
+    next_command(Command::Reset);
+  }
   if(__atomic_exchange_n(&g_response_error, 0u, __ATOMIC_ACQ_REL)) retry_later(now_us);
 
   ReceivedByte byte;
@@ -383,8 +398,12 @@ void mouse_runtime_poll()
     restore_interrupts(irq_state);
   }
 
-  if(g_init_state == InitState::RetryWait && (int32_t)(now_us - g_deadline_us) >= 0)
+  const bool waiting_for_power_on_id = g_wake_bat_pending &&
+      (int32_t)(now_us - g_wake_deadline_us) < 0;
+  if(g_init_state == InitState::RetryWait && !waiting_for_power_on_id &&
+     (int32_t)(now_us - g_deadline_us) >= 0)
   {
+    g_wake_bat_pending = false;
     discard_responses();
     next_command(Command::Reset);
   }
@@ -395,13 +414,17 @@ void mouse_runtime_poll()
     retry_later(now_us);
   }
 
-  if(g_init_state == InitState::NeedSend)
+  // PIO delivers the byte at the falling edge of its stop bit. Give the
+  // mouse time to finish that clock before asserting the next host inhibit.
+  const uint32_t last_rx = __atomic_load_n(&g_last_rx_us, __ATOMIC_RELAXED);
+  if(g_init_state == InitState::NeedSend &&
+     (uint32_t)(time_us_32() - last_rx) >= kCommandTurnaroundUs)
   {
     if(g_command == Command::Reset && !g_command_resends) ++g_reset_attempts;
     g_init_state = InitState::AwaitAck;
     g_deadline_us = time_us_32() + kAckTimeoutUs;
     const uint8_t command_byte = g_command == Command::RateValue
-        ? (g_probing_wheel ? kWheelRates[g_wheel_rate_step] : 100u)
+        ? kWheelRates[g_wheel_rate_step]
         : (uint8_t)g_command;
     if(!ps2_pio_send_byte(Ps2Port::Mouse, command_byte)) retry_later(time_us_32());
   }

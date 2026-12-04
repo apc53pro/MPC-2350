@@ -18,43 +18,45 @@
 
 #define gpu_bus_valid_bit 22
 #define gpu_bus_edge_bits 24
-#define gpu_bus_write_data_shift 1
-#define gpu_bus_write_dirs_shift 9
-#define gpu_bus_write_address_shift 17
+#define gpu_bus_count_shift 5
 #define gpu_bus_clock_cycles 12
+
+#define gpu_bus_offset_address_write 2u
+#define gpu_bus_offset_data_write 3u
+#define gpu_bus_offset_read 17u
 
 static const uint16_t gpu_bus_program_instructions[] = {
             //     .wrap_target
     0x90a0, //  0: pull   block           side 2
-    0x7021, //  1: out    x, 1            side 2
-    0x1031, //  2: jmp    !x, 17          side 2
-    0xf301, //  3: set    pins, 1         side 2 [3]
-    0xb0c0, //  4: mov    isr, pins       side 2
-    0x9020, //  5: push   block           side 2
-    0xb04b, //  6: mov    y, ~null        side 2
-    0xbd42, //  7: nop                    side 3 [5]
-    0xb8c0, //  8: mov    isr, pins       side 3
-    0xb0e6, //  9: mov    osr, isr        side 2
-    0x7076, // 10: out    null, 22        side 2
-    0x7021, // 11: out    x, 1            side 2
-    0x102f, // 12: jmp    !x, 15          side 2
-    0x5058, // 13: in     y, 24           side 2
-    0x101b, // 14: jmp    27              side 2
-    0x1087, // 15: jmp    y--, 7          side 2
-    0x1007, // 16: jmp    7               side 2
-    0x7008, // 17: out    pins, 8         side 2
-    0x7088, // 18: out    pindirs, 8      side 2
-    0x7021, // 19: out    x, 1            side 2
-    0x1036, // 20: jmp    !x, 22          side 2
-    0xf002, // 21: set    pins, 2         side 2
-    0xa442, // 22: nop                    side 0 [4]
-    0x00d9, // 23: jmp    pin, 25         side 0
-    0x0d16, // 24: jmp    22              side 1 [5]
-    0xa0c0, // 25: mov    isr, pins       side 0
-    0xad42, // 26: nop                    side 1 [5]
-    0xf303, // 27: set    pins, 3         side 2 [3]
-    0xb0e3, // 28: mov    osr, null       side 2
-    0x7088, // 29: out    pindirs, 8      side 2
+    0x70a5, //  1: out    pc, 5           side 2
+    0xf002, //  2: set    pins, 2         side 2
+    0x7050, //  3: out    y, 16           side 2
+    0xb06b, //  4: mov    pindirs, ~null  side 2
+    0x90a0, //  5: pull   block           side 2
+    0x6308, //  6: out    pins, 8         side 0 [3]
+    0xa0c0, //  7: mov    isr, pins       side 0
+    0x00cb, //  8: jmp    pin, 11         side 0
+    0xad42, //  9: nop                    side 1 [5]
+    0x0408, // 10: jmp    8               side 0 [4]
+    0x088d, // 11: jmp    y--, 13         side 1
+    0x0c1c, // 12: jmp    28              side 1 [4]
+    0x8ba0, // 13: pull   block           side 1 [3]
+    0x0806, // 14: jmp    6               side 1
+    0x1095, // 15: jmp    y--, 21         side 2
+    0x1015, // 16: jmp    21              side 2
+    0xf301, // 17: set    pins, 1         side 2 [3]
+    0xb0c0, // 18: mov    isr, pins       side 2
+    0x9020, // 19: push   block           side 2
+    0xb04b, // 20: mov    y, ~null        side 2
+    0xbd42, // 21: nop                    side 3 [5]
+    0xb8c0, // 22: mov    isr, pins       side 3
+    0xb0e6, // 23: mov    osr, isr        side 2
+    0x7076, // 24: out    null, 22        side 2
+    0x7021, // 25: out    x, 1            side 2
+    0x102f, // 26: jmp    !x, 15          side 2
+    0x5058, // 27: in     y, 24           side 2
+    0xf303, // 28: set    pins, 3         side 2 [3]
+    0xb063, // 29: mov    pindirs, null   side 2
     0x9020, // 30: push   block           side 2
             //     .wrap
 };

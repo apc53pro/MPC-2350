@@ -45,11 +45,28 @@ static void reset_runtime(uint32_t now)
   assert(!snapshot().connected);
   assert(!snapshot().connected && snapshot().x == 320 && snapshot().y == 240);
 }
+static void poll_after_response()
+{
+  const auto count = sent.size();
+  mouse_runtime_poll();
+  assert(sent.size() == count);
+  poll_at(fake_now + 199u);
+  assert(sent.size() == count);
+  poll_at(fake_now + 1u);
+}
 static void ack_expect(uint8_t next)
 {
   const auto count = sent.size();
-  receive(0xfa); mouse_runtime_poll();
+  receive(0xfa); poll_after_response();
   assert(sent.size() == count + 1 && sent.back() == next);
+}
+static void negotiate_to_read_id()
+{
+  const auto count = sent.size();
+  receive(0xfa); receive(0xaa); receive(0x00);
+  poll_after_response();
+  assert(sent.size() == count + 1 && sent.back() == 0xf3);
+  for(uint8_t command : {200, 0xf3, 100, 0xf3, 80, 0xf2}) ack_expect(command);
 }
 static void initialize_to_read_id()
 {
@@ -58,28 +75,33 @@ static void initialize_to_read_id()
   assert(sent.empty());
   poll_at(500000);
   assert(sent.size() == 1 && sent.back() == 0xff);
-  receive(0xfa); receive(0xaa); receive(0x00);
-  mouse_runtime_poll();
-  assert(sent.size() == 2 && sent.back() == 0xf6);
-  for(uint8_t command : {0xf3, 200, 0xf3, 100, 0xf3, 80, 0xf2}) ack_expect(command);
+  negotiate_to_read_id();
+}
+static void reply_with_id(uint8_t id, bool acknowledge = true)
+{
+  const auto count = sent.size();
+  if(acknowledge) receive(0xfa);
+  receive(id); poll_after_response();
+  assert(sent.size() == count + 1 && sent.back() == 0xf4);
 }
 static void initialize_to_enable(uint8_t id = 0)
 {
   initialize_to_read_id();
-  const auto count = sent.size();
-  receive(0xfa); receive(id); mouse_runtime_poll();
-  assert(sent.size() == count + 1 && sent.back() == 0xf3);
-  ack_expect(100); ack_expect(0xea); ack_expect(0xf4);
+  reply_with_id(id);
 }
-static void finish_basic_fallback()
+static void retry_reset()
 {
   assert(!snapshot().connected);
   wire_ok = true;
+  const auto count = sent.size();
   poll_at(fake_now + 2000000u);
-  assert(sent.back() == 0xff);
-  receive(0xfa); receive(0xaa); receive(0); mouse_runtime_poll();
-  assert(sent.back() == 0xf6);
-  ack_expect(0xea); ack_expect(0xf4); // No more optional commands this attempt.
+  assert(sent.size() == count + 1 && sent.back() == 0xff);
+}
+static void finish_basic_fallback()
+{
+  retry_reset();
+  receive(0xfa); receive(0xaa); receive(0); poll_after_response();
+  assert(sent.back() == 0xf4); // No optional commands this attempt.
   receive(0xfa); mouse_runtime_poll();
   assert(snapshot().connected);
   const int32_t before_x = snapshot().x;
@@ -196,43 +218,87 @@ int main()
   receive(0x08); receive(0); receive(0); receive(0x3f);
   assert(snapshot().wheel == -1 && snapshot().buttons == (8u | 16u));
 
-  // Missing or unknown ID must reset before falling back to basic packets.
+  // A missing ID triggers another wheel probe after reset.
   initialize_to_read_id();
   receive(0xfa); mouse_runtime_poll();
-  poll_at(fake_now + 250000u);
-  finish_basic_fallback();
+  poll_at(fake_now + 500000u);
+  retry_reset();
+  negotiate_to_read_id();
+  // A valid ID can arrive without the separate command ACK.
+  reply_with_id(3, false);
+  mouse_input_set_focus(7);
+  receive(0xfa); mouse_runtime_poll();
+  receive(0x08, true); receive(0); receive(0); receive(0xff);
+  assert(snapshot().connected && snapshot().wheel == -1);
+  mouse_input_read_motion(7, motion);
+  assert(motion.dx == 0 && motion.dy == 0 && motion.wheel == -1);
+
+  // Two unknown IDs trigger fallback in the reset-time packet format.
   initialize_to_read_id();
+  receive(0xfa); receive(0x7f); mouse_runtime_poll();
+  retry_reset();
+  negotiate_to_read_id();
   receive(0xfa); receive(0x7f); mouse_runtime_poll();
   finish_basic_fallback();
 
   // RESEND repeats the parameter itself, with bounded retries and fallback.
   initialize_to_read_id();
-  receive(0xfe); mouse_runtime_poll(); assert(sent.back() == 0xf2);
-  receive(0xfe); mouse_runtime_poll(); assert(sent.back() == 0xf2);
+  receive(0xfe); poll_after_response(); assert(sent.back() == 0xf2);
+  receive(0xfe); poll_after_response(); assert(sent.back() == 0xf2);
   receive(0xfe); mouse_runtime_poll();
+  retry_reset();
+  negotiate_to_read_id();
+  receive(0xfc); mouse_runtime_poll();
   finish_basic_fallback();
   // Reconnect rearms wheel detection for a newly attached wheel mouse.
-  mouse_runtime_reconnect(); mouse_runtime_poll();
-  receive(0xfa); receive(0xaa); receive(0); mouse_runtime_poll();
-  ack_expect(0xf3); ack_expect(200);
-  receive(0xfe); mouse_runtime_poll(); assert(sent.back() == 200);
+  mouse_runtime_reconnect();
+  poll_at(fake_now + 200u);
+  assert(sent.back() == 0xff);
+  receive(0xfa); receive(0xaa); receive(0); poll_after_response();
+  assert(sent.back() == 0xf3);
+  ack_expect(200);
+  receive(0xfe); poll_after_response(); assert(sent.back() == 200);
   ack_expect(0xf3); // The rate index advances only after ACK.
+  receive(0xfc); mouse_runtime_poll();
+  retry_reset();
+  negotiate_to_read_id();
   receive(0xfc); mouse_runtime_poll();
   finish_basic_fallback();
 
-  // A wire failure during optional setup also takes the known-format fallback.
+  // A wire failure enabling reports must renegotiate before giving up the wheel.
   initialize_to_read_id();
-  receive(0xfa); receive(3); wire_ok = false; mouse_runtime_poll();
-  assert(sent.back() == 0xf3);
-  finish_basic_fallback();
+  receive(0xfa); receive(3); wire_ok = false; poll_after_response();
+  assert(sent.back() == 0xf4);
+  retry_reset();
+  negotiate_to_read_id();
+  reply_with_id(4);
+  receive(0xfa); mouse_runtime_poll();
+  receive(0x08, true); receive(0); receive(0); receive(0x11);
+  assert(snapshot().connected && snapshot().wheel == 1 && snapshot().buttons == 8u);
 
-  // Optional setup on the last reset attempt still gets one basic fallback.
+  reset_runtime(0);
+  poll_at(500000);
+  receive(0xfa); receive(0xaa); receive(0);
+  wire_ok = false;
+  poll_after_response();
+  assert((sent == std::vector<uint8_t>{0xff,0xf3}));
+  retry_reset();
+  receive(0xfa); receive(0xaa); receive(0);
+  wire_ok = false;
+  poll_after_response();
+  finish_basic_fallback();
+  assert((sent == std::vector<uint8_t>{0xff,0xf3,0xff,0xf3,0xff,0xf4}));
+
+  // Optional setup on the last reset attempt still gets a wheel retry and fallback.
   reset_runtime(0);
   wire_ok = false; poll_at(500000); poll_at(2500000);
   wire_ok = true; poll_at(4500000);
   assert(sent.size() == 3 && sent.back() == 0xff);
-  receive(0xfa); receive(0xaa); receive(0); mouse_runtime_poll();
-  ack_expect(0xf3);
+  receive(0xfa); receive(0xaa); receive(0); poll_after_response();
+  assert(sent.back() == 0xf3);
+  receive(0xfc); mouse_runtime_poll();
+  retry_reset();
+  negotiate_to_read_id();
   receive(0xfc); mouse_runtime_poll();
   finish_basic_fallback();
 
@@ -241,8 +307,42 @@ int main()
   fake_now = 0xffffff00u;
   receive(0xfa); mouse_runtime_poll();
   const auto before_timeout = sent.size();
-  poll_at(fake_now + 249999u); assert(sent.size() == before_timeout);
-  poll_at(fake_now + 1u); finish_basic_fallback();
+  poll_at(fake_now + 499999u); assert(sent.size() == before_timeout);
+  poll_at(fake_now + 1u); retry_reset();
+  negotiate_to_read_id();
+  reply_with_id(3);
+
+  // Complete power-on BAT and ID just after the reset deadline. The host
+  // must leave the response intact and negotiate without a redundant Reset.
+  reset_runtime(0);
+  poll_at(499000);
+  receive(0xaa);
+  poll_at(500000);
+  assert(sent.empty());
+  receive(0);
+  poll_after_response();
+  assert((sent == std::vector<uint8_t>{0xf3}));
+  for(uint8_t command : {200, 0xf3, 100, 0xf3, 80, 0xf2}) ack_expect(command);
+  reply_with_id(3);
+  receive(0xfa); mouse_runtime_poll();
+  assert(snapshot().connected);
+  receive(0x08); receive(5); receive(0); receive(1);
+  assert(snapshot().reports == 1 && snapshot().x == 325 && snapshot().wheel == 1);
+
+  // An isolated BAT byte delays Reset only for the bounded ID window.
+  reset_runtime(0);
+  poll_at(499000);
+  receive(0xaa); mouse_runtime_poll();
+  poll_at(999699);
+  assert(sent.empty());
+  poll_at(999700);
+  assert((sent == std::vector<uint8_t>{0xff}));
+
+  // A mouse can finish a successful Reset without a separate FA reply.
+  reset_runtime(0);
+  poll_at(500000);
+  receive(0xaa); receive(0); poll_after_response();
+  assert((sent == std::vector<uint8_t>{0xff, 0xf3}));
 
   // Absent mouse: one bounded TX attempt, followed by a two-second retry gap.
   reset_runtime(0);
@@ -263,19 +363,26 @@ int main()
   assert(sent.size() == 3); // Arbitrary input cannot continually rearm probes.
   receive(0xaa); receive(0x00);
   wire_ok = true;
-  mouse_runtime_poll();
-  assert(sent.size() == 4 && sent.back() == 0xff);
+  poll_after_response();
+  assert(sent.size() == 4 && sent.back() == 0xf3);
 
-  // Manual reconnect is available for devices without a power-on announcement.
-  mouse_runtime_reconnect();
+  // USB serial can request a basic reconnect without transmitting on Core 0.
+  mouse_runtime_reconnect(true);
+  assert(sent.size() == 4);
   mouse_runtime_poll();
   assert(sent.size() == 5 && sent.back() == 0xff);
+  receive(0xfa); receive(0xaa); receive(0); poll_after_response();
+  assert(sent.size() == 6 && sent.back() == 0xf4);
+  receive(0xfa); mouse_runtime_poll();
+  assert(snapshot().connected);
+  receive(0x09); receive(4); receive(0);
+  assert(snapshot().buttons == 1 && snapshot().reports == 1 && snapshot().x == 324);
 
   // Mouse RESEND is bounded to two immediate retries per command.
   reset_runtime(10000000);
   poll_at(10500000);
-  receive(0xfe); mouse_runtime_poll();
-  receive(0xfe); mouse_runtime_poll();
+  receive(0xfe); poll_after_response();
+  receive(0xfe); poll_after_response();
   assert(sent.size() == 3);
   receive(0xfe); mouse_runtime_poll();
   assert(sent.size() == 3 && !snapshot().connected);
@@ -283,9 +390,9 @@ int main()
   // Missing ACK and invalid response frames also recover without spinning.
   reset_runtime(20000000);
   poll_at(20500000);
-  poll_at(20750000);
+  poll_at(21000000);
   assert(sent.size() == 1);
-  poll_at(22750000);
+  poll_at(23000000);
   assert(sent.size() == 2);
   mouse_runtime_receive(0, false, false);
   mouse_runtime_poll();

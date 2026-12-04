@@ -348,7 +348,16 @@ NarmStatus narm_decode_header(const NarmReader &reader,
     return fail(diagnostic, NARM_ERR_MAGIC, 0x00u, header.magic);
   }
 
-  for (uint32_t i = 0x88u; i < NARM_HEADER_BYTES_V1; ++i)
+  const bool fast_sections = (header.flags & NARM_FLAG_FAST_SECTIONS) != 0u;
+  if (fast_sections)
+  {
+    header.fast_text_file_offset = read_le32(raw + 0x88);
+    header.fast_text_bytes = read_le32(raw + 0x8c);
+    header.fast_data_file_offset = read_le32(raw + 0x90);
+    header.fast_data_bytes = read_le32(raw + 0x94);
+    header.fast_bss_bytes = read_le32(raw + 0x98);
+  }
+  for (uint32_t i = fast_sections ? 0x9cu : 0x88u; i < NARM_HEADER_BYTES_V1; ++i)
   {
     if (raw[i] != 0)
     {
@@ -386,7 +395,10 @@ NarmStatus narm_read_relocation(const NarmReader &reader,
   relocation.patch_data_offset = read_le32(raw + 0);
   relocation.target_addend = read_le32(raw + 4);
   relocation.type = read_le16(raw + 8);
-  if (read_le16(raw + 10) != 0)
+  relocation.flags = read_le16(raw + 10);
+  const uint16_t allowed_flags = (header.flags & NARM_FLAG_FAST_SECTIONS)
+                                   ? NARM_RELOC_PATCH_FAST_DATA : 0u;
+  if ((relocation.flags & ~allowed_flags) != 0u)
   {
     return NARM_ERR_RELOCATION;
   }
@@ -486,6 +498,10 @@ NarmStatus narm_validate_image(const NarmReader &reader,
   {
     return fail(diagnostic, NARM_ERR_FORMAT, 0x06u, header.format_major);
   }
+  if ((header.flags & NARM_FLAG_FAST_SECTIONS) != 0u && header.format_minor != NARM_FORMAT_MINOR)
+  {
+    return fail(diagnostic, NARM_ERR_FORMAT, 0x07u, header.format_minor);
+  }
   if (header.machine != policy.machine)
   {
     return fail(diagnostic, NARM_ERR_MACHINE, 0x0cu, header.machine);
@@ -542,6 +558,15 @@ NarmStatus narm_validate_image(const NarmReader &reader,
   {
     return fail(diagnostic, NARM_ERR_SIZE, 0x20u, header.text_bytes);
   }
+  if ((header.fast_text_bytes & 1u) != 0u ||
+      header.fast_text_bytes > policy.max_text_bytes - header.text_bytes)
+  {
+    return fail(diagnostic, NARM_ERR_SIZE, 0x8cu, header.fast_text_bytes);
+  }
+  if ((header.fast_data_bytes & 7u) != 0u)
+  {
+    return fail(diagnostic, NARM_ERR_ALIGNMENT, 0x94u, header.fast_data_bytes);
+  }
   if (header.stack_bytes < 256u || (header.stack_bytes & 7u) != 0 ||
       header.stack_bytes > policy.max_stack_bytes ||
       header.heap_bytes > policy.max_heap_bytes)
@@ -575,13 +600,15 @@ NarmStatus narm_validate_image(const NarmReader &reader,
   {
     return fail(diagnostic, NARM_ERR_LAYOUT, 0x4cu, header.heap_bytes);
   }
-  if (policy.max_data_arena_bytes != 0u &&
-      layout.data_arena_bytes > policy.max_data_arena_bytes)
+  uint32_t all_data_bytes = 0;
+  if (!add_u32(header.fast_data_bytes, header.fast_bss_bytes, layout.fast_data_arena_bytes) ||
+      !add_u32(layout.data_arena_bytes, layout.fast_data_arena_bytes, all_data_bytes) ||
+      (policy.max_data_arena_bytes != 0u && all_data_bytes > policy.max_data_arena_bytes))
   {
     return fail(diagnostic, NARM_ERR_SIZE, 0x40u, layout.data_arena_bytes);
   }
   uint32_t text_and_data = 0;
-  if (!add_u32(header.text_bytes, layout.data_arena_bytes, text_and_data) ||
+  if (!add_u32(header.text_bytes + header.fast_text_bytes, all_data_bytes, text_and_data) ||
       !add_u32(text_and_data, header.stack_bytes, layout.total_allocation_bytes))
   {
     return fail(diagnostic, NARM_ERR_SIZE, 0x14u, UINT32_MAX);
@@ -595,7 +622,7 @@ NarmStatus narm_validate_image(const NarmReader &reader,
     return fail(diagnostic, NARM_ERR_LAYOUT, 0x54u, header.reloc_count);
   }
 
-  FileRange ranges[6] = {};
+  FileRange ranges[8] = {};
   uint32_t range_count = 0;
   if (!add_file_range(ranges, range_count, header.text_file_offset,
                       header.text_bytes, header.header_bytes, header.file_bytes,
@@ -606,6 +633,12 @@ NarmStatus narm_validate_image(const NarmReader &reader,
       !add_file_range(ranges, range_count, header.data_file_offset,
                       header.data_bytes, header.header_bytes, header.file_bytes,
                       0x34u, diagnostic) ||
+      !add_file_range(ranges, range_count, header.fast_text_file_offset,
+                      header.fast_text_bytes, header.header_bytes, header.file_bytes,
+                      0x88u, diagnostic) ||
+      !add_file_range(ranges, range_count, header.fast_data_file_offset,
+                      header.fast_data_bytes, header.header_bytes, header.file_bytes,
+                      0x90u, diagnostic) ||
       !add_file_range(ranges, range_count, header.reloc_file_offset,
                       reloc_bytes, header.header_bytes, header.file_bytes,
                       0x50u, diagnostic) ||
@@ -660,12 +693,13 @@ NarmStatus narm_validate_image(const NarmReader &reader,
                   0x50u, i);
     }
 
-    bool patch_in_data = range_contains_word(layout.data_runtime_offset,
-                                             header.data_bytes,
-                                             relocation.patch_data_offset);
-    bool patch_in_bss = range_contains_word(layout.bss_runtime_offset,
-                                            header.bss_bytes,
+    const bool patch_fast = (relocation.flags & NARM_RELOC_PATCH_FAST_DATA) != 0u;
+    bool patch_in_data = range_contains_word(patch_fast ? 0u : layout.data_runtime_offset,
+                                            patch_fast ? header.fast_data_bytes : header.data_bytes,
                                             relocation.patch_data_offset);
+    bool patch_in_bss = range_contains_word(patch_fast ? header.fast_data_bytes : layout.bss_runtime_offset,
+                                           patch_fast ? header.fast_bss_bytes : header.bss_bytes,
+                                           relocation.patch_data_offset);
     if (!patch_in_data && !patch_in_bss)
     {
       return fail(diagnostic, NARM_ERR_RELOCATION, 0x50u, i);
@@ -676,14 +710,18 @@ NarmStatus narm_validate_image(const NarmReader &reader,
       case NARM_RELOC_NONE:
         break;
       case NARM_RELOC_DATA_PTR32:
-        if (relocation.target_addend >= layout.data_arena_bytes)
+      case NARM_RELOC_FAST_DATA_PTR32:
+        if (relocation.target_addend >= (relocation.type == NARM_RELOC_FAST_DATA_PTR32
+                                         ? layout.fast_data_arena_bytes : layout.data_arena_bytes))
         {
           return fail(diagnostic, NARM_ERR_RELOCATION, 0x50u, i);
         }
         break;
       case NARM_RELOC_TEXT_PTR32:
       case NARM_RELOC_THUMB_FUNC32:
-        if (relocation.target_addend >= header.text_bytes ||
+      case NARM_RELOC_FAST_THUMB_FUNC32:
+        if (relocation.target_addend >= (relocation.type == NARM_RELOC_FAST_THUMB_FUNC32
+                                         ? header.fast_text_bytes : header.text_bytes) ||
             (relocation.target_addend & 1u) != 0)
         {
           return fail(diagnostic, NARM_ERR_RELOCATION, 0x50u, i);

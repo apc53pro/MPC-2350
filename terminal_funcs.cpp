@@ -2,7 +2,6 @@
 #include "globals.h"
 #include "terminal.h"
 #include "terminal_funcs.h"
-#include "mms.h"
 #include "program_runtime.h"
 #include "SDmgr.h"
 #include <FatFS.h>
@@ -11,6 +10,7 @@
 #include "usb_storage_mode.h"
 #include "ps2_keyboard_driver.h"
 #include "ps2_pio_transport.h"
+#include "mouse_runtime.h"
 #include "keyboard_runtime.h"
 
 // Read-only PS/2 input snapshot over USB Serial: Core 1 decode progress,
@@ -54,281 +54,53 @@ static void print_ps2_status()
     Serial.print(" tx="); Serial.print(d.transmitting);
     Serial.print(" recovering="); Serial.println(d.recovering);
   }
+  MouseState mouse;
+  mouse_runtime_get_state(mouse);
+  Serial.print("PS2 MOUSE: connected="); Serial.print(mouse.connected);
+  Serial.print(" reports="); Serial.print(mouse.reports);
+  Serial.print(" x="); Serial.print(mouse.x);
+  Serial.print(" y="); Serial.print(mouse.y);
+  Serial.print(" buttons=0x"); Serial.println(mouse.buttons, HEX);
+  MouseTraceSnapshot trace;
+  if(!mouse_runtime_get_trace(trace))
+  {
+    Serial.println("PS2 MOUSE MOTION: busy");
+    return;
+  }
+  static MouseMotionTrace previous = {};
+  static uint32_t previous_invalid = 0;
+  const MouseMotionTrace &motion = trace.motion;
+  const uint32_t jumps = motion.jumps - previous.jumps;
+  Serial.print("PS2 MOUSE MOTION: right="); Serial.print(motion.right - previous.right);
+  Serial.print(" left="); Serial.print(motion.left - previous.left);
+  Serial.print(" down="); Serial.print(motion.down - previous.down);
+  Serial.print(" up="); Serial.print(motion.up - previous.up);
+  Serial.print(" invalid="); Serial.print(trace.invalid - previous_invalid);
+  Serial.print(" overflow="); Serial.print(motion.overflows - previous.overflows);
+  Serial.print(" jumps="); Serial.print(jumps);
+  if(jumps)
+  {
+    Serial.print(" last_jump=0x"); Serial.print(motion.last_jump_raw, HEX);
+    Serial.print(" id="); Serial.print(motion.last_jump_id);
+  }
+  Serial.println();
+  previous = motion;
+  previous_invalid = trace.invalid;
 }
 
 String line;
-uint32_t errors = 0;
-String errorMessage;
 
-int precedenceCheck(char op)
+// The longest command (SELECT_PROG_* "name") uses four tokens; the limit only
+// bounds the array against long input lines.
+static constexpr uint8_t kMaxTokens = 8;
+static String tokens[kMaxTokens];
+static uint8_t tokenTreeSize = 0;
+
+static bool isValidSymbol(char ch)
 {
-  if(op == '+')
-  {
-    return 2;
-  }else if(op == '-')
-  {
-    return 2;
-  }else if(op == '*')
-  {
-    return 3;
-  }else if(op == '/')
-  {
-    return 3;
-  }
+  static const char symbols[] = "[]();-=_+{}\\/!@#$%^&*:,><'\"|?`~.";
 
-  return -1;
-}
-
-int minZero(int n)
-{
-  if(n < 0)
-  {
-    return 0;
-  }else
-  {
-    return n;
-  }
-}
-
-double mathsSolver(String expr)
-{
-  expr.trim();
-
-  int lastTokenType = -1;
-  char lastToken;
-
-  bool negateNum = false;
-
-  int exprPtr = 0;
-
-  String outStack[100];
-  int outStackPtr = 0;
-
-  String opStack[100];
-  int opStackPtr = 0;
-
-  while(exprPtr < (expr.length() ))
-  {
-    char op = expr.charAt(exprPtr);
-
-    if(op == ' ')
-    {
-      exprPtr++;
-    }else if(isDigit(op) || isAlpha(op))
-    {
-      lastToken = '$';
-      bool alphaIncluded = false;
-
-      if(lastTokenType == 0)
-      {
-        //Serial.print("\nInvalid Expression.");
-        return -11;
-      }
-
-      lastTokenType = 0;
-
-      int pCount = 0;
-
-      while(isDigit(op) || op == '.' || isAlpha(op))
-      {
-        if(isAlpha(op))
-        {
-          alphaIncluded = true;
-        }
-
-        if(op == '.')
-        {
-          pCount++;
-        }
-
-        outStack[outStackPtr] = outStack[outStackPtr] + String(op); 
-        exprPtr++;
-        op = expr.charAt(exprPtr);
-      }
-
-      if(pCount > 1 && alphaIncluded == false)
-      {
-        //Serial.print("\nInvalid Number: ");
-        
-        //Serial.print(outStack[outStackPtr]);
-        return -2;
-      }
-
-      if(pCount > 0 && alphaIncluded == true)
-      {
-        //Serial.print("\nInvalid Variable: ");
-        
-        //Serial.print(outStack[outStackPtr]);
-        return -3;
-      }
-
-      if(outStack[outStackPtr].length() > 8 && alphaIncluded == true)
-      {
-        //Serial.print("\nInvalid Variable: ");
-        
-        //Serial.print(outStack[outStackPtr]);
-        return -4;
-      }
-
-      if(alphaIncluded == true && negateNum == true)
-      {
-        //errors++;
-
-        //errorMessage = "Invalid Expression: missplaced minus before variable.";
-        
-        return -5;
-      }
-
-      /*if(CHECK_VARIABLE_EXISTS(outStack[outStackPtr], "NULL") == -1 && alphaIncluded == true) //MAYBE WILL USE THIS LOGIC IN THE FUTURE AFTER DELETING THE OLD MEMORY MANAGEMENT SYSTEM?
-      {
-        //Serial.print("\nVariable does not exist: ");
-        
-        //Serial.print(outStack[outStackPtr]);
-        return -6;
-      }*/
-
-      /*if(alphaIncluded == true)//MAYBE WILL USE THIS LOGIC IN THE FUTURE AFTER DELETING THE OLD MEMORY MANAGEMENT SYSTEM?
-      {
-        
-        outStack[outStackPtr] = String(READ_VARIABLE(outStack[outStackPtr], -1));
-        
-      }else*/ if(negateNum == true)
-      {
-        outStack[outStackPtr] = String(outStack[outStackPtr].toDouble() * -1);
-      }
-      
-      negateNum = false;
-      outStackPtr++;
-    }else if(op == '(')
-    {
-      opStack[opStackPtr] = String(op);
-      
-      opStackPtr++;
-      exprPtr++;
-    }else if(op == ')')
-    {
-      if(lastTokenType == 1)
-      {
-        //Serial.print("\nInvalid Expression.");
-        return -7;
-      }
-
-      opStackPtr--;
-      while(opStack[opStackPtr].charAt(0) != '(')
-      {
-        outStack[outStackPtr] += opStack[opStackPtr];
-
-        outStackPtr++;
-
-        opStackPtr--;
-      }
-
-      exprPtr++;
-
-    }else if(op == '+' || op == '/' || op == '-' || op == '*')
-    {
-      if(lastTokenType == 1 && lastToken == '*' && op != '-' || lastTokenType == 1 && lastToken != '*')
-      {
-        //Serial.print("\nInvalid Expression.");
-        return -8;
-      }
-
-      if(lastTokenType == -1 && op != '-')
-      {
-        //Serial.print("\nInvalid Expression.");
-        return -9;
-      }
-
-      if(lastToken == '*' && op == '-' || op == '-' && lastTokenType == -1)
-      {
-        negateNum = true;
-        exprPtr++;
-      }else
-      {
-        lastTokenType = 1;
-
-        if(precedenceCheck(opStack[minZero(opStackPtr-1)].charAt(0)) >= precedenceCheck(op))
-        { 
-          opStackPtr = minZero(opStackPtr-1);
-          while(precedenceCheck(opStack[opStackPtr].charAt(0)) >= precedenceCheck(op))
-          {
-            outStack[outStackPtr] = opStack[opStackPtr];
-
-            outStackPtr++;
-            opStackPtr--;
-          }
-          
-          opStackPtr++;
-        }
-        
-        lastToken = op;
-        opStack[opStackPtr] = String(op);
-        opStackPtr++;
-        exprPtr++;
-      }
-      
-    }else
-    {
-      //Serial.print("\nInvalid Expression.");
-      return -10;
-    }
-    
-  }
-
-  opStackPtr--;
-  while(opStackPtr > -1)
-  {
-    outStack[outStackPtr] += opStack[opStackPtr];
-
-    outStackPtr++;
-
-    opStackPtr--;
-  }
-
-  String solvStack[100];
-  int solvStackPtr = 0;
-
-  for(int i = 0; i < outStackPtr; i++)
-  {
-    if(isDigit(outStack[i].charAt(1)) && outStack[i].charAt(0) == '-' || isDigit(outStack[i].charAt(0)))
-    {
-      solvStack[solvStackPtr] += outStack[i];
-      solvStackPtr++;
-    }else if(outStack[i].charAt(0) == '+' || outStack[i].charAt(0) == '/' || outStack[i].charAt(0) == '-' || outStack[i].charAt(0) == '*')
-    {
-      if(outStack[i].charAt(0) == '+')
-      {
-        solvStack[solvStackPtr-2] = String(solvStack[solvStackPtr-2].toDouble() + solvStack[solvStackPtr-1].toDouble());
-      }else if(outStack[i].charAt(0) == '-')
-      {
-        solvStack[solvStackPtr-2] = String(solvStack[solvStackPtr-2].toDouble() - solvStack[solvStackPtr-1].toDouble());
-      }else if(outStack[i].charAt(0) == '*')
-      {
-        solvStack[solvStackPtr-2] = String(solvStack[solvStackPtr-2].toDouble() * solvStack[solvStackPtr-1].toDouble());
-      }else if(outStack[i].charAt(0) == '/')
-      {
-        solvStack[solvStackPtr-2] = String(solvStack[solvStackPtr-2].toDouble() / solvStack[solvStackPtr-1].toDouble());
-      }
-
-      solvStack[solvStackPtr-1] = "";
-
-      solvStackPtr = solvStackPtr - 1;
-    }
-  }
-  
-  return solvStack[0].toDouble();
-}
-
-static String tokens[100];
-static uint8_t tokenTypes[100];
-
-uint8_t tokenTreeSize;
-
-bool isValidSymbol(char ch)
-{
-  char symbols[32] = {'['   ,     ']'     ,   '('    ,    ')'   ,   ';'    ,   '-'   ,    '='    ,   '_'   ,    '+'   ,   '{'   ,   '}'    ,   '\\'   ,   '/'   ,   '!'   ,   '@'  ,   '#'  ,   '$'   ,   '%'   ,   '^'   ,   '&'   ,   '*'   ,   ':'   ,   ','   ,   '>'    ,    '<'   ,   '\''   ,    '\"'   ,   '|'   ,  '?'    ,  '`'    ,  '~'    ,  '.'};
-
-  for(int i = 0; i < 32; i++)
+  for(unsigned i = 0; i + 1 < sizeof(symbols); i++)
   {
     if(ch == symbols[i])
     {
@@ -338,139 +110,107 @@ bool isValidSymbol(char ch)
   return false;
 }
 
-uint8_t codeTokenizer(String code)
+static bool isWordChar(char ch)
 {
-  for(int i = 0; i < tokenTreeSize; i++)
+  return isAlpha(ch) || isDigit(ch) || ch == '.' || ch == '_';
+}
+
+// Splits a command line into tokens[]. Returns false, with the tokens found so
+// far, when the line holds more than kMaxTokens tokens.
+static bool codeTokenizer(String code)
+{
+  for(uint8_t i = 0; i < tokenTreeSize; i++)
   {
     tokens[i] = "";
   }
 
   code.trim();
   tokenTreeSize = 0;
-  
-  int codePtr = 0;
-  uint8_t tokenPtr = 0;
 
+  unsigned codePtr = 0;
   bool openQuotation = false;
-
-  bool alphaIncluded = false;
 
   while(codePtr < code.length())
   {
-    if(code.charAt(codePtr) == ' ' && openQuotation == false || code.charAt(codePtr) == '\n' && openQuotation == false || code.charAt(codePtr) == '\t' && openQuotation == false)
+    const char c = code.charAt(codePtr);
+
+    if(!openQuotation && (c == ' ' || c == '\n' || c == '\t'))
     {
       codePtr++;
-    }else if(code.charAt(codePtr) == '\"')
-    {
-      openQuotation = !openQuotation;
-
-      tokenTreeSize++;
-      tokens[tokenPtr] = String(code.charAt(codePtr));
-      tokenPtr++;
-      codePtr++;
-    }else if(openQuotation == true)
-    {
-      while(code.charAt(codePtr) != '\"' && codePtr < code.length())
-      {
-        tokens[tokenPtr] += String(code.charAt(codePtr));
-        codePtr++;
-      }
-
-      tokenTreeSize++;
-      tokenPtr++;
-    }else if(isValidSymbol(code.charAt(codePtr)))
-    {
-
-      tokenTreeSize++;
-      tokens[tokenPtr] = String(code.charAt(codePtr));
-      tokenPtr++;
-      codePtr++;
-      
-    }else if(isAlpha(code.charAt(codePtr)) || isDigit(code.charAt(codePtr)) || code.charAt(codePtr) == '.' || code.charAt(codePtr) == '_')
-    {
-      while(isAlpha(code.charAt(codePtr)) || isDigit(code.charAt(codePtr)) || code.charAt(codePtr) == '.' || code.charAt(codePtr) == '_')
-      {
-        tokens[tokenPtr] += String(code.charAt(codePtr));
-        codePtr++;
-      }
-      
-      tokenTreeSize++;
-      tokenPtr++;
-    }else
-    {
-      return -1;
+      continue;
     }
 
+    if(tokenTreeSize == kMaxTokens)
+    {
+      return false;
+    }
+
+    if(c == '\"')
+    {
+      openQuotation = !openQuotation;
+      tokens[tokenTreeSize++] = String(c);
+      codePtr++;
+    }else if(openQuotation)
+    {
+      while(codePtr < code.length() && code.charAt(codePtr) != '\"')
+      {
+        tokens[tokenTreeSize] += code.charAt(codePtr);
+        codePtr++;
+      }
+      tokenTreeSize++;
+    }else if(isValidSymbol(c))
+    {
+      tokens[tokenTreeSize++] = String(c);
+      codePtr++;
+    }else if(isWordChar(c))
+    {
+      while(codePtr < code.length() && isWordChar(code.charAt(codePtr)))
+      {
+        tokens[tokenTreeSize] += code.charAt(codePtr);
+        codePtr++;
+      }
+      tokenTreeSize++;
+    }else
+    {
+      // An unsupported character ends the command at the tokens before it.
+      break;
+    }
   }
 
-  if(openQuotation == true)
+  if(openQuotation)
   {
     Serial.print("\nCode is fucked because of missing double quotes.");
   }
 
-  return 0;
+  return true;
 }
 
 char gridBuffer_char[40][60];
 
-
 int char_grid_buffer_V_draw_offset = 0;
-
-int variableFormatValidator(String varName)
-{
-  varName.trim();
-
-  if(varName.length() > 8)
-  {
-    return -1;
-  }
-
-  bool letterFirst = false;
-
-  for(int i = 0; i < varName.length(); i++)
-  {
-    if(isDigit(varName.charAt(i)) == false && isAlpha(varName.charAt(i)) == false && varName.charAt(i) != '_')
-    {
-      return -2;
-    }
-
-    if(isDigit(varName.charAt(i)) && letterFirst == false)
-    {
-      return -3;
-    }
-
-    if(isAlpha(varName.charAt(0)) || varName.charAt(0) == '_')
-    {
-      letterFirst = true;
-    }
-  }
-
-  return 1;
-}
-
-int8_t varTypeLUT(String varType)
-{
-  String varTypes[11] = {"DOUBLE", "UINT64_T", "INT64_T", "UINT32_T", "INT32_T", "UINT16_T", "INT16_T", "UINT8_T", "INT8_T", "BOOL", "CHAR"};
-
-  for(int i = 0; i < 11; i++)
-  {
-    if(varType == varTypes[i])
-    {
-      return i;
-    }
-  }
-
-  return -1;
-}
 
 static String selected_program;
 static bool program_selected = false;
-bool sdprog = false;
+static bool sdprog = false;
+
 int8_t terminal_funcs(String code)
 {
   code.trim();
-  //code.toUpperCase();
-  codeTokenizer(code);
+  if(!codeTokenizer(code))
+  {
+    echo_message("=>COMMAND TOO LONG (MAX " + String(kMaxTokens) + " PARTS)");
+    return 1;
+  }
+
+  // GPU commands drive the bus that a focused program is using. USB serial
+  // commands arrive whatever has focus, so accept them only at the terminal.
+  // GPU_STATUS reads pins and client state only and stays available.
+  if(tokens[0].startsWith("GPU_") && tokens[0] != "GPU_STATUS" &&
+     !native_terminal_has_focus())
+  {
+    Serial.println("GPU: return to the terminal before using GPU commands.");
+    return 1;
+  }
 
   if(tokens[0] == "GPU_RESET" && tokenTreeSize == 1)
   {
@@ -478,6 +218,20 @@ int8_t terminal_funcs(String code)
   }else if(tokens[0] == "GPU_STATUS" && tokenTreeSize == 1)
   {
     gpu_display_diagnostics();
+  }else if(tokens[0] == "GPU_CLOCK")
+  {
+    const char *text = tokenTreeSize == 2 ? tokens[1].c_str() : "";
+    uint32_t requested_hz = 0;
+    bool valid = *text != '\0';
+    for (; valid && *text; ++text) {
+      if (*text < '0' || *text > '9' || requested_hz > 2500000u) valid = false;
+      else requested_hz = requested_hz * 10u + (uint32_t)(*text - '0');
+    }
+    if (!valid || requested_hz < 250000u || requested_hz > 25000000u)
+      echo_message("=>USAGE: GPU_CLOCK <250000..25000000 HZ>");
+    else
+      echo_message(gpu_display_trial_clock(requested_hz)
+        ? "=>GPU CLOCK ACTIVE" : "=>GPU CLOCK TRIAL FAILED; CHECK USB SERIAL");
   }else if(tokens[0] == "GPU_PROBE" && tokenTreeSize == 1)
   {
     gpu_display_probe();
@@ -490,6 +244,11 @@ int8_t terminal_funcs(String code)
   }else if(tokens[0] == "PS2_STATUS" && tokenTreeSize == 1)
   {
     print_ps2_status();
+  }else if(tokens[0] == "MOUSE_RECONNECT" &&
+           (tokenTreeSize == 1 || (tokenTreeSize == 2 && tokens[1] == "BASIC")))
+  {
+    mouse_runtime_reconnect(tokenTreeSize == 2);
+    Serial.println("PS2 MOUSE: reconnect queued");
   }else if(tokens[0] == "GPU_REGS" && tokenTreeSize == 1)
   {
     gpu_display_regs();
@@ -607,7 +366,7 @@ int8_t terminal_funcs(String code)
 
   }else if(tokens[0] == "SELECT_PROG_SD" && tokens[1] == "\"" && tokens[3] == "\"" && tokenTreeSize == 4)
   {
-    sdprog = true;
+    // A failed selection keeps the previous one, including its storage.
     if(tokens[2].endsWith(".narm"))
     {
       SdBusGuard sdBusGuard;
@@ -617,20 +376,20 @@ int8_t terminal_funcs(String code)
         echo_message("");
         return 1;
       }
-      
+
       FirmwareFile sdFile = SD.open(tokens[2].c_str(), FIRMWARE_FILE_READ);
-      selected_program = tokens[2];
-      
+
       if(sdFile == true)
       {
+        selected_program = tokens[2];
+        sdprog = true;
         program_selected = true;
-        
 
         echo_message("=>SELECTED PROGRAM \"" + selected_program + "\"");
         echo_message("");
-      }else 
+      }else
       {
-        echo_message("=>NO FILE NAMED \"" + selected_program + "\" FOUND IN SD.");
+        echo_message("=>NO FILE NAMED \"" + tokens[2] + "\" FOUND IN SD.");
         echo_message("");
       }
 
@@ -643,7 +402,7 @@ int8_t terminal_funcs(String code)
 
   }else if(tokens[0] == "SELECT_PROG_FS" && tokens[1] == "\"" && tokens[3] == "\"" && tokenTreeSize == 4)
   {
-    sdprog = false;
+    // A failed selection keeps the previous one, including its storage.
     if (tokens[2].endsWith(".narm"))
     {
       String filePath = tokens[2];
@@ -664,17 +423,17 @@ int8_t terminal_funcs(String code)
 
       File fsFile = FatFS.open(filePath, "r");
 
-      selected_program = tokens[2];
-
       if (fsFile)
       {
+        selected_program = tokens[2];
+        sdprog = false;
         program_selected = true;
 
         echo_message("=>SELECTED PROGRAM \"" + selected_program + "\"");
         echo_message("");
       }else
       {
-        echo_message("=>NO FILE NAMED \"" + selected_program + "\" FOUND IN FS.");
+        echo_message("=>NO FILE NAMED \"" + tokens[2] + "\" FOUND IN FS.");
         echo_message("");
       }
 
@@ -810,72 +569,70 @@ int8_t terminal_funcs(String code)
     echo_message(validMode && native_task_set_mode((uint32_t)tokens[2].toInt(), mode)
                    ? "=>TASK MODE CHANGED." : "=>INVALID TASK OR MODE.");
 
-  }else if(tokens[0] == "CLR" && tokenTreeSize == 1) // 
+  }else if(tokens[0] == "CLR" && tokenTreeSize == 1)
   {
     memset(gridBuffer_char, ' ', sizeof(gridBuffer_char));
     terminal_aspects.cur.locationX = leftBorder;
     terminal_aspects.cur.locationY = 0;
     char_grid_buffer_V_draw_offset = 0;
     echo_message("====== UNNAMED RP2350 COMPUTER");
-    echo_message("====== SYSTEM MEMORY: " + String((float)(memory_size*4)/(float)1000) + "KB");
     echo_message("====== PRIMARY RUNTIME: NARM");
     echo_message("");
-  
 
-  }else if(tokens[0] == "SYS_MEM" && tokenTreeSize == 1) // 
-  {
-    echo_message("=>PARTITIONS:");
-    int used_sys_mem = 0;
-
-    for(int i = 0; i < partition_amount; i++)
-    {
-      if(partitions[i].partition_type != VACANT)
-      {
-        int current_partition_size = ((partitions[i].end_addr - partitions[i].start_addr + 1) * 4);
-        echo_message("   " + partitions[i].partition_name + " ; SIZE: " + String((float)current_partition_size/(float)1000) + "KB");
-        used_sys_mem = used_sys_mem + current_partition_size;
-      }
-    }
-
-    echo_message("=>TOTAL USE: " + String((float)used_sys_mem/(float)1000) + "KB OUT OF " + String((float)(memory_size*4)/(float)1000) + "KB");
-  }else if(tokens[0] == "MALLOC" && tokenTreeSize == 3) //
-  {
-    alloc_partition(tokens[1], USER, tokens[2].toInt());
   }else if(tokens[0] == "AUDIO_VOICES" && tokenTreeSize == 1)
   {
-    uint32_t allocated = 0;
-    for(uint8_t voice = 0; voice < AUDIO_VOICE_CHANNELS; ++voice)
+    // Programs with a registered voice table (audio interface 2.0).
+    uint32_t programs = 0, pid = 0, voices = 0, playing = 0, volume = 0;
+    const char *name = nullptr;
+    for(uint32_t slot = 0; slot < NARM_MAX_PROCESSES; ++slot)
     {
-      if(native_audio_voice_reserved(voice)) ++allocated;
+      if(!native_audio_program(slot, pid, name, voices, playing, volume)) continue;
+      ++programs;
+      echo_message("   PID " + String(pid) + " " + String(name) + ": " + String(voices) +
+                   " VOICES, " + String(playing) + " PLAYING, VOLUME " + String(volume) + "%");
     }
-    echo_message("=>" + String(allocated) + " / " +
-                 String((uint32_t)AUDIO_VOICE_CHANNELS) + " AUDIO VOICES ALLOCATED");
-  }else if(tokens[0] == "PLAY_SOUND_SD" && tokens[2] == "\"" && tokens[4] == "\"" &&tokenTreeSize == 5) //
+    echo_message("=>" + String(programs) + " PROGRAMS WITH AUDIO; " +
+                 String(audio_output_underflow_count()) + " UNDERRUNS, " +
+                 String(audio_dropped_voice_count()) + " DROPPED VOICE BLOCKS");
+  }else if(tokens[0] == "AUDIO_VOLUME" && (tokenTreeSize == 2 || tokenTreeSize == 3))
   {
-    echo_message("=>TRYING TO PLAY SOUND.");
-    if(!audio_output_ready())
+    // AUDIO_VOLUME <pid> shows a program's volume; adding a percent sets it
+    // (0..100, the same knob as Alt+F5/F6).
+    const auto parse_unsigned = [](const String &text, uint32_t limit, uint32_t &value)
     {
-      echo_message("=>AUDIO OUTPUT IS NOT READY.");
-    }
-    else if(const long voice = tokens[1].toInt();
-            voice < 0 || voice >= AUDIO_VOICE_CHANNELS)
+      value = 0u;
+      if(text.length() == 0u) return false;
+      for(uint32_t i = 0; i < text.length(); ++i)
+      {
+        const char digit = text.charAt(i);
+        if(digit < '0' || digit > '9') return false;
+        value = value * 10u + (uint32_t)(digit - '0');
+        if(value > limit) return false;
+      }
+      return true;
+    };
+    uint32_t pid = 0u, percent = 0u;
+    if(!parse_unsigned(tokens[1], 0xffffffu, pid) ||
+       (tokenTreeSize == 3 && !parse_unsigned(tokens[2], 100u, percent)))
     {
-      echo_message("=>INVALID AUDIO VOICE.");
-    }
-    else if(native_audio_voice_reserved((uint8_t)voice))
-    {
-      echo_message("=>AUDIO VOICE IS RESERVED BY A PROGRAM.");
-    }
-    else if(play_sound_SD((uint8_t)voice, tokens[3].c_str()))
-    {
-      echo_message("=>SOUND QUEUED ON VOICE " + tokens[1] + ".");
+      echo_message("=>USAGE: AUDIO_VOLUME <PID> [0..100 PERCENT]");
     }
     else
     {
-      echo_message("=>FAILED TO OPEN OR PARSE WAV FILE.");
+      if(tokenTreeSize == 3 && !native_audio_set_program_volume(pid, percent))
+        echo_message("=>NO PROGRAM WITH PID " + String(pid));
+      bool found = false;
+      uint32_t slotPid = 0, voices = 0, playing = 0, volume = 0;
+      const char *name = nullptr;
+      for(uint32_t slot = 0; slot < NARM_MAX_PROCESSES; ++slot)
+      {
+        if(!native_audio_program(slot, slotPid, name, voices, playing, volume) || slotPid != pid) continue;
+        echo_message("=>PID " + String(pid) + " PROGRAM VOLUME " + String(volume) + "%");
+        found = true;
+      }
+      if(!found && tokenTreeSize == 2) echo_message("=>NO AUDIO PROGRAM WITH PID " + String(pid));
     }
-  }
-  
+  }  
 
   return 1;
 }

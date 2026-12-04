@@ -30,9 +30,9 @@ void mouse_runtime_init();
 void mouse_runtime_poll();
 void mouse_runtime_receive(uint8_t byte, bool valid, bool after_idle);
 
-// Optional Core 1 foreground request after rewiring or reconnecting a device
-// that does not announce itself with the normal power-on self-test bytes.
-void mouse_runtime_reconnect();
+// Queue a reconnect from either core. The Core 1 poll owns PS/2 commands.
+// Basic mode skips optional wheel negotiation.
+void mouse_runtime_reconnect(bool basic = false);
 
 // Coherent snapshot for the cursor renderer or other Core 0 consumers.
 // Coordinates are physical 640x480 screen pixels; the cursor hotspot is (0,0).

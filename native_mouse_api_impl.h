@@ -6,7 +6,6 @@
 int32_t native_mouse_check(NativeContextV1 *context)
 {
   if(!valid_native_context(context)) return NARM_SERVICE_ERR_ARGUMENTS;
-  abort_if_stop_requested(context);
   if(!has_capability(context, NARM_CAP_MOUSE)) return NARM_SERVICE_ERR_CAPABILITY;
   return NARM_SERVICE_OK;
 }
