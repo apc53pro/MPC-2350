@@ -1,0 +1,73 @@
+#ifndef CS_DETAIL_TCH
+#define CS_DETAIL_TCH
+
+// Graphics settings (the Esc menu's GRAPHICS tab) and the choice of each
+// car's detail level. No GPU calls: tests/physics_test.c includes it.
+//
+// A car's level follows its size on screen, the way the terrain's levels
+// do: with S = csGfxCarSize (pixels of car length), a car at least S long
+// is drawn at its class's cap (YOUR CAR or OTHER CARS), from S/2 to S one
+// level lower, and below that at LOW. A car moves down a level only below
+// 90% of that level's threshold and up only at 110% of the next one's, so a
+// car near a threshold does not flicker between levels.
+
+#define CS_FOCAL 461.0f            // 55 deg vertical, 70 deg horizontal field of view
+#define CS_NEAR 0.25f
+
+#define CS_LEVEL_LOW 0
+#define CS_LEVEL_MEDIUM 1
+#define CS_LEVEL_HIGH 2
+#define CS_CAR_LENGTH 4.12f        // bumper to bumper (m)
+
+// Defaults. CAR DETAIL: the chase views show the car 299 and 165 px long,
+// so 150 (90% of 165) draws your car at its cap in both.
+#define CS_GFX_MAP_PIXELS 48.0f
+#define CS_GFX_DRAW_DISTANCE 190.0f
+#define CS_GFX_CAR_SIZE 150.0f
+
+float csGfxMapPixels = CS_GFX_MAP_PIXELS;      // MAP DETAIL: coarser terrain once its cells span this many pixels
+float csGfxDrawDistance = CS_GFX_DRAW_DISTANCE; // DRAW DISTANCE (m)
+int csGfxCapPlayer = CS_LEVEL_MEDIUM;          // YOUR CAR
+int csGfxCapOther = CS_LEVEL_MEDIUM;           // OTHER CARS
+float csGfxCarSize = CS_GFX_CAR_SIZE;          // CAR DETAIL: S, pixels of car length
+int csGfxShadows = 1;
+int csGfxChecker = 1;
+
+int csCarLevel[CS_CARS];           // each car's level last frame, -1 before the first
+
+// Projected car length (pixels) at depth distance along the view axis; a
+// car at or behind the camera plane counts as filling the screen.
+float cs_car_pixels(float distance) {
+    if (distance <= CS_NEAR) return 1e9f;
+    return CS_FOCAL * CS_CAR_LENGTH / distance;
+}
+
+// The pixels a car needs for level lv under cap and S = size.
+float cs_level_threshold(int lv, int cap, float size) {
+    if (lv == cap) return size;
+    if (lv == cap - 1) return size * 0.5f;
+    return 0.0f;
+}
+
+// The level of a car pixels long on screen, capped at cap; previous is its
+// level last frame (-1: none).
+int cs_car_level(int cap, int previous, float pixels, float size) {
+    if (cap < CS_LEVEL_LOW) cap = CS_LEVEL_LOW;
+    if (cap > CS_LEVEL_HIGH) cap = CS_LEVEL_HIGH;
+    int lv = previous;
+    if (lv < 0) {
+        lv = cap;
+        while (lv > CS_LEVEL_LOW && pixels < cs_level_threshold(lv, cap, size)) --lv;
+        return lv;
+    }
+    if (lv > cap) lv = cap;
+    while (lv > CS_LEVEL_LOW && pixels < 0.9f * cs_level_threshold(lv, cap, size)) --lv;
+    while (lv < cap && pixels >= 1.1f * cs_level_threshold(lv + 1, cap, size)) ++lv;
+    return lv;
+}
+
+void cs_detail_init() {
+    for (int i = 0; i < CS_CARS; ++i) csCarLevel[i] = -1;
+}
+
+#endif

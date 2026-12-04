@@ -1,0 +1,121 @@
+// demo_3d_engine9_timing.tc - the unchanged demo, with each frame phase timed
+// and shown on screen (averaged over the last 32 frames). Times are tenths of
+// a millisecond (123 = 12.3 ms).
+//
+// Default: pipelined frames, as the demo runs. Frame N+1 is built on the CPU
+// while the GPU renders frame N:
+//   UPD  scene update (input, physics, collision)
+//   CPU  CPU build of frame N+1: culling, clipping, triangle setup, records
+//        (includes any mid-frame pass flush when the record buffer fills)
+//   BIN  binning frame N+1's final pass and building its tile table and
+//        lists (gpu_draw_prepare_frame), still while frame N renders
+//   VBL  reading the reply of frame N-1's PRESENT (sent last iteration):
+//        normally 0, because that swap happened during the work above
+//   WAIT waiting for frame N to finish rendering after that CPU work (fence);
+//        0 when the CPU work took longer than the GPU. Frame N's render
+//        time is about UPD + CPU + BIN + VBL + WAIT.
+//   BUS  gpu_draw_submit_frame(): PRESENT of frame N, then frame N+1's
+//        uploads and pass submit. The GPU runs those uploads while it waits
+//        for vertical blank, and starts frame N+1 at the swap.
+// -DDEMO_SERIAL_FRAMES: the earlier loop (build, bin, submit, wait for the
+// GPU, present), where the row reads GPU: the whole render time of the frame.
+//   REC  records per frame, REF tile references per frame, PAS passes per frame
+// Build: narmcc demo_3d_engine9_timing.tc -I sdk -I <compiler dir> -O3
+
+#define main demo_original_main
+#include "demo_3d_engine9_gpu.tc"
+#undef main
+
+#define T_COUNT 9
+uint tAvg[T_COUNT]; // Fixed point: value * 32, exponential average.
+
+void t_add(int i, uint value) {
+    // avg += (value - avg/32): a 32-frame exponential average, scaled by 32.
+    tAvg[i] = tAvg[i] - (tAvg[i] >> 5) + value;
+}
+
+uint t_get(int i) { return tAvg[i] >> 5; }
+
+void drawStat(const char *label, int row, uint value) {
+    drawHint(label, 4, 40 + row * 12, 0xFF);
+    drawUnsigned(value > 9999u ? 9999u : value, 30, 40 + row * 12, 0xFF);
+}
+
+void drawStats() {
+    drawStat("UPD", 0, t_get(0));
+    drawStat("CPU", 1, t_get(1));
+    drawStat("BUS", 2, t_get(2));
+#ifdef DEMO_SERIAL_FRAMES
+    drawStat("GPU", 3, t_get(3));  // The whole render time of this frame.
+#else
+    drawStat("WAIT", 3, t_get(3)); // Rest of the previous frame's render.
+#endif
+    drawStat("VBL", 4, t_get(4));
+    drawStat("REC", 5, t_get(5));
+    drawStat("REF", 6, t_get(6));
+    drawStat("PAS", 7, t_get(7));
+    drawStat("BIN", 8, t_get(8));
+}
+
+int main() {
+    initState();
+    uint previousMs = millis();
+    fpsLastMs = previousMs;
+
+    while (1) {
+        int event = narm_poll_system_event();
+        if (event == NARM_EVENT_CLOSE_REQUESTED) return 0;
+        if (event == NARM_EVENT_FOCUS_GAINED) {
+            demo_invalidate_assets();
+            previousMs = millis();
+        }
+        if (!narm_has_focus()) { narm_sleep_ms(20); continue; }
+
+        uint t0 = narm_micros();
+        uint now = millis();
+        uint elapsed = now - previousMs;
+        if (elapsed >= FRAME_MS) {
+            previousMs = now;
+            if (elapsed > MAX_FRAME_MS) elapsed = MAX_FRAME_MS;
+            updateScene((float)elapsed * 0.001f);
+        }
+        uint t1 = narm_micros();
+
+        uint passes = gdStatPasses, records = gdStatRecords, refs = gdStatRefs;
+        if (!demo_upload_grid(baseplateTexture)) return 1;
+        renderFrame();
+        drawStats();
+        uint t2 = narm_micros();
+        if (!gpu_draw_prepare_frame()) return 1;
+        uint tb = narm_micros();
+#ifdef DEMO_SERIAL_FRAMES
+        gd_flush_final();
+        uint t3 = narm_micros();
+        gd_fence();
+        uint t4 = narm_micros();
+        if (!gpu_draw_present()) return 1;
+        uint t5 = narm_micros();
+        uint bus = t3 - tb, gpu = t4 - t3, vbl = t5 - t4;
+#else
+        // The previous frame rendered during the CPU work above.
+        if (!gpu_draw_present_end()) return 1;
+        uint t3 = narm_micros();
+        gd_fence();
+        uint t4 = narm_micros();
+        if (!gpu_draw_submit_frame()) return 1;
+        uint t5 = narm_micros();
+        uint vbl = t3 - tb, gpu = t4 - t3, bus = t5 - t4;
+#endif
+        updateFps(millis());
+
+        t_add(0, (t1 - t0) / 100u);
+        t_add(1, (t2 - t1) / 100u);
+        t_add(2, bus / 100u);
+        t_add(3, gpu / 100u);
+        t_add(4, vbl / 100u);
+        t_add(5, gdStatRecords - records);
+        t_add(6, gdStatRefs - refs);
+        t_add(7, gdStatPasses - passes);
+        t_add(8, (tb - t2) / 100u);
+    }
+}

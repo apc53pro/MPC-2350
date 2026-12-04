@@ -61,8 +61,13 @@ void mc_ui_startup_error_line(int y, char *text)
         for (row = 0; row < 5; row = row + 1)
             for (col = 0; col < 3; col = col + 1)
                 if (glyph & (1 << (row * 3 + 2 - col)))
+#ifdef MC10_NANO_GPU
+                    mc_gpu_physical_rect(x + col * 4, y + row * 4,
+                                         x + col * 4 + 4, y + row * 4 + 4, 255);
+#else
                     narm_fill_rect(x + col * 4, y + row * 4,
                                    x + col * 4 + 3, y + row * 4 + 3, 15);
+#endif
         x = x + 16;
         text = text + 1;
     }
@@ -70,11 +75,19 @@ void mc_ui_startup_error_line(int y, char *text)
 
 int mc_ui_draw_startup_error(char *heading, char *detail)
 {
+#ifdef MC10_NANO_GPU
+    if (mc_gpu_clear(0) < 0) return 0;
+#else
     if (narm_clear(0) < 0) return 0;
+#endif
     mc_ui_startup_error_line(185, heading);
     mc_ui_startup_error_line(225, detail);
     mc_ui_startup_error_line(275, "ESC OR ENTER TO EXIT");
+#ifdef MC10_NANO_GPU
+    return mc_gpu_present() >= 0;
+#else
     return narm_present() >= 0;
+#endif
 }
 
 void mc_ui_char(int x, int y, char c, int scale, uint color)
@@ -143,7 +156,9 @@ void mc_ui_draw_status(char *heading)
     mc_ui_status_line(150, "CHUNK STORAGE", mc_boot_chunk_ok);
     mc_ui_status_line(170, "MENU OPTIONS", mc_boot_menu_ok && mc_boot_options_ok);
     mc_ui_status_line(190, "BLOCK TABLE", mc_boot_blocks_ok);
-#ifdef MC10_LEGACY_FONT
+#ifdef MC10_NANO_GPU
+    mc_ui_center_text(208, "BUILD 46 NANO GPU", 1, MC_COLOR_YELLOW);
+#elif defined(MC10_LEGACY_FONT)
     mc_ui_center_text(208, "BUILD 17 LEGACY FONT", 1, MC_COLOR_YELLOW);
 #elif defined(MC10_AUTOPROFILE)
     mc_ui_center_text(208, "BUILD 15 HUD A/B PROFILE", 1, MC_COLOR_YELLOW);

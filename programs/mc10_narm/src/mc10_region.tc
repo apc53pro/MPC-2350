@@ -1,3 +1,9 @@
+/* SRAM placement hints are NARM-only; host fixtures compile this file too. */
+#ifndef __NARM__
+#ifndef __prefer_sram
+#define __prefer_sram
+#endif
+#endif
 /*
  * Minecraft 1.0 RegionFile/RegionFileCache/ThreadedChunkLoader read path.
  *
@@ -46,9 +52,11 @@ uint mc_region_block_hash;
 uint mc_region_non_air;
 int mc_region_height_min;
 int mc_region_height_max;
+int mc_region_level=-1; /* Level compound of the last loaded chunk */
 
-int mc_region_floor_div(int value, int divisor)
+__prefer_sram int mc_region_floor_div(int value, int divisor)
 {
+    if (divisor == 16) return value >> 4; /* arithmetic shift = floor division */
     int quotient = value / divisor;
     int remainder = value % divisor;
     if (remainder < 0) quotient = quotient - 1;
@@ -59,6 +67,69 @@ int mc_region_read_exact(char *path, void *buffer, uint offset, uint bytes)
 {
     return narm_file_read(path, buffer, offset, bytes, mc_game_storage) ==
            (int)bytes;
+}
+
+/* Region file headers (sector offsets and timestamps, 8 KB) and sizes of up
+ * to four files, keyed by path: the 3x3 window spans at most four. Only the
+ * game writes region files while it runs, and the saver updates the copy
+ * with every header write; a failed write drops the entry. Every firmware
+ * file call opens, seeks and closes, so a chunk load is one call instead of
+ * five (size, offset, timestamp, record length, payload). */
+#define MC_REGION_HEADERS 4
+#define MC_REGION_PATH_BYTES 96
+int mc_region_hdr_valid[MC_REGION_HEADERS];
+uint mc_region_hdr_sectors[MC_REGION_HEADERS],mc_region_hdr_used[MC_REGION_HEADERS],mc_region_hdr_clock;
+char mc_region_hdr_path[MC_REGION_HEADERS*MC_REGION_PATH_BYTES];
+unsigned char mc_region_hdr[MC_REGION_HEADERS*8192];
+void mc_region_headers_reset(void)
+{int h;for(h=0;h<MC_REGION_HEADERS;h=h+1)mc_region_hdr_valid[h]=0;}
+int mc_region_hdr_same(int h,char *path)
+{
+    char *q=&mc_region_hdr_path[h*MC_REGION_PATH_BYTES];int i=0;
+    while(i<MC_REGION_PATH_BYTES&&q[i]==path[i]){if(!path[i])return 1;i=i+1;}
+    return 0;
+}
+/* The cached header of path: its index, MC_REGION_ERR_MISSING when the file
+ * does not exist and create is 0, or another negative MC_REGION_ERR_*. With
+ * create, a missing or short file gets two zeroed header sectors
+ * (RegionFile's constructor). */
+int mc_region_header(char *path,int create)
+{
+    int h,best=0,result,i;uint size=0;
+    mc_region_hdr_clock=mc_region_hdr_clock+1;
+    for(h=0;h<MC_REGION_HEADERS;h=h+1)
+        if(mc_region_hdr_valid[h]&&mc_region_hdr_same(h,path)){mc_region_hdr_used[h]=mc_region_hdr_clock;return h;}
+    for(h=0;h<MC_REGION_HEADERS;h=h+1)
+    {
+        if(!mc_region_hdr_valid[h]){best=h;break;}
+        if(mc_region_hdr_used[h]<mc_region_hdr_used[best])best=h;
+    }
+    h=best;mc_region_hdr_valid[h]=0;
+    for(i=0;path[i]&&i<MC_REGION_PATH_BYTES-1;i=i+1){}
+    if(path[i])return MC_REGION_ERR_PATH;
+    result=narm_file_size(path,mc_game_storage,&size);
+    if(!create)
+    {
+        if(result==-3)return MC_REGION_ERR_MISSING; /* FILE_IO_ERR_NOT_FOUND */
+        if(result<0)return MC_REGION_ERR_IO;
+        if(size<8192||(size&4095)!=0)return MC_REGION_ERR_HEADER;
+        if(!mc_region_read_exact(path,&mc_region_hdr[h*8192],0,8192))return MC_REGION_ERR_IO;
+    }
+    else if(result<0||size<8192)
+    {
+        for(i=0;i<8192;i=i+1)mc_region_hdr[h*8192+i]=0;
+        if(narm_file_write(path,&mc_region_hdr[h*8192],0,8192,mc_game_storage)!=8192)return MC_REGION_ERR_IO;
+        size=8192;
+    }
+    else
+    {
+        if(size&4095)return MC_REGION_ERR_HEADER;
+        if(!mc_region_read_exact(path,&mc_region_hdr[h*8192],0,8192))return MC_REGION_ERR_IO;
+    }
+    for(i=0;path[i];i=i+1)mc_region_hdr_path[h*MC_REGION_PATH_BYTES+i]=path[i];
+    mc_region_hdr_path[h*MC_REGION_PATH_BYTES+i]=0;
+    mc_region_hdr_sectors[h]=size/4096;mc_region_hdr_used[h]=mc_region_hdr_clock;mc_region_hdr_valid[h]=1;
+    return h;
 }
 
 int mc_region_make_path(struct MCWorldInfo *world)
@@ -115,7 +186,10 @@ int mc_region_load_chunk(struct MCWorldInfo *world, int chunk_x, int chunk_z,
                          char *blocks, char *metadata, char *skylight,
                          char *blocklight, char *heightmap)
 {
+    MC_WORKSPACE_TOUCH();
     uint file_size;
+    unsigned char *hdr;
+    unsigned char *payload;
     uint entry_index;
     uint location;
     uint record_offset;
@@ -140,19 +214,18 @@ int mc_region_load_chunk(struct MCWorldInfo *world, int chunk_x, int chunk_z,
 #ifdef MC10_STARTUP_DIAGNOSTIC
     if(!mc_startup_checkpoint("region_path_ready",0))return MC_REGION_ERR_IO;
 #endif
-    result = narm_file_size(mc_world_path, mc_game_storage, &file_size);
-    if (result == -3) return MC_REGION_ERR_MISSING; /* FILE_IO_ERR_NOT_FOUND */
-    if (result < 0) return MC_REGION_ERR_IO;
-    if (file_size < 8192 || (file_size & 4095) != 0)
-        return MC_REGION_ERR_HEADER;
+    {
+        int h = mc_region_header(mc_world_path, 0);
+        if (h < 0) return h;
+        file_size = mc_region_hdr_sectors[h] * 4096;
+        hdr = &mc_region_hdr[h * 8192];
+    }
 
 #ifdef MC10_STARTUP_DIAGNOSTIC
     if(!mc_startup_checkpoint("region_header_begin",file_size))return MC_REGION_ERR_IO;
 #endif
     entry_index = (uint)(mc_region_local_x + mc_region_local_z * 32);
-    if (!mc_region_read_exact(mc_world_path, mc_region_header_bytes,
-                              entry_index * 4, 4)) return MC_REGION_ERR_IO;
-    location = mc_nbt_be32(mc_region_header_bytes);
+    location = mc_nbt_be32(&hdr[entry_index * 4]);
     if (location == 0) return MC_REGION_ERR_MISSING;
     mc_region_sector_offset = location >> 8;
     mc_region_sector_count = location & 255;
@@ -160,15 +233,24 @@ int mc_region_load_chunk(struct MCWorldInfo *world, int chunk_x, int chunk_z,
         mc_region_sector_offset + mc_region_sector_count > file_size / 4096)
         return MC_REGION_ERR_SECTOR;
 
-    if (!mc_region_read_exact(mc_world_path, mc_region_header_bytes,
-                              4096 + entry_index * 4, 4))
-        return MC_REGION_ERR_IO;
-    mc_region_timestamp = mc_nbt_be32(mc_region_header_bytes);
+    mc_region_timestamp = mc_nbt_be32(&hdr[4096 + entry_index * 4]);
     record_offset = mc_region_sector_offset * 4096;
-    if (!mc_region_read_exact(mc_world_path, mc_region_header_bytes,
-                              record_offset, 5)) return MC_REGION_ERR_IO;
-    mc_region_record_length = mc_nbt_be32(mc_region_header_bytes);
-    mc_region_compression = (uint)mc_region_header_bytes[4] & 255;
+    /* The record's sectors in one read (length, compression, payload);
+     * a record larger than the buffer reads its header first. */
+    if (mc_region_sector_count * 4096 <= MC_NBT_IO_BYTES)
+    {
+        if (!mc_region_read_exact(mc_world_path, mc_nbt_file_data, record_offset,
+                                  mc_region_sector_count * 4096)) return MC_REGION_ERR_IO;
+        payload = 0;
+    }
+    else
+    {
+        if (!mc_region_read_exact(mc_world_path, mc_nbt_file_data, record_offset, 5))
+            return MC_REGION_ERR_IO;
+        payload = mc_nbt_file_data;
+    }
+    mc_region_record_length = mc_nbt_be32(mc_nbt_file_data);
+    mc_region_compression = (uint)mc_nbt_file_data[4] & 255;
     if (mc_region_record_length < 1 ||
         mc_region_record_length > mc_region_sector_count * 4096 - 4)
         return MC_REGION_ERR_LENGTH;
@@ -178,19 +260,23 @@ int mc_region_load_chunk(struct MCWorldInfo *world, int chunk_x, int chunk_z,
 #ifdef MC10_STARTUP_DIAGNOSTIC
     if(!mc_startup_checkpoint("payload_read_begin",payload_bytes))return MC_REGION_ERR_IO;
 #endif
-    if (!mc_region_read_exact(mc_world_path, mc_nbt_file_data,
-                              record_offset + 5, payload_bytes))
-        return MC_REGION_ERR_IO;
+    if (payload)
+    {
+        if (!mc_region_read_exact(mc_world_path, mc_nbt_file_data,
+                                  record_offset + 5, payload_bytes))
+            return MC_REGION_ERR_IO;
+    }
+    else payload = &mc_nbt_file_data[5];
 #ifdef MC10_STARTUP_DIAGNOSTIC
     if(!mc_startup_checkpoint("payload_read_done",payload_bytes))return MC_REGION_ERR_IO;
     if(!mc_startup_checkpoint("inflate_begin",mc_region_compression))return MC_REGION_ERR_IO;
 #endif
     if (mc_region_compression == 1)
-        result = mc_nbt_gzip_inflate(mc_nbt_file_data, payload_bytes,
+        result = mc_nbt_gzip_inflate(payload, payload_bytes,
                                      mc_nbt_io, MC_NBT_IO_BYTES,
                                      &mc_region_raw_bytes);
     else if (mc_region_compression == 2)
-        result = mc_nbt_zlib_inflate(mc_nbt_file_data, payload_bytes,
+        result = mc_nbt_zlib_inflate(payload, payload_bytes,
                                      mc_nbt_io, MC_NBT_IO_BYTES,
                                      &mc_region_raw_bytes);
     else return MC_REGION_ERR_COMPRESSION;
@@ -207,9 +293,11 @@ int mc_region_load_chunk(struct MCWorldInfo *world, int chunk_x, int chunk_z,
     if (mc_nbt_parse(mc_nbt_io, mc_region_raw_bytes, &root) < 0)
 #endif
         return MC_REGION_ERR_NBT;
+    mc_region_level = -1;
     level = mc_nbt_compound_find(root, "Level");
     if (level < 0 || mc_nbt_tags[level].type != MC_NBT_COMPOUND)
         return MC_REGION_ERR_LEVEL;
+    mc_region_level = level;
     if (mc_nbt_compound_find(level, "Blocks") < 0)
         return MC_REGION_ERR_BLOCKS;
 

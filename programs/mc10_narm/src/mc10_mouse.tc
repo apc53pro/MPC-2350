@@ -69,12 +69,15 @@ int mc_mouse_ui_event(void)
     mc_mouse_ui_pending=0;mc_mouse_ui_wheel=mc_mouse_ui_packet.wheel;return 6;
 }
 
-/* In play, motion is consumed once, independently of button events. */
+/* In play, motion is consumed once, independently of button events.
+ * mc_mouse_game_buttons holds the buttons currently down (Mouse.isButtonDown). */
+uint mc_mouse_game_buttons;
 uint mc_mouse_game_poll(int ready,struct NarmMouseMotion *motion)
 {
     struct NarmMouseState state;struct NarmMouseEvent event;uint pressed=0;int wheel=0,i;
     motion->dx=0;motion->dy=0;motion->wheel=0;
-    if(narm_mouse_get_state(&state)!=0||(state.flags&3)!=3)return 0;
+    if(narm_mouse_get_state(&state)!=0||(state.flags&3)!=3){mc_mouse_game_buttons=0;return 0;}
+    mc_mouse_game_buttons=state.buttons;
     if(!(state.flags&NARM_MOUSE_RELATIVE))
     {
         if(ready)narm_mouse_set_relative_mode(1);
@@ -87,6 +90,7 @@ uint mc_mouse_game_poll(int ready,struct NarmMouseMotion *motion)
         else
         {
             pressed=pressed|(event.changed_buttons&event.buttons);
+            mc_mouse_game_buttons=event.buttons;
             if(event.wheel>0)wheel=(wheel+1)%9;
             if(event.wheel<0)wheel=(wheel-1)%9;
         }

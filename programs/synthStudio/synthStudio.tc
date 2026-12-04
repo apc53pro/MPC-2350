@@ -1,7 +1,21 @@
 /*
- * NARM Studio v0.14.2 - cached cursor overlay
+ * Synth Studio v0.16.0 - mouse-first workstation
  *
- * Built with the user-provided NARMCC API 1.9 optimizer compiler at -O3.
+ * v0.16.0 adds a transport and project toolbar, an arrangement, and a
+ * track editor with clickable controls, hover and press feedback.
+ *
+ * Built for firmware API 1.19 / Nano GPU 1.1 with NARMCC -O3.
+ *
+ * v0.15.0 changes:
+ *   - renders the complete 640x480 interface with the dedicated Nano GPU
+ *   - caches reusable glyph masks in GPU VRAM through narm_gpu_draw.tch
+ *   - pipelines pointer-free playback frames using the demo_3d_engine9
+ *     prepare/present-previous/submit-next frame sequence
+ *   - keeps GPU binning, bounds, and tile-table hot data in preferred SRAM
+ *   - composites the hardware mouse pointer without repainting the scene
+ *   - supports timeline scrubbing, track selection/removal, dialogs, piano
+ *     roll placement, synth parameter selection, wheel scrolling and zoom
+ *   - preserves every existing keyboard control
  *
  * v0.14.2 changes:
  *   - keeps a packed 4-bit shadow of the static timeline pixels
@@ -59,6 +73,18 @@
  *   - synth release begins at the exact stored note length, including note-off during attack/decay
  */
 
+#include "narm.tch"
+#define GD_MAX_RECORDS 512u
+#define GD_MAX_REFS 16384u
+#define GD_MASK_CACHE_ENTRIES 512u
+#if defined(__NARM__)
+#define GD_HOT __prefer_sram
+#else
+#define GD_HOT
+#endif
+#include "narm_gpu_draw.tch"
+#include "narm_audio.tch"
+
 int narm_clear(unsigned color_index);
 int narm_fill_rect(int x0, int y0, int x1, int y1, unsigned color_index);
 int narm_line(int x0, int y0, int x1, int y1, unsigned color_index);
@@ -79,13 +105,69 @@ int narm_file_rename(const char *from, const char *to, unsigned storage);
 int narm_file_size(const char *path, unsigned storage, unsigned *size_out);
 int narm_file_read(const char *path, void *buffer, unsigned file_offset, unsigned byte_count, unsigned storage);
 int narm_file_write(const char *path, const void *buffer, unsigned file_offset, unsigned byte_count, unsigned storage);
-int narm_audio_ready(void);
-int narm_audio_allocate_voice(void);
-int narm_audio_play_wav(const char *path);
-int narm_audio_play_wav_from(const char *path, unsigned start_frame);
-int narm_audio_stop_all(void);
-int narm_audio_active(unsigned voice);
-unsigned narm_audio_starvations(void);
+
+// RGB888 in Nano GPU byte order (red in the low byte).
+#define UI_BG 0u
+#define UI_PANEL 1u
+#define UI_SURFACE 2u
+#define UI_BORDER 3u
+#define UI_INK 4u
+#define UI_MUTED 5u
+#define UI_ACCENT 6u
+#define UI_GOOD 7u
+#define UI_BAD 8u
+#define UI_AUDIO 9u
+#define UI_SYNTH 10u
+#define UI_GRID 11u
+#define UI_CLOCK 12u
+#define UI_HOVER 13u
+#define UI_PRESS 14u
+#define UI_SELECTED_LANE 15u
+const unsigned studio_palette[16] = {
+    0x17110fu, 0x261e1au, 0x382c24u, 0x59483au,
+    0xf7eee4u, 0xb5a69bu, 0xecc66du, 0xa6d780u,
+    0x8b83f4u, 0xe1b977u, 0xc8aaf5u, 0x302723u,
+    0x75dbffu, 0x584638u, 0x493c32u, 0x2e2520u
+};
+struct NarmMouseState studio_mouse_state;
+struct NarmMouseEvent studio_mouse_event;
+int studio_mouse_initialized = 0;
+int studio_mouse_visible = 0;
+int studio_mouse_drag_timeline = 0;
+unsigned studio_mouse_suppressed = 0u;
+int studio_gpu_error = 0;
+int playing = 0;
+
+unsigned studio_rgb(unsigned color){return studio_palette[color&15u];}
+int studio_clear(unsigned color){gpu_draw_clear(studio_rgb(color));return 0;}
+int studio_fill_rect(int x0,int y0,int x1,int y1,unsigned color){
+    int s;if(x0>x1){s=x0;x0=x1;x1=s;}if(y0>y1){s=y0;y0=y1;y1=s;}
+    if(x1<0||y1<0||x0>639||y0>479)return 0;if(x0<0)x0=0;if(y0<0)y0=0;if(x1>639)x1=639;if(y1>479)y1=479;
+    gpu_draw_rect(x0,y0,x1,y1,studio_rgb(color));return 0;
+}
+int studio_line(int x0,int y0,int x1,int y1,unsigned color){gpu_draw_line(x0,y0,x1,y1,studio_rgb(color));return 0;}
+int studio_glyph(int x,int y,int width,int height,const unsigned *glyph,unsigned color){
+    if(width<=0||height<=0||width>160||height>160||width*height>160)return -1;
+    gpu_draw_mask(x,y,width,height,glyph,1,studio_rgb(color));return 0;
+}
+int studio_present(void){
+    int visible=studio_mouse_visible&&(studio_mouse_state.flags&(NARM_MOUSE_CONNECTED|NARM_MOUSE_FOCUSED))==(NARM_MOUSE_CONNECTED|NARM_MOUSE_FOCUSED);
+    int ok;
+    /* The demo_3d_engine9_timing sequence overlaps CPU frame construction
+     * with GPU rendering while playback is producing continuous frames. The
+     * incremental pointer presenter must remain blocking because it saves and
+     * restores pixels directly in the selected back buffer. */
+    if(visible||gdPointerSaved)ok=gpu_draw_present_pointer(studio_mouse_state.x,studio_mouse_state.y,visible);
+    else if(playing)ok=gpu_draw_prepare_frame()&&gpu_draw_present_submitted()&&gpu_draw_submit_frame();
+    else ok=gpu_draw_present_submitted()&&gpu_draw_present();
+    if(!ok)studio_gpu_error=1;return ok?0:-1;
+}
+
+#define narm_clear studio_clear
+#define narm_fill_rect studio_fill_rect
+#define narm_line studio_line
+#define narm_vga4_glyph studio_glyph
+#define narm_present studio_present
 
 #define STORAGE_SD 1u
 #define KEY_A 4u
@@ -146,9 +228,7 @@ unsigned narm_audio_starvations(void);
 #define PLAYBACK_REDRAW_MS 30u
 #define DRAW_SERVICE_STRIDE 32u
 #define TEXT_BATCH_MAX_CHARS 105u
-#define TEXT_BATCH_MAX_WIDTH (TEXT_BATCH_MAX_CHARS * 6u - 1u)
-#define TEXT_BATCH_WORDS ((TEXT_BATCH_MAX_WIDTH * 7u + 31u) / 32u)
-#define WAVEFORM_SCREEN_COLUMNS 523u
+#define WAVEFORM_SCREEN_COLUMNS 492u
 
 #define TRACK_SYNTH 0
 #define TRACK_AUDIO 1
@@ -250,7 +330,6 @@ char io_small[128];
 char waveform_header_block[WAVEFORM_HEADER_BYTES];
 char project_io[PROJECT_IO_BYTES];
 unsigned glyph_bits[5];
-unsigned text_batch_bits[TEXT_BATCH_WORDS];
 char dirty_chunks[MAX_RENDER_CHUNKS];
 unsigned cached_chunk_hashes[MAX_RENDER_CHUNKS];
 
@@ -280,13 +359,18 @@ unsigned waveform_bucket_frames = 128u;
 int waveform_level = 1;
 int project_dirty = 1;
 int render_percent = 0;
-int playing = 0;
-int audio_voice = -1;
+/* Playback: one voice of our own streaming the rendered WAV from SD
+ * through a ring buffer (sdk/narm_audio.tch). */
+struct NarmAudioVoice studio_voices[1];
+struct AudWavStream studio_stream;
+short studio_ring[16384 * 2];
+unsigned char studio_scratch[4096 * 2 * 4];
+int studio_voices_registered = 0;
 int rendering = 0;
 int render_io_error = 0;
 int status_code = 0;
-unsigned last_starvations = 0u;
-unsigned playback_starvation_events = 0u;
+unsigned last_underruns = 0u;
+unsigned playback_underrun_events = 0u;
 unsigned cache_hash = 0u;
 unsigned wfc_view_count = 0u;
 unsigned wfc_total_buckets = 0u;
@@ -505,6 +589,7 @@ int file_read_at_least(const char *path, void *buffer, unsigned file_offset,unsi
     }
 }
 void draw_ui(void);
+int studio_render_cancel_requested(void);
 int copy_file(const char *src,const char *dst);
 void build_missing_waveform_caches(void);
 int try_reuse_persistent_cache(void);
@@ -745,7 +830,7 @@ int render_dirty_regions(void) {
     unsigned chunk,first,count,done=0u,total=0u,rf=project_audio_end(),chunks=render_chunk_count(),fk,fa,fm,fc;
     unsigned render_started_ms=narm_millis(),last_draw_ms=render_started_ms;
     int t,w,last_draw_percent=-100,space_armed=0;
-    rendering=1;render_io_error=0;render_percent=0;status_code=0;str_copy_cap(status_text,"RENDERING CHANGED CHUNKS - SPACE CANCELS",64u);draw_ui();
+    rendering=1;render_io_error=0;render_percent=0;status_code=0;str_copy_cap(status_text,"RENDERING CHANGED CHUNKS",64u);draw_ui();
     if(!narm_storage_mount(STORAGE_SD)){set_error(-10,"RENDER: SD NOT READY");return -10;}
     if(!ensure_preview_file()){set_error(-11,"RENDER: PREVIEW FILE FAILED");return -11;}
     refresh_dirty_from_hashes();total=(unsigned)dirty_count();
@@ -756,7 +841,13 @@ int render_dirty_regions(void) {
     for(chunk=0u;chunk<chunks;++chunk){
         unsigned now;
         if(!dirty_chunks[chunk])continue;
-        if(!space_armed){if(narm_key_down(KEY_SPACE)<=0)space_armed=1;}else if(narm_key_down(KEY_SPACE)>0){while(narm_next_key_event(&fk,&fa,&fm,&fc)>0){}rendering=0;render_percent=0;project_dirty=1;set_status("RENDER CANCELLED - COMPLETED CHUNKS KEPT THIS SESSION");return -15;}
+        if(narm_key_down(KEY_SPACE)<=0)space_armed=1;
+        if(studio_render_cancel_requested()||(space_armed&&narm_key_down(KEY_SPACE)>0)){
+            while(narm_next_key_event(&fk,&fa,&fm,&fc)>0){}
+            rendering=0;render_percent=0;project_dirty=1;
+            set_status("RENDER CANCELLED - COMPLETED CHUNKS KEPT THIS SESSION");
+            return -15;
+        }
         first=chunk*RENDER_FRAMES;count=RENDER_FRAMES;if(count>rf-first)count=rf-first;
         clear_mix(count);render_io_error=0;
         for(t=0;t<track_count;++t){if(tracks[t].type==TRACK_SYNTH)render_synth_track_chunk(t,first,count);else if(tracks[t].type==TRACK_AUDIO)render_audio_track_chunk(t,first,count);if(render_io_error<0){set_error(render_io_error,"RENDER: SOURCE READ FAILED");return render_io_error;}}
@@ -818,13 +909,17 @@ void begin_project_name(void){project_name_input_len=0;project_name_input[0]=0;f
 int valid_project_name_char(unsigned ch){if(ch>='A'&&ch<='Z')return 1;if(ch>='a'&&ch<='z')return 1;if(ch>='0'&&ch<='9')return 1;if(ch==' '||ch=='_'||ch=='-')return 1;return 0;}
 void migrate_temp_waveforms(void){int i;char oldp[MAX_PATH],newp[MAX_PATH];for(i=0;i<track_count;++i){make_waveform_path_for_dir(temp_project_dir,i,oldp);make_waveform_path(i,newp);if(narm_file_exists(oldp,STORAGE_SD)){narm_file_delete(newp,STORAGE_SD);copy_file(oldp,newp);}}waveform_loaded_track=-1;}
 void migrate_temp_render_cache(void){char src[MAX_PATH];path_join(src,temp_project_dir,"preview.wav");if(narm_file_exists(src,STORAGE_SD))copy_file(src,preview_path);path_join(src,temp_project_dir,"cache.meta");if(narm_file_exists(src,STORAGE_SD))copy_file(src,cache_meta_path);}
-int accept_project_name(void){char target_dir[MAX_PATH],target_project[MAX_PATH];unsigned i=0u,j=0u;int r;while(project_name_input_len>0&&project_name_input[project_name_input_len-1]==' '){--project_name_input_len;project_name_input[project_name_input_len]=0;}if(project_name_input_len<=0){set_status("PROJECT NAME REQUIRED");return -1;}while(studio_root[i]&&i+1u<MAX_PATH){target_dir[i]=studio_root[i];++i;}if(i+1u<MAX_PATH)target_dir[i++]='/';while(project_name_input[j]&&i+1u<MAX_PATH)target_dir[i++]=project_name_input[j++];target_dir[i]=0;path_join(target_project,target_dir,"project.nprj");if(narm_file_exists(target_project,STORAGE_SD)){set_status("PROJECT ALREADY EXISTS - CHOOSE ANOTHER NAME");return -2;}narm_dir_make(target_dir,STORAGE_SD);set_named_identity(project_name_input);migrate_temp_render_cache();r=save_project_data();if(r<0){set_unsaved_identity();set_error(r,"PROJECT SAVE FAILED");return r;}migrate_temp_waveforms();try_reuse_persistent_cache();focus_mode=FOCUS_TIMELINE;set_status("PROJECT CREATED + SAVED");return 0;}
+int studio_reserved_name(const char *name){
+    return str_len(name)==5u&&name[0]=='_'&&char_lower(name[1])=='t'&&
+        char_lower(name[2])=='e'&&char_lower(name[3])=='m'&&char_lower(name[4])=='p';
+}
+int accept_project_name(void){char target_dir[MAX_PATH],target_project[MAX_PATH];unsigned i=0u,j=0u;int r;while(project_name_input_len>0&&project_name_input[project_name_input_len-1]==' '){--project_name_input_len;project_name_input[project_name_input_len]=0;}if(project_name_input_len<=0){set_status("PROJECT NAME REQUIRED");return -1;}if(studio_reserved_name(project_name_input)){set_status("CHOOSE ANOTHER PROJECT NAME");return -2;}while(studio_root[i]&&i+1u<MAX_PATH){target_dir[i]=studio_root[i];++i;}if(i+1u<MAX_PATH)target_dir[i++]='/';while(project_name_input[j]&&i+1u<MAX_PATH)target_dir[i++]=project_name_input[j++];target_dir[i]=0;path_join(target_project,target_dir,"project.nprj");if(narm_file_exists(target_project,STORAGE_SD)){set_status("PROJECT ALREADY EXISTS - CHOOSE ANOTHER NAME");return -2;}narm_dir_make(target_dir,STORAGE_SD);set_named_identity(project_name_input);migrate_temp_render_cache();r=save_project_data();if(r<0){set_unsaved_identity();set_error(r,"PROJECT SAVE FAILED");return r;}migrate_temp_waveforms();try_reuse_persistent_cache();focus_mode=FOCUS_TIMELINE;set_status("PROJECT CREATED + SAVED");return 0;}
 
 int save_project(void){if(!project_named){begin_project_name();return 0;}return save_project_data();}
 
-int project_browser_scan(void){unsigned idx=0u,nlen,type;char name[PROJECT_NAME_MAX],d[MAX_PATH],p[MAX_PATH];int r;project_browser_count=0;project_browser_selected=0;project_browser_first=0;for(idx=0u;idx<512u&&project_browser_count<PROJECT_BROWSER_MAX;++idx){r=narm_dir_entry(studio_root,idx,name,PROJECT_NAME_MAX,&nlen,&type,STORAGE_SD);if(r<=0)break;if(r==2)continue;if(type!=1u)continue;if(name[0]=='_')continue;path_join(d,studio_root,name);path_join(p,d,"project.nprj");if(narm_file_exists(p,STORAGE_SD)){str_copy_cap(project_browser_names[project_browser_count],name,PROJECT_NAME_MAX);++project_browser_count;}}return project_browser_count;}
+int project_browser_scan(void){unsigned idx=0u,nlen,type;char name[PROJECT_NAME_MAX],d[MAX_PATH],p[MAX_PATH];int r;project_browser_count=0;project_browser_selected=0;project_browser_first=0;for(idx=0u;idx<512u&&project_browser_count<PROJECT_BROWSER_MAX;++idx){r=narm_dir_entry(studio_root,idx,name,PROJECT_NAME_MAX,&nlen,&type,STORAGE_SD);if(r<=0)break;if(r==2)continue;if(type!=1u)continue;if(studio_reserved_name(name))continue;path_join(d,studio_root,name);path_join(p,d,"project.nprj");if(narm_file_exists(p,STORAGE_SD)){str_copy_cap(project_browser_names[project_browser_count],name,PROJECT_NAME_MAX);++project_browser_count;}}return project_browser_count;}
 void open_project_browser(void){ensure_editor_dirs();project_browser_scan();focus_mode=FOCUS_PROJECT_BROWSER;if(project_browser_count==0)set_status("NO SAVED PROJECTS IN /NARMStudio");else set_status("CHOOSE PROJECT");}
-void project_browser_accept(void){int r;if(project_browser_count<=0)return;narm_audio_stop_all();playing=0;set_named_identity(project_browser_names[project_browser_selected]);r=load_project_current();if(r<=0){set_error(r?r:-55,"PROJECT LOAD FAILED");focus_mode=FOCUS_TIMELINE;return;}build_missing_waveform_caches();try_reuse_persistent_cache();focus_mode=FOCUS_TIMELINE;if(project_dirty)set_status("PROJECT LOADED - CHANGED CHUNKS DIRTY");else set_status("PROJECT LOADED - CACHE READY");}
+void project_browser_accept(void){int r;if(project_browser_count<=0)return;aud_wav_stop(&studio_stream);playing=0;set_named_identity(project_browser_names[project_browser_selected]);r=load_project_current();if(r<=0){set_error(r?r:-55,"PROJECT LOAD FAILED");focus_mode=FOCUS_TIMELINE;return;}build_missing_waveform_caches();try_reuse_persistent_cache();focus_mode=FOCUS_TIMELINE;if(project_dirty)set_status("PROJECT LOADED - CHANGED CHUNKS DIRTY");else set_status("PROJECT LOADED - CACHE READY");}
 
 int build_waveform_cache_for_track(int track) {
     unsigned frame=0u,bucket_fill=0u,out_count=0u,total_buckets,write_off=WAVEFORM_HEADER_BYTES;int minv=32767,maxv=-32768;char wfpath[MAX_PATH];struct WavInfo *wi;
@@ -1039,6 +1134,7 @@ void font_rows(char c, unsigned *r) {
     else if (c == '9') { r[0]=14;r[1]=17;r[2]=17;r[3]=15;r[4]=1;r[5]=1;r[6]=14; }
     else if (c == ':') { r[1]=4;r[2]=4;r[4]=4;r[5]=4; }
     else if (c == '-') { r[3]=14; }
+    else if (c == '_') { r[6]=31; }
     else if (c == '+') { r[2]=4;r[3]=14;r[4]=4; }
     else if (c == '#') { r[1]=10;r[2]=31;r[3]=10;r[4]=31;r[5]=10; }
     else if (c == '[') { r[0]=14;r[1]=8;r[2]=8;r[3]=8;r[4]=8;r[5]=8;r[6]=14; }
@@ -1109,22 +1205,10 @@ void draw_number(int x, int y, int value, unsigned color) {
 
 void draw_char1(int x,int y,char c,unsigned color){unsigned rows[7];unsigned bits[2];int ry,rx;bits[0]=0u;bits[1]=0u;font_rows(c,rows);for(ry=0;ry<7;++ry)for(rx=0;rx<5;++rx)if(rows[ry]&(1u<<(4-rx))){unsigned bit=(unsigned)(ry*5+rx);bits[bit>>5]|=1u<<(31u-(bit&31u));}narm_vga4_glyph(x,y,5,7,bits,color);}
 
-/* Rasterize a complete string into one transparent glyph.  The old path made
- * one native service call per character; this makes one call per string. */
+/* The GPU keeps each glyph/color texture resident, so strings submit small
+ * reusable glyph records instead of uploading a new full-string bitmap. */
 void draw_small_text_count(int x,int y,const char *s,unsigned limit,unsigned color){
-    unsigned chars=0u,width,words,i,ry,rx,bit,rows[7];char c;
-    while(chars<limit&&chars<TEXT_BATCH_MAX_CHARS&&s[chars])++chars;
-    if(chars==0u)return;
-    width=chars*6u-1u;words=(width*7u+31u)/32u;
-    for(i=0u;i<words;++i)text_batch_bits[i]=0u;
-    for(i=0u;i<chars;++i){
-        c=s[i];if(c==' ')continue;font_rows(c,rows);
-        for(ry=0u;ry<7u;++ry)for(rx=0u;rx<5u;++rx)if(rows[ry]&(1u<<(4u-rx))){
-            bit=ry*width+i*6u+rx;
-            text_batch_bits[bit>>5]|=1u<<(31u-(bit&31u));
-        }
-    }
-    narm_vga4_glyph(x,y,(int)width,7,text_batch_bits,color);
+    unsigned chars=0u;while(chars<limit&&chars<TEXT_BATCH_MAX_CHARS&&s[chars]){if(s[chars]!=' ')draw_char1(x+(int)(chars*6u),y,s[chars],color);++chars;}
 }
 void draw_small_text(int x,int y,const char *s,unsigned color){draw_small_text_count(x,y,s,TEXT_BATCH_MAX_CHARS,color);}
 void draw_small_text_n(int x,int y,const char *s,unsigned n,unsigned color){draw_small_text_count(x,y,s,n,color);}
@@ -1139,27 +1223,43 @@ void draw_small_number(int x,int y,int value,unsigned color){
 
 const char *wave_name(int w){if(w==WAVE_SAW)return "SAW";if(w==WAVE_SQUARE)return "SQUARE";if(w==WAVE_TRIANGLE)return "TRI";return "NOISE";}
 
-#define TL_X0 112
-#define TL_X1 634
+#define TL_X0 140
+#define TL_X1 631
 #define TL_W (TL_X1-TL_X0+1)
-#define TL_Y0 30
-#define TL_Y1 335
-#define LANE_H 66
-#define WAVE_COLOR 15u
-#define PLAYHEAD_COLOR 14u
-#define TIMELINE_CACHE_Y0 (TL_Y0-3)
+#define TL_Y0 80
+#define TL_Y1 305
+#define LANE_H 54
+#define WAVE_COLOR UI_AUDIO
+#define TIMELINE_CACHE_Y0 TL_Y0
+#define TL_BADGE_Y0 295
 #define TIMELINE_CACHE_H (TL_Y1-TIMELINE_CACHE_Y0+1)
 #define TIMELINE_CACHE_PIXELS (TL_W*TIMELINE_CACHE_H)
 #define TIMELINE_CACHE_BYTES ((TIMELINE_CACHE_PIXELS+1)/2)
-#define TIMELINE_RESTORE_MAX_PIXELS (56*10)
-#define TIMELINE_RESTORE_WORDS ((TIMELINE_RESTORE_MAX_PIXELS+31)/32)
 
 unsigned char timeline_static_pixels[TIMELINE_CACHE_BYTES];
-unsigned timeline_restore_masks[16*TIMELINE_RESTORE_WORDS];
 int timeline_static_valid = 0;
 
 int frame_visible(unsigned frame){return frame>=view_start_frame&&frame<=view_start_frame+view_span_frames;}
-int timeline_x(unsigned frame){unsigned rel;if(frame<=view_start_frame)return TL_X0;if(frame>=view_start_frame+view_span_frames)return TL_X1;rel=frame-view_start_frame;return TL_X0+(int)((rel*(unsigned)(TL_W-1))/view_span_frames);}
+unsigned timeline_column_frame(unsigned column){
+    unsigned width=(unsigned)(TL_W-1);
+    return (view_span_frames/width)*column + ((view_span_frames%width)*column+width-1u)/width;
+}
+
+int timeline_x(unsigned frame){
+    if(frame<=view_start_frame)return TL_X0;
+    if(frame>=view_start_frame+view_span_frames)return TL_X1;
+    unsigned relative=frame-view_start_frame;
+    // Fast path for short views, bounded integer search for long projects.
+    if(relative<=0xffffffffu/(unsigned)(TL_W-1))
+        return TL_X0+(int)((relative*(unsigned)(TL_W-1))/view_span_frames);
+    unsigned low=0u,high=(unsigned)(TL_W-1);
+    while(low+1u<high){
+        unsigned mid=(low+high)/2u;
+        if(timeline_column_frame(mid)>relative)high=mid;
+        else low=mid;
+    }
+    return TL_X0+(int)low;
+}
 
 void timeline_cache_clear(unsigned color){
     unsigned i;unsigned char packed=(unsigned char)(((color&15u)<<4)|(color&15u));
@@ -1182,24 +1282,34 @@ unsigned timeline_cache_get(int x,int y){
 }
 
 void timeline_cache_fill_rect(int x0,int y0,int x1,int y1,unsigned color){
-    int x,y;if(x0<TL_X0)x0=TL_X0;if(x1>TL_X1)x1=TL_X1;if(y0<TIMELINE_CACHE_Y0)y0=TIMELINE_CACHE_Y0;if(y1>TL_Y1)y1=TL_Y1;
-    if(x0>x1||y0>y1)return;for(y=y0;y<=y1;++y)for(x=x0;x<=x1;++x)timeline_cache_pixel(x,y,color);
+    if(x0<TL_X0)x0=TL_X0;
+    if(x1>TL_X1)x1=TL_X1;
+    if(y0<TIMELINE_CACHE_Y0)y0=TIMELINE_CACHE_Y0;
+    if(y1>TL_Y1)y1=TL_Y1;
+    if(x0>x1||y0>y1)return;
+    int packed=(int)(color|(color<<4));
+    for(int y=y0;y<=y1;++y){
+        int left=x0,right=x1;
+        if((left-TL_X0)&1)timeline_cache_pixel(left++,y,color);
+        if(left<=right&&!((right-TL_X0)&1))timeline_cache_pixel(right--,y,color);
+        if(left<=right){
+            unsigned index=(unsigned)((y-TIMELINE_CACHE_Y0)*TL_W+left-TL_X0);
+            memset(timeline_static_pixels+(index>>1),packed,(unsigned)(right-left+1)/2u);
+        }
+    }
 }
 
 void timeline_cache_hline(int x0,int x1,int y,unsigned color){int x;if(y<TIMELINE_CACHE_Y0||y>TL_Y1)return;if(x0<TL_X0)x0=TL_X0;if(x1>TL_X1)x1=TL_X1;for(x=x0;x<=x1;++x)timeline_cache_pixel(x,y,color);}
 void timeline_cache_vline(int x,int y0,int y1,unsigned color){int y;if(x<TL_X0||x>TL_X1)return;if(y0<TIMELINE_CACHE_Y0)y0=TIMELINE_CACHE_Y0;if(y1>TL_Y1)y1=TL_Y1;for(y=y0;y<=y1;++y)timeline_cache_pixel(x,y,color);}
 
-/* Restore a small rectangle from the already-rendered static timeline.  The
- * cache is converted to palette masks over a fixed maximum of 560 pixels;
- * this work never depends on project complexity. */
+/* Restore fixed-size playhead regions from the already-rendered shadow.  Runs
+ * become GPU rectangles; no notes, clips, files or waveforms are traversed. */
 void restore_timeline_pixels(int x0,int y0,int x1,int y1){
-    unsigned i,c,index=0u,used=0u,total,words;int x,y,width,height;
+    unsigned color,next;int x,y,run;
     if(!timeline_static_valid)return;if(x0<TL_X0)x0=TL_X0;if(x1>TL_X1)x1=TL_X1;if(y0<TIMELINE_CACHE_Y0)y0=TIMELINE_CACHE_Y0;if(y1>TL_Y1)y1=TL_Y1;
-    if(x0>x1||y0>y1)return;width=x1-x0+1;height=y1-y0+1;total=(unsigned)width*(unsigned)height;if(total>TIMELINE_RESTORE_MAX_PIXELS)return;
-    for(i=0u;i<16u*TIMELINE_RESTORE_WORDS;++i)timeline_restore_masks[i]=0u;
-    for(y=y0;y<=y1;++y)for(x=x0;x<=x1;++x){c=timeline_cache_get(x,y);timeline_restore_masks[c*TIMELINE_RESTORE_WORDS+(index>>5)]|=1u<<(31u-(index&31u));used|=1u<<c;++index;}
-    words=(total+31u)/32u;
-    for(c=0u;c<16u;++c)if(used&(1u<<c))narm_vga4_glyph(x0,y0,width,height,&timeline_restore_masks[c*TIMELINE_RESTORE_WORDS],c);
+    if(x0>x1||y0>y1)return;
+    if(x0==x1){run=y0;color=timeline_cache_get(x0,y0);for(y=y0+1;y<=y1+1;++y){next=y<=y1?timeline_cache_get(x0,y):16u;if(next!=color){narm_line(x0,run,x0,y-1,color);run=y;color=next;}}return;}
+    for(y=y0;y<=y1;++y){run=x0;color=timeline_cache_get(x0,y);for(x=x0+1;x<=x1+1;++x){next=x<=x1?timeline_cache_get(x,y):16u;if(next!=color){narm_fill_rect(run,y,x-1,y,color);run=x;color=next;}}}
 }
 
 unsigned waveform_screen_state_signature(void){
@@ -1224,7 +1334,7 @@ unsigned waveform_screen_state_signature(void){
  * changes; ordinary redraws reuse these 523-column rows. */
 void prepare_waveform_screen_cache(int allow_io){
     unsigned sig,i;int row,t,ci,x,all_ready=1;
-    ensure_track_visible();sig=waveform_screen_state_signature();
+    sig=waveform_screen_state_signature();
     if(waveform_screen_valid&&waveform_screen_signature==sig&&
        (waveform_screen_complete||!allow_io))return;
     for(i=0u;i<VISIBLE_TRACKS*WAVEFORM_SCREEN_COLUMNS;++i){
@@ -1247,8 +1357,8 @@ void prepare_waveform_screen_cache(int allow_io){
                 unsigned index=(unsigned)row*WAVEFORM_SCREEN_COLUMNS+(unsigned)(x-TL_X0);
                 int minv=32767,maxv=-32768;
                 if(ready){
-                    unsigned tf0=view_start_frame+((unsigned)(x-TL_X0)*view_span_frames)/(unsigned)TL_W;
-                    unsigned tf1=view_start_frame+((unsigned)(x-TL_X0+1)*view_span_frames)/(unsigned)TL_W;
+                    unsigned tf0=view_start_frame+timeline_column_frame((unsigned)(x-TL_X0));
+                    unsigned tf1=x==TL_X1?view_start_frame+view_span_frames:view_start_frame+timeline_column_frame((unsigned)(x-TL_X0+1));
                     unsigned sf0,sf1,b0,b1,b;
                     if(tf0<clip0)tf0=clip0;if(tf1>clip1)tf1=clip1;if(tf1<=tf0)tf1=tf0+1u;
                     sf0=c->source_start+(tf0-clip0);sf1=c->source_start+(tf1-clip0);
@@ -1271,7 +1381,7 @@ void draw_waveform_track_cached(int row,int track,int y0,int y1){
         unsigned c0=clips[ci].start,c1=c0+clips[ci].length;int xa,xb;
         if(c1<view_start_frame||c0>view_start_frame+view_span_frames)continue;
         xa=timeline_x(c0);xb=timeline_x(c1);if(xa<TL_X0)xa=TL_X0;if(xb>TL_X1)xb=TL_X1;
-        if(xb>=xa){narm_line(xa,y0,xb,y0,2u);narm_line(xa,y1,xb,y1,2u);timeline_cache_hline(xa,xb,y0,2u);timeline_cache_hline(xa,xb,y1,2u);}
+        if(xb>=xa){narm_line(xa,y0,xb,y0,UI_BORDER);narm_line(xa,y1,xb,y1,UI_BORDER);timeline_cache_hline(xa,xb,y0,UI_BORDER);timeline_cache_hline(xa,xb,y1,UI_BORDER);}
     }
     for(x=TL_X0;x<=TL_X1;++x){
         unsigned index=(unsigned)row*WAVEFORM_SCREEN_COLUMNS+(unsigned)(x-TL_X0);
@@ -1284,30 +1394,60 @@ void draw_waveform_track_cached(int row,int track,int y0,int y1){
 void ensure_track_visible(void){if(selected_track<first_visible_track)first_visible_track=selected_track;if(selected_track>=first_visible_track+VISIBLE_TRACKS)first_visible_track=selected_track-VISIBLE_TRACKS+1;if(first_visible_track<0)first_visible_track=0;if(first_visible_track>track_count)first_visible_track=track_count;}
 
 void draw_timeline_playhead(void){
-    int px=timeline_x(playhead_frame),tx=px-27;char tb[12];
-    if(tx<TL_X0)tx=TL_X0;if(tx>TL_X1-54)tx=TL_X1-54;format_time(playhead_frame,tb);
-    narm_line(px,TL_Y0-3,px,TL_Y1,PLAYHEAD_COLOR);
-    narm_fill_rect(tx,TL_Y1-9,tx+55,TL_Y1,0u);draw_small_text(tx+1,TL_Y1-8,tb,PLAYHEAD_COLOR);
-    playback_cursor_x=px;playback_cursor_box_x=tx;
+    int x=timeline_x(playhead_frame),badge=x-30;
+    char time[12];
+    if(badge<TL_X0)badge=TL_X0;
+    if(badge>TL_X1-60)badge=TL_X1-60;
+    format_time(playhead_frame,time);
+    narm_line(x,TL_Y0,x,TL_Y1,UI_CLOCK);
+    narm_fill_rect(badge,TL_BADGE_Y0,badge+60,TL_Y1,UI_CLOCK);
+    draw_small_text(badge+4,TL_BADGE_Y0+2,time,UI_BG);
+    playback_cursor_x=x;
+    playback_cursor_box_x=badge;
 }
+
+void studio_draw_track_header(int row,int track,int top,int bottom);
 
 void draw_timeline(void){
-    int row,t,ni;narm_fill_rect(2,TL_Y0-4,637,TL_Y1+2,1u);ensure_track_visible();timeline_cache_clear(1u);
-    for(row=0;row<VISIBLE_TRACKS;++row){t=first_visible_track+row;if(t>=track_count)break;{int top=TL_Y0+row*LANE_H,bottom=top+LANE_H-4,mid=(top+bottom)/2;if(t==selected_track&&focus_mode==FOCUS_TIMELINE){narm_fill_rect(3,top,637,bottom,3u);timeline_cache_fill_rect(TL_X0,top,TL_X1,bottom,3u);}narm_fill_rect(4,top+2,108,bottom-1,1u);narm_fill_rect(7,top+7,18,top+18,4u);draw_small_text(9,top+9,"X",15u);draw_small_text(24,top+7,tracks[t].type==TRACK_SYNTH?"SYNTH":"AUDIO",tracks[t].enabled?15u:8u);draw_small_number(82,top+7,t+1,10u);draw_small_text(24,top+20,"VOL",7u);draw_small_number(48,top+20,tracks[t].volume,10u);draw_small_text(24,top+31,"PAN",7u);draw_small_number(48,top+31,tracks[t].pan,10u);if(tracks[t].type==TRACK_AUDIO&&track_paths[t][0]){draw_small_text(24,top+44,"WAV",7u);}
-        narm_line(TL_X0,top,TL_X1,top,8u);narm_line(TL_X0,bottom,TL_X1,bottom,8u);narm_line(TL_X0,mid,TL_X1,mid,2u);timeline_cache_hline(TL_X0,TL_X1,top,8u);timeline_cache_hline(TL_X0,TL_X1,bottom,8u);timeline_cache_hline(TL_X0,TL_X1,mid,2u);
-        if(tracks[t].type==TRACK_SYNTH){
-            for(ni=0;ni<note_count;++ni){
-                if(playing&&(((unsigned)ni&(DRAW_SERVICE_STRIDE-1u))==0u))playback_service_checkpoint();
-                if(notes[ni].track==t){unsigned n0=notes[ni].start,n1=n0+notes[ni].length;if(n1<view_start_frame||n0>view_start_frame+view_span_frames)continue;{int x0=timeline_x(n0),x1=timeline_x(n1),pitch=notes[ni].pitch,py;unsigned color=(unsigned)(10+(t&3));if(pitch<36)pitch=36;if(pitch>84)pitch=84;py=bottom-6-((pitch-36)*(LANE_H-14))/48;if(x1<=x0)x1=x0+1;narm_fill_rect(x0,py,x1,py+2,color);timeline_cache_fill_rect(x0,py,x1,py+2,color);}}
+    int row,track;
+    narm_fill_rect(TL_X0,TL_Y0,TL_X1,TL_Y1,UI_BG);
+    timeline_cache_clear(UI_BG);
+    for(row=0;row<VISIBLE_TRACKS;++row){
+        int top=TL_Y0+row*LANE_H,bottom=top+LANE_H-3;
+        track=first_visible_track+row;
+        if(track>track_count)break;
+        studio_draw_track_header(row,track,top,bottom);
+        if(track==track_count)break;
+        unsigned background=track==selected_track?UI_SELECTED_LANE:UI_PANEL;
+        narm_fill_rect(TL_X0,top,TL_X1,bottom,background);
+        timeline_cache_fill_rect(TL_X0,top,TL_X1,bottom,background);
+        for(int tick=0;tick<8;++tick){
+            int x=TL_X0+(TL_W-1)*tick/8;
+            unsigned color=tick%2==0?UI_BORDER:UI_GRID;
+            narm_line(x,top,x,bottom,color);
+            timeline_cache_vline(x,top,bottom,color);
+        }
+        if(tracks[track].type==TRACK_AUDIO){
+            draw_waveform_track_cached(row,track,top+5,bottom-5);
+        }else{
+            for(int i=0;i<note_count;++i){
+                if(notes[i].track!=track)continue;
+                unsigned start=notes[i].start,end=start+notes[i].length;
+                if(end<view_start_frame||start>view_start_frame+view_span_frames)continue;
+                int x0=timeline_x(start),x1=timeline_x(end),pitch=notes[i].pitch;
+                if(x0==x1&&x1<TL_X1)++x1;
+                if(pitch<36)pitch=36;
+                if(pitch>84)pitch=84;
+                int y=bottom-5-(pitch-36)*(LANE_H-13)/48;
+                narm_fill_rect(x0,y,x1,y+2,UI_SYNTH);
+                timeline_cache_fill_rect(x0,y,x1,y+2,UI_SYNTH);
             }
-        } else draw_waveform_track_cached(row,t,top+7,bottom-7);
+        }
         playback_service_checkpoint();
-    }}
-    {int addrow=track_count-first_visible_track;if(addrow<0)addrow=0;if(addrow>VISIBLE_TRACKS)addrow=VISIBLE_TRACKS;if(addrow<VISIBLE_TRACKS){int y=TL_Y0+addrow*LANE_H+5;if(selected_track==track_count&&focus_mode==FOCUS_TIMELINE)narm_fill_rect(4,y-3,108,y+13,3u);draw_small_text(10,y,"+ ADD TRACK",15u);}}
-    timeline_static_valid=1;draw_timeline_playhead();
+    }
+    timeline_static_valid=1;
+    draw_timeline_playhead();
 }
-
-void draw_param_cell(int x,int y,const char *name,int value,const char *textv,int selected){unsigned c=selected?15u:10u;if(selected)narm_fill_rect(x-3,y-3,x+102,y+18,2u);draw_small_text(x,y,name,c);if(textv)draw_small_text(x+48,y,textv,c);else draw_small_number(x+48,y,value,c);}
 
 int find_note_at_cursor_pitch(void){int i;if(selected_track<0||selected_track>=track_count)return -1;for(i=0;i<note_count;++i)if(notes[i].track==selected_track&&notes[i].pitch==note_edit_pitch&&playhead_frame>=notes[i].start&&playhead_frame<notes[i].start+notes[i].length)return i;return -1;}
 void insert_note_here(void){int before=note_count;if(selected_track<0||selected_track>=track_count||tracks[selected_track].type!=TRACK_SYNTH)return;if(find_note_at_cursor_pitch()>=0){set_status("NOTE ALREADY HERE");return;}add_note(selected_track,playhead_frame,note_edit_length,note_edit_pitch,note_edit_velocity);if(note_count==before){set_status("NOTE LIMIT");return;}set_status("NOTE INSERTED");}
@@ -1325,52 +1465,14 @@ void begin_length_points(void){length_point_a=playhead_frame;focus_mode=FOCUS_LE
 void accept_length_points(void){unsigned a=length_point_a,b=playhead_frame,len;if(a==b){set_status("POINT B MUST DIFFER");return;}len=a>b?a-b:b-a;note_edit_length=len;playhead_frame=a;keep_cursor_visible();focus_mode=FOCUS_NOTES;set_status("LENGTH SET FROM A TO B");}
 void adjust_note_length(int dir){cycle_musical_length(dir);set_status("MUSICAL NOTE LENGTH");}
 void draw_pitch_label(int x,int y,int pitch,unsigned color){const char *n="C";int pc=pitch%12,oct=pitch/12-1;if(pc==1)n="C#";else if(pc==2)n="D";else if(pc==3)n="D#";else if(pc==4)n="E";else if(pc==5)n="F";else if(pc==6)n="F#";else if(pc==7)n="G";else if(pc==8)n="G#";else if(pc==9)n="A";else if(pc==10)n="A#";else if(pc==11)n="B";draw_small_text(x,y,n,color);draw_small_number(x+16,y,oct,color);}
-void draw_note_editor(void){
-    int rows=20,row,p,low=note_edit_pitch-10,i;int gy0=370,gy1=470,rowh=5;if(low<0)low=0;if(low+rows>128)low=108;
-    draw_small_text(8,348,"PIANO ROLL",15u);draw_small_text(88,348,"ENTER/N INSERT  DEL REMOVE  L LENGTH  ESC TIMELINE",7u);draw_small_text(8,359,"PITCH",7u);draw_pitch_label(44,359,note_edit_pitch,15u);draw_small_text(92,359,"LEN MS",7u);draw_small_number(134,359,(int)ms_from_frames(note_edit_length),10u);draw_small_text(220,359,"VEL",7u);draw_small_number(244,359,note_edit_velocity,10u);
-    for(row=0;row<rows;++row){p=low+row;{int y=gy1-row*rowh;unsigned c=(p==note_edit_pitch)?4u:((p%12==0)?3u:2u);narm_line(TL_X0,y,TL_X1,y,c);if(p%12==0)draw_pitch_label(5,y-3,p,7u);}}
-    for(i=0;i<note_count;++i)if(notes[i].track==selected_track&&notes[i].pitch>=low&&notes[i].pitch<low+rows){unsigned n0=notes[i].start,n1=n0+notes[i].length;if(n1>=view_start_frame&&n0<=view_start_frame+view_span_frames){int x0=timeline_x(n0),x1=timeline_x(n1),y=gy1-(notes[i].pitch-low)*rowh-3;if(x1<=x0)x1=x0+1;narm_fill_rect(x0,y,x1,y+2,(notes[i].pitch==note_edit_pitch&&playhead_frame>=n0&&playhead_frame<n1)?15u:10u);}}
-    if(playing){int px=timeline_x(playhead_frame),x0=px-1,x1=px+1;if(x0<TL_X0)x0=TL_X0;if(x1>TL_X1)x1=TL_X1;narm_fill_rect(TL_X0,gy0-4,TL_X1,gy0-1,1u);narm_line(TL_X0,gy0-2,TL_X1,gy0-2,8u);narm_fill_rect(x0,gy0-4,x1,gy0-1,PLAYHEAD_COLOR);}
-    else {int px=timeline_x(playhead_frame);narm_line(px,gy0,px,gy1,PLAYHEAD_COLOR);}
-}
-
-void draw_note_length_menu(void){unsigned c0=length_menu_choice==0?15u:10u,c1=length_menu_choice==1?15u:10u,c2=length_menu_choice==2?15u:10u;draw_small_text(8,350,"NOTE LENGTH",15u);draw_small_text(8,362,"UP/DOWN METHOD  LEFT/RIGHT VALUE  ENTER CHOOSE  ESC BACK",7u);if(length_menu_choice==0)narm_fill_rect(7,380,315,396,3u);draw_small_text(12,385,"MUSICAL",c0);draw_musical_name(92,385,musical_length_index,c0);draw_small_text(174,385,"BPM",c0);draw_small_number(200,385,(int)tempo_bpm,c0);draw_small_text(250,385,"MS",c0);draw_small_number(268,385,(int)ms_from_frames(musical_length_frames(musical_length_index)),c0);if(length_menu_choice==1)narm_fill_rect(7,402,315,418,3u);draw_small_text(12,407,"EXACT MS",c1);draw_small_number(92,407,(int)ms_from_frames(note_edit_length),c1);if(length_menu_choice==2)narm_fill_rect(7,424,315,440,3u);draw_small_text(12,429,"BETWEEN TWO POINTS",c2);draw_small_text(8,452,"MUSICAL PRESETS FOLLOW PROJECT 120 BPM; EXACT MS IS SAMPLE ACCURATE",7u);}
-void draw_ms_input(void){draw_small_text(8,350,"EXACT NOTE LENGTH IN MILLISECONDS",15u);draw_small_text(8,364,"TYPE NUMBER  ENTER ACCEPT  BACKSPACE EDIT  ESC CANCEL",7u);draw_small_text(8,384,"CURRENT",7u);draw_small_number(62,384,(int)ms_from_frames(note_edit_length),10u);draw_small_text(8,402,"NEW MS",10u);if(length_ms_digits>0)draw_small_text(62,402,length_ms_input,15u);else draw_small_text(62,402,"_",15u);}
-void draw_length_points(void){char a[12],b[12];format_time(length_point_a,a);format_time(playhead_frame,b);draw_small_text(8,350,"NOTE LENGTH BETWEEN TWO TIMELINE POINTS",15u);draw_small_text(8,364,"POINT A",7u);draw_small_text(58,364,a,15u);draw_small_text(150,364,"POINT B",7u);draw_small_text(200,364,b,PLAYHEAD_COLOR);draw_small_text(8,382,"MOVE LEFT/RIGHT TO POINT B, THEN ENTER. ESC CANCELS.",10u);draw_small_text(8,399,"AFTER ACCEPT, CURSOR RETURNS TO POINT A READY TO INSERT THE NOTE.",7u);}
-
-/* Playback touches only fixed-size pixel regions from the static timeline
- * shadow.  Runtime cost is independent of project notes, clips, and voices. */
-void draw_playback_dynamic(void){
-    char tb[12];format_time(playhead_frame,tb);
-    narm_fill_rect(181,6,240,17,1u);draw_small_text(184,8,tb,PLAYHEAD_COLOR);
-    if(playback_cursor_x>=TL_X0)restore_timeline_pixels(playback_cursor_x,TIMELINE_CACHE_Y0,playback_cursor_x,TL_Y1);
-    if(playback_cursor_box_x>=TL_X0)restore_timeline_pixels(playback_cursor_box_x,TL_Y1-9,playback_cursor_box_x+55,TL_Y1);
-    draw_timeline_playhead();
-    if(focus_mode==FOCUS_NOTES){int px=timeline_x(playhead_frame),x0=px-1,x1=px+1;if(x0<TL_X0)x0=TL_X0;if(x1>TL_X1)x1=TL_X1;narm_fill_rect(TL_X0,366,TL_X1,369,1u);narm_line(TL_X0,368,TL_X1,368,8u);narm_fill_rect(x0,366,x1,369,PLAYHEAD_COLOR);}
-    narm_present();
-}
-
-void draw_ui(void){int dirty=dirty_count();char tb[12],endtb[12];playback_service_checkpoint();format_time(playhead_frame,tb);format_time(project_frames,endtb);narm_clear(0u);narm_fill_rect(0,0,639,24,1u);draw_small_text(8,8,"NARM STUDIO V0.14.2",15u);draw_small_text(137,8,playing?"PLAY":"PAUSE",playing?10u:8u);draw_small_text(184,8,tb,PLAYHEAD_COLOR);draw_small_text(250,8,"END",7u);draw_small_text(274,8,endtb,10u);draw_small_text(338,8,"WF",7u);draw_small_number(356,8,(int)waveform_bucket_frames,10u);draw_small_text(401,8,project_dirty?"DIRTY":"CACHED",project_dirty?14u:10u);if(project_dirty){draw_small_number(437,8,dirty,14u);}draw_small_text(470,8,"TRK",7u);draw_small_number(494,8,track_count,10u);draw_small_text(524,8,"P",7u);draw_small_text_n(536,8,project_named?project_name:"UNTITLED",17u,project_named?10u:14u);prepare_waveform_screen_cache(!playing);draw_timeline();playback_service_checkpoint();narm_fill_rect(2,342,637,477,1u);
-    if(focus_mode==FOCUS_PROJECT_NAME){draw_small_text(8,350,"SAVE NEW PROJECT",15u);draw_small_text(8,363,"TYPE PROJECT NAME   ENTER SAVE   ESC CANCEL",7u);draw_small_text(8,386,"NAME",10u);if(project_name_input_len>0)draw_small_text(48,386,project_name_input,15u);else draw_small_text(48,386,"_",15u);draw_small_text(8,408,"WILL CREATE",7u);draw_small_text(76,408,"/NARMStudio/<name>/",10u);draw_small_text(8,428,"AFTER THIS, P SAVES INTO THE SAME FOLDER.",7u);
-    } else if(focus_mode==FOCUS_PROJECT_BROWSER){int i;draw_small_text(8,350,"LOAD PROJECT FROM /NARMStudio",15u);draw_small_text(8,362,"UP/DOWN SELECT   ENTER LOAD   ESC CANCEL",7u);for(i=0;i<10&&project_browser_first+i<project_browser_count;++i){int bi=project_browser_first+i,y=380+i*9;if(bi==project_browser_selected)narm_fill_rect(7,y-1,390,y+7,3u);draw_small_text(10,y,project_browser_names[bi],bi==project_browser_selected?15u:10u);}if(project_browser_count==0)draw_small_text(10,382,"NO SAVED PROJECTS FOUND",12u);
-    } else if(focus_mode==FOCUS_BROWSER){int i;draw_small_text(8,350,"LOAD WAV FROM SD ROOT",15u);draw_small_text(8,362,"UP/DOWN SELECT   ENTER LOAD   ESC CANCEL",7u);for(i=0;i<10&&browser_first+i<browser_count;++i){int bi=browser_first+i,y=380+i*9;if(bi==browser_selected)narm_fill_rect(7,y-1,390,y+7,3u);draw_small_text(10,y,browser_names[bi],bi==browser_selected?15u:10u);}if(browser_count==0)draw_small_text(10,382,"NO WAV FILES FOUND",12u);
-    } else if(focus_mode==FOCUS_ADD){draw_small_text(8,350,"ADD TRACK",15u);draw_small_text(8,362,"UP/DOWN CHOOSE   ENTER ADD   ESC CANCEL",7u);if(add_choice==0)narm_fill_rect(8,382,150,396,3u);draw_small_text(12,386,"SYNTH TRACK",15u);if(add_choice==1)narm_fill_rect(8,404,150,418,3u);draw_small_text(12,408,"AUDIO TRACK",15u);
-    } else if(focus_mode==FOCUS_NOTE_LENGTH){draw_note_length_menu();
-    } else if(focus_mode==FOCUS_MS_INPUT){draw_ms_input();
-    } else if(focus_mode==FOCUS_LENGTH_POINTS){draw_length_points();
-    } else if(focus_mode==FOCUS_NOTES&&selected_track<track_count&&tracks[selected_track].type==TRACK_SYNTH){draw_note_editor();
-    } else if(focus_mode==FOCUS_SYNTH&&selected_track<track_count&&tracks[selected_track].type==TRACK_SYNTH){struct SynthPatch *p=&tracks[selected_track].synth;draw_small_text(8,350,"SYNTH PATCH",15u);draw_small_text(8,362,"UP/DOWN SELECT   LEFT/RIGHT CHANGE   TAB TIMELINE",7u);draw_param_cell(12,382,"OSC1",p->wave1,wave_name(p->wave1),selected_param==0);draw_param_cell(170,382,"OSC2",p->wave2,wave_name(p->wave2),selected_param==1);draw_param_cell(328,382,"LVL1",p->level1,0,selected_param==2);draw_param_cell(486,382,"LVL2",p->level2,0,selected_param==3);draw_param_cell(12,419,"DETUNE",p->detune2,0,selected_param==4);draw_param_cell(170,419,"ATTACK",p->attack,0,selected_param==5);draw_param_cell(328,419,"SUSTAIN",p->sustain,0,selected_param==6);draw_param_cell(486,419,"RELEASE",p->release,0,selected_param==7);
-    } else {draw_small_text(8,350,"TIMELINE",15u);draw_small_text(8,363,"SPACE PLAY/PAUSE  LEFT/RIGHT CURSOR  Z/X ZOOM",10u);draw_small_text(8,376,"ENTER/N SYNTH NOTES  TAB SYNTH PATCH  W WAVE DETAIL",7u);draw_small_text(8,389,"ENTER ADD  DEL REMOVE  I IMPORT  E EXPORT  P SAVE  L LOAD  F2 NEW",7u);draw_small_text(8,410,"SELECTED",7u);if(selected_track<track_count){draw_small_number(62,410,selected_track+1,15u);draw_small_text(92,410,tracks[selected_track].type==TRACK_SYNTH?"SYNTH":"AUDIO",15u);if(tracks[selected_track].type==TRACK_SYNTH){int cnt=0,i;for(i=0;i<note_count;++i)if(notes[i].track==selected_track)++cnt;draw_small_text(150,410,"NOTES",7u);draw_small_number(186,410,cnt,10u);}}else draw_small_text(62,410,"ADD TRACK",15u);draw_small_text(8,424,"CURSOR FRAME",7u);draw_small_number(80,424,(int)playhead_frame,10u);draw_small_text(8,438,"STATUS",7u);if(status_text[0])draw_small_text(50,438,status_text,status_code<0?12u:10u);
-    }if(status_code<0){draw_small_text(430,463,"ERROR",12u);draw_small_number(466,463,status_code,12u);}else if(rendering){draw_small_text(430,463,"RENDER",15u);draw_small_number(472,463,render_percent,15u);draw_char1(493,463,'%',15u);}else draw_small_text(560,463,"READY",10u);playback_service_checkpoint();narm_present();playback_service_checkpoint();}
-
 void adjust_synth_selected(int dir){struct SynthPatch *p=&tracks[selected_track].synth;int old_release=p->release,i;if(selected_param==0){p->wave1+=dir;if(p->wave1<0)p->wave1=3;if(p->wave1>3)p->wave1=0;}else if(selected_param==1){p->wave2+=dir;if(p->wave2<0)p->wave2=3;if(p->wave2>3)p->wave2=0;}else if(selected_param==2){p->level1+=dir*1000;if(p->level1<0)p->level1=0;if(p->level1>32767)p->level1=32767;}else if(selected_param==3){p->level2+=dir*1000;if(p->level2<0)p->level2=0;if(p->level2>32767)p->level2=32767;}else if(selected_param==4){p->detune2+=dir;if(p->detune2<-32)p->detune2=-32;if(p->detune2>32)p->detune2=32;}else if(selected_param==5){p->attack+=dir*200;if(p->attack<0)p->attack=0;if(p->attack>22050)p->attack=22050;}else if(selected_param==6){p->sustain+=dir*1000;if(p->sustain<0)p->sustain=0;if(p->sustain>32767)p->sustain=32767;}else if(selected_param==7){p->release+=dir*500;if(p->release<0)p->release=0;if(p->release>44100)p->release=44100;}for(i=0;i<note_count;++i)if(notes[i].track==selected_track){unsigned tail=(unsigned)(old_release>p->release?old_release:p->release);mark_range_dirty(notes[i].start,notes[i].start+notes[i].length+tail);}}
 
 void move_selected_audio_clip(int dir){int ci;unsigned step=SAMPLE_RATE/4u;for(ci=0;ci<clip_count;++ci)if(clips[ci].enabled&&clips[ci].track==selected_track){unsigned old0=clips[ci].start,old1=old0+clips[ci].length;if(dir<0){if(clips[ci].start>step)clips[ci].start-=step;else clips[ci].start=0u;}else{unsigned target=clips[ci].start+step;ensure_project_capacity(target+clips[ci].length+SAMPLE_RATE);if(target+clips[ci].length<=MAX_PROJECT_FRAMES)clips[ci].start=target;}mark_range_dirty(old0,old1);mark_range_dirty(clips[ci].start,clips[ci].start+clips[ci].length);return;}}
 
 unsigned cursor_step_for_hold(unsigned key,unsigned action){unsigned base=view_span_frames/160u,held=0u,stage=0u,mul=1u;if(base<1u)base=1u;if(action==KEY_PRESS||cursor_hold_key!=key){cursor_hold_key=key;cursor_hold_start_ms=narm_millis();return base;}held=narm_millis()-cursor_hold_start_ms;if(held<=2000u)return base;stage=1u+(held-2000u)/500u;if(stage>8u)stage=8u;mul=1u<<stage;if(base>MAX_PROJECT_FRAMES/mul)return MAX_PROJECT_FRAMES;return base*mul;}
-void timeline_left_right(int dir,unsigned key,unsigned action){unsigned step=cursor_step_for_hold(key,action);if(playing){update_transport_cursor();narm_audio_stop_all();playing=0;}if(dir<0){if(playhead_frame>step)playhead_frame-=step;else playhead_frame=0u;}else{unsigned target=playhead_frame+step;if(target<playhead_frame||target>MAX_PROJECT_FRAMES)target=MAX_PROJECT_FRAMES;ensure_project_capacity(target+view_span_frames/4u+1u);playhead_frame=target;}keep_cursor_visible();}
+void timeline_left_right(int dir,unsigned key,unsigned action){unsigned step=cursor_step_for_hold(key,action);if(playing){update_transport_cursor();aud_wav_stop(&studio_stream);playing=0;}if(dir<0){if(playhead_frame>step)playhead_frame-=step;else playhead_frame=0u;}else{unsigned target=playhead_frame+step;if(target<playhead_frame||target>MAX_PROJECT_FRAMES)target=MAX_PROJECT_FRAMES;ensure_project_capacity(target+view_span_frames/4u+1u);playhead_frame=target;}keep_cursor_visible();}
 
-void pause_playback(void){if(!playing)return;update_transport_cursor();narm_audio_stop_all();playing=0;set_status("PAUSED");}
+void pause_playback(void){if(!playing)return;update_transport_cursor();aud_wav_stop(&studio_stream);playing=0;set_status("PAUSED");}
 
 /* Convert project-timeline frames to the native frame domain of a source WAV.
  * Written without 64-bit arithmetic because NARMCC intentionally uses 32-bit integers.
@@ -1418,41 +1520,470 @@ void start_playback(void){
      * SD bandwidth. Playback redraws will reuse this memory-only cache. */
     prepare_waveform_screen_cache(1);
     if(!narm_audio_ready()){set_error(-20,"AUDIO OUTPUT NOT READY");return;}
-    if(audio_voice<0){
-        r=narm_audio_allocate_voice();
+    if(!studio_voices_registered){
+        r=narm_audio_voices(&studio_voices[0],1);
         if(r<0){set_error(r,"NO AUDIO VOICE AVAILABLE");return;}
-        audio_voice=r;
+        studio_voices_registered=1;
     }
-    if(wav_start_frame==0u)r=narm_audio_play_wav(play_path);
-    else r=narm_audio_play_wav_from(play_path,wav_start_frame);
-    if(r<0){set_error(-21,"WAV PLAYBACK START FAILED");return;}
-    playback_start_frame=playhead_frame;playback_end_frame=render_end;playback_start_micros=narm_micros();last_transport_draw_ms=narm_millis();playing=1;playback_starvation_events=0u;last_starvations=narm_audio_starvations();
+    aud_wav_stop(&studio_stream);
+    if(!aud_wav_open(&studio_stream,play_path,STORAGE_SD,&studio_ring[0],16384,&studio_scratch[0],4096)||
+       !aud_wav_start(&studio_stream,&studio_voices[0],wav_start_frame,1.0f,1.0f)){set_error(-21,"WAV PLAYBACK START FAILED");return;}
+    playback_start_frame=playhead_frame;playback_end_frame=render_end;playback_start_micros=narm_micros();last_transport_draw_ms=narm_millis();playing=1;playback_underrun_events=0u;last_underruns=narm_audio_underruns();
     if(dtrack<0)set_status(wav_start_frame?"PLAYING FROM CURSOR":"PLAYING");
 }
 void toggle_playback(void){if(playing)pause_playback();else start_playback();}
 
 int browser_scan(void){unsigned idx=0u,nlen,type;char name[BROWSER_NAME];int r;browser_count=0;browser_selected=0;browser_first=0;for(idx=0u;idx<512u&&browser_count<BROWSER_MAX;++idx){r=narm_dir_entry("/",idx,name,BROWSER_NAME,&nlen,&type,STORAGE_SD);if(r<=0)break;if(type==0u&&has_wav_ext(name)){str_copy_cap(browser_names[browser_count],name,BROWSER_NAME);++browser_count;}}return browser_count;}
 void open_browser(int target){browser_target_track=target;browser_scan();focus_mode=FOCUS_BROWSER;if(browser_count==0)set_status("NO WAV FILES IN SD ROOT");}
-void browser_accept(void){char path[MAX_PATH];int t,r,wfr;if(browser_count<=0)return;make_root_path(browser_names[browser_selected],path);if(browser_target_track<0){r=add_audio_track_path(path);if(r<0){if(r==-13)set_error(r,"WAV SAMPLE RATE MUST BE 44100 HZ");else if(r==-8)set_error(r,"WAV MUST BE 16-BIT PCM MONO/STEREO");else if(r==-10||r==-11||r==-12)set_error(r,"UNSUPPORTED WAVE_FORMAT_EXTENSIBLE");else set_error(r,"WAV IMPORT/PARSE FAILED");focus_mode=FOCUS_TIMELINE;return;}t=r;}else{t=browser_target_track;if(t<0||t>=track_count)return;{int ci;for(ci=0;ci<clip_count;++ci)if(clips[ci].enabled&&clips[ci].track==t){mark_range_dirty(clips[ci].start,clips[ci].start+clips[ci].length);clips[ci].enabled=0;}}str_copy_cap(track_paths[t],path,MAX_PATH);r=scan_wav_path(track_paths[t],&track_wavs[t]);if(r<=0){if(r==-13)set_error(r,"WAV SAMPLE RATE MUST BE 44100 HZ");else if(r==-8)set_error(r,"WAV MUST BE 16-BIT PCM MONO/STEREO");else set_error(r,"UNSUPPORTED WAV");focus_mode=FOCUS_TIMELINE;return;}{unsigned len=track_wavs[t].frames;if(len>MAX_PROJECT_FRAMES)len=MAX_PROJECT_FRAMES;add_clip(t,0u,0u,len,32767);}waveform_loaded_track=-1;}selected_track=t;focus_mode=FOCUS_TIMELINE;waveform_level=1;waveform_bucket_frames=128u;str_copy_cap(status_text,"BUILDING WAVEFORM",64u);status_code=0;draw_ui();wfr=build_waveform_cache_for_track(t);if(wfr<0){waveform_loaded_track=-1;waveform_ready=0;set_status("WAV LOADED - LIVE WAVEFORM MODE");}else set_status("WAV LOADED + WAVEFORM READY");}
+void browser_accept(void){
+    char path[MAX_PATH];
+    if(browser_count<=0)return;
+    make_root_path(browser_names[browser_selected],path);
+    int track=browser_target_track,result;
+    if(track<0){
+        result=add_audio_track_path(path);
+        if(result>=0)track=result;
+    }else{
+        if(track>=track_count)return;
+        struct WavInfo replacement;
+        result=scan_wav_path(path,&replacement);
+        if(result>0){
+            int write_index=0;
+            for(int i=0;i<clip_count;++i){
+                if(clips[i].track==track){
+                    if(clips[i].enabled)mark_range_dirty(clips[i].start,clips[i].start+clips[i].length);
+                    continue;
+                }
+                if(write_index!=i)copy_clip_slot(write_index,i);
+                ++write_index;
+            }
+            clip_count=write_index;
+            memcpy(&track_wavs[track],&replacement,sizeof(replacement));
+            str_copy_cap(track_paths[track],path,MAX_PATH);
+            unsigned length=replacement.frames;
+            if(length>MAX_PROJECT_FRAMES)length=MAX_PROJECT_FRAMES;
+            add_clip(track,0u,0u,length,32767);
+        }else if(result==0){
+            result=-14;
+        }
+    }
+    if(result<0){
+        if(result==-13)set_error(result,"WAV SAMPLE RATE MUST BE 44100 HZ");
+        else if(result==-8)set_error(result,"WAV MUST BE 16-BIT PCM MONO/STEREO");
+        else if(result==-10||result==-11||result==-12)set_error(result,"UNSUPPORTED WAVE_FORMAT_EXTENSIBLE");
+        else set_error(result,"WAV IMPORT/PARSE FAILED");
+        return;
+    }
+    selected_track=track;
+    ensure_track_visible();
+    focus_mode=FOCUS_TIMELINE;
+    waveform_level=1;
+    waveform_bucket_frames=128u;
+    waveform_loaded_track=-1;
+    waveform_screen_valid=0;
+    set_status("BUILDING WAVEFORM");
+    draw_ui();
+    if(build_waveform_cache_for_track(track)<0){
+        waveform_loaded_track=-1;
+        waveform_ready=0;
+        set_status("WAV LOADED - LIVE WAVEFORM MODE");
+    }else{
+        set_status("WAV LOADED + WAVEFORM READY");
+    }
+}
 
 int copy_file(const char *src,const char *dst){unsigned size=0u,off=0u,take;if(narm_file_size(src,STORAGE_SD,&size)<0)return -1;if(!narm_file_create(dst,STORAGE_SD))return -2;while(off<size){take=sizeof(pcm_out);if(take>size-off)take=size-off;if(!file_read_exact(src,pcm_out,off,take,STORAGE_SD))return -3;if(!file_write_exact(dst,pcm_out,off,take,STORAGE_SD))return -4;off+=take;}return 0;}
 int export_mix(void){int r;refresh_dirty_from_hashes();if(project_dirty){render_percent=1;draw_ui();r=render_dirty_regions();if(r<0)return r;}r=copy_file(preview_path,export_path);if(r==0)set_status("EXPORTED TO PROJECT FOLDER / export.wav");return r;}
 
-int main(void){unsigned key,action,mods,ch;int redraw=1,transport_redraw=0,loaded;
-    status_text[0]=0;if(!narm_storage_mount(STORAGE_SD))status_code=-1;ensure_editor_dirs();set_unsaved_identity();init_default_project();loaded=0;if(project_browser_scan()>0){set_status("SAVED PROJECTS FOUND - PRESS L TO LOAD");}else if(narm_file_exists(legacy_project_path,STORAGE_SD)){loaded=load_project_path(legacy_project_path);if(loaded<0)set_error(loaded,"LEGACY PROJECT LOAD ERROR");else if(loaded>0){project_named=0;str_clear(project_name,PROJECT_NAME_MAX);build_missing_waveform_caches();set_status("LEGACY PROJECT LOADED - P TO NAME IT");}}
+#define UI_NORMAL 0
+#define UI_PRIMARY 1
+#define UI_ACTIVE 2
+#define UI_DANGER 3
+#define UI_DISABLED 4
+#define UI_MAX_CONTROLS 96
+#define UI_UPDATE_SCENE 1
+#define UI_UPDATE_POINTER 2
+#define UI_UPDATE_TRANSPORT 4
+#define UI_RENDER_CANCEL 200
+
+struct StudioControl {
+    int id;
+    int argument;
+    int x0;
+    int y0;
+    int x1;
+    int y1;
+    int style;
+    int painted;
+    char label[36];
+};
+struct StudioControl studio_controls[UI_MAX_CONTROLS];
+int studio_control_count=0;
+int studio_capture_id=0;
+int studio_capture_argument=0;
+
+int studio_inside(int x,int y,int x0,int y0,int x1,int y1){
+    return x>=x0&&x<=x1&&y>=y0&&y<=y1;
+}
+
+unsigned studio_frame_at_x(int x){
+    if(x<TL_X0)x=TL_X0;
+    if(x>TL_X1)x=TL_X1;
+    return view_start_frame+timeline_column_frame((unsigned)(x-TL_X0));
+}
+
+void studio_scrub_to_x(int x){
+    if(playing)pause_playback();
+    playhead_frame=studio_frame_at_x(x);
+    cursor_hold_key=0u;
+    cursor_hold_start_ms=0u;
+}
+
+void studio_mouse_back(void);
+
+void studio_button(int id,int arg,int x0,int y0,int x1,int y1,const char *label,int style){
+    if(studio_control_count>=UI_MAX_CONTROLS)return;
+    struct StudioControl *control=&studio_controls[studio_control_count++];
+    control->id=id;
+    control->argument=arg;
+    control->x0=x0;
+    control->y0=y0;
+    control->x1=x1;
+    control->y1=y1;
+    control->style=style;
+    control->painted=-1;
+    str_copy_cap(control->label,label,sizeof(control->label));
+}
+
+int studio_control_at(int x,int y){
+    for(int i=studio_control_count-1;i>=0;--i){
+        struct StudioControl *control=&studio_controls[i];
+        if(studio_inside(x,y,control->x0,control->y0,control->x1,control->y1))return i;
+    }
+    return -1;
+}
+
+int studio_control_captured(struct StudioControl *control){
+    return control->id==studio_capture_id&&control->argument==studio_capture_argument;
+}
+
+void studio_paint_control(struct StudioControl *control,int state){
+    unsigned fill=UI_SURFACE,border=UI_BORDER,ink=UI_INK;
+    if(control->style==UI_PRIMARY){fill=UI_ACCENT;ink=UI_BG;border=UI_ACCENT;}
+    if(control->style==UI_ACTIVE){fill=UI_PRESS;border=UI_ACCENT;ink=UI_CLOCK;}
+    if(control->style==UI_DANGER){ink=UI_BAD;}
+    if(control->style==UI_DISABLED){fill=UI_PANEL;ink=UI_MUTED;}
+    if(state==1){
+        fill=control->style==UI_PRIMARY?UI_CLOCK:UI_HOVER;
+        border=control->style==UI_DANGER?UI_BAD:UI_CLOCK;
+    }
+    if(state==2){
+        fill=UI_PRESS;
+        ink=control->style==UI_DANGER?UI_BAD:UI_INK;
+        border=ink;
+    }
+    narm_fill_rect(control->x0,control->y0,control->x1,control->y1,border);
+    narm_fill_rect(control->x0+1,control->y0+1,control->x1-1,control->y1-1,fill);
+    int width=control->x1-control->x0+1;
+    int limit=(width-6)/6;
+    int chars=(int)str_len(control->label);
+    if(chars>limit)chars=limit;
+    if(chars>0){
+        int x=control->x0+(width-(chars*6-1))/2;
+        int y=control->y0+(control->y1-control->y0+1-7)/2+(state==2);
+        draw_small_text_n(x,y,control->label,(unsigned)chars,ink);
+    }
+    control->painted=state;
+}
+
+void studio_paint_controls(void){
+    int hover=-1;
+    if(studio_mouse_visible&&!studio_mouse_drag_timeline)
+        hover=studio_control_at(studio_mouse_state.x,studio_mouse_state.y);
+    for(int i=0;i<studio_control_count;++i){
+        struct StudioControl *control=&studio_controls[i];
+        int state=0;
+        if(i==hover&&control->style!=UI_DISABLED){
+            if(studio_capture_id==0)state=1;
+            else if(studio_control_captured(control))state=2;
+        }
+        if(state!=control->painted)studio_paint_control(control,state);
+    }
+}
+
+#include "synthStudio_chrome.tch"
+#include "synthStudio_editor.tch"
+
+int studio_modal(void);
+
+void studio_draw_ruler(void){
+    narm_fill_rect(TL_X0,63,TL_X1,79,UI_SURFACE);
+    for(int tick=0;tick<8;++tick){
+        int x=TL_X0+(TL_W-1)*tick/8;
+        narm_line(x,76,x,79,UI_MUTED);
+        if(tick%2==0){
+            char time[12];
+            format_time(studio_frame_at_x(x),time);
+            draw_small_text(x+3,66,time,UI_MUTED);
+        }
+    }
+}
+
+void studio_draw_transport_update(void){
+    studio_draw_clock();
+    if(playback_cursor_x>=TL_X0)
+        restore_timeline_pixels(playback_cursor_x,TL_Y0,playback_cursor_x,TL_Y1);
+    if(playback_cursor_box_x>=TL_X0)
+        narm_fill_rect(playback_cursor_box_x,TL_BADGE_Y0,playback_cursor_box_x+60,TL_Y1,UI_BG);
+    draw_timeline_playhead();
+}
+
+void draw_ui(void){
+    studio_control_count=0;
+    narm_clear(UI_BG);
+    studio_draw_header();
+    studio_draw_ruler();
+    prepare_waveform_screen_cache(!playing);
+    draw_timeline();
+    studio_draw_editor();
+    studio_draw_status();
+    for(int i=0;i<studio_control_count;++i){
+        struct StudioControl *control=&studio_controls[i];
+        if(rendering||
+            (studio_project_prompt&&control->id!=STUDIO_ACT_NEW_ACCEPT&&control->id!=STUDIO_ACT_NEW_CANCEL)||
+            (!studio_project_prompt&&studio_modal()&&control->id<100))
+            control->style=UI_DISABLED;
+    }
+    if(rendering)studio_button(UI_RENDER_CANCEL,0,350,458,472,476,"CANCEL MIX",UI_DANGER);
+    studio_paint_controls();
+    narm_present();
+}
+
+void studio_mouse_back(void){
+    studio_mouse_drag_timeline=0;
+    if(studio_chrome_cancel())return;
+    if(focus_mode==FOCUS_PROJECT_NAME){focus_mode=FOCUS_TIMELINE;set_status("SAVE CANCELLED");}
+    else if(focus_mode==FOCUS_PROJECT_BROWSER){focus_mode=FOCUS_TIMELINE;set_status("LOAD CANCELLED");}
+    else if(focus_mode==FOCUS_BROWSER){focus_mode=FOCUS_TIMELINE;set_status("IMPORT CANCELLED");}
+    else if(focus_mode==FOCUS_ADD||focus_mode==FOCUS_NOTES||focus_mode==FOCUS_SYNTH)focus_mode=FOCUS_TIMELINE;
+    else if(focus_mode==FOCUS_NOTE_LENGTH)focus_mode=FOCUS_NOTES;
+    else if(focus_mode==FOCUS_MS_INPUT)focus_mode=FOCUS_NOTE_LENGTH;
+    else if(focus_mode==FOCUS_LENGTH_POINTS){
+        playhead_frame=length_point_a;
+        keep_cursor_visible();
+        focus_mode=FOCUS_NOTE_LENGTH;
+        set_status("POINT LENGTH CANCELLED");
+    }
+}
+
+int studio_modal(void){
+    return studio_project_prompt||focus_mode==FOCUS_ADD||focus_mode==FOCUS_BROWSER||
+        focus_mode==FOCUS_PROJECT_NAME||focus_mode==FOCUS_PROJECT_BROWSER||
+        focus_mode==FOCUS_NOTE_LENGTH||focus_mode==FOCUS_MS_INPUT;
+}
+
+int studio_wheel(int x,int y,int wheel){
+    if(studio_project_prompt)return 0;
+    if(y>=316&&studio_editor_wheel(x,y,wheel))return 1;
+    if(studio_modal()||y<63||y>TL_Y1||wheel==0)return 0;
+    if(wheel>8)wheel=8;
+    if(wheel<-8)wheel=-8;
+    if(x<TL_X0){
+        int max_first=track_count-VISIBLE_TRACKS+1;
+        if(max_first<0)max_first=0;
+        int previous=first_visible_track;
+        first_visible_track-=wheel;
+        if(first_visible_track<0)first_visible_track=0;
+        if(first_visible_track>max_first)first_visible_track=max_first;
+        return first_visible_track!=previous;
+    }
+    int direction=wheel>0?-1:1;
+    unsigned previous_span=view_span_frames;
+    for(int i=0;i<(wheel>0?wheel:-wheel);++i)set_timeline_zoom(direction);
+    return previous_span!=view_span_frames;
+}
+
+int studio_left_press(int x,int y){
+    int hit=studio_control_at(x,y);
+    if(hit>=0){
+        struct StudioControl *control=&studio_controls[hit];
+        if(control->style!=UI_DISABLED){
+            studio_capture_id=control->id;
+            studio_capture_argument=control->argument;
+        }
+        return UI_UPDATE_POINTER;
+    }
+    if(!studio_modal()&&studio_inside(x,y,TL_X0,63,TL_X1,TL_Y1)){
+        int redraw=playing;
+        studio_mouse_drag_timeline=1;
+        studio_scrub_to_x(x);
+        return redraw?UI_UPDATE_SCENE:UI_UPDATE_TRANSPORT;
+    }
+    if(!studio_project_prompt&&studio_editor_canvas(x,y,NARM_MOUSE_BUTTON_LEFT))return UI_UPDATE_SCENE;
+    return 0;
+}
+
+int studio_left_release(int x,int y,int allow_actions){
+    if(studio_mouse_drag_timeline){
+        studio_mouse_drag_timeline=0;
+        studio_scrub_to_x(x);
+        if(focus_mode==FOCUS_NOTES||focus_mode==FOCUS_LENGTH_POINTS)return UI_UPDATE_SCENE;
+        return UI_UPDATE_POINTER|UI_UPDATE_TRANSPORT;
+    }
+    int hit=studio_control_at(x,y);
+    int id=0,argument=0;
+    if(allow_actions&&hit>=0){
+        struct StudioControl *control=&studio_controls[hit];
+        if(control->style!=UI_DISABLED&&studio_control_captured(control)){
+            id=control->id;
+            argument=control->argument;
+        }
+    }
+    studio_capture_id=0;
+    if(id==0)return UI_UPDATE_POINTER;
+    if(id<100)studio_chrome_action(id,argument);
+    else studio_editor_action(id,argument);
+    return UI_UPDATE_SCENE;
+}
+
+void studio_cancel_gesture(unsigned buttons){
+    studio_capture_id=0;
+    studio_mouse_drag_timeline=0;
+    studio_mouse_suppressed=buttons;
+}
+
+int studio_update_mouse(int allow_actions){
+    int old_x=studio_mouse_state.x,old_y=studio_mouse_state.y;
+    if(!studio_mouse_initialized){
+        narm_mouse_set_relative_mode(0u);
+        narm_mouse_set_cursor_visible(1u);
+        studio_mouse_initialized=1;
+    }
+    if(narm_mouse_get_state(&studio_mouse_state)<0)return 0;
+    int visible=(studio_mouse_state.flags&(NARM_MOUSE_CONNECTED|NARM_MOUSE_FOCUSED))==
+        (NARM_MOUSE_CONNECTED|NARM_MOUSE_FOCUSED);
+    int result=0;
+    if(visible!=studio_mouse_visible||studio_mouse_state.x!=old_x||studio_mouse_state.y!=old_y)
+        result=UI_UPDATE_POINTER;
+    studio_mouse_visible=visible;
+    if(!visible)studio_cancel_gesture(studio_mouse_state.buttons);
+    for(int count=0;count<32&&narm_mouse_poll_event(&studio_mouse_event)==1;++count){
+        struct NarmMouseEvent *event=&studio_mouse_event;
+        unsigned type=event->type;
+        int x=event->x,y=event->y,wheel=event->wheel;
+        if(type&(NARM_MOUSE_EVENT_RESYNC|NARM_MOUSE_EVENT_CONNECT|NARM_MOUSE_EVENT_DISCONNECT)){
+            studio_cancel_gesture(event->buttons);
+            result|=UI_UPDATE_POINTER;
+            continue;
+        }
+        if(!visible)continue;
+        studio_mouse_suppressed&=event->buttons;
+        unsigned presses=event->changed_buttons&event->buttons&~studio_mouse_suppressed;
+        unsigned releases=event->changed_buttons&~event->buttons;
+        int can_act=allow_actions&&!(result&UI_UPDATE_SCENE);
+        if(can_act&&(type&NARM_MOUSE_EVENT_PRESS)){
+            if(presses&NARM_MOUSE_BUTTON_LEFT)result|=studio_left_press(x,y);
+            else if(presses&(NARM_MOUSE_BUTTON_RIGHT|NARM_MOUSE_BUTTON_BACK)){
+                if(studio_project_prompt||!(presses&NARM_MOUSE_BUTTON_RIGHT)||
+                   !studio_editor_canvas(x,y,NARM_MOUSE_BUTTON_RIGHT))
+                    studio_mouse_back();
+                result|=UI_UPDATE_SCENE;
+            }
+        }
+        if(studio_mouse_drag_timeline&&(type&NARM_MOUSE_EVENT_MOVE)){
+            studio_scrub_to_x(x);
+            result|=UI_UPDATE_TRANSPORT;
+        }
+        if((type&NARM_MOUSE_EVENT_RELEASE)&&(releases&NARM_MOUSE_BUTTON_LEFT))
+            result|=studio_left_release(x,y,can_act);
+        if(can_act&&!(result&UI_UPDATE_SCENE)&&(type&NARM_MOUSE_EVENT_WHEEL)&&studio_wheel(x,y,wheel))
+            result|=UI_UPDATE_SCENE;
+    }
+    if(!(studio_mouse_state.buttons&NARM_MOUSE_BUTTON_LEFT)&&
+        (studio_mouse_drag_timeline||studio_capture_id)){
+        studio_cancel_gesture(studio_mouse_state.buttons);
+        result|=UI_UPDATE_POINTER;
+    }
+    return result;
+}
+
+// The mixer runs in chunks. Poll only the cancel control between chunks.
+int studio_render_cancel_requested(void){
+    int old_x=studio_mouse_state.x,old_y=studio_mouse_state.y;
+    int previous_capture=studio_capture_id;
+    if(narm_mouse_get_state(&studio_mouse_state)<0)return 0;
+    int visible=(studio_mouse_state.flags&(NARM_MOUSE_CONNECTED|NARM_MOUSE_FOCUSED))==
+        (NARM_MOUSE_CONNECTED|NARM_MOUSE_FOCUSED);
+    int moved=visible!=studio_mouse_visible||old_x!=studio_mouse_state.x||old_y!=studio_mouse_state.y;
+    studio_mouse_visible=visible;
+    for(int i=0;i<32&&narm_mouse_poll_event(&studio_mouse_event)==1;++i){
+        struct NarmMouseEvent *event=&studio_mouse_event;
+        if(event->type&(NARM_MOUSE_EVENT_RESYNC|NARM_MOUSE_EVENT_CONNECT|NARM_MOUSE_EVENT_DISCONNECT)){
+            studio_capture_id=0;
+            continue;
+        }
+        if(!visible||!(event->changed_buttons&NARM_MOUSE_BUTTON_LEFT))continue;
+        int hit=studio_control_at(event->x,event->y);
+        int over_cancel=hit>=0&&studio_controls[hit].id==UI_RENDER_CANCEL;
+        if(event->type&NARM_MOUSE_EVENT_PRESS){
+            studio_capture_id=over_cancel?UI_RENDER_CANCEL:0;
+            studio_capture_argument=0;
+        }
+        if(event->type&NARM_MOUSE_EVENT_RELEASE){
+            int cancelled=over_cancel&&studio_capture_id==UI_RENDER_CANCEL;
+            studio_capture_id=0;
+            if(cancelled)return 1;
+        }
+    }
+    if(!visible)studio_capture_id=0;
+    if(moved||previous_capture!=studio_capture_id){
+        studio_paint_controls();
+        studio_present();
+    }
+    return 0;
+}
+
+int studio_system_events(void){
+    int result=1;
+    for(int event=narm_poll_system_event();event!=NARM_EVENT_NONE;event=narm_poll_system_event()){
+        if(event==NARM_EVENT_CLOSE_REQUESTED)return 0;
+        if(event==NARM_EVENT_FOCUS_LOST){
+            studio_cancel_gesture(0u);
+            studio_mouse_visible=0;
+            studio_mouse_initialized=0;
+        }
+        if(event==NARM_EVENT_FOCUS_GAINED||event==NARM_EVENT_MODE_CHANGED){
+            gpu_draw_invalidate_assets();
+            studio_gpu_error=0;
+            studio_mouse_initialized=0;
+            timeline_static_valid=0;
+            result=2;
+        }
+    }
+    return result;
+}
+
+int main(void){unsigned key,action,mods,ch;int redraw=1,transport_redraw=0,status_redraw=0,loaded,system_state,mouse_result;
+    status_text[0]=0;gpu_draw_invalidate_assets();studio_mouse_initialized=0;if(!narm_storage_mount(STORAGE_SD))status_code=-1;ensure_editor_dirs();set_unsaved_identity();init_default_project();loaded=0;if(project_browser_scan()>0){set_status("CLICK OPEN TO LOAD A SAVED PROJECT");}else if(narm_file_exists(legacy_project_path,STORAGE_SD)){loaded=load_project_path(legacy_project_path);if(loaded<0)set_error(loaded,"LEGACY PROJECT LOAD ERROR");else if(loaded>0){project_named=0;str_clear(project_name,PROJECT_NAME_MAX);build_missing_waveform_caches();set_status("LEGACY PROJECT LOADED - CLICK SAVE TO NAME IT");}}
     for(;;){
+        system_state=studio_system_events();
+        if(system_state==0){aud_wav_stop(&studio_stream);return 0;}
+        if(system_state==2)redraw=1;
+        if(!narm_has_focus()){studio_mouse_drag_timeline=0;narm_sleep_ms(40u);continue;}
         if(playing){
             unsigned now,starv,redraw_elapsed,previous_view=view_start_frame;
             /* Every ABI call already services the firmware. Keep playback
              * cooperative without inserting a fixed delay before each frame. */
             update_transport_cursor();
             if(view_start_frame!=previous_view)redraw=1;
-            starv=narm_audio_starvations();
-            if(starv!=last_starvations){
-                playback_starvation_events+=starv-last_starvations;
-                last_starvations=starv;
-                set_status("AUDIO STREAM STARVATION DETECTED");
-                redraw=1;
+            /* Keep the ring ahead of the voice; then watch the output. */
+            if(!aud_wav_pump(&studio_stream)){aud_wav_stop(&studio_stream);set_status("AUDIO STREAM READ ERROR");status_redraw=1;}
+            starv=narm_audio_underruns();
+            if(starv!=last_underruns){
+                playback_underrun_events+=starv-last_underruns;
+                last_underruns=starv;
+                set_status("AUDIO OUTPUT UNDERRUN DETECTED");
+                status_redraw=1;
             }
             now=narm_millis();
             redraw_elapsed=(unsigned)(now-last_transport_draw_ms);
@@ -1464,11 +1995,14 @@ int main(void){unsigned key,action,mods,ch;int redraw=1,transport_redraw=0,loade
                 transport_redraw=1;
             }
         }
-        if(redraw){draw_ui();redraw=0;transport_redraw=0;}
-        else if(transport_redraw){draw_playback_dynamic();transport_redraw=0;}
-        if(playing&&!narm_audio_active(audio_voice)){unsigned rend=playback_end_frame;update_transport_cursor();playing=0;playhead_frame=rend;ensure_project_capacity(playhead_frame+SAMPLE_RATE);keep_cursor_visible();last_starvations=narm_audio_starvations();set_status("END");redraw=1;}
+        if(playing&&!studio_stream.playing){unsigned rend=playback_end_frame;update_transport_cursor();playing=0;playhead_frame=rend;ensure_project_capacity(playhead_frame+SAMPLE_RATE);keep_cursor_visible();last_underruns=narm_audio_underruns();set_status("END");redraw=1;}
         while(narm_next_key_event(&key,&action,&mods,&ch)>0){
             if(action==KEY_RELEASE){if(key==cursor_hold_key){cursor_hold_key=0u;cursor_hold_start_ms=0u;}continue;}if(action!=KEY_PRESS&&action!=KEY_REPEAT)continue;
+            if(studio_capture_id||studio_mouse_drag_timeline)studio_cancel_gesture(studio_mouse_state.buttons);
+            if(studio_project_prompt){
+                if(key==KEY_ESCAPE&&action==KEY_PRESS){studio_chrome_cancel();redraw=1;}
+                continue;
+            }
             if(focus_mode==FOCUS_PROJECT_NAME){if(key==KEY_ESCAPE&&action==KEY_PRESS){focus_mode=FOCUS_TIMELINE;set_status("SAVE CANCELLED");redraw=1;}else if(key==KEY_BACKSPACE&&action==KEY_PRESS){if(project_name_input_len>0){--project_name_input_len;project_name_input[project_name_input_len]=0;}redraw=1;}else if(key==KEY_ENTER&&action==KEY_PRESS){accept_project_name();redraw=1;}else if(action==KEY_PRESS&&valid_project_name_char(ch)&&project_name_input_len+1<PROJECT_NAME_MAX&&!(project_name_input_len==0&&ch==' ')){project_name_input[project_name_input_len++]=(char)ch;project_name_input[project_name_input_len]=0;redraw=1;}continue;}
             if(focus_mode==FOCUS_PROJECT_BROWSER){if(key==KEY_ESCAPE&&action==KEY_PRESS){focus_mode=FOCUS_TIMELINE;set_status("LOAD CANCELLED");redraw=1;}else if(key==KEY_UP){if(project_browser_count){--project_browser_selected;if(project_browser_selected<0)project_browser_selected=project_browser_count-1;if(project_browser_selected<project_browser_first)project_browser_first=project_browser_selected;if(project_browser_selected>=project_browser_first+10)project_browser_first=project_browser_selected-9;}redraw=1;}else if(key==KEY_DOWN){if(project_browser_count){++project_browser_selected;if(project_browser_selected>=project_browser_count)project_browser_selected=0;if(project_browser_selected<project_browser_first)project_browser_first=project_browser_selected;if(project_browser_selected>=project_browser_first+10)project_browser_first=project_browser_selected-9;}redraw=1;}else if(key==KEY_ENTER&&action==KEY_PRESS){project_browser_accept();redraw=1;}continue;}
             if(focus_mode==FOCUS_BROWSER){if(key==KEY_ESCAPE&&action==KEY_PRESS){focus_mode=FOCUS_TIMELINE;set_status("IMPORT CANCELLED");redraw=1;}else if(key==KEY_UP){if(browser_count){--browser_selected;if(browser_selected<0)browser_selected=browser_count-1;if(browser_selected<browser_first)browser_first=browser_selected;if(browser_selected>=browser_first+10)browser_first=browser_selected-9;}redraw=1;}else if(key==KEY_DOWN){if(browser_count){++browser_selected;if(browser_selected>=browser_count)browser_selected=0;if(browser_selected<browser_first)browser_first=browser_selected;if(browser_selected>=browser_first+10)browser_first=browser_selected-9;}redraw=1;}else if(key==KEY_ENTER&&action==KEY_PRESS){browser_accept();redraw=1;}continue;}
@@ -1523,7 +2057,7 @@ int main(void){unsigned key,action,mods,ch;int redraw=1,transport_redraw=0,loade
                 if(key==KEY_SPACE&&action==KEY_PRESS){toggle_playback();redraw=1;continue;}
                 continue;
             }
-            if(key==KEY_ESCAPE){narm_audio_stop_all();return 0;}
+            if(key==KEY_ESCAPE){aud_wav_stop(&studio_stream);return 0;}
             if(key==KEY_TAB&&action==KEY_PRESS){if(selected_track<track_count&&tracks[selected_track].type==TRACK_SYNTH)focus_mode=FOCUS_SYNTH;redraw=1;}
             else if(key==KEY_UP){--selected_track;if(selected_track<0)selected_track=track_count;ensure_track_visible();redraw=1;}
             else if(key==KEY_DOWN){++selected_track;if(selected_track>track_count)selected_track=0;ensure_track_visible();redraw=1;}
@@ -1533,7 +2067,7 @@ int main(void){unsigned key,action,mods,ch;int redraw=1,transport_redraw=0,loade
             else if(key==KEY_ENTER&&action==KEY_PRESS&&selected_track==track_count){add_choice=0;focus_mode=FOCUS_ADD;redraw=1;}
             else if((key==KEY_ENTER||key==KEY_N)&&action==KEY_PRESS&&selected_track<track_count&&tracks[selected_track].type==TRACK_SYNTH){focus_mode=FOCUS_NOTES;redraw=1;}
             else if((key==KEY_DELETE||key==KEY_BACKSPACE)&&action==KEY_PRESS&&selected_track<track_count){remove_track(selected_track);set_status("TRACK REMOVED");redraw=1;}
-            else if(key==KEY_F2&&action==KEY_PRESS){narm_audio_stop_all();playing=0;clear_temp_workspace();set_unsaved_identity();init_default_project();set_status("NEW EMPTY PROJECT - P TO NAME/SAVE");redraw=1;}
+            else if(key==KEY_F2&&action==KEY_PRESS){aud_wav_stop(&studio_stream);playing=0;clear_temp_workspace();set_unsaved_identity();init_default_project();set_status("NEW EMPTY PROJECT - P TO NAME/SAVE");redraw=1;}
             else if(key==KEY_I&&action==KEY_PRESS){if(selected_track<track_count&&tracks[selected_track].type==TRACK_AUDIO)open_browser(selected_track);else set_status("SELECT AUDIO TRACK OR ADD ONE");redraw=1;}
             else if(key==KEY_E&&action==KEY_PRESS){status_code=export_mix();redraw=1;}
             else if(key==KEY_R&&action==KEY_PRESS){mark_all_dirty();narm_file_delete(cache_meta_path,STORAGE_SD);set_status("ALL RENDER CHUNKS INVALIDATED");redraw=1;}
@@ -1543,6 +2077,26 @@ int main(void){unsigned key,action,mods,ch;int redraw=1,transport_redraw=0,loade
             else if(key==KEY_Z&&action==KEY_PRESS){set_timeline_zoom(-1);waveform_loaded_track=-1;redraw=1;}
             else if(key==KEY_X&&action==KEY_PRESS){set_timeline_zoom(1);waveform_loaded_track=-1;redraw=1;}
         }
+        mouse_result=studio_update_mouse(system_state!=2&&studio_control_count>0);
+        if(studio_exit_requested){aud_wav_stop(&studio_stream);return 0;}
+        if(mouse_result&UI_UPDATE_SCENE)redraw=1;
+        if(mouse_result&UI_UPDATE_TRANSPORT)transport_redraw=1;
+        if(redraw){
+            draw_ui();
+            redraw=0;
+            transport_redraw=0;
+            status_redraw=0;
+        }else if(transport_redraw||status_redraw||(mouse_result&UI_UPDATE_POINTER)){
+            if(transport_redraw)studio_draw_transport_update();
+            if(status_redraw)studio_draw_status();
+            studio_paint_controls();
+            studio_present();
+            transport_redraw=0;
+            status_redraw=0;
+        }else if(gdSubmitted>=0&&!gpu_draw_present_submitted()){
+            studio_gpu_error=1;
+        }
+        if(studio_gpu_error){aud_wav_stop(&studio_stream);return -90;}
         if(playing)narm_yield();
         else narm_sleep_ms(8u);
     }

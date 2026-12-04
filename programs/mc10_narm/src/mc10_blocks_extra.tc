@@ -1,3 +1,9 @@
+/* SRAM placement hints are NARM-only; host fixtures compile this file too. */
+#ifndef __NARM__
+#ifndef __prefer_sram
+#define __prefer_sram
+#endif
+#endif
 /* Minecraft 1.0 Block.java registration and subclass static state invariants.
  * Guarded extension: profiler builds retain their historical 32-ID registry.
  * A registered ID is not a promise that its active callbacks/tile state exist. */
@@ -118,7 +124,7 @@ int mc_block_chest_texture(uint id,int side,int x,int y,int z)
     if(n!=id&&s!=id){if(side==4||side==5)return 26;offset=w==id?-1:0;mc_runtime_try_get_block(w==id?x-1:x+1,y,z-1,&a);mc_runtime_try_get_block(w==id?x-1:x+1,y,z+1,&b);if(side==3)offset=-1-offset;if((mc_block_is_opaque(n)||mc_block_is_opaque(a))&&!mc_block_is_opaque(s)&&!mc_block_is_opaque(b))front=3;if((mc_block_is_opaque(s)||mc_block_is_opaque(b))&&!mc_block_is_opaque(n)&&!mc_block_is_opaque(a))front=2;return (side==front?42:58)+offset;}
     if(side==2||side==3)return 26;offset=n==id?-1:0;mc_runtime_try_get_block(x-1,y,n==id?z-1:z+1,&a);mc_runtime_try_get_block(x+1,y,n==id?z-1:z+1,&b);if(side==4)offset=-1-offset;front=5;if((mc_block_is_opaque(w)||mc_block_is_opaque(a))&&!mc_block_is_opaque(e)&&!mc_block_is_opaque(b))front=5;if((mc_block_is_opaque(e)||mc_block_is_opaque(b))&&!mc_block_is_opaque(w)&&!mc_block_is_opaque(a))front=4;return(side==front?42:58)+offset;
 }
-int mc_block_extra_texture(uint id,int side,uint metadata,int x,int y,int z)
+__prefer_sram int mc_block_extra_texture(uint id,int side,uint metadata,int x,int y,int z)
 {
     uint n=0;int direction;
     if(id==6){metadata=metadata&3;return metadata==1?63:(metadata==2?79:15);}
@@ -155,7 +161,7 @@ int mc_block_extra_texture(uint id,int side,uint metadata,int x,int y,int z)
     return -1000;
 }
 
-void mc_block_extra_bounds(uint id,uint metadata,float *x0,float *y0,float *z0,float *x1,float *y1,float *z1)
+__prefer_sram void mc_block_extra_bounds(uint id,uint metadata,float *x0,float *y0,float *z0,float *x1,float *y1,float *z1)
 {
     int direction=metadata&7;float t;
     if(id==70)*y1=metadata==1?.03125f:.0625f;
@@ -194,7 +200,7 @@ int mc_block_neighbor(uint id,int x,int y,int z)
     if(id==101||id==102)return n==id||n==20||n==18||mc_block_is_opaque(n);
     return n==id;
 }
-void mc_block_bounds_at(uint id,uint metadata,int x,int y,int z,float *x0,float *y0,float *z0,float *x1,float *y1,float *z1)
+__prefer_sram void mc_block_bounds_at(uint id,uint metadata,int x,int y,int z,float *x0,float *y0,float *z0,float *x1,float *y1,float *z1)
 {
     int nx,px,nz,pz;uint above=0;
     mc_block_bounds_for_state(id,metadata,x0,y0,z0,x1,y1,z1);
@@ -208,7 +214,7 @@ void mc_block_bounds_at(uint id,uint metadata,int x,int y,int z,float *x0,float 
 /* 0 invalid ID; 1 complete static block; 2 static model with active tile
  * portion pending; 3 special visual renderer pending; 4 unsafe dynamic shape.
  * Status is deliberately distinct from material/ID registration. */
-int mc_block_static_status(uint id)
+__prefer_sram int mc_block_static_status(uint id)
 {
     if(id==0)return 1;
     if(id>122||!mc_blocks[id].present)return 0;

@@ -6,31 +6,39 @@ The normal host suite can run without it; use test_player.py --arm-compiler.
 import math,struct,subprocess
 from pathlib import Path
 
-def execute(path):
+def execute(path,setup=None,budget=100000000):
  from unicorn import Uc,UC_ARCH_ARM,UC_MODE_THUMB,UC_HOOK_CODE
- from unicorn.arm_const import UC_ARM_REG_R0,UC_ARM_REG_R9,UC_ARM_REG_R10,UC_ARM_REG_SP,UC_ARM_REG_LR,UC_ARM_REG_PC,UC_ARM_REG_FPEXC
+ from unicorn.arm_const import UC_ARM_REG_R0,UC_ARM_REG_R9,UC_ARM_REG_R10,UC_ARM_REG_R11,UC_ARM_REG_SP,UC_ARM_REG_LR,UC_ARM_REG_PC,UC_ARM_REG_FPEXC
  image=path.read_bytes();u32=lambda o:struct.unpack_from('<I',image,o)[0]
  align=lambda n,a:(n+a-1)&~(a-1)
  text,arena,ctx,stack,stop=0x100000,0x2000000,0x3000000,0x4000000,0x3001000
+ fast_text,fast_data=0x20000000,0x20040000
  uc=Uc(UC_ARCH_ARM,UC_MODE_THUMB)
  uc.mem_map(text,align(max(u32(0x20),4096),4096));uc.mem_map(arena,0x800000);uc.mem_map(ctx,0x2000);uc.mem_map(stack,0x10000)
  uc.mem_write(text,image[u32(0x1c):u32(0x1c)+u32(0x20)])
  size=u32(0x2c);data=align(size,u32(0x3c))
  if size:uc.mem_write(arena,image[u32(0x28):u32(0x28)+size])
  if u32(0x38):uc.mem_write(arena+data,image[u32(0x34):u32(0x34)+u32(0x38)])
+ for address,offset,size,memory_size in ((fast_text,u32(0x88),u32(0x8c),u32(0x8c)),
+                                         (fast_data,u32(0x90),u32(0x94),u32(0x94)+u32(0x98))):
+  if memory_size:uc.mem_map(address,align(memory_size,4096))
+  if size:uc.mem_write(address,image[offset:offset+size])
  for i in range(u32(0x54)):
-  patch,target,kind,_=struct.unpack_from('<IIHH',image,u32(0x50)+12*i)
+  patch,target,kind,flags=struct.unpack_from('<IIHH',image,u32(0x50)+12*i)
   if not kind:continue
-  value=arena+target if kind==1 else (text+target)|(1 if kind==3 else 0) if kind in (2,3) else ctx
-  uc.mem_write(arena+patch,struct.pack('<I',value))
+  base={1:arena,2:text,3:text,4:ctx,5:fast_data,6:fast_text}[kind]
+  value=(base+target)|(kind in (3,6))
+  uc.mem_write((fast_data if flags&1 else arena)+patch,struct.pack('<I',value))
  uc.mem_write(stop,b'\x70\x47');uc.reg_write(UC_ARM_REG_R9,arena);uc.reg_write(UC_ARM_REG_R10,ctx)
+ if u32(0x94) or u32(0x98):uc.reg_write(UC_ARM_REG_R11,fast_data)
  imports=[struct.unpack_from('<I',image,u32(0x58)+i*8)[0] for i in range(u32(0x5c))]
  if 0x12 in imports:
   from native_numeric_probe import install
   install(uc,ctx)
+ if setup is not None:setup(uc,ctx)
  uc.reg_write(UC_ARM_REG_SP,stack+0xf000);uc.reg_write(UC_ARM_REG_LR,stop|1);uc.reg_write(UC_ARM_REG_FPEXC,1<<30)
  uc.hook_add(UC_HOOK_CODE,lambda u,a,s,d:u.emu_stop(),begin=stop,end=stop)
- uc.emu_start((text+u32(0x18))|1,stop,count=100000000)
+ uc.emu_start((text+u32(0x18))|1,stop,count=budget)
  assert uc.reg_read(UC_ARM_REG_PC)==stop,'ARM fixture exhausted instruction budget'
  return uc.reg_read(UC_ARM_REG_R0)
 

@@ -7,4 +7,8 @@
 #define MC10_WORLD_WORKSPACE_INCLUDED 1
 #define MC_WORLD_WORKSPACE_BYTES 1048576
 uint mc_world_workspace[MC_WORLD_WORKSPACE_BYTES/4];
+/* Advanced by every region/NBT use of the arena: the geometry cache that
+ * shares it is only reusable while this is unchanged. */
+uint mc_world_workspace_epoch;
+#define MC_WORKSPACE_TOUCH() {mc_world_workspace_epoch=mc_world_workspace_epoch+1;}
 #endif

@@ -1,10 +1,16 @@
+/* SRAM placement hints are NARM-only; host fixtures compile this file too. */
+#ifndef __NARM__
+#ifndef __prefer_sram
+#define __prefer_sram
+#endif
+#endif
 /* Minecraft 1.0 GameSettings, GuiOptions, GuiVideoSettings and GuiControls.
  * The source's LWJGL key codes remain in options.txt; the NARM keyboard
  * adapter translates USB HID events at the controls-screen boundary. */
 
 #define MC_OPTIONS_LABEL_BYTES 2048
 #define MC_OPTIONS_FILE_BYTES 4096
-#define MC_OPTIONS_BUTTONS 14
+#define MC_OPTIONS_BUTTONS 15
 #define MC_OPTIONS_KEYS 13
 #define MC_OPTIONS_MAIN 0
 #define MC_OPTIONS_VIDEO 1
@@ -34,6 +40,9 @@
 /* Explicit NARM presentation/performance extensions, not Minecraft enum IDs. */
 #define MC_OPT_CURSOR_SPEED 17
 #define MC_OPT_OCCLUSION_CULLING 18
+#define MC_OPT_GREEDY_MESHING 19
+/* Render the world behind the inventory, pause and death screens. */
+#define MC_OPT_WORLD_BEHIND_GUI 20
 
 void mc_menu_set_cursor_speed(float value);
 
@@ -45,6 +54,8 @@ struct MCGameSettings {
     int limit_framerate; int difficulty; int fancy_graphics;
     int ambient_occlusion; int clouds; int occlusion_culling;
     int key_codes[MC_OPTIONS_KEYS];
+    int greedy_meshing;
+    int world_behind_gui;
 };
 
 struct MCGameSettings mc_options;
@@ -54,8 +65,8 @@ int mc_options_button_option[MC_OPTIONS_BUTTONS];
 char mc_options_button_text[MC_OPTIONS_BUTTONS][64];
 char mc_options_labels[MC_OPTIONS_LABEL_BYTES];
 char mc_options_file[MC_OPTIONS_FILE_BYTES];
-uint mc_options_background[256];
-uint mc_options_slider_knob[40];
+uint mc_options_background[256 * MC_PIXEL_BYTES];
+uint mc_options_slider_knob[40 * MC_PIXEL_BYTES];
 uint mc_options_label_bytes;
 int mc_options_button_count;
 int mc_options_screen;
@@ -66,6 +77,9 @@ int mc_options_fallback_labels;
 int mc_options_drag_slider=-1;
 int mc_options_drag_changed;
 int mc_options_enter_blocked;
+/* Opened from the in-game menu with World Behind Menus: the game draws the
+ * paused world behind these screens. fresh: draw that world again. */
+int mc_options_world,mc_options_world_fresh,mc_options_warning_drawn;
 #ifdef MC10_MOUSE
 int mc_options_drag_mouse;
 #endif
@@ -142,13 +156,15 @@ char *mc_options_fallback_label(int index)
     return "";
 }
 
-char *mc_options_label(int wanted)
+__prefer_sram char *mc_options_label(int wanted)
 {
     int index = 0;
     int offset = 0;
     /* These two port additions are not entries in the owned 1.0 language pack. */
     if(wanted==67)return "Cursor Speed";
     if(wanted==68)return "Occlusion Culling";
+    if(wanted==69)return "Greedy Meshing";
+    if(wanted==70)return "World Behind Menus";
     if (mc_options_fallback_labels) return mc_options_fallback_label(wanted);
     while (index < wanted && offset < (int)mc_options_label_bytes)
     {
@@ -190,6 +206,8 @@ void mc_options_defaults(void)
     mc_options.fancy_graphics = 1; mc_options.ambient_occlusion = 1;
     mc_options.clouds = 1;
     mc_options.cursor_speed = .5f; mc_options.occlusion_culling = 0;
+    mc_options.greedy_meshing = 0;
+    mc_options.world_behind_gui = 0;
     mc_menu_set_cursor_speed(mc_options.cursor_speed);
     mc_options.key_codes[0] = -100; mc_options.key_codes[1] = -99;
     mc_options.key_codes[2] = 17; mc_options.key_codes[3] = 30;
@@ -261,6 +279,8 @@ void mc_options_apply_line(char *key, char *value)
     else if (mc_menu_text_equals(key,"mouseSensitivity")) mc_options.mouse_sensitivity=mc_options_parse_float(value);
     else if (mc_menu_text_equals(key,"cursorSpeed")) mc_options.cursor_speed=mc_options_parse_float(value);
     else if (mc_menu_text_equals(key,"occlusionCulling")) mc_options.occlusion_culling=mc_menu_text_equals(value,"true");
+    else if (mc_menu_text_equals(key,"greedyMeshing")) mc_options.greedy_meshing=mc_menu_text_equals(value,"true");
+    else if (mc_menu_text_equals(key,"worldBehindMenus")) mc_options.world_behind_gui=mc_menu_text_equals(value,"true");
     else if (mc_menu_text_equals(key,"fov")) mc_options.fov_setting=mc_options_parse_float(value);
     else if (mc_menu_text_equals(key,"gamma")) mc_options.gamma_setting=mc_options_parse_float(value);
     else if (mc_menu_text_equals(key,"viewDistance")) mc_options.render_distance=mc_options_parse_int(value);
@@ -292,6 +312,7 @@ void mc_options_clamp_loaded(void)
     if (mc_options.cursor_speed<0) mc_options.cursor_speed=0;
     if (mc_options.cursor_speed>1) mc_options.cursor_speed=1;
     mc_options.occlusion_culling=mc_options.occlusion_culling!=0;
+    mc_options.world_behind_gui=mc_options.world_behind_gui!=0;
     mc_menu_set_cursor_speed(mc_options.cursor_speed);
     if (mc_options.fov_setting<0) mc_options.fov_setting=0;
     if (mc_options.fov_setting>1) mc_options.fov_setting=1;
@@ -400,6 +421,8 @@ int mc_options_save(void)
     MC_SAVE_FLOAT("mouseSensitivity",mc_options.mouse_sensitivity);
     MC_SAVE_FLOAT("cursorSpeed",mc_options.cursor_speed);
     MC_SAVE_BOOL("occlusionCulling",mc_options.occlusion_culling);
+    MC_SAVE_BOOL("greedyMeshing",mc_options.greedy_meshing);
+    MC_SAVE_BOOL("worldBehindMenus",mc_options.world_behind_gui);
     MC_SAVE_FLOAT("fov",mc_options.fov_setting);
     MC_SAVE_FLOAT("gamma",mc_options.gamma_setting);
     MC_SAVE_INT("viewDistance",mc_options.render_distance);
@@ -466,6 +489,8 @@ void mc_options_cycle(int option)
     else if (option==MC_OPT_GRAPHICS) mc_options.fancy_graphics=!mc_options.fancy_graphics;
     else if (option==MC_OPT_AMBIENT_OCCLUSION) mc_options.ambient_occlusion=!mc_options.ambient_occlusion;
     else if (option==MC_OPT_OCCLUSION_CULLING) mc_options.occlusion_culling=!mc_options.occlusion_culling;
+    else if (option==MC_OPT_GREEDY_MESHING) mc_options.greedy_meshing=!mc_options.greedy_meshing;
+    else if (option==MC_OPT_WORLD_BEHIND_GUI) mc_options.world_behind_gui=!mc_options.world_behind_gui;
 }
 
 void mc_options_text_value(int option,char *out)
@@ -494,6 +519,8 @@ void mc_options_text_value(int option,char *out)
     else if (option==MC_OPT_AMBIENT_OCCLUSION) boolean=mc_options.ambient_occlusion;
     else if (option==MC_OPT_RENDER_CLOUDS) boolean=mc_options.clouds;
     else if (option==MC_OPT_OCCLUSION_CULLING) boolean=mc_options.occlusion_culling;
+    else if (option==MC_OPT_GREEDY_MESHING) boolean=mc_options.greedy_meshing;
+    else if (option==MC_OPT_WORLD_BEHIND_GUI) boolean=mc_options.world_behind_gui;
     else if (option==MC_OPT_RENDER_DISTANCE) mc_world_append(out,64,mc_options_label(30+mc_options.render_distance));
     else if (option==MC_OPT_DIFFICULTY) mc_world_append(out,64,mc_options_label(34+mc_options.difficulty));
     else if (option==MC_OPT_GUI_SCALE) mc_world_append(out,64,mc_options_label(38+mc_options.gui_scale));
@@ -507,6 +534,8 @@ int mc_options_label_for_option(int option)
 {
     if(option==MC_OPT_CURSOR_SPEED)return 67;
     if(option==MC_OPT_OCCLUSION_CULLING)return 68;
+    if(option==MC_OPT_GREEDY_MESHING)return 69;
+    if(option==MC_OPT_WORLD_BEHIND_GUI)return 70;
     if (option<=MC_OPT_FOV) return option+1;
     if (option==MC_OPT_DIFFICULTY) return 6;
     if (option==MC_OPT_GAMMA) return 19;
@@ -544,6 +573,7 @@ void mc_options_build_screen(int screen)
 {
     int i; int option; int options_main[6]; int options_video[11];
     mc_options_screen=screen; mc_options_button_count=0; mc_options_capture_key=-1;
+    mc_options_world_fresh=1; /* a new layout */
     mc_options_drag_slider=-1;mc_options_drag_changed=0;
 #ifdef MC10_MOUSE
     mc_options_drag_mouse=0;
@@ -573,7 +603,18 @@ void mc_options_build_screen(int screen)
         mc_options_set_button(11,200,60,208,200,MC_OPTIONS_KIND_ACTION,0);
         /* Original Particles occupies the left half of this row. */
         mc_options_set_button(12,MC_OPT_OCCLUSION_CULLING,165,160,150,MC_OPTIONS_KIND_CYCLE,MC_OPT_OCCLUSION_CULLING);
+#ifdef MC10_NANO_GPU
+        mc_options_buttons[12].enabled=0;
+#endif
         mc_options_button_count=13;
+#ifdef MC10_GREEDY_TERRAIN
+        mc_options_set_button(13,MC_OPT_GREEDY_MESHING,5,184,150,MC_OPTIONS_KIND_CYCLE,MC_OPT_GREEDY_MESHING);
+        mc_options_button_count=14;
+#endif
+#ifdef MC10_PLAYER_FOUNDATION
+        mc_options_set_button(mc_options_button_count,MC_OPT_WORLD_BEHIND_GUI,165,184,150,MC_OPTIONS_KIND_CYCLE,MC_OPT_WORLD_BEHIND_GUI);
+        mc_options_button_count=mc_options_button_count+1;
+#endif
     }
     else
     {
@@ -634,6 +675,13 @@ void mc_options_refresh_text(void)
     for (i=0;i<mc_options_button_count;i=i+1)
     {
         mc_options_button_text[i][0]=0;
+#ifdef MC10_NANO_GPU
+        if (mc_options_buttons[i].id==MC_OPT_OCCLUSION_CULLING)
+        {
+            mc_world_append(&mc_options_button_text[i][0],64,"Occlusion Culling: N/A");
+            continue;
+        }
+#endif
         if (mc_options_button_kind[i]==MC_OPTIONS_KIND_CYCLE || mc_options_button_kind[i]==MC_OPTIONS_KIND_SLIDER)
             mc_options_format_option(mc_options_button_option[i],&mc_options_button_text[i][0]);
         else if (mc_options_button_kind[i]==MC_OPTIONS_KIND_KEY)
@@ -649,10 +697,14 @@ void mc_options_refresh_text(void)
 
 void mc_options_draw_background(void)
 {
+#ifdef MC10_NANO_GPU
+    mc_gpu_tiled_background(32,&mc_options_background[0]);
+#else
     int x,y;
     for (y=0;y<MC_SCREEN_HEIGHT;y=y+32)
         for (x=0;x<MC_SCREEN_WIDTH;x=x+32)
             narm_half_blit(x,y,32,32,&mc_options_background[0]);
+#endif
 }
 
 int mc_options_key_duplicate(int index)
@@ -662,15 +714,25 @@ int mc_options_key_duplicate(int index)
     return 0;
 }
 
-void mc_options_draw(void)
+#ifdef MC10_PLAYER_FOUNDATION
+void mc_game_options_world_draw(void);
+#endif
+/* GuiOptions/GuiVideoSettings/GuiControls without the background; the
+ * caller presents. */
+void mc_options_draw_contents(void)
 {
     int i; int knob_x; uint color;
-    mc_options_refresh_text(); mc_options_draw_background();
+    mc_options_refresh_text();
     mc_menu_draw_centered_string(mc_options_label(mc_options_screen==0?0:(mc_options_screen==1?10:50)),160,20,0xffffff);
     if (mc_options_screen==MC_OPTIONS_VIDEO && mc_options.render_distance==0)
     {
+#ifdef MC10_GREEDY_TERRAIN
+        mc_menu_draw_centered_string(mc_options_label(65),160,2,0xaf0000);
+        mc_menu_draw_centered_string(mc_options_label(66),160,11,0xaf0000);
+#else
         mc_menu_draw_centered_string(mc_options_label(65),160,184,0xaf0000);
         mc_menu_draw_centered_string(mc_options_label(66),160,196,0xaf0000);
+#endif
     }
     for (i=0;i<mc_options_button_count;i=i+1)
     {
@@ -708,7 +770,22 @@ void mc_options_draw(void)
         if (mc_options_screen==MC_OPTIONS_CONTROLS && i<MC_OPTIONS_KEYS)
             mc_menu_draw_string(mc_options_label(51+i),mc_options_buttons[i].x_position+76,mc_options_buttons[i].y_position+7,0xffffff);
     }
-    narm_half_present();
+}
+void mc_options_draw(void)
+{
+    int warning=mc_options_screen==MC_OPTIONS_VIDEO&&mc_options.render_distance==0;
+#ifdef MC10_PLAYER_FOUNDATION
+    if(mc_options_world)
+    {
+        /* Text outside the buttons appearing or disappearing needs a clean world. */
+        if(warning!=mc_options_warning_drawn)mc_options_world_fresh=1;
+        mc_options_warning_drawn=warning;
+        mc_game_options_world_draw();
+        return;
+    }
+#endif
+    mc_options_warning_drawn=warning;
+    mc_options_draw_background();mc_options_draw_contents();narm_half_present();
 }
 
 void mc_options_activate(int index)
@@ -805,12 +882,12 @@ int mc_options_labels_valid(void)
 
 int mc_options_init(void)
 {
-    uint bytes; int i,index; char *pixels; char *background_source;
+    uint bytes; int i,index; MCPixel *pixels; MCPixel *background_source;
     mc_options_ready=0;
     mc_options_fallback_labels=0;
     if (!mc_asset_read_payload("mc10/options/labels",&mc_options_labels[0],MC_OPTIONS_LABEL_BYTES,&mc_options_label_bytes)||!mc_options_labels_valid())
     { mc_options_fallback_labels=1; mc_options_label_bytes=0; }
-    pixels=(char *)&mc_options_background[0];
+    pixels=(MCPixel *)&mc_options_background[0];
     if (mc_asset_load_image("gui/background.png") &&
         mc_asset_loaded_width==mc_asset_loaded_height &&
         (mc_asset_loaded_width==16 || mc_asset_loaded_width==32))
@@ -818,20 +895,29 @@ int mc_options_init(void)
         /* GuiScreen.drawBackground repeats the complete owned texture every
          * 32 screen pixels. The original 1.0 image is 16x16, so nearest
          * sampling expands each source texel twice; accept 32x32 packs too. */
-        background_source=(char *)&mc_asset_pixels[0];
+        background_source=(MCPixel *)&mc_asset_pixels[0];
         for (i=0;i<1024;i=i+1)
         {
             index=mc_asset_loaded_width==16?(i>>6)*16+((i&31)>>1):i;
-            uint c=(uint)background_source[index]&255;
-            pixels[i]=(char)((((c>>5)>>2)<<5)|((((c>>2)&7)>>2)<<2)|((c&3)>>2));
+            uint c=background_source[index];
+#ifdef MC10_RGB565_ASSETS
+            pixels[i]=(MCPixel)(((c>>13)<<11)|((((c>>5)&63)>>2)<<5)|((c&31)>>2));
+#else
+            pixels[i]=(MCPixel)((((c>>5)>>2)<<5)|((((c>>2)&7)>>2)<<2)|((c&3)>>2));
+#endif
         }
     }
     else
-        for (i=0;i<1024;i=i+1) pixels[i]=(char)MC_COLOR_DARK;
-    if (!mc_asset_read_payload("mc10/options/slider_knob_8x20",&mc_options_slider_knob[0],160,&bytes) || bytes!=160)
+        for (i=0;i<1024;i=i+1)
+#ifdef MC10_RGB565_ASSETS
+            pixels[i]=(MCPixel)mc_gpu_color565(MC_COLOR_DARK);
+#else
+            pixels[i]=(MCPixel)MC_COLOR_DARK;
+#endif
+    if (!mc_asset_read_payload("mc10/options/slider_knob_8x20",&mc_options_slider_knob[0],160*MC_PIXEL_BYTES,&bytes) || bytes!=160*MC_PIXEL_BYTES)
     {
-        char *source=(char *)&mc_menu_button_200[MC_MENU_BUTTON_200_WORDS];
-        char *knob=(char *)&mc_options_slider_knob[0];
+        MCPixel *source=(MCPixel *)&mc_menu_button_200[MC_MENU_BUTTON_200_WORDS];
+        MCPixel *knob=(MCPixel *)&mc_options_slider_knob[0];
         int y,x;
         for (y=0;y<20;y=y+1)
             for (x=0;x<4;x=x+1)
@@ -840,6 +926,10 @@ int mc_options_init(void)
                 knob[y*8+4+x]=source[y*200+196+x];
             }
     }
+#ifdef MC10_NANO_GPU
+    mc_gpu_static_region(mc_options_background, sizeof(mc_options_background));
+    mc_gpu_static_region(mc_options_slider_knob, sizeof(mc_options_slider_knob));
+#endif
     mc_options_load(); mc_options_ready=1; return 1;
 }
 
@@ -934,6 +1024,7 @@ void mc_options_run(void)
 #ifdef MC10_MOUSE
         if(event==NARM_EVENT_FOCUS_GAINED){mc_mouse_ui_reset();mc_options_dirty=1;}
 #endif
+        if(event==NARM_EVENT_FOCUS_GAINED){mc_options_world_fresh=1;mc_options_dirty=1;}
         if (mc_options_dirty && mc_options_screen>=0) { mc_options_draw(); mc_options_dirty=0; }
         narm_sleep_ms(2);
     }

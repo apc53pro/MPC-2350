@@ -1,0 +1,316 @@
+// cs_audio.tch - DRIVE LAB's sound at run time (audio interface 2.0).
+//
+// The sound bank (car_sim.snd beside car_sim.narm, written by
+// tools/make_car_sounds.py) loads once at start-up into PSRAM. The program
+// owns one table of 23 voices, registered once; the firmware's Core-1 mixer
+// plays them. Each frame only writes voice fields (rates and gains) from the
+// rules in cs_audio_rules.tch:
+//
+//   per car (10):  4 engine voices (2 rpm-point slots x on/off throttle),
+//                  squeal, scrape, road, wind, shift clunk, starter;
+//   shared (3):    impacts, rotating.
+//
+// Effect loops start once and play on at gain 0 when not heard; engine
+// voices restart only when a slot takes a new rpm point, which happens only
+// while that slot is silent. So nothing audible ever restarts. Without a
+// bank (missing, damaged, too big) the game runs silently and says why.
+//
+// Include after cs_physics.tch, cs_collide.tch, cs_render.tch,
+// narm_audio.tch and cs_audio_rules.tch; uses csCamera.
+
+#define CS_VOICES 23
+#define CS_CAR_VOICES 10
+#define CS_V_ENGINE 0      // slot k: on throttle 2k, off throttle 2k + 1
+#define CS_V_SQUEAL 4
+#define CS_V_SCRAPE 5
+#define CS_V_ROAD 6
+#define CS_V_WIND 7
+#define CS_V_SHIFT 8
+#define CS_V_STARTER 9
+#define CS_V_IMPACT 20     // 3 shared impact voices
+#define CS_BANK_MAX 600000u
+#define CS_AUDIO_PATH_CAP 160
+
+// Mix levels, set on the PC preview (tests/audio_preview.c). The bank's
+// sounds peak near full scale. tests/audio_crash_test.c checks that hard
+// crashes at MASTER 100%, in the chase, bonnet and wheel cameras, peak at
+// most 29,000 of 32,767.
+#define CS_MIX_ENGINE 1.3f
+#define CS_MIX_SQUEAL 1.0f
+#define CS_MIX_SCRAPE 1.1f
+#define CS_MIX_ROAD 0.75f
+#define CS_MIX_WIND 0.65f
+#define CS_MIX_SHIFT 1.0f
+#define CS_MIX_IMPACT 1.4f
+#define CS_MIX_STARTER 0.9f
+// The bonnet and wheel cameras hear the driven car centred, at the level the
+// chase camera hears it (about 6 m away), so a camera switch does not jump
+// in loudness.
+#define CS_INSIDE_GAIN 0.6f
+// Impacts of both cars in one frame, within this distance (metres), are one
+// collision: one sound.
+#define CS_IMPACT_MERGE 6.0f
+
+#define CS_AUDIO_ON 0
+#define CS_AUDIO_NO_BANK 1
+#define CS_AUDIO_BAD_BANK 2
+#define CS_AUDIO_NO_OUTPUT 3
+// The volumes csVolMaster, csVolEngine and csVolEffects are in cs_audio_rules.tch.
+
+CS_HOT struct NarmAudioVoice csVoices[CS_VOICES];
+CS_HOT struct CsCarSound csCarSounds[CS_CARS];
+unsigned csBankWords[CS_BANK_MAX / 4u];    // the bank, in PSRAM
+struct CsBank csBank;
+unsigned csAudioBankBytes;
+char csAudioPath[CS_AUDIO_PATH_CAP];
+int csAudioState = CS_AUDIO_NO_BANK;
+int csAudioMuted;
+float csAudioTime;                         // seconds of play, from the frames' dt
+float csAudioListener[3];                  // camera position at the last frame
+int csAudioListenerValid;
+int csImpactNext;
+// This frame's impact per car, played after every car was updated:
+// variant (-1 none), gain, left, right, Doppler.
+int csImpactVariant[CS_CARS];
+float csImpactGain[CS_CARS];
+float csImpactLeft[CS_CARS];
+float csImpactRight[CS_CARS];
+float csImpactDop[CS_CARS];
+
+const char *cs_audio_off_reason() {
+    if (csAudioState == CS_AUDIO_BAD_BANK) return "BAD SOUND BANK";
+    if (csAudioState == CS_AUDIO_NO_OUTPUT) return "NO AUDIO OUTPUT";
+    return "NO SOUND BANK";
+}
+
+// The path of a file in the program's folder, into out (128 bytes).
+int cs_program_file(const char *name, char *out, unsigned *storage) {
+    int n = narm_get_program_path(out, 128u, storage);
+    if (n < 2 || n >= 128 || out[0] != '/') return 0;
+    int o = n - 1;
+    while (o > 0 && out[o] != '/') --o;
+    ++o;
+    for (int i = 0; name[i]; ++i) {
+        if (o >= 127) return 0;
+        out[o++] = name[i];
+    }
+    out[o] = 0;
+    return 1;
+}
+
+// Reads car_sim.snd from the program's folder into csBankWords. Sets
+// csAudioState and returns 1 on success.
+int cs_audio_load() {
+    unsigned storage = 0;
+    csAudioState = CS_AUDIO_NO_BANK;
+    if (!cs_program_file("car_sim.snd", &csAudioPath[0], &storage)) return 0;
+    unsigned size = 0;
+    if (narm_file_size(&csAudioPath[0], storage, &size) < 0) return 0;
+    csAudioState = CS_AUDIO_BAD_BANK;
+    if (size < 32u || size > CS_BANK_MAX) return 0;
+    int got = narm_file_read(&csAudioPath[0], &csBankWords[0], 0u, size, storage);
+    if (got != (int)size) return 0;
+    csAudioBankBytes = size;
+    return 1;
+}
+
+// Starts bank sound `entry` on voice v from frame startFrame.
+CS_HOT void cs_voice_start(struct NarmAudioVoice *v, int entry, unsigned startFrame, float rate,
+                           float gainLeft, float gainRight) {
+    unsigned first, frames, ls, le;
+    cs_sound_entry(&csBank, entry, &first, &frames, &ls, &le);
+    v->samples = &csBank.pcm[first];
+    v->frames = frames;
+    v->channels = 1;
+    v->loop_start = ls;
+    v->loop_end = le;
+    v->rate = rate;
+    v->gain_left = gainLeft;
+    v->gain_right = gainRight;
+    v->start_frame = startFrame < frames ? startFrame : 0u;
+    v->start = v->start + 1u;
+}
+
+CS_HOT void cs_voice_set(struct NarmAudioVoice *v, float rate, float gain, float left, float right) {
+    v->rate = rate;
+    v->gain_left = gain * left;
+    v->gain_right = gain * right;
+}
+
+// Smoothing and one-shots start afresh from the cars' current state
+// (teleport, reset, car swap, placing the other car).
+void cs_audio_reset() {
+    if (csAudioState != CS_AUDIO_ON) return;
+    for (int i = 0; i < CS_CARS; ++i) {
+        cs_car_sound_reset(&csCarSounds[i], &csCars[i]);
+        aud_stop(&csVoices[i * CS_CAR_VOICES + CS_V_SHIFT]);
+    }
+    for (int k = 0; k < 3; ++k) aud_stop(&csVoices[CS_V_IMPACT + k]);
+    csAudioListenerValid = 0;
+}
+
+// Loads the bank and registers the voices. Returns 1 with sound, 0 silent.
+int cs_audio_init() {
+    if (!cs_audio_load()) return 0;
+    if (!cs_bank_parse((const unsigned char *)&csBankWords[0], csAudioBankBytes, &csBank)) {
+        csAudioState = CS_AUDIO_BAD_BANK;
+        return 0;
+    }
+    if (narm_audio_voices(&csVoices[0], CS_VOICES) != 0) {
+        csAudioState = CS_AUDIO_NO_OUTPUT;
+        return 0;
+    }
+    float rate = cs_voice_rate(1.0f);
+    for (int i = 0; i < CS_CARS; ++i) {
+        struct NarmAudioVoice *v = &csVoices[i * CS_CAR_VOICES];
+        cs_engine_voices_reset(&csCarSounds[i].engine);
+        cs_car_sound_reset(&csCarSounds[i], &csCars[i]);
+        // The effect loops play from the start, silent until needed; the
+        // second car's start half a loop later, so the two never play in step.
+        for (int e = CS_SND_SQUEAL; e <= CS_SND_WIND; ++e) {
+            int entry = csBank.effect[e];
+            unsigned first, frames, ls, le;
+            cs_sound_entry(&csBank, entry, &first, &frames, &ls, &le);
+            cs_voice_start(&v[CS_V_SQUEAL + e - CS_SND_SQUEAL], entry, (frames / 2u) * (unsigned)i,
+                           rate, 0.0f, 0.0f);
+        }
+        cs_voice_start(&v[CS_V_STARTER], csBank.effect[CS_SND_STARTER], 0u, rate, 0.0f, 0.0f);
+    }
+    csAudioState = CS_AUDIO_ON;
+    csAudioListenerValid = 0;
+    return 1;
+}
+
+// Menu open (1) or closed (0): every voice silent while open; the loops keep
+// their place, one-shots stop. Closing lets the next frame restore the gains.
+void cs_audio_mute(int on) {
+    csAudioMuted = on;
+    if (csAudioState != CS_AUDIO_ON || !on) return;
+    for (int i = 0; i < CS_VOICES; ++i) {
+        csVoices[i].gain_left = 0.0f;
+        csVoices[i].gain_right = 0.0f;
+    }
+    for (int i = 0; i < CS_CARS; ++i) aud_stop(&csVoices[i * CS_CAR_VOICES + CS_V_SHIFT]);
+    for (int k = 0; k < 3; ++k) aud_stop(&csVoices[CS_V_IMPACT + k]);
+}
+
+// One car's voices for this frame; lv is the listener's velocity.
+CS_HOT void cs_audio_car(int i, float dt, const float *lv, float engineVolume, float effectVolume) {
+    struct CsCar *c = &csCars[i];
+    struct CsCarSound *s = &csCarSounds[i];
+    struct NarmAudioVoice *v = &csVoices[i * CS_CAR_VOICES];
+    int variant;
+    float impactGain;
+    cs_car_sound_step(s, c, dt, csAudioTime, &variant, &impactGain);
+    float l, r, dop;
+    if (i == csActive && (csCamera == 2 || csCamera == 3)) {
+        // Bonnet and wheel cameras ride on the driven car: its sound is centred.
+        l = 0.70710678f * CS_INSIDE_GAIN; r = l; dop = 1.0f;
+    } else {
+        float rel[3];
+        rel[0] = c->vel[0] - lv[0]; rel[1] = c->vel[1] - lv[1]; rel[2] = c->vel[2] - lv[2];
+        cs_spatial(&csCamPos[0], &csCamRight[0], &c->pos[0], rel, &l, &r, &dop);
+    }
+    // Engine: two rpm-point slots, each with its on- and off-throttle loop.
+    int lo, hi, starts[2];
+    float t;
+    cs_engine_pick(&csBank, c->engineRpm, &lo, &hi, &t);
+    cs_engine_assign(&s->engine, lo, hi, t, dt, &starts[0]);
+    float engineGain = engineVolume * CS_MIX_ENGINE * cs_engine_level(c);
+    for (int k = 0; k < 2; ++k) {
+        struct NarmAudioVoice *on = &v[CS_V_ENGINE + 2 * k];
+        struct NarmAudioVoice *off = &v[CS_V_ENGINE + 2 * k + 1];
+        int p = s->engine.point[k];
+        if (p < 0) {
+            cs_voice_set(on, on->rate, 0.0f, l, r);
+            cs_voice_set(off, off->rate, 0.0f, l, r);
+            continue;
+        }
+        float rate = cs_voice_rate(c->engineRpm / csBank.engine_rpm[p] * dop);
+        float w = s->engine.weight[k];
+        float gOn = cs_engine_voice_gain(w, s->throttle, 1) * engineGain;
+        float gOff = cs_engine_voice_gain(w, s->throttle, 0) * engineGain;
+        if (starts[k]) {
+            cs_voice_start(on, csBank.engine_on[p], 0u, rate, gOn * l, gOn * r);
+            cs_voice_start(off, csBank.engine_off[p], 0u, rate, gOff * l, gOff * r);
+        } else {
+            cs_voice_set(on, rate, gOn, l, r);
+            cs_voice_set(off, rate, gOff, l, r);
+        }
+    }
+    // Effect loops.
+    cs_voice_set(&v[CS_V_SQUEAL], cs_voice_rate(s->squealPitch * dop), s->squeal * effectVolume * CS_MIX_SQUEAL, l, r);
+    cs_voice_set(&v[CS_V_SCRAPE], cs_voice_rate(s->scrapePitch * dop), s->scrape * effectVolume * CS_MIX_SCRAPE, l, r);
+    cs_voice_set(&v[CS_V_ROAD], cs_voice_rate(s->roadPitch * dop), s->road * effectVolume * CS_MIX_ROAD, l, r);
+    cs_voice_set(&v[CS_V_WIND], cs_voice_rate(s->windPitch * dop), s->wind * effectVolume * CS_MIX_WIND, l, r);
+    cs_voice_set(&v[CS_V_STARTER], cs_voice_rate(dop), s->starter * effectVolume * CS_MIX_STARTER, l, r);
+    // One-shots.
+    if (s->shift) {
+        float g = effectVolume * CS_MIX_SHIFT;
+        cs_voice_start(&v[CS_V_SHIFT], csBank.effect[CS_SND_SHIFT], 0u, cs_voice_rate(dop), g * l, g * r);
+    }
+    csImpactVariant[i] = variant;
+    csImpactGain[i] = impactGain * effectVolume * CS_MIX_IMPACT;
+    csImpactLeft[i] = l;
+    csImpactRight[i] = r;
+    csImpactDop[i] = dop;
+}
+
+// Plays this frame's impacts. Both cars hitting in one frame, close
+// together, is one collision: the louder car's sound plays once, as the
+// heavier of the two variants.
+CS_HOT void cs_audio_impacts() {
+    if (csImpactVariant[0] >= 0 && csImpactVariant[1] >= 0) {
+        float d[3];
+        d[0] = csCars[0].pos[0] - csCars[1].pos[0];
+        d[1] = csCars[0].pos[1] - csCars[1].pos[1];
+        d[2] = csCars[0].pos[2] - csCars[1].pos[2];
+        if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < CS_IMPACT_MERGE * CS_IMPACT_MERGE) {
+            int keep = csImpactLeft[0] + csImpactRight[0] >= csImpactLeft[1] + csImpactRight[1] ? 0 : 1;
+            int drop = 1 - keep;
+            if (csImpactVariant[drop] > csImpactVariant[keep]) csImpactVariant[keep] = csImpactVariant[drop];
+            if (csImpactGain[drop] > csImpactGain[keep]) csImpactGain[keep] = csImpactGain[drop];
+            csImpactVariant[drop] = -1;
+        }
+    }
+    for (int i = 0; i < CS_CARS; ++i) {
+        if (csImpactVariant[i] < 0) continue;
+        float g = csImpactGain[i];
+        cs_voice_start(&csVoices[CS_V_IMPACT + csImpactNext], csBank.effect[csImpactVariant[i]], 0u,
+                       cs_voice_rate(csImpactDop[i]), g * csImpactLeft[i], g * csImpactRight[i]);
+        csImpactNext = csImpactNext == 2 ? 0 : csImpactNext + 1;
+    }
+}
+
+// Once per game frame (dt seconds), after the camera moved.
+CS_HOT void cs_audio_frame(float dt) {
+    if (csAudioState != CS_AUDIO_ON) return;
+    if (!(dt > 0.0f)) dt = 0.0f;
+    if (dt > 0.25f) dt = 0.25f;
+    csAudioTime += dt;
+    // The listener's velocity from the camera's motion; a jump (a camera
+    // change or a teleport) counts as standing still.
+    float lv[3];
+    lv[0] = 0.0f; lv[1] = 0.0f; lv[2] = 0.0f;
+    if (csAudioListenerValid && dt > 0.0f) {
+        for (int k = 0; k < 3; ++k) lv[k] = (csCamPos[k] - csAudioListener[k]) / dt;
+        if (!(lv[0] * lv[0] + lv[1] * lv[1] + lv[2] * lv[2] < 10000.0f)) {
+            lv[0] = 0.0f; lv[1] = 0.0f; lv[2] = 0.0f;
+        }
+    }
+    for (int k = 0; k < 3; ++k) csAudioListener[k] = csCamPos[k];
+    csAudioListenerValid = 1;
+    float mute = csAudioMuted ? 0.0f : 1.0f;
+    float engineVolume = csVolMaster * csVolEngine * mute;
+    float effectVolume = csVolMaster * csVolEffects * mute;
+    for (int i = 0; i < CS_CARS; ++i) cs_audio_car(i, dt, &lv[0], engineVolume, effectVolume);
+    cs_audio_impacts();
+}
+
+// Voices the mixer is playing now (F3).
+int cs_audio_playing() {
+    int n = 0;
+    for (int i = 0; i < CS_VOICES; ++i)
+        if (csVoices[i].state == NARM_AUDIO_VOICE_PLAYING) ++n;
+    return n;
+}

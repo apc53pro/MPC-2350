@@ -1,18 +1,31 @@
-/* Source GuiIngame / GuiInventory / supported RenderItem sprite path.
+/* SRAM placement hints are NARM-only; host fixtures compile this file too. */
+#ifndef __NARM__
+#ifndef __prefer_sram
+#define __prefer_sram
+#endif
+#endif
+/* Source GuiIngame / GuiInventory / GuiCrafting / supported RenderItem sprite path.
  * Fixed-resolution RGB332 adaptation; converted assets only, never PNG decode.
  * UI caches are private: terrain may overwrite the shared asset scratch later. */
 #ifdef MC10_PLAYER_FOUNDATION
-#define MC_UI_PIXEL_WORDS 10500
-#define MC_UI_MASK_WORDS 1400
-#define MC_UI_ICON_COUNT 48
+/* One container panel at a time (sprite 0), reloaded when a screen opens:
+ * up to 176x222 (GuiChest), then the furnace's flame/arrow strip (sprite 6,
+ * 24x31), then the HUD sheets. */
+#define MC_UI_PANEL_WORDS (44*222*MC_PIXEL_BYTES)
+#define MC_UI_PANEL_MASKS 1221
+#define MC_UI_STRIP_WORDS (6*31*MC_PIXEL_BYTES)
+#define MC_UI_STRIP_MASKS 24
+#define MC_UI_PIXEL_WORDS (MC_UI_PANEL_WORDS+MC_UI_STRIP_WORDS+2900*MC_PIXEL_BYTES)
+#define MC_UI_MASK_WORDS (MC_UI_PANEL_MASKS+MC_UI_STRIP_MASKS+400)
+#define MC_UI_ICON_COUNT 128
 struct MCUISprite {int pixel;int mask;int width;int height;};
-struct MCUISprite mc_ui_sprites[6];
+struct MCUISprite mc_ui_sprites[7];
 uint mc_ui_pixels[MC_UI_PIXEL_WORDS];
 uint mc_ui_masks[MC_UI_MASK_WORDS];
-uint mc_ui_icon_pixels[MC_UI_ICON_COUNT*64];
+uint mc_ui_icon_pixels[MC_UI_ICON_COUNT*64*MC_PIXEL_BYTES];
 uint mc_ui_icon_masks[MC_UI_ICON_COUNT*8];
 int mc_ui_icon_ids[MC_UI_ICON_COUNT],mc_ui_icon_damage[MC_UI_ICON_COUNT];
-uint mc_ui_scratch_pixels[256],mc_ui_scratch_masks[32];
+uint mc_ui_scratch_pixels[256*MC_PIXEL_BYTES],mc_ui_scratch_masks[32];
 int mc_ui_pixel_used,mc_ui_mask_used,mc_ui_icon_used,mc_player_ui_ready;
 int mc_hud_underwater,mc_hud_hardcore;
 uint mc_hud_ticks;
@@ -26,14 +39,14 @@ int mc_ui_asset_mask(int x,int y)
 {int bit=y*(int)mc_asset_loaded_width+x;if(!mc_asset_loaded_mask_bytes)return 1;return (mc_asset_mask[bit>>5]&((uint)1<<(31-(bit&31))))!=0;}
 int mc_ui_crop_loaded(int index,int x,int y,int width,int height)
 {
-    int words=((width+3)/4)*height,mask_words=(width*height+31)/32,row,column,bit;char *output,*input;
+    int words=((width+3)/4)*height*MC_PIXEL_BYTES,mask_words=(width*height+31)/32,row,column,bit;MCPixel *output,*input;
     struct MCUISprite *sprite=&mc_ui_sprites[index];
-    if(index<0||index>=6||x<0||y<0||x+width>(int)mc_asset_loaded_width||y+height>(int)mc_asset_loaded_height)return 0;
+    if(index<0||index>=7||x<0||y<0||x+width>(int)mc_asset_loaded_width||y+height>(int)mc_asset_loaded_height)return 0;
     if(mc_ui_pixel_used+words>MC_UI_PIXEL_WORDS||mc_ui_mask_used+mask_words>MC_UI_MASK_WORDS)return 0;
     sprite->pixel=mc_ui_pixel_used;sprite->mask=mc_ui_mask_used;sprite->width=width;sprite->height=height;
     for(row=0;row<words;row=row+1)mc_ui_pixels[mc_ui_pixel_used+row]=0;
     for(row=0;row<mask_words;row=row+1)mc_ui_masks[mc_ui_mask_used+row]=0;
-    output=(char *)&mc_ui_pixels[mc_ui_pixel_used];input=(char *)&mc_asset_pixels[0];
+    output=(MCPixel *)&mc_ui_pixels[mc_ui_pixel_used];input=(MCPixel *)&mc_asset_pixels[0];
     for(row=0;row<height;row=row+1)for(column=0;column<width;column=column+1)
     {
         output[row*((width+3)&~3)+column]=input[(y+row)*(((int)mc_asset_loaded_width+3)&~3)+x+column];
@@ -41,39 +54,118 @@ int mc_ui_crop_loaded(int index,int x,int y,int width,int height)
     }
     mc_ui_pixel_used=mc_ui_pixel_used+words;mc_ui_mask_used=mc_ui_mask_used+mask_words;return 1;
 }
+/* The panel's current picture: -1 none, else an MC_CONTAINER_* kind (a
+ * chest's rows count as kind 2 + rows). */
+int mc_ui_panel_loaded=-1;
+/* Copy rows [src_y, src_y+rows) of the loaded image, columns [src_x,
+ * src_x+width), into a fixed sprite area starting at row dest_row. */
+__prefer_sram void mc_ui_copy_rows(int index,int pixel,int mask,int width,int height,int dest_row,int src_x,int src_y,int rows)
+{
+    struct MCUISprite *sprite=&mc_ui_sprites[index];int row,column,bit;MCPixel *output,*input;
+    sprite->pixel=pixel;sprite->mask=mask;sprite->width=width;sprite->height=height;
+    output=(MCPixel *)&mc_ui_pixels[pixel];input=(MCPixel *)&mc_asset_pixels[0];
+    for(row=0;row<rows;row=row+1)for(column=0;column<width;column=column+1)
+    {
+        output[(dest_row+row)*((width+3)&~3)+column]=input[(src_y+row)*(((int)mc_asset_loaded_width+3)&~3)+src_x+column];
+        bit=(dest_row+row)*width+column;
+        if(mc_ui_asset_mask(src_x+column,src_y+row))mc_ui_masks[mask+(bit>>5)]=mc_ui_masks[mask+(bit>>5)]|((uint)1<<(31-(bit&31)));
+        else mc_ui_masks[mask+(bit>>5)]=mc_ui_masks[mask+(bit>>5)]&~((uint)1<<(31-(bit&31)));
+    }
+}
+/* GuiInventory/GuiCrafting/GuiChest/GuiFurnace backgrounds. GuiChest draws
+ * the top rows*18+17 rows of gui/container.png and its bottom 96 rows; they
+ * are stored stacked. Loaded at a frame boundary, when the screen opens. */
+int mc_ui_panel_load(int kind,int rows)
+{
+    int key=kind==MC_CONTAINER_CHEST?kind+rows:kind,top;
+    if(key==mc_ui_panel_loaded)return 1;
+    mc_ui_panel_loaded=-1;
+    if(kind==MC_CONTAINER_CHEST)
+    {
+        top=rows*18+17;
+        if(!mc_asset_load_image("gui/container.png")||mc_asset_loaded_width<176||mc_asset_loaded_height<222)return 0;
+        mc_ui_copy_rows(0,0,0,176,top+96,0,0,0,top);
+        mc_ui_copy_rows(0,0,0,176,top+96,top,0,126,96);
+    }
+    else
+    {
+        if(!mc_asset_load_image(kind==MC_CONTAINER_PLAYER?"gui/inventory.png":(kind==MC_CONTAINER_WORKBENCH?"gui/crafting.png":"gui/furnace.png")))return 0;
+        if(mc_asset_loaded_width<(kind==MC_CONTAINER_FURNACE?200:176)||mc_asset_loaded_height<166)return 0;
+        mc_ui_copy_rows(0,0,0,176,166,0,0,0,166);
+        if(kind==MC_CONTAINER_FURNACE)mc_ui_copy_rows(6,MC_UI_PANEL_WORDS,MC_UI_PANEL_MASKS,24,31,0,176,0,31);
+    }
+    mc_ui_sheet_generation=mc_ui_sheet_generation+1;
+#ifdef MC10_NANO_GPU
+    mc_gpu_static_region(mc_ui_pixels, sizeof(mc_ui_pixels));
+    mc_gpu_static_region(mc_ui_masks, sizeof(mc_ui_masks));
+#endif
+    mc_ui_panel_loaded=key;return 1;
+}
 void mc_ui_draw_sprite(int index,int x,int y)
 {struct MCUISprite *sprite=&mc_ui_sprites[index];narm_half_blit_masked(x,y,sprite->width,sprite->height,&mc_ui_pixels[sprite->pixel],&mc_ui_masks[sprite->mask]);}
+#ifdef MC10_NANO_GPU
+struct MCGpuTexMemo mc_ui_region_memo[64];
+#endif
+uint mc_ui_sheet_generation=1;
 void mc_ui_draw_region(int index,int x,int y,int u,int v,int width,int height)
 {
-    struct MCUISprite *sprite=&mc_ui_sprites[index];int row,column,bit,source_bit,words=((width+3)/4)*height,mask_words=(width*height+31)/32;
-    char *out=(char *)&mc_ui_scratch_pixels[0],*input=(char *)&mc_ui_pixels[sprite->pixel];
-    if(width<=0||height<=0||words>256||mask_words>32||u<0||v<0||u+width>sprite->width||v+height>sprite->height)return;
+    struct MCUISprite *sprite=&mc_ui_sprites[index];int row,column,bit,source_bit,words=((width+3)/4)*height*MC_PIXEL_BYTES,mask_words=(width*height+31)/32;
+    MCPixel *out=(MCPixel *)&mc_ui_scratch_pixels[0],*input=(MCPixel *)&mc_ui_pixels[sprite->pixel];
+    if(width<=0||height<=0||words>256*MC_PIXEL_BYTES||mask_words>32||u<0||v<0||u+width>sprite->width||v+height>sprite->height)return;
+#ifdef MC10_NANO_GPU
+    /* A region of a loaded sheet never changes until the sheets reload, so
+     * its resident texture is found without copying or hashing it. */
+    uint k0=(uint)index|((uint)u<<8)|((uint)v<<16),k1=(uint)width|((uint)height<<16);
+    struct MCGpuTexMemo *memo=&mc_ui_region_memo[(k0*2654435761u^k1*2246822519u)>>26];
+    struct MCGpuTexture tex;
+    if(x<320&&y<240&&x+width>0&&y+height>0)
+    {
+        if(memo->k0==k0&&memo->k1==k1&&memo->k2==mc_ui_sheet_generation&&mc_gpu_memo_valid(memo,&tex))
+        {if(mc_gpu_begin())mc_gpu_blit_resident(x,y,width,height,&tex);return;}
+    }
+#endif
     for(row=0;row<words;row=row+1)mc_ui_scratch_pixels[row]=0;
     for(row=0;row<mask_words;row=row+1)mc_ui_scratch_masks[row]=0;
     for(row=0;row<height;row=row+1)for(column=0;column<width;column=column+1)
     {out[row*((width+3)&~3)+column]=input[(v+row)*((sprite->width+3)&~3)+u+column];bit=row*width+column;source_bit=(v+row)*sprite->width+u+column;
      if(mc_ui_masks[sprite->mask+(source_bit>>5)]&((uint)1<<(31-(source_bit&31))))mc_ui_scratch_masks[bit>>5]=mc_ui_scratch_masks[bit>>5]|((uint)1<<(31-(bit&31)));}
+#ifdef MC10_NANO_GPU
+    if(x<320&&y<240&&x+width>0&&y+height>0)
+    {
+        if(!mc_gpu_texture(&tex,&mc_ui_scratch_pixels[0],&mc_ui_scratch_masks[0],width,height))return;
+        memo->k0=k0;memo->k1=k1;memo->k2=mc_ui_sheet_generation;mc_gpu_memo_store(memo,&tex);
+        mc_gpu_blit_resident(x,y,width,height,&tex);
+        return;
+    }
+#endif
     narm_half_blit_masked(x,y,width,height,&mc_ui_scratch_pixels[0],&mc_ui_scratch_masks[0]);
 }
 int mc_ui_cache_item(struct MCItemStack *stack)
 {
-    int index,tile,row,column,bit,x,y,r,g,b;uint color,tint;char *output,*input;
+    int index,tile,row,column,bit,x,y,r,g,b;uint color,tint;MCPixel *output,*input;
     if(stack->count<=0)return 1;
     tile=mc_item_icon(stack->id,stack->damage);if(tile<0)return 1;
-    for(index=0;index<mc_ui_icon_used;index=index+1)if(mc_ui_icon_ids[index]==stack->id&&mc_ui_icon_damage[index]==stack->damage)return 1;
+    for(index=0;index<mc_ui_icon_used;index=index+1)if(mc_ui_icon_ids[index]==stack->id&&mc_ui_icon_damage[index]==mc_item_icon_key(stack->id,stack->damage))return 1;
     if(mc_ui_icon_used==MC_UI_ICON_COUNT)return 0;index=mc_ui_icon_used;mc_ui_icon_used=index+1;
-    mc_ui_icon_ids[index]=stack->id;mc_ui_icon_damage[index]=stack->damage;
-    output=(char *)&mc_ui_icon_pixels[index*64];input=(char *)&mc_asset_pixels[0];x=(tile&15)*16;y=(tile>>4)*16;
+    mc_ui_icon_ids[index]=stack->id;mc_ui_icon_damage[index]=mc_item_icon_key(stack->id,stack->damage);
+    output=(MCPixel *)&mc_ui_icon_pixels[index*64*MC_PIXEL_BYTES];input=(MCPixel *)&mc_asset_pixels[0];x=(tile&15)*16;y=(tile>>4)*16;
     for(row=0;row<8;row=row+1)mc_ui_icon_masks[index*8+row]=0;
     tint=mc_menu_rgb888_to_rgb332(mc_item_icon_color(stack->id,stack->damage));
     for(row=0;row<16;row=row+1)for(column=0;column<16;column=column+1)
     {
-        bit=row*16+column;color=(uint)input[(y+row)*256+x+column]&255;
+        bit=row*16+column;color=input[(y+row)*256+x+column];
         /* Same explicit RGB332 multiplication boundary as the terrain tint
          * path, with source inventory colors rather than a guessed biome. */
+#ifdef MC10_RGB565_ASSETS
+        r=((int)((color>>11)&31)*(int)((tint>>11)&31)+15)/31;
+        g=((int)((color>>5)&63)*(int)((tint>>5)&63)+31)/63;
+        b=((int)(color&31)*(int)(tint&31)+15)/31;
+        output[bit]=(MCPixel)((r<<11)|(g<<5)|b);
+#else
         r=((int)(color>>5)*(int)(tint>>5)+3)/7;
         g=((int)((color>>2)&7)*(int)((tint>>2)&7)+3)/7;
-        b=((int)(color&3)*(int)(tint&3)+1)/3;output[bit]=(char)((r<<5)|(g<<2)|b);
+        b=((int)(color&3)*(int)(tint&3)+1)/3;output[bit]=(MCPixel)((r<<5)|(g<<2)|b);
+#endif
         if(mc_ui_asset_mask(x+column,y+row))mc_ui_icon_masks[index*8+(bit>>5)]=mc_ui_icon_masks[index*8+(bit>>5)]|((uint)1<<(31-(bit&31)));
     }
     return 1;
@@ -81,15 +173,16 @@ int mc_ui_cache_item(struct MCItemStack *stack)
 int mc_player_ui_icon(struct MCItemStack *stack,uint **pixels,uint **mask)
 {
     int index;*pixels=0;*mask=0;if(stack->count<=0)return 0;
-    for(index=0;index<mc_ui_icon_used;index=index+1)if(mc_ui_icon_ids[index]==stack->id&&mc_ui_icon_damage[index]==stack->damage)
-    {*pixels=&mc_ui_icon_pixels[index*64];*mask=&mc_ui_icon_masks[index*8];return 1;}return 0;
+    for(index=0;index<mc_ui_icon_used;index=index+1)if(mc_ui_icon_ids[index]==stack->id&&mc_ui_icon_damage[index]==mc_item_icon_key(stack->id,stack->damage))
+    {*pixels=&mc_ui_icon_pixels[index*64*MC_PIXEL_BYTES];*mask=&mc_ui_icon_masks[index*8];return 1;}return 0;
 }
 int mc_player_ui_init(void)
 {
-    int i,terrain=0;mc_player_ui_ready=0;mc_ui_pixel_used=0;mc_ui_mask_used=0;mc_ui_icon_used=0;mc_hud_ticks=0;
-    if(!mc_asset_load_image("gui/inventory.png")||!mc_ui_crop_loaded(0,0,0,176,166))return 0;
+    int i,terrain=0;mc_player_ui_ready=0;mc_ui_sheet_generation=mc_ui_sheet_generation+1;mc_ui_icon_used=0;mc_hud_ticks=0;
+    mc_ui_pixel_used=MC_UI_PANEL_WORDS+MC_UI_STRIP_WORDS;mc_ui_mask_used=MC_UI_PANEL_MASKS+MC_UI_STRIP_MASKS;mc_ui_panel_loaded=-1;
+    if(!mc_ui_panel_load(MC_CONTAINER_PLAYER,0))return 0;
     if(!mc_asset_load_image("gui/gui.png")||!mc_ui_crop_loaded(1,0,0,182,22)||!mc_ui_crop_loaded(2,0,22,24,22))return 0;
-    if(!mc_asset_load_image("gui/icons.png")||!mc_ui_crop_loaded(3,0,0,80,54)||!mc_ui_crop_loaded(4,0,64,182,5)||!mc_ui_crop_loaded(5,0,69,182,5))return 0;
+    if(!mc_asset_load_image("gui/icons.png")||!mc_ui_crop_loaded(3,0,0,88,54)||!mc_ui_crop_loaded(4,0,64,182,5)||!mc_ui_crop_loaded(5,0,69,182,5))return 0;
     if(!mc_asset_load_image("gui/items.png")||mc_asset_loaded_width!=256||mc_asset_loaded_height!=256)return 0;
     for(i=0;i<40;i=i+1)
     {if(mc_inventory_slots[i].id>=256){if(!mc_ui_cache_item(&mc_inventory_slots[i]))return 0;}else if(mc_inventory_slots[i].count>0&&mc_item_icon(mc_inventory_slots[i].id,mc_inventory_slots[i].damage)>=0)terrain=1;}
@@ -98,6 +191,14 @@ int mc_player_ui_init(void)
         if(!mc_asset_load_image("terrain.png")||mc_asset_loaded_width!=256||mc_asset_loaded_height!=256)return 0;
         for(i=0;i<40;i=i+1)if(mc_inventory_slots[i].id<256&&!mc_ui_cache_item(&mc_inventory_slots[i]))return 0;
     }
+#ifdef MC10_NANO_GPU
+    /* Sheets and icons are written here and only appended later (a new icon
+     * slot is filled before its first draw). */
+    mc_gpu_static_region(mc_ui_pixels, sizeof(mc_ui_pixels));
+    mc_gpu_static_region(mc_ui_masks, sizeof(mc_ui_masks));
+    mc_gpu_static_region(mc_ui_icon_pixels, sizeof(mc_ui_icon_pixels));
+    mc_gpu_static_region(mc_ui_icon_masks, sizeof(mc_ui_icon_masks));
+#endif
     mc_player_ui_ready=1;return 1;
 }
 void mc_player_ui_tick(void)
@@ -135,7 +236,7 @@ void mc_ui_draw_stack(struct MCItemStack *stack,int x,int y)
 }
 void mc_hud_draw(void)
 {
-    int i,y,armor,hearty=mc_hud_hardcore?45:0,full,partial,xp,x;uint seed;char level[16];
+    int i,y,armor,hearty=mc_hud_hardcore?45:0,full,partial,xp,x,flash;uint seed;char level[16];
     if(!mc_player_ui_ready||!mc_inventory_ready)return;
     mc_ui_draw_sprite(1,69,218);mc_ui_draw_sprite(2,68+mc_inventory_selected*20,217);
     /* Original crosshair mask; white RGB332 is a presentation adaptation of
@@ -150,7 +251,11 @@ void mc_hud_draw(void)
         {
             if(armor>0)mc_ui_draw_region(3,69+i*8,191,i*2+1<armor?34:(i*2+1==armor?25:16),9,9,9);
             y=201;if(mc_inventory_health<=4)y=y+mc_java_random_next_int_bound(&mc_hud_random,2);
-            mc_ui_draw_region(3,69+i*8,y,16,hearty,9,9);
+            /* GuiIngame: hearts flash while heartsLife/3 is odd and >= 10,
+             * outlining the health before the hit. */
+            flash=(mc_survival.hearts_life/3)%2==1&&mc_survival.hearts_life>=10;
+            mc_ui_draw_region(3,69+i*8,y,flash?25:16,hearty,9,9);
+            if(flash&&i*2+1<=mc_survival.prev_health)mc_ui_draw_region(3,69+i*8,y,i*2+1<mc_survival.prev_health?70:79,hearty,9,9);
             if(i*2+1<=mc_inventory_health)mc_ui_draw_region(3,69+i*8,y,i*2+1<mc_inventory_health?52:61,hearty,9,9);
         }
         for(i=0;i<10;i=i+1)
@@ -174,35 +279,93 @@ void mc_hud_draw(void)
         mc_menu_draw_string_raw(level,x,205,mc_menu_rgb888_to_rgb332(8453920));
     }
 }
-int mc_inventory_slot_x(int slot)
-{if(slot>=36)return 80;return 80+(slot%9)*18;}
-int mc_inventory_slot_y(int slot)
-{if(slot>=36)return 45+(39-slot)*18;if(slot<9)return 179;return 121+((slot-9)/9)*18;}
-int mc_inventory_hover_slot(void)
-{
-    int slot,x,y;for(slot=39;slot>=36;slot=slot-1){x=mc_inventory_slot_x(slot);y=mc_inventory_slot_y(slot);if(mc_menu_pointer_x>=x-1&&mc_menu_pointer_x<x+17&&mc_menu_pointer_y>=y-1&&mc_menu_pointer_y<y+17)return slot;}
-    for(slot=9;slot<45;slot=slot+1){x=mc_inventory_slot_x(slot>=36?slot-36:slot);y=mc_inventory_slot_y(slot>=36?slot-36:slot);if(mc_menu_pointer_x>=x-1&&mc_menu_pointer_x<x+17&&mc_menu_pointer_y>=y-1&&mc_menu_pointer_y<y+17)return slot>=36?slot-36:slot;}return -1;
-}
-void mc_inventory_draw(void)
-{
-    int slot,x,y;mc_options_draw_background();mc_ui_draw_sprite(0,72,37);
-#ifdef MC10_WORLD_SYSTEMS
-    mc_third_inventory_preview(72,37,mc_menu_pointer_x,mc_menu_pointer_y);
+#ifdef MC10_WORLD_EDIT
+void mc_items_need_icon(int id,int damage);
+void mc_items_frame_boundary(void);
 #endif
-    for(slot=0;slot<40;slot=slot+1)mc_ui_draw_stack(&mc_inventory_slots[slot],mc_inventory_slot_x(slot),mc_inventory_slot_y(slot));
-    slot=mc_inventory_hover_slot();if(slot>=0)
-    {x=mc_inventory_slot_x(slot);y=mc_inventory_slot_y(slot);narm_half_line(x,y,x+15,y,255);narm_half_line(x,y+15,x+15,y+15,255);narm_half_line(x,y,x,y+15,255);narm_half_line(x+15,y,x+15,y+15,255);}
-    mc_menu_draw_string_raw("Crafting",158,53,mc_menu_rgb888_to_rgb332(4210752));
-    mc_menu_draw_string_raw("pending",162,94,mc_menu_rgb888_to_rgb332(0xaa0000));
+/* GuiContainer.getSlotAtPosition / getIsMouseOverSlot */
+int mc_container_hover(void)
+{
+    int slot,x,y,n=mc_container_slots();
+    for(slot=0;slot<n;slot=slot+1)
+    {
+        mc_container_slot_pos(slot,&x,&y);x=x+MC_CONTAINER_LEFT;y=y+mc_container_top();
+        if(mc_menu_pointer_x>=x-1&&mc_menu_pointer_x<x+17&&mc_menu_pointer_y>=y-1&&mc_menu_pointer_y<y+17)return slot;
+    }
+    return -1;
+}
+/* GuiContainer.mouseClicked: outside the 176x166 panel is slot -999. */
+void mc_container_mouse(int button)
+{
+    int slot=mc_container_hover(),shift;
+    if(mc_menu_pointer_x<MC_CONTAINER_LEFT||mc_menu_pointer_y<mc_container_top()||
+       mc_menu_pointer_x>=MC_CONTAINER_LEFT+176||mc_menu_pointer_y>=mc_container_top()+mc_container_height())slot=MC_CONTAINER_OUTSIDE;
+    if(slot==-1)return;
+    shift=slot!=MC_CONTAINER_OUTSIDE&&(narm_key_down(NARM_KEY_LEFT_SHIFT)||narm_key_down(NARM_KEY_RIGHT_SHIFT));
+    mc_container_click(slot,button,shift);
+}
+/* Icons for stacks first seen on this screen, such as crafted results:
+ * queued here, loaded at the next frame boundary. */
+void mc_container_queue_icons(void)
+{
+#ifdef MC10_WORLD_EDIT
+    int slot,n=mc_container_slots();struct MCItemStack *s;
+    for(slot=0;slot<n;slot=slot+1){s=mc_container_stack(slot);if(s->count>0)mc_items_need_icon(s->id,s->damage);}
+    if(mc_inventory_carried.count>0)mc_items_need_icon(mc_inventory_carried.id,mc_inventory_carried.damage);
+#endif
+}
+/* GuiContainer.drawScreen with GuiInventory's or GuiCrafting's layers.
+ * backdrop: no world is drawn behind the screen. The caller presents. */
+void mc_inventory_draw(int backdrop)
+{
+    int slot,x,y,n=mc_container_slots(),bench=mc_container_kind==MC_CONTAINER_WORKBENCH,player=mc_container_kind==MC_CONTAINER_PLAYER;
+    int top=mc_container_top(),height=mc_container_height(),scaled;struct MCTile *t;
+    uint label=mc_menu_rgb888_to_rgb332(4210752);
+    if(backdrop)
+    {
+#ifdef MC10_WORLD_EDIT
+        mc_items_frame_boundary();
+#endif
+        mc_options_draw_background();
+    }
+    mc_ui_draw_sprite(0,MC_CONTAINER_LEFT,top);
+    if(mc_container_kind==MC_CONTAINER_FURNACE&&mc_container_tile_a>=0)
+    {
+        /* GuiFurnace: the flame while burning, then the cook arrow. */
+        t=&mc_tiles[mc_container_tile_a];
+        if(t->burn>0){scaled=mc_furnace_flame(t,12);mc_ui_draw_region(6,MC_CONTAINER_LEFT+56,top+36+12-scaled,0,12-scaled,14,scaled+2);}
+        scaled=t->cook*24/200;
+        mc_ui_draw_region(6,MC_CONTAINER_LEFT+79,top+34,0,14,scaled+1,16);
+    }
+#ifdef MC10_WORLD_SYSTEMS
+#ifdef MC10_NANO_GPU
+    if(player&&!backdrop)narm_half_clear_depth(); /* the preview is not behind the world */
+#endif
+    if(player)mc_third_inventory_preview(MC_CONTAINER_LEFT,top,mc_menu_pointer_x,mc_menu_pointer_y);
+#endif
+    for(slot=0;slot<n;slot=slot+1)
+    {mc_container_slot_pos(slot,&x,&y);mc_ui_draw_stack(mc_container_stack(slot),MC_CONTAINER_LEFT+x,top+y);}
+    slot=mc_container_hover();if(slot>=0)
+    {
+        mc_container_slot_pos(slot,&x,&y);x=x+MC_CONTAINER_LEFT;y=y+top;
+        narm_half_line(x,y,x+15,y,255);narm_half_line(x,y+15,x+15,y+15,255);narm_half_line(x,y,x,y+15,255);narm_half_line(x+15,y,x+15,y+15,255);
+    }
+    if(player)mc_menu_draw_string_raw("Crafting",MC_CONTAINER_LEFT+86,top+16,label);
+    else
+    {
+        mc_menu_draw_string_raw(bench?"Crafting":(mc_container_kind==MC_CONTAINER_FURNACE?"Furnace":(mc_container_tile_b>=0?"Large chest":"Chest")),
+                                MC_CONTAINER_LEFT+(bench?28:(mc_container_kind==MC_CONTAINER_FURNACE?60:8)),top+6,label);
+        mc_menu_draw_string_raw("Inventory",MC_CONTAINER_LEFT+8,top+height-96+2,label);
+    }
 #ifndef MC10_WORLD_SYSTEMS
-    mc_menu_draw_string_raw("Preview",103,67,mc_menu_rgb888_to_rgb332(0xa0a0a0));mc_menu_draw_string_raw("pending",103,77,mc_menu_rgb888_to_rgb332(0xa0a0a0));
+    if(player){mc_menu_draw_string_raw("Preview",103,67,mc_menu_rgb888_to_rgb332(0xa0a0a0));mc_menu_draw_string_raw("pending",103,77,mc_menu_rgb888_to_rgb332(0xa0a0a0));}
 #endif
     mc_ui_draw_stack(&mc_inventory_carried,mc_menu_pointer_x-8,mc_menu_pointer_y-8);
+    if(top+height>210)return; /* a large chest leaves no room for the help */
     mc_menu_draw_centered_string("Enter: left   Space: right   Shift: quick move",160,210,0xffffff);
     if(mc_inventory_error==-4)mc_menu_draw_centered_string("Place the held stack before closing",160,224,0xffff55);
-    else if(mc_inventory_error==-3)mc_menu_draw_centered_string("Crafting / dropping are not implemented",160,224,0xffff55);
-    else mc_menu_draw_centered_string("? = item visual pending; changes are not saved",160,224,0xa0a0a0);
-    narm_half_present();
+    else if(mc_inventory_error==-5)mc_menu_draw_centered_string("Crafting maps is not ported yet",160,224,0xffff55);
+    else mc_menu_draw_centered_string("? = item visual pending",160,224,0xa0a0a0);
 }
 int mc_inventory_close_key_held(void)
 {
@@ -212,53 +375,43 @@ int mc_inventory_close_key_held(void)
     for(key=4;key<256;key=key+1)if(mc_options_narm_to_lwjgl((uint)key)==code&&narm_key_down((uint)key))return 1;
     return 0;
 }
-int mc_inventory_run(void)
+/* GuiInventory (kind MC_CONTAINER_PLAYER) or GuiCrafting (MC_CONTAINER_WORKBENCH)
+ * as a screen of the running game: it does not pause the game. */
+int mc_inventory_blocked_enter,mc_inventory_blocked_space,mc_inventory_blocked_close;
+/* 1 when the screen opened. */
+int mc_inventory_open(int kind)
 {
-    uint key,action,mods,character;int dirty=1,event,slot,blocked_enter,blocked_space,blocked_close;
-#ifdef MC10_MOUSE
-    int mouse_count;
-#endif
+    uint key,action,mods,character;
     if(!mc_player_ui_ready||!mc_inventory_ready)return 0;
-    if(mc_inventory_creative){mc_ui_draw_status("CREATIVE INVENTORY PORT PENDING");mc_wait_for_return();return 0;}
-    blocked_enter=narm_key_down(NARM_KEY_ENTER)>0;blocked_space=narm_key_down(NARM_KEY_SPACE)>0;blocked_close=1;
+    if(mc_inventory_creative&&kind==MC_CONTAINER_PLAYER){mc_ui_draw_status("CREATIVE INVENTORY PORT PENDING");mc_wait_for_return();return 0;}
+    if(!mc_ui_panel_load(kind,mc_container_rows)){mc_ui_draw_status("CONTAINER SCREEN ASSET LOAD FAILED");mc_wait_for_return();return 0;}
+    mc_container_open(kind);mc_inventory_error=0;
+    mc_inventory_blocked_enter=narm_key_down(NARM_KEY_ENTER)>0;mc_inventory_blocked_space=narm_key_down(NARM_KEY_SPACE)>0;mc_inventory_blocked_close=1;
     while(narm_next_key_event(&key,&action,&mods,&character)>0){}
 #ifdef MC10_MOUSE
     mc_mouse_ui_reset();
 #endif
-    while(1)
-    {
-        if(!narm_key_down(NARM_KEY_ENTER))blocked_enter=0;if(!narm_key_down(NARM_KEY_SPACE))blocked_space=0;
-        if(blocked_close&&!mc_inventory_close_key_held())blocked_close=0;
-        if(mc_menu_update_pointer_held(narm_millis()))dirty=1;
-#ifdef MC10_MOUSE
-        for(mouse_count=0;mouse_count<MC_MOUSE_POLL_LIMIT;mouse_count=mouse_count+1)
-        {
-            event=mc_mouse_ui_event();if(!event)break;
-            dirty=1;
-            if(event==1||event==2)
-            {
-                slot=mc_inventory_hover_slot();
-                if((narm_key_down(NARM_KEY_LEFT_SHIFT)||narm_key_down(NARM_KEY_RIGHT_SHIFT))&&slot>=0)mc_inventory_quick_transfer(slot);
-                else mc_inventory_click(slot,event==2);
-            }
-        }
-#endif
-        while(narm_next_key_event(&key,&action,&mods,&character)>0)
-        {
-            if(action!=NARM_KEY_ACTION_PRESS)continue;
-            if((key==NARM_KEY_ESCAPE||mc_options_narm_to_lwjgl(key)==mc_options.key_codes[9])&&!blocked_close)
-            {if(mc_inventory_can_close())return 1;dirty=1;}
-            else if((key==NARM_KEY_ENTER&&!blocked_enter)||(key==NARM_KEY_SPACE&&!blocked_space))
-            {slot=mc_inventory_hover_slot();if((narm_key_down(NARM_KEY_LEFT_SHIFT)||narm_key_down(NARM_KEY_RIGHT_SHIFT))&&slot>=0)mc_inventory_quick_transfer(slot);else mc_inventory_click(slot,key==NARM_KEY_SPACE);dirty=1;}
-        }
-        event=narm_poll_system_event();if(event==NARM_EVENT_CLOSE_REQUESTED)return -1;
-#ifdef MC10_MOUSE
-        if(event==NARM_EVENT_FOCUS_LOST)mc_mouse_ui_reset();
-        if(event==NARM_EVENT_FOCUS_GAINED){mc_mouse_ui_reset();dirty=1;}
-#endif
-        if(dirty){mc_inventory_draw();dirty=0;}narm_sleep_ms(2);
-    }
+    mc_container_queue_icons();
     return 1;
 }
+/* Once per pump: held keys from before the screen opened stay ignored. */
+void mc_inventory_update_keys(void)
+{
+    if(!narm_key_down(NARM_KEY_ENTER))mc_inventory_blocked_enter=0;
+    if(!narm_key_down(NARM_KEY_SPACE))mc_inventory_blocked_space=0;
+    if(mc_inventory_blocked_close&&!mc_inventory_close_key_held())mc_inventory_blocked_close=0;
+}
+/* GuiContainer.keyTyped: 2 closed, 1 redraw, 0 nothing. */
+int mc_inventory_key(uint key)
+{
+    if((key==NARM_KEY_ESCAPE||mc_options_narm_to_lwjgl(key)==mc_options.key_codes[9])&&!mc_inventory_blocked_close)
+    {if(mc_container_can_close()){mc_container_close();return 2;}return 1;}
+    if((key==NARM_KEY_ENTER&&!mc_inventory_blocked_enter)||(key==NARM_KEY_SPACE&&!mc_inventory_blocked_space))
+    {mc_container_mouse(key==NARM_KEY_SPACE);mc_container_queue_icons();return 1;}
+    return 0;
+}
+/* Quitting from an open screen never runs onCraftGuiClosed. */
+void mc_inventory_abandon(void)
+{mc_inventory_empty(&mc_inventory_carried);mc_container_open(MC_CONTAINER_PLAYER);}
 #endif
 

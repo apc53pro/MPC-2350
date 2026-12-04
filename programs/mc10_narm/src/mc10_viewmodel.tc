@@ -1,3 +1,9 @@
+/* SRAM placement hints are NARM-only; host fixtures compile this file too. */
+#ifndef __NARM__
+#ifndef __prefer_sram
+#define __prefer_sram
+#endif
+#endif
 /* First-person presentation from Minecraft 1.0 ItemRenderer, RenderPlayer,
  * ModelBiped/ModelBox, EntityRenderer and EntityPlayer/SP. Numeric behavior is
  * source-derived; textures are read from the user's converted asset pack.
@@ -14,9 +20,11 @@ float mc_vm_walk,mc_vm_previous_walk,mc_vm_camera_yaw,mc_vm_previous_camera_yaw;
 float mc_vm_camera_pitch,mc_vm_previous_camera_pitch;
 struct MCJDouble mc_vm_old_x,mc_vm_old_z;
 int mc_vm_old_grounded,mc_vm_tick_captured;
-uint mc_vm_skin[512],mc_vm_skin_mask[64];
-uint mc_vm_block_pixels[6*64],mc_vm_block_masks[6*8];
+uint mc_vm_skin[512*MC_PIXEL_BYTES],mc_vm_skin_mask[64];
+uint mc_vm_block_pixels[6*64*MC_PIXEL_BYTES],mc_vm_block_masks[6*8];
+#ifndef MC10_RGB565_ASSETS
 uint mc_vm_shaded[512];
+#endif
 float mc_vm_matrix[16],mc_vm_transform[18],mc_vm_vertices[20];
 float mc_vm_lights[6],mc_vm_world_light;
 float mc_vm_hand_fov,mc_vm_hand_far;
@@ -24,15 +32,27 @@ float mc_vm_frame_matrix[16],mc_vm_frame_lights[6],mc_vm_frame_light,mc_vm_frame
 struct MCItemStack mc_vm_frame_stack;
 int mc_vm_frame_captured;
 int mc_vm_skin_ready,mc_vm_depth_ready,mc_vm_block_ready,mc_vm_block_id,mc_vm_block_damage;
+/* Block face textures, cached by id/damage: the held block and a head-slot
+ * block are drawn every frame (third person and the inventory). A miss reads
+ * each face's 16-row atlas band and mask band in one read each. */
+#define MC_VM_BLOCK_CACHE 16
+uint mc_vm_block_cache_pixels[MC_VM_BLOCK_CACHE*6*64*MC_PIXEL_BYTES],mc_vm_block_cache_masks[MC_VM_BLOCK_CACHE*6*8];
+int mc_vm_block_cache_id[MC_VM_BLOCK_CACHE],mc_vm_block_cache_damage[MC_VM_BLOCK_CACHE],mc_vm_block_cache_next;
+/* Faces are drawn straight from their cache slot: switching between cached
+ * blocks (held item, hotbar icons, dropped items) copies nothing and does
+ * not re-register static images. */
+uint *mc_vm_face_pixels,*mc_vm_face_masks;
+uint mc_vm_band[1024*MC_PIXEL_BYTES],mc_vm_band_mask[128];
 int mc_viewmodel_status,mc_viewmodel_faces;
 uint mc_vm_item_tint=0xffffff;
 #ifdef MC10_WORLD_SYSTEMS
 /* Shared geometry adapter only: first-person uses the unchanged branch. */
-int mc_tp_projection_active,mc_tp_gui_active;
+int mc_tp_projection_active,mc_tp_gui_active,mc_tp_gui_gpu;
 float mc_tp_projection[6];
 uint mc_tp_inventory_grass(void);
 void mc_tp_inventory_chest(void);
 void mc_tp_gui_quad(float *v,uint *texture,uint *mask,int width,int height,float light,uint tint);
+void mc_tp_gui_gpu_quad(float *v,uint *texture,uint *mask,int width,int height,float light,uint tint);
 #endif
 
 float mc_vm_abs(float x){return x<0?0-x:x;}
@@ -79,16 +99,26 @@ void mc_viewmodel_init(void)
     mc_vm_previous_yaw=mc_player.yaw;mc_vm_previous_pitch=mc_player.pitch;
     mc_vm_walk=0;mc_vm_previous_walk=0;mc_vm_camera_yaw=0;mc_vm_previous_camera_yaw=0;
     mc_vm_camera_pitch=0;mc_vm_previous_camera_pitch=0;mc_vm_tick_captured=0;mc_vm_frame_captured=0;
-    mc_vm_depth_ready=renderStat(76)==0x44430001;mc_vm_skin_ready=0;mc_vm_block_ready=0;
+#ifdef MC10_NANO_GPU
+    mc_vm_depth_ready=1;
+#else
+    mc_vm_depth_ready=renderStat(76)==0x44430001;
+#endif
+    mc_vm_skin_ready=0;mc_vm_block_ready=0;
+    for(i=0;i<MC_VM_BLOCK_CACHE;i=i+1)mc_vm_block_cache_id[i]=-1;
     mc_viewmodel_status=mc_vm_depth_ready?0:1;mc_viewmodel_faces=0;
     for(i=0;i<64;i=i+1)mc_vm_skin_mask[i]=0xffffffff;
-    if(mc_asset_read_payload("mob/char.png",&mc_vm_skin[0],2048,&bytes)&&bytes==2048)
+    if(mc_asset_read_payload("mob/char.png",&mc_vm_skin[0],2048*MC_PIXEL_BYTES,&bytes)&&bytes==2048*MC_PIXEL_BYTES)
     {
         mc_vm_skin_ready=1;bytes=0;
         if(mc_asset_find("mob/char.png")&&mc_asset_read_u32(&mc_asset_record[0],32)!=0)
             if(!mc_asset_read_mask("mob/char.png",&mc_vm_skin_mask[0],256,&bytes)||bytes!=256)mc_vm_skin_ready=0;
     }
     if(!mc_vm_skin_ready&&mc_viewmodel_status==0)mc_viewmodel_status=2;
+#ifdef MC10_NANO_GPU
+    /* The skin never changes once loaded: its texture is found by address. */
+    if(mc_vm_skin_ready){mc_gpu_static_region(mc_vm_skin,sizeof(mc_vm_skin));mc_gpu_static_region(mc_vm_skin_mask,sizeof(mc_vm_skin_mask));}
+#endif
 }
 void mc_viewmodel_begin_tick(void)
 {
@@ -134,7 +164,10 @@ void mc_viewmodel_tick(void)
     mc_vm_camera_pitch=mc_vm_camera_pitch+(target-mc_vm_camera_pitch)*.8f;
     mc_vm_tick_captured=0;
     mc_vm_previous_equipped=mc_vm_equipped;
-    same=current&&mc_vm_stack.count>0&&current->id==mc_vm_stack.id&&current->damage==mc_vm_stack.damage;
+    /* ItemRenderer.updateEquippedItem compares the stack object: wear
+     * changes a tool's damage in place, so durability never re-equips. */
+    same=current&&mc_vm_stack.count>0&&current->id==mc_vm_stack.id&&
+         (current->damage==mc_vm_stack.damage||mc_recipe_damageable(current->id));
     if(!current&&mc_vm_stack.count<=0)same=1;
     if(same&&current)mc_inventory_copy(&mc_vm_stack,current);
     delta=(same?1.0f:0.0f)-mc_vm_equipped;
@@ -159,6 +192,9 @@ void mc_vm_bob(float partial)
     mc_vm_rotate(0,mc_vm_abs(mc_math_cos(phase*3.141592741f-.2f)*yaw)*5.0f);
     mc_vm_rotate(0,pitch);
 }
+#ifdef MC10_WORLD_EDIT
+void mc_sv_hand_effect(float partial);
+#endif
 /* Exposed separately for deterministic source transform vectors. */
 void mc_vm_item_matrix(float partial,int empty)
 {
@@ -168,7 +204,11 @@ void mc_vm_item_matrix(float partial,int empty)
     float squared=mc_math_sin(swing*swing*3.141592741f);
     float arm_pitch=mc_vm_previous_arm_pitch+(mc_vm_arm_pitch-mc_vm_previous_arm_pitch)*partial;
     float arm_yaw=mc_vm_previous_arm_yaw+(mc_vm_arm_yaw-mc_vm_previous_arm_yaw)*partial;
-    mc_vm_identity();if(mc_options.view_bobbing)mc_vm_bob(partial);
+    mc_vm_identity();
+#ifdef MC10_WORLD_EDIT
+    mc_sv_hand_effect(partial); /* EntityRenderer.renderHand: hurtCameraEffect */
+#endif
+    if(mc_options.view_bobbing)mc_vm_bob(partial);
     mc_vm_rotate(0,(mc_player.pitch-arm_pitch)*.1f);mc_vm_rotate(1,(mc_player.yaw-arm_yaw)*.1f);
     if(empty)
     {
@@ -184,6 +224,18 @@ void mc_vm_item_matrix(float partial,int empty)
     }
     else
     {
+#ifdef MC10_WORLD_EDIT
+        if(mc_survival.use_count>0&&mc_item_use_action(mc_vm_stack.id))
+        {
+            /* ItemRenderer: eat/drink with getItemInUseCount and duration 32. */
+            float left=(float)mc_survival.use_count-partial+1.0f,done=1.0f-left/32.0f,rest=1.0f-done,ease;
+            rest=rest*rest*rest;rest=rest*rest*rest;rest=rest*rest*rest;ease=1.0f-rest;
+            mc_vm_translate(0,mc_vm_abs(mc_math_cos(left/4.0f*3.141592741f)*.1f)*(float)(done>.2f?1:0),0);
+            mc_vm_translate(ease*.6f,0-ease*.5f,0);
+            mc_vm_rotate(1,ease*90.0f);mc_vm_rotate(0,ease*10.0f);mc_vm_rotate(2,ease*30.0f);
+        }
+        else
+#endif
         mc_vm_translate(0-arc*.4f,mc_math_sin(root*3.141592741f*2.0f)*.2f,0-ordinary*.2f);
         mc_vm_translate(.7f*.8f,0-.65f*.8f-(1.0f-equip)*.6f,0-.9f*.8f);
         mc_vm_rotate(1,45);mc_vm_rotate(1,0-squared*20);mc_vm_rotate(2,0-arc*20);mc_vm_rotate(0,0-arc*80);
@@ -212,7 +264,7 @@ void mc_vm_prepare_lights(float partial)
      * directional shading: source fixed-function item normals apply below. */
     mc_vm_world_light=(float)mc_render_light_lookup[(level<<3)|1]/15.0f;
 }
-float mc_vm_face_light(float nx,float ny,float nz)
+__prefer_sram float mc_vm_face_light(float nx,float ny,float nz)
 {
     float x=mc_vm_matrix[0]*nx+mc_vm_matrix[1]*ny+mc_vm_matrix[2]*nz;
     float y=mc_vm_matrix[4]*nx+mc_vm_matrix[5]*ny+mc_vm_matrix[6]*nz;
@@ -225,22 +277,44 @@ float mc_vm_face_light(float nx,float ny,float nz)
 }
 uint mc_vm_tint_pixel(uint color,uint tint,float light)
 {
+#ifdef MC10_RGB565_ASSETS
+    int r=(int)((float)((color>>11)&31)*(float)((tint>>16)&255)/255.0f*light+.5f);
+    int g=(int)((float)((color>>5)&63)*(float)((tint>>8)&255)/255.0f*light+.5f);
+    int b=(int)((float)(color&31)*(float)(tint&255)/255.0f*light+.5f);
+    if(r>31)r=31;if(g>63)g=63;if(b>31)b=31;return (uint)((r<<11)|(g<<5)|b);
+#else
     int r=(int)((float)(color>>5)*(float)((tint>>16)&255)/255.0f*light+.5f);
     int g=(int)((float)((color>>2)&7)*(float)((tint>>8)&255)/255.0f*light+.5f);
     int b=(int)((float)(color&3)*(float)(tint&255)/255.0f*light+.5f);
     if(r>7)r=7;if(g>7)g=7;if(b>3)b=3;return (uint)((r<<5)|(g<<2)|b);
+#endif
 }
 void mc_vm_submit(float *v,uint *texture,uint *mask,int width,int height,float nx,float ny,float nz,uint tint)
 {
-    int i;float light=mc_vm_face_light(nx,ny,nz);char *in=(char *)texture,*out=(char *)&mc_vm_shaded[0];
+    float light=mc_vm_face_light(nx,ny,nz);
 #ifdef MC10_WORLD_SYSTEMS
-    if(mc_tp_gui_active){mc_tp_gui_quad(v,texture,mask,width,height,light,tint);return;}
+    if(mc_tp_gui_active)
+    {
+#ifdef MC10_NANO_GPU
+        if(mc_tp_gui_gpu){mc_tp_gui_gpu_quad(v,texture,mask,width,height,light,tint);return;}
 #endif
-    for(i=0;i<width*height;i=i+1)out[i]=(char)mc_vm_tint_pixel((uint)in[i]&255,tint,light);
+        mc_tp_gui_quad(v,texture,mask,width,height,light,tint);return;
+    }
+#endif
     mc_vm_native_transform();
+#ifdef MC10_RGB565_ASSETS
+    int r=mc_gpu_bound((int)((float)((tint>>16)&255)*light+.5f),0,255);
+    int g=mc_gpu_bound((int)((float)((tint>>8)&255)*light+.5f),0,255);
+    int b=mc_gpu_bound((int)((float)(tint&255)*light+.5f),0,255);
+    mc_gpu_world_quad(v,texture,mask,width,height,0x100,mc_vm_transform,
+                      (uint)r|((uint)g<<8)|((uint)b<<16));
+#else
+    MCPixel *in=(MCPixel *)texture,*out=(MCPixel *)&mc_vm_shaded[0];
+    for(int i=0;i<width*height;i=i+1)out[i]=(MCPixel)mc_vm_tint_pixel(in[i],tint,light);
     fillQuad3DTexZMask(v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[8],v[9],
                        v[10],v[11],v[12],v[13],v[14],v[15],v[16],v[17],v[18],v[19],
                        &mc_vm_shaded[0],(uint)width,(uint)height,0x100,&mc_vm_transform[0],mask);
+#endif
     mc_viewmodel_faces=mc_viewmodel_faces+1;
 }
 void mc_vm_vertex(int corner,float x,float y,float z,float u,float v)
@@ -327,27 +401,53 @@ int mc_vm_block_texture(int id,int damage,int side)
 }
 int mc_vm_load_block(int id,int damage)
 {
-    int side,row,tile;uint data,mask,word,bits;char *pixels;
+    int side,row,tile,slot,band=-1;uint data,mask,word,bits;char *pixels,*source;
+    if(mc_vm_block_ready&&mc_vm_block_id==id&&mc_vm_block_damage==damage)return 1;
+    for(slot=0;slot<MC_VM_BLOCK_CACHE;slot=slot+1)
+        if(mc_vm_block_cache_id[slot]==id&&mc_vm_block_cache_damage[slot]==damage)
+        {
+            mc_vm_face_pixels=&mc_vm_block_cache_pixels[slot*6*64*MC_PIXEL_BYTES];
+            mc_vm_face_masks=&mc_vm_block_cache_masks[slot*6*8];
+            mc_vm_block_id=id;mc_vm_block_damage=damage;mc_vm_block_ready=1;
+            return 1;
+        }
     mc_vm_block_ready=0;
     if(!mc_asset_find("terrain.png")||mc_asset_read_u32(&mc_asset_record[0],8)!=256||mc_asset_read_u32(&mc_asset_record[0],12)!=256)return 0;
     data=mc_asset_read_u32(&mc_asset_record[0],20);mask=mc_asset_read_u32(&mc_asset_record[0],28);
     for(side=0;side<6;side=side+1)
     {
         tile=mc_vm_block_texture(id,damage,side);if(tile<0)return 0;
-        pixels=(char *)&mc_vm_block_pixels[side*64];
+        if((tile>>4)!=band)
+        {
+            /* Rows 16*(tile>>4) .. +15 of the 256-wide atlas and of its mask. */
+            band=tile>>4;
+            if(narm_file_read(&mc_asset_path[0],mc_vm_band,data+(uint)(band*4096)*MC_PIXEL_BYTES,4096*MC_PIXEL_BYTES,mc_game_storage)!=4096*MC_PIXEL_BYTES)return 0;
+            if(mask&&narm_file_read(&mc_asset_path[0],mc_vm_band_mask,mask+(uint)(band*512),512,mc_game_storage)!=512)return 0;
+        }
+        pixels=(char *)&mc_vm_block_pixels[side*64*MC_PIXEL_BYTES];source=(char *)mc_vm_band;
         for(row=0;row<16;row=row+1)
         {
-            if(narm_file_read(&mc_asset_path[0],pixels+row*16,data+(uint)((tile>>4)*4096+(tile&15)*16+row*256),16,mc_game_storage)!=16)return 0;
+            memcpy(pixels+row*16*MC_PIXEL_BYTES,source+(uint)((tile&15)*16+row*256)*MC_PIXEL_BYTES,16*MC_PIXEL_BYTES);
             bits=65535;
             if(mask)
             {
-                if(narm_file_read(&mc_asset_path[0],&word,mask+(uint)((tile>>4)*512+((tile&15)>>1)*4+row*32),4,mc_game_storage)!=4)return 0;
+                word=mc_vm_band_mask[(((tile&15)>>1)*4+row*32)>>2];
                 bits=(tile&1)?(word&65535):(word>>16);
             }
             if((row&1)==0)mc_vm_block_masks[side*8+row/2]=bits<<16;
             else mc_vm_block_masks[side*8+row/2]=mc_vm_block_masks[side*8+row/2]|bits;
         }
     }
+    slot=mc_vm_block_cache_next;mc_vm_block_cache_next=(slot+1)%MC_VM_BLOCK_CACHE;
+    memcpy(&mc_vm_block_cache_pixels[slot*6*64*MC_PIXEL_BYTES],mc_vm_block_pixels,sizeof(mc_vm_block_pixels));
+    memcpy(&mc_vm_block_cache_masks[slot*6*8],mc_vm_block_masks,sizeof(mc_vm_block_masks));
+    mc_vm_block_cache_id[slot]=id;mc_vm_block_cache_damage[slot]=damage;
+    mc_vm_face_pixels=&mc_vm_block_cache_pixels[slot*6*64*MC_PIXEL_BYTES];
+    mc_vm_face_masks=&mc_vm_block_cache_masks[slot*6*8];
+#ifdef MC10_NANO_GPU
+    /* A cache slot's images change only here (re-registering forgets old lookups). */
+    mc_gpu_static_region(mc_vm_block_cache_pixels,sizeof(mc_vm_block_cache_pixels));mc_gpu_static_region(mc_vm_block_cache_masks,sizeof(mc_vm_block_cache_masks));
+#endif
     mc_vm_block_id=id;mc_vm_block_damage=damage;mc_vm_block_ready=1;return 1;
 }
 void mc_vm_box(int id,float x0,float y0,float z0,float x1,float y1,float z1)
@@ -391,9 +491,13 @@ void mc_vm_box(int id,float x0,float y0,float z0,float x1,float y1,float z1)
 #ifdef MC10_WORLD_SYSTEMS
             color=mc_tp_inventory_grass();
 #endif
+#ifdef MC10_RGB565_ASSETS
+            tint=(((color>>11)&31)*255/31<<16)|(((color>>5)&63)*255/63<<8)|((color&31)*255/31);
+#else
             tint=((color>>5)*255/7<<16)|(((color>>2)&7)*255/7<<8)|((color&3)*255/3);
+#endif
         }
-        mc_vm_submit(&mc_vm_vertices[0],&mc_vm_block_pixels[side*64],&mc_vm_block_masks[side*8],16,16,normals[side*3],normals[side*3+1],normals[side*3+2],tint);
+        mc_vm_submit(&mc_vm_vertices[0],&mc_vm_face_pixels[side*64*MC_PIXEL_BYTES],&mc_vm_face_masks[side*8],16,16,normals[side*3],normals[side*3+1],normals[side*3+2],tint);
     }
 }
 void mc_vm_block(int id,int damage,int type)
@@ -516,7 +620,12 @@ void mc_viewmodel_draw(float partial)
     for(i=0;i<16;i=i+1)mc_vm_matrix[i]=mc_vm_frame_matrix[i];
     for(i=0;i<6;i=i+1)mc_vm_lights[i]=mc_vm_frame_lights[i];
     mc_vm_world_light=mc_vm_frame_light;mc_vm_hand_fov=mc_vm_frame_fov;mc_vm_hand_far=mc_vm_frame_far;
-    mc_fp_reset();mc_vm_draw_captured();
+    mc_fp_reset();
+#ifdef MC10_NANO_GPU
+    mc_gpu_frame_memo_begin();mc_vm_draw_captured();mc_gpu_frame_memo_end();
+#else
+    mc_vm_draw_captured();
+#endif
     mc_inventory_copy(&mc_vm_stack,&latest);mc_vm_frame_captured=0;
 }
 #endif

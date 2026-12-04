@@ -86,37 +86,54 @@ int narm_usb_storage_enable(void);
 int narm_usb_storage_disable(void);
 int narm_usb_storage_status(void);
 
-// Shared firmware audio mixer: 8 voices, 48 kHz output. WAV paths address SD
-// files and PCM arrays contain signed 16-bit interleaved mono/stereo samples.
-// PCM storage must remain valid until the voice finishes or is stopped.
-#define NARM_AUDIO_VOICE_COUNT 8
-#define NARM_AUDIO_OUTPUT_RATE 48000
+// Audio (API 1.20, audio interface 2.0). A program owns its voices: it
+// registers an array of NarmAudioVoice in its own memory, and the firmware's
+// Core-1 mixer plays them at 48 kHz, reading each voice at every 128-frame
+// block (2.67 ms). Change rate and gains by writing them; the mixer ramps
+// gains across a block. Start a sound by setting samples, frames, channels,
+// the loop fields and start_frame, then incrementing `start`; increment
+// `stop` to stop it (it fades out over one block). Samples are signed 16-bit,
+// interleaved when stereo, in the program's code or data; they must stay
+// valid while the voice plays. Output reaches the DAC about 20-25 ms after a
+// change. The program's volume (Alt+F5/F6, AUDIO_VOLUME) scales all voices.
+// sdk/narm_audio.tch has helpers and an SD WAV streamer.
+#define NARM_AUDIO_RATE_HZ 48000
+#define NARM_AUDIO_MAX_VOICES 64
 #define NARM_AUDIO_RUNTIME_READY 1
 #define NARM_AUDIO_OUTPUT_READY 2
+#define NARM_AUDIO_VOICE_IDLE 0
+#define NARM_AUDIO_VOICE_PLAYING 1
+#define NARM_AUDIO_VOICE_ENDED 2
+#define NARM_AUDIO_VOICE_REJECTED 3
+struct NarmAudioVoice {
+    // Set by the program.
+    const short *samples;    // PCM, interleaved when stereo
+    unsigned frames;         // frames in samples, 1..2^24
+    unsigned channels;       // 1 or 2
+    unsigned loop_start;     // loop region [loop_start, loop_end) in frames;
+    unsigned loop_end;       //   0 = no loop: play once to `frames`
+    float rate;              // source frames per output frame: source_hz / 48000 (0..8)
+    float gain_left;         // 0..4
+    float gain_right;
+    unsigned start;          // increment to start at start_frame
+    unsigned start_frame;
+    unsigned stop;           // increment to stop
+    // Written by the mixer.
+    unsigned state;          // NARM_AUDIO_VOICE_*
+    unsigned position;       // current frame
+    unsigned fraction;       // sub-frame position (Q32)
+    unsigned seen_start;     // last `start` applied
+    unsigned seen_stop;      // last `stop` applied
+    float applied_left;      // gains applied at the end of the last block
+    float applied_right;
+};
 unsigned narm_audio_status(void);
 int narm_audio_ready(void);
-int narm_audio_play_wav(unsigned voice, const char *path);
-int narm_audio_play_wav_from(unsigned voice, const char *path,
-                             unsigned start_frame);
-int narm_audio_play_pcm(unsigned voice, const short *samples,
-                        unsigned frame_count, unsigned sample_rate,
-                        unsigned channel_count);
-int narm_audio_play_pcm_from(unsigned voice, const short *samples,
-                             unsigned frame_count, unsigned start_frame,
-                             unsigned sample_rate, unsigned channel_count);
-int narm_audio_stop(unsigned voice);
-int narm_audio_stop_all(void);
-int narm_audio_active(unsigned voice);
-#define NARM_AUDIO_POSITION_ACTIVE 1
-#define NARM_AUDIO_POSITION_PAUSED 2
-// Source PCM-frame position (including any start_frame seek), total frame
-// count and native source sample rate. Output pointers must be non-null.
-int narm_audio_position(unsigned voice, unsigned *current_frame,
-                         unsigned *total_frames, unsigned *sample_rate,
-                         unsigned *flags);
-int narm_audio_pause(unsigned voice, unsigned paused);
-unsigned narm_audio_underflows(void);
-unsigned narm_audio_starvations(void);
+// Registers the voice table (in the program's data), or unregisters it with
+// count 0. At most NARM_AUDIO_MAX_VOICES. Returns 0 or a negative error.
+int narm_audio_voices(struct NarmAudioVoice *table, unsigned count);
+// Output blocks the mixer missed while something was playing.
+unsigned narm_audio_underruns(void);
 
 // Runtime-neutral file I/O. Storage 0 is the FAT flash volume and storage 1
 // is SD. The old LITTLEFS spelling remains as a source-compatibility alias.

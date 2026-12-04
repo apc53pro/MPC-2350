@@ -179,7 +179,7 @@ def run():
             dll.fixture_draw_pause(0)
             wanted = bytearray(pixels)
             centered(wanted, 'Game menu', 160, 40, 0xffffff)
-            for text, x, y, color in [('Back to game',160,74,0xe0e0e0), ('Achievements',109,98,0xa0a0a0), ('Statistics',211,98,0xa0a0a0), ('Options...',160,146,0xe0e0e0), ('Exit without saving',160,170,0xe0e0e0)]:
+            for text, x, y, color in [('Back to game',160,74,0xe0e0e0), ('Achievements',109,98,0xa0a0a0), ('Statistics',211,98,0xa0a0a0), ('Options...',160,146,0xe0e0e0), ('Save and quit to title',160,170,0xe0e0e0)]:
                 centered(wanted, text, x, y, color)
             centered(wanted, 'World saving is not implemented', 160, 210, 0xa0a0a0)
             dll.fixture_draw_pause(1)

@@ -1,44 +1,26 @@
 /*
-    FILEMGR 640 - NARM API 1.13
-    --------------------
-    Tiny-C SD card / internal-flash file manager for the RP2350/Pico NARM runtime.
+    FILEMGR 640 - mouse-first file manager for the MPC-2350 (NARM, Nano GPU)
+    ------------------------------------------------------------------------
+    Browse the internal flash drive and the SD card, run NARM programs, play
+    WAV audio, view PNG/JPEG/BMP/PPM/PGM images and inspect file bytes.
 
-    Uses wrappers around the NARM storage-selecting file/directory services:
-        dirEntry(), dirMake(), dirDelete()
-        fileExists(), fileMake(), fileDelete(), fileSize()
-        fileRead(), fileWrite()
-        runProg()
+    Everything is reachable with the mouse: toolbar buttons, a clickable
+    folder path, hover highlights, double click to open, right-click menus,
+    a details panel with actions and a player bar. Every action also has a
+    keyboard shortcut (see README.md).
 
-    Controls use normalized firmware keyboard events:
-        Up / Down    move selection (W / S are aliases)
-        Enter        open directory, launch NARM/image, play WAV, or view file
-        Backspace    leave file/image view or go to parent directory
-        D            create directory, with editable name
-        F            create file, with editable name
-        E            rename selected entry; files use copy-then-delete
-        X            delete selected file/directory, press twice to confirm
-        R            remount SD if selected, then refresh directory
-        T / Tab      toggle between SD card and flash storage
-        Space        pause/resume/restart the loaded audio track
-        P            stop the track, keeping it available to restart
-        Left/Right   seek backward/forward ten seconds (except image/name edit)
-        Home / End   jump to the start/end of the loaded audio track
-        Alt+F2       switch apps; launching a program keeps FILEMGR alive
-
-    File viewing is loaded incrementally after the frame is drawn so large or
-    slow SD reads do not prevent the viewer screen from appearing. Image files
-    are inspected by signature/header. Only formats with an actual pixel
-    decoder are opened by the built-in image viewer; compressed formats are
-    rejected clearly instead of pretending to render when no decoder exists.
-    PNG and JPEG decode incrementally into the same packed cache. Decoding and
-    viewing share a fixed 16 KiB block cache. A packed 4-bit cache remains on
-    storage; source blocks survive pan/zoom and matching display rows merge.
-
-    Uses the firmware's shared 640x480 4-bit framebuffer. Text is batched into
-    glyph submissions; the app never allocates a private full-screen buffer.
+    Speed: the folder listing is read once into memory and sorted (folders
+    first), so scrolling does no storage I/O. Text and icons are cached in
+    GPU VRAM and drawn as one sprite per label; only the regions or list rows
+    that change are repainted.
 */
 
 #include "narm.tch"
+/* FILEMGR draws text through its own VRAM label cache, not gpu_draw_mask. */
+#define GD_MASK_CACHE_ENTRIES 1u
+#include "narm_gpu_draw.tch"
+#include "narm_gpu_triangle.tch"
+#include "narm_audio.tch"
 
 uint fileSize(char path[], uint storage)
 {
@@ -90,23 +72,8 @@ uint compatWrite(char path[], const void *buffer, uint offset, uint bytes, uint 
 
 int SCREEN_W = 640;
 int SCREEN_H = 480;
-int IMAGE_TOP = 70;
-int IMAGE_HEIGHT = 298;
-
-int LIST_X = 38;
-int LIST_Y = 98;
-int ROW_H = 13;
-int VISIBLE_ROWS = 20;
-
-uint COL_BG = 14;
-uint COL_PANEL = 1;
-uint COL_PANEL2 = 2;
-uint COL_TEXT = 0;
-uint COL_DIM = 15;
-uint COL_HILITE = 2;
-uint COL_DIR = 8;
-uint COL_WARN = 4;
-uint COL_OK = 9;
+int IMAGE_TOP = 41;
+int IMAGE_HEIGHT = 415;
 
 char cwd[96];
 char entryName[48];
@@ -114,16 +81,7 @@ char selectedPath[128];
 char selectedRelPath[128];
 char scratchPath[128];
 char scratchRelPath[128];
-char newName[16];
-char previewBuf[192];
-char viewBuf[128];
 char writeBuf[32];
-char copy32[32];
-char copy16[16];
-char copy8[8];
-char copy4[4];
-char copy2[2];
-char copyByte[1];
 char programProbe[54];
 char audioHdr[12];
 char imageHdr[256];
@@ -152,47 +110,15 @@ int entryLen = 0;
 int entryType = 0;
 uint entryStatus = 0;
 
-int selectedIndex = 0;
-int scrollIndex = 0;
-int entryCount = 0;
 int selectedType = 0;
-int selectedIsProgram = 0;
 uint selectedSize = 0;
-uint previewLen = 0;
-int VIEW_PAGE_BYTES = 128;
-int viewLoading = 0;
-int viewLoadIndex = 0;
-int viewError = 0;
-int renameDeleteWait = 0;
 
 int dirty = 1;
-int quickMoveDirty = 0;
-int nameEditQuickDirty = 0;
-int quickOldSlot = 0;
-int quickNewSlot = 0;
-int confirmDelete = 0;
 int statusCode = 0;
 int createFileCounter = 0;
 int createDirCounter = 0;
 
-uint keyData = 0;
-uint keyPressed = 0;
 uint inputNow = 0;
-uint nextSdMs = 0;
-uint nextRenameMs = 0;
-
-int wasW = 0;
-int wasS = 0;
-int wasI = 0;
-int wasK = 0;
-int wasSpace = 0;
-int wasEnter = 0;
-int wasA = 0;
-int wasBack = 0;
-int wasD = 0;
-int wasF = 0;
-int wasN = 0;
-int wasR = 0;
 
 int hitUp = 0;
 int hitDown = 0;
@@ -213,34 +139,13 @@ int g_i = 0;
 int g_j = 0;
 int g_len = 0;
 int g_pos = 0;
-int g_row = 0;
-int g_ch = 0;
-int g_pat = 0;
-int g_x = 0;
-int g_y = 0;
 int g_val = 0;
-int g_digit = 0;
 
-int mode = 0;          /* 0 browser, 1 file view, 2 name edit, 3 rename/copy progress, 4 image view */
-int createMode = 0;    /* 1 create file, 2 create dir, 3 rename file, 4 rename dir */
+int mode = 0;          /* 0 browser, 1 file inspector, 2 name dialog, 4 image viewer */
+int createMode = 0;    /* 1 new file, 2 new folder, 3 rename file, 4 rename folder */
 int editLen = 0;
+int editFresh = 0;     /* the default name is selected: typing replaces it */
 int typedChar = 0;
-int viewOffset = 0;
-int renameOffset = 0;
-uint renameSize = 0;
-int renameSourceType = 0;
-int renameBusy = 0;
-int renameNewUsesRel = 0;
-int renameUnknownSize = 0;
-int selectedInfoDirty = 1;
-int selectedInfoValid = 0;
-int scanActive = 0;
-int scanDone = 0;
-int scanIndex = 0;
-int cacheStart = 0;
-int cacheLoading = 0;
-int cacheLoadRow = 0;
-int cacheLoadStop = 0;
 int programProbeUsesRel = 0;
 
 int imageType = 0;            /* 0 none, 1 PNG, 2 JPEG, 3 GIF, 4 BMP, 5 PPM, 6 PGM */
@@ -260,10 +165,6 @@ int imageCenterY = 0;
 int imageMaxVal = 255;
 int imageDrawError = 0;
 int imagePnmPos = 0;
-int imageLookupValid = 0;
-int imageLookupCenterX = 0;
-int imageLookupCenterY = 0;
-int imageLookupScale = 0;
 int imageCacheActive = 0;
 int imageCacheReady = 0;
 int imageCacheUsesRel = 0;
@@ -274,18 +175,22 @@ int imageCacheBuildX = 0;
 uint activeStorage = 1;       /* 0 internal flash, 1 SD card */
 uint PROGRAM_MIN_BYTES = 160;
 uint PROGRAM_MAX_BYTES = 8388608;
-int audioVoice = -1;          /* Allocated on first WAV playback. */
+/* WAV playback: one voice of our own, streamed from the file through a
+   ring buffer (sdk/narm_audio.tch). The table registers on first playback. */
+struct NarmAudioVoice audioVoices[1];
+struct AudWavStream audioStream;
+short audioRing[16384 * 2];             /* 0.37 s of 44.1 kHz stereo */
+unsigned char audioScratch[4096 * 2 * 4]; /* one 4096-frame chunk, up to 32-bit stereo */
+int audioRegistered = 0;
 int audioLoaded = 0;
 int audioPlaying = 0;
 int audioPaused = 0;
 int audioStopped = 0;
 int audioPanelDirty = 1;
-int audioAwaitingStart = 0;
 uint audioCurrentFrame = 0;
 uint audioTotalFrames = 0;
 uint audioSampleRate = 0;
 uint audioNextPollMs = 0;
-uint audioStartDeadline = 0;
 char audioName[48];
 char audioPath[128];
 int hitAudioPause = 0;
@@ -299,132 +204,46 @@ int lastLaunchPid = 0;
 uint imagePalette[256];
 uint firmwarePalette[16] = {255,0,2,16,224,128,97,236,252,28,9,159,7,227,73,146};
 
-int keyWas[128];
-uint keyNextPulse[128];
-uint keyCoolUntil[128];
 char editName[48];
-char selectedDisplayName[48];
 char fileViewName[48];
 char renameOldPath[128];
 char renameOldRelPath[128];
 char renameNewPath[128];
 char renameNewRelPath[128];
-char cacheNames[960];
-int cacheLens[20];
-int cacheTypes[20];
-int cacheStatuses[20];
-int cachePrograms[20];
-int cacheProgramKnown[20];
-int imageSrcXTable[640];
-int imageSrcYTable[480];
-char imageScreenRows[1280];
-int imageScreenRowValid[2];
-int imageScreenRowSrcY[2];
+// 63 x 128x128 RGB565 tiles occupy 0x600000..0x7f7fff.
+#define FM_PREVIEW_BASE 0x600000u
+#define FM_PREVIEW_TILES 63u
+struct FmPreviewTile {
+    int x;
+    int y;
+    int step;
+    uint age;
+};
+struct FmPreviewTile fmPreviewTiles[FM_PREVIEW_TILES];
+uint fmPreviewRows[192];
+uint fmPreviewClock;
+
+void fmInvalidatePreview() {
+    for (uint i = 0; i < FM_PREVIEW_TILES; ++i) fmPreviewTiles[i].step = 0;
+    fmPreviewClock = 0;
+}
 
 void fmCancelMouse();
 int startCompressedDecode();
 void serviceCompressedDecode();
 void cancelCompressedDecode();
 
-/* Labels are stored as char arrays because Tiny-C does not need C string
-   literal support for this program. */
-char label_title[17] = {'T','I','N','Y',' ','F','I','L','E',' ','M','A','N','A','G','E','R'};
-char label_controls1[35] = {'W','/','S',' ','M','O','V','E',' ',' ','E','N','T','E','R',' ','O','P','E','N','/','R','U','N',' ',' ','B','K','S','P',' ','B','A','C','K'};
-char label_controls2[43] = {'F',' ','F','I','L','E',' ',' ','D',' ','D','I','R',' ',' ','E',' ','R','E','N',' ',' ','X',' ','D','E','L',' ',' ','R',' ','R','E','F',' ',' ','T',' ','D','R','I','V','E'};
-char label_fileview_controls[19] = {'W','/','S',' ','P','A','G','E',' ',' ','B','K','S','P',' ','B','A','C','K'};
-char label_imageview_controls[40] = {'W','A','S','D',' ','P','A','N',' ',' ','I','/','K',' ','Z','O','O','M',' ',' ','E','N','T','E','R',' ','F','I','T',' ',' ','B','K','S','P',' ','B','A','C','K'};
-char status_image_view[10] = {'I','M','A','G','E',' ','V','I','E','W'};
-char image_cache_name[11] = {'.','f','m','_','i','m','g','.','t','m','p'};
-char label_cache_build[13] = {'C','A','C','H','I','N','G',' ','I','M','A','G','E'};
-char label_cache_fail[12] = {'C','A','C','H','E',' ','F','A','I','L','E','D'};
-char label_cached[6] = {'C','A','C','H','E','D'};
-char label_format[7] = {'F','O','R','M','A','T',':'};
-char label_dims[5] = {'D','I','M','S',':'};
-char label_zoom[5] = {'Z','O','O','M',':'};
-char label_png[3] = {'P','N','G'};
-char label_jpeg[4] = {'J','P','E','G'};
-char label_gif[3] = {'G','I','F'};
-char label_bmp[3] = {'B','M','P'};
-char label_ppm[3] = {'P','P','M'};
-char label_pgm[3] = {'P','G','M'};
-char label_valid_compressed[22] = {'V','A','L','I','D',' ','C','O','M','P','R','E','S','S','E','D',' ','I','M','A','G','E'};
-char label_no_decoder[27] = {'N','O',' ','P','I','X','E','L',' ','D','E','C','O','D','E','R',' ','I','N',' ','F','I','L','E','M','G','R'};
-char label_draw_error[10] = {'R','E','A','D',' ','E','R','R','O','R'};
-char label_path[5] = {'P','A','T','H',':'};
-char label_entries[8] = {'E','N','T','R','I','E','S',':'};
-char label_size[5] = {'S','I','Z','E',':'};
-char label_file[4] = {'F','I','L','E'};
-char label_dir[3] = {'D','I','R'};
-char label_program[7] = {'P','R','O','G','R','A','M'};
-char label_sd[2] = {'S','D'};
-char label_fs[2] = {'F','S'};
-char label_preview[8] = {'P','R','E','V','I','E','W',':'};
-
-char status_ready[5] = {'R','E','A','D','Y'};
-char status_opened[16] = {'O','P','E','N','E','D',' ','D','I','R','E','C','T','O','R','Y'};
-char status_root[14] = {'R','O','O','T',' ','D','I','R','E','C','T','O','R','Y'};
-char status_confirm[15] = {'D','E','L','E','T','E','?',' ','X',' ','A','G','A','I','N'};
-char status_deleted[7] = {'D','E','L','E','T','E','D'};
-char status_del_fail[13] = {'D','E','L','E','T','E',' ','F','A','I','L','E','D'};
-char status_file_ok[12] = {'F','I','L','E',' ','C','R','E','A','T','E','D'};
-char status_file_fail[16] = {'F','I','L','E',' ','C','R','E','A','T','E',' ','F','A','I','L'};
-char status_dir_ok[11] = {'D','I','R',' ','C','R','E','A','T','E','D'};
-char status_dir_fail[15] = {'D','I','R',' ','C','R','E','A','T','E',' ','F','A','I','L'};
-char status_refreshed[9] = {'R','E','F','R','E','S','H','E','D'};
-char status_not_dir[15] = {'N','O','T',' ','A',' ','D','I','R','E','C','T','O','R','Y'};
-char status_storage_error[13] = {'S','T','O','R','A','G','E',' ','E','R','R','O','R'};
-char status_scanning[8] = {'S','C','A','N','N','I','N','G'};
-char status_edit_name[9] = {'E','D','I','T',' ','N','A','M','E'};
-char status_name_empty[10] = {'E','M','P','T','Y',' ','N','A','M','E'};
-char status_cancel[9] = {'C','A','N','C','E','L','L','E','D'};
-char status_file_view[9] = {'F','I','L','E',' ','V','I','E','W'};
-char status_exists[11] = {'P','A','T','H',' ','E','X','I','S','T','S'};
-char status_rename_ok[7] = {'R','E','N','A','M','E','D'};
-char status_rename_fail[11] = {'R','E','N','A','M','E',' ','F','A','I','L'};
-char status_renaming[8] = {'R','E','N','A','M','I','N','G'};
-char status_launched[16] = {'L','A','U','N','C','H','E','D',' ','P','R','O','G','R','A','M'};
-char status_storage[15] = {'S','T','O','R','A','G','E',' ','C','H','A','N','G','E','D'};
-char status_img_decoder[21] = {'I','M','A','G','E',' ','D','E','C','O','D','E','R',' ','M','I','S','S','I','N','G'};
-char status_audio_play[13] = {'A','U','D','I','O',' ','P','L','A','Y','I','N','G'};
-char status_audio_fail[17] = {'A','U','D','I','O',' ','P','L','A','Y',' ','F','A','I','L','E','D'};
-char status_audio_sd[17] = {'A','U','D','I','O',' ','R','E','Q','U','I','R','E','S',' ','S','D'};
-
-char label_name[5] = {'N','A','M','E',':'};
-char label_enter_save[42] = {'E','N','T','E','R',' ','S','A','V','E',' ',' ','B','K','S','P',' ','D','E','L','E','T','E',' ',' ','E','M','P','T','Y',' ','B','K','S','P',' ','C','A','N','C','E','L'};
-char label_offset[7] = {'O','F','F','S','E','T',':'};
-char label_ascii[5] = {'T','E','X','T',':'};
-char label_hex[4] = {'H','E','X',':'};
-char label_empty[7] = {'<','E','M','P','T','Y','>'};
-char label_rename[7] = {'R','E','N','A','M','E',':'};
-char label_copied[7] = {'C','O','P','I','E','D',':'};
-
-uint fontLo[64] = {
-    0, 476194, 476194, 476194, 476194, 476194, 476194, 476194,
-    476194, 476194, 21983, 476194, 476194, 31, 0, 33860,
-    476789, 143492, 476194, 984110, 72018, 1032734, 205342, 1016900,
-    476718, 476719, 128, 476194, 34952, 476194, 532610, 476194,
-    476194, 476735, 1001022, 476688, 1001009, 1032734, 1032734, 476695,
-    575039, 462980, 231490, 576152, 541200, 585397, 583347, 476721,
-    1001022, 476721, 1001022, 508430, 1020036, 575025, 575025, 575029,
-    574788, 574788, 1016900, 467208, 476194, 460866, 476194, 0
-};
-
-uint fontHi[64] = {
-    0, 4100, 4100, 4100, 4100, 4100, 4100, 4100,
-    4100, 4100, 15008, 4100, 4100, 0, 4, 8720,
-    26158, 4238, 4383, 1086, 31810, 1086, 17966, 8456,
-    17966, 1100, 128, 4100, 4161, 4100, 4368, 4100,
-    4100, 17969, 17982, 16942, 17982, 16927, 16912, 17967,
-    17969, 4238, 19020, 21073, 16927, 17969, 17969, 17966,
-    16912, 22093, 21073, 1086, 4228, 17966, 17732, 22186,
-    10801, 4228, 8735, 8462, 4100, 2126, 4100, 31
-};
-
 /* ------------------------------------------------------------------------- */
 /* 2D drawing                                                                */
 /* ------------------------------------------------------------------------- */
 
 #include "filemgr_graphics.tch"
+#include "filemgr_state.tch"
+
+void fmSetPendingSelect(char name[], int len);
+
+/* The image viewer's temporary cache file, next to the image. */
+char image_cache_name[11] = {'.','f','m','_','i','m','g','.','t','m','p'};
 
 /* String and path helpers. */
 
@@ -568,6 +387,7 @@ void goParent()
         if (cwd[g_pos] == 47) break;
         g_pos = g_pos - 1;
     }
+    fmSetPendingSelect(&cwd[g_pos + 1], g_len - g_pos - 1);
 
     if (g_pos <= 0)
     {
@@ -584,38 +404,8 @@ void goParent()
         }
     }
 
-    selectedIndex = 0;
-    scrollIndex = 0;
-    confirmDelete = 0;
-    statusCode = 10;
+    statusCode = 0;
     dirty = 1;
-}
-
-void makeFileName(int n)
-{
-    clearChars(newName, 16);
-    newName[0] = 70;  /* F */
-    newName[1] = 73;  /* I */
-    newName[2] = 76;  /* L */
-    newName[3] = 69;  /* E */
-    newName[4] = 48 + ((n / 10) % 10);
-    newName[5] = 48 + (n % 10);
-    newName[6] = 46;  /* . */
-    newName[7] = 84;  /* T */
-    newName[8] = 88;  /* X */
-    newName[9] = 84;  /* T */
-    newName[10] = 0;
-}
-
-void makeDirName(int n)
-{
-    clearChars(newName, 16);
-    newName[0] = 68;  /* D */
-    newName[1] = 73;  /* I */
-    newName[2] = 82;  /* R */
-    newName[3] = 48 + ((n / 10) % 10);
-    newName[4] = 48 + (n % 10);
-    newName[5] = 0;
 }
 
 void initWriteBuf()
@@ -945,8 +735,6 @@ int startImageCacheBuild()
     imageCacheError = 0;
     imageCacheBuildY = 0;
     imageCacheBuildX = 0;
-    imageLookupValid = 0;
-    invalidateImageRowCaches();
     if (imageRenderable >= 4) return startCompressedDecode();
     return 1;
 }
@@ -980,7 +768,7 @@ void finishImageCacheBuild()
     invalidateImageBlocks();
     imageCacheActive = 0;
     imageCacheReady = imageCacheError == 0;
-    invalidateImageRowCaches();
+    fmInvalidatePreview();
     dirty = 1;
 }
 
@@ -1033,6 +821,7 @@ void initImagePalette()
 
 void resetImageState()
 {
+    fmInvalidatePreview();
     cancelCompressedDecode();
     imageCodecError = 0;
     invalidateImageBlocks();
@@ -1054,29 +843,12 @@ void resetImageState()
     imageMaxVal = 255;
     imageDrawError = 0;
     imagePnmPos = 0;
-    imageLookupValid = 0;
-    imageLookupCenterX = 0;
-    imageLookupCenterY = 0;
-    imageLookupScale = 0;
     imageCacheActive = 0;
     imageCacheReady = 0;
     imageCacheUsesRel = 0;
     imageCacheError = 0;
     imageCacheBuildY = 0;
     imageCacheBuildX = 0;
-}
-
-void invalidateImageRowCaches()
-{
-    int s;
-
-    s = 0;
-    while (s < 2)
-    {
-        imageScreenRowValid[s] = 0;
-        imageScreenRowSrcY[s] = -1;
-        s = s + 1;
-    }
 }
 
 void fitImageToScreen()
@@ -1111,98 +883,6 @@ void clampImageView()
     {
         if (imageCenterY >= imageHeight) imageCenterY = imageHeight - 1;
     }
-}
-
-void updateImageLookupTables()
-{
-    int x;
-    int y;
-
-    if (imageScale <= 0) imageScale = 1;
-
-    if (imageLookupValid != 0)
-    {
-        if (imageLookupCenterX == imageCenterX)
-        {
-            if (imageLookupCenterY == imageCenterY)
-            {
-                if (imageLookupScale == imageScale) return;
-            }
-        }
-    }
-
-    x = 0;
-    while (x < SCREEN_W)
-    {
-        imageSrcXTable[x] = imageCenterX + (((x - (SCREEN_W / 2)) * 256) / imageScale);
-        x = x + 1;
-    }
-
-    y = 0;
-    while (y < SCREEN_H)
-    {
-        imageSrcYTable[y] = imageCenterY + (((y - (IMAGE_TOP + IMAGE_HEIGHT / 2)) * 256) / imageScale);
-        y = y + 1;
-    }
-
-    imageLookupCenterX = imageCenterX;
-    imageLookupCenterY = imageCenterY;
-    imageLookupScale = imageScale;
-    imageLookupValid = 1;
-    invalidateImageRowCaches();
-}
-
-
-
-void buildImageScreenRowInSlot(int srcY, int slot)
-{
-    int x;
-    int srcX;
-    int previousX;
-    uint color;
-    char *row = &imageScreenRows[slot * 640];
-    if (imageScreenRowValid[slot] != 0 && imageScreenRowSrcY[slot] == srcY) return;
-    previousX = -999999;
-    color = 1;
-    for (x = 0; x < SCREEN_W; x = x + 1)
-    {
-        srcX = imageSrcXTable[x];
-        if (srcX < 0 || srcX >= imageWidth) color = 1;
-        else if (srcX != previousX) color = cachedImagePixel(srcX, srcY);
-        row[x] = (char)color;
-        previousX = srcX;
-    }
-    imageScreenRowSrcY[slot] = srcY;
-    imageScreenRowValid[slot] = 1;
-}
-
-void drawCachedImageRowRuns(int slot, int y0, int y1)
-{
-    int x;
-    int runStart;
-    uint color;
-    char *row = &imageScreenRows[slot * 640];
-    x = 0;
-    while (x < SCREEN_W)
-    {
-        color = (uint)row[x];
-        runStart = x;
-        while (x + 1 < SCREEN_W && (uint)row[x + 1] == color) x = x + 1;
-        if (color != (uint)1) fmFillRect(runStart, y0, x, y1, color);
-        x = x + 1;
-    }
-}
-
-int sameImageScreenRows(int first, int second)
-{
-    int x;
-    char *a = &imageScreenRows[first * 640];
-    char *b = &imageScreenRows[second * 640];
-    for (x = 0; x < 640; x = x + 1)
-    {
-        if (a[x] != b[x]) return 0;
-    }
-    return 1;
 }
 
 int parsePngHeader()
@@ -1651,179 +1331,196 @@ void serviceImageCacheBuild()
 }
 
 
-/* SD directory/file actions and cached directory state                         */
+/* Folder listing                                                             */
 /* ------------------------------------------------------------------------- */
+/* The whole folder is read once into memory and kept sorted (folders first,
+   then case-insensitive names) while it loads. Scrolling, hovering and
+   selecting never touch storage. narm_dir_entry() is O(index) on the card,
+   so the scan is spread over main-loop iterations with a time budget. File
+   sizes are read lazily for visible rows. */
 
-void clearCacheSlot(int slot)
+#define FM_MAX_ENTRIES 1024
+#define FM_INFO_DIR 1
+#define FM_INFO_TRUNCATED 2
+#define FM_INFO_SIZE 4
+#define FM_INFO_KIND_SHIFT 4
+char fmNames[FM_MAX_ENTRIES * 48];
+int fmNameLen[FM_MAX_ENTRIES];
+int fmEntryInfo[FM_MAX_ENTRIES];
+uint fmEntrySize[FM_MAX_ENTRIES];
+int fmOrder[FM_MAX_ENTRIES];   /* sorted position -> entry id */
+int fmEntryCount = 0;
+int fmScanIndex = 0;
+int fmScanning = 0;
+int fmScanFull = 0;
+int selectedEntry = -1;        /* entry id, stable while the folder loads */
+int scrollTop = 0;             /* first visible sorted position */
+char fmPendingSelect[48];
+int fmPendingSelectLen = 0;
+
+int fmEntryKind(int id)
 {
-    g_pos = slot * 48;
-    g_i = 0;
-    while (g_i < 48)
-    {
-        cacheNames[g_pos + g_i] = 0;
-        g_i = g_i + 1;
-    }
-    cacheLens[slot] = 0;
-    cacheTypes[slot] = 0;
-    cacheStatuses[slot] = 0;
-    cachePrograms[slot] = 0;
-    cacheProgramKnown[slot] = 0;
+    if (id < 0) return FM_ICON_FILE;
+    return (fmEntryInfo[id] >> FM_INFO_KIND_SHIFT) & 15;
 }
 
-void copyCacheSlot(int dstSlot, int srcSlot)
+int fmLower(int c)
 {
-    int dstPos;
-    int srcPos;
-
-    dstPos = dstSlot * 48;
-    srcPos = srcSlot * 48;
-    g_i = 0;
-    while (g_i < 48)
-    {
-        cacheNames[dstPos + g_i] = cacheNames[srcPos + g_i];
-        g_i = g_i + 1;
-    }
-    cacheLens[dstSlot] = cacheLens[srcSlot];
-    cacheTypes[dstSlot] = cacheTypes[srcSlot];
-    cacheStatuses[dstSlot] = cacheStatuses[srcSlot];
-    cachePrograms[dstSlot] = cachePrograms[srcSlot];
-    cacheProgramKnown[dstSlot] = cacheProgramKnown[srcSlot];
+    if (c >= 65 && c <= 90) return c + 32;
+    return c;
 }
 
-void clearVisibleCache()
+int fmExtensionIs(char name[], int len, char ext[])
 {
-    g_row = 0;
-    while (g_row < VISIBLE_ROWS)
-    {
-        clearCacheSlot(g_row);
-        g_row = g_row + 1;
-    }
-}
-
-void copyEntryNameToCache(int slot)
-{
-    g_pos = slot * 48;
-    g_i = 0;
-    while (g_i < 48)
-    {
-        cacheNames[g_pos + g_i] = entryName[g_i];
-        g_i = g_i + 1;
-    }
-    cacheLens[slot] = entryLen;
-    cacheTypes[slot] = entryType;
-    cacheStatuses[slot] = (int)entryStatus;
-    cachePrograms[slot] = 0;
-    cacheProgramKnown[slot] = 0;
-}
-
-void copyCacheEntryToWorkingName(int slot)
-{
-    g_pos = slot * 48;
-    g_i = 0;
-    while (g_i < 48)
-    {
-        entryName[g_i] = cacheNames[g_pos + g_i];
-        g_i = g_i + 1;
-    }
-    entryLen = cacheLens[slot];
-    entryType = cacheTypes[slot];
-    entryStatus = (uint)cacheStatuses[slot];
-}
-
-int getSelectedCachedEntry()
-{
-    int slot;
-
-    if (entryCount <= 0) return 0;
-
-    slot = selectedIndex - cacheStart;
-    if (slot < 0) return 0;
-    if (slot >= VISIBLE_ROWS) return 0;
-    if (cacheStatuses[slot] == 0) return 0;
-
-    copyCacheEntryToWorkingName(slot);
+    int n = 0;
+    while (ext[n]) n = n + 1;
+    if (len <= n || name[len - n - 1] != '.') return 0;
+    for (int i = 0; i < n; ++i) if (fmLower((int)name[len - n + i]) != (int)ext[i]) return 0;
     return 1;
 }
 
-void requestVisibleCache()
+int fmClassify(char name[], int len, int isDir)
 {
-    cacheStart = scrollIndex;
-    cacheLoading = 1;
-    cacheLoadRow = 0;
-    cacheLoadStop = VISIBLE_ROWS;
-    clearVisibleCache();
+    if (isDir) return FM_ICON_FOLDER;
+    if (fmExtensionIs(name, len, "narm")) return FM_ICON_PROGRAM;
+    if (fmExtensionIs(name, len, "wav")) return FM_ICON_AUDIO;
+    if (fmExtensionIs(name, len, "png") || fmExtensionIs(name, len, "jpg") ||
+        fmExtensionIs(name, len, "jpeg") || fmExtensionIs(name, len, "bmp") ||
+        fmExtensionIs(name, len, "ppm") || fmExtensionIs(name, len, "pgm") ||
+        fmExtensionIs(name, len, "gif")) return FM_ICON_IMAGE;
+    if (fmExtensionIs(name, len, "txt") || fmExtensionIs(name, len, "bas") ||
+        fmExtensionIs(name, len, "ini") || fmExtensionIs(name, len, "cfg") ||
+        fmExtensionIs(name, len, "md") || fmExtensionIs(name, len, "log") ||
+        fmExtensionIs(name, len, "c") || fmExtensionIs(name, len, "h") ||
+        fmExtensionIs(name, len, "tc") || fmExtensionIs(name, len, "tch") ||
+        fmExtensionIs(name, len, "csv") || fmExtensionIs(name, len, "json") ||
+        fmExtensionIs(name, len, "py") || fmExtensionIs(name, len, "xml")) return FM_ICON_TEXT;
+    return FM_ICON_FILE;
 }
 
-void requestVisibleCacheAfterScroll(int oldStart)
+/* Negative when entry a sorts before entry b. */
+int fmCompareEntries(int a, int b)
 {
-    if (scrollIndex == oldStart) return;
-
-    if (scrollIndex == oldStart + 1)
-    {
-        g_row = 0;
-        while (g_row < VISIBLE_ROWS - 1)
-        {
-            copyCacheSlot(g_row, g_row + 1);
-            g_row = g_row + 1;
-        }
-        clearCacheSlot(VISIBLE_ROWS - 1);
-        cacheStart = scrollIndex;
-        cacheLoading = 1;
-        cacheLoadRow = VISIBLE_ROWS - 1;
-        cacheLoadStop = VISIBLE_ROWS;
-        return;
+    int dirA = fmEntryInfo[a] & FM_INFO_DIR;
+    int dirB = fmEntryInfo[b] & FM_INFO_DIR;
+    if (dirA != dirB) return dirB - dirA;
+    char *x = &fmNames[a * 48];
+    char *y = &fmNames[b * 48];
+    for (int i = 0; i < 48; ++i) {
+        int ca = fmLower((int)x[i] & 255);
+        int cb = fmLower((int)y[i] & 255);
+        if (ca != cb) return ca - cb;
+        if (ca == 0) break;
     }
-
-    if (scrollIndex + 1 == oldStart)
-    {
-        g_row = VISIBLE_ROWS - 1;
-        while (g_row > 0)
-        {
-            copyCacheSlot(g_row, g_row - 1);
-            g_row = g_row - 1;
-        }
-        clearCacheSlot(0);
-        cacheStart = scrollIndex;
-        cacheLoading = 1;
-        cacheLoadRow = 0;
-        cacheLoadStop = 1;
-        return;
-    }
-
-    requestVisibleCache();
+    return a - b;
 }
 
-void clampSelectionAndScroll()
+int fmPositionOf(int id)
 {
-    if (entryCount < 0) entryCount = 0;
-    if (selectedIndex < 0) selectedIndex = 0;
-    if (scanDone != 0)
-    {
-        if (entryCount <= 0) selectedIndex = 0;
-        else if (selectedIndex >= entryCount) selectedIndex = entryCount - 1;
-    }
+    for (int pos = 0; pos < fmEntryCount; ++pos) if (fmOrder[pos] == id) return pos;
+    return -1;
+}
 
-    if (scrollIndex > selectedIndex) scrollIndex = selectedIndex;
-    if (selectedIndex >= scrollIndex + VISIBLE_ROWS) scrollIndex = selectedIndex - VISIBLE_ROWS + 1;
-    if (scrollIndex < 0) scrollIndex = 0;
+void fmInvalidate(int regions);
+void fmInvalidateAll();
+void fmInvalidateRowPos(int pos);
+void fmInvalidateEntry(int id);
+void fmCloseOverlay();
+void fmOpenEditor(int forceHex);
+
+/* Makes sure the size of a file entry is known (one storage call). */
+void fmLoadEntrySize(int id)
+{
+    if (id < 0 || (fmEntryInfo[id] & (FM_INFO_SIZE | FM_INFO_DIR | FM_INFO_TRUNCATED))) return;
+    buildPathFromName(scratchPath, &fmNames[id * 48], fmNameLen[id]);
+    buildRelPathFromName(scratchRelPath, &fmNames[id * 48], fmNameLen[id]);
+    uint size = fileSize(scratchPath, activeStorage);
+    if (size == (uint)0) size = fileSize(scratchRelPath, activeStorage);
+    fmEntrySize[id] = size;
+    fmEntryInfo[id] = fmEntryInfo[id] | FM_INFO_SIZE;
+}
+
+void fmEnsureVisible(int pos)
+{
+    int top = scrollTop;
+    if (pos < top) top = pos;
+    if (pos >= top + VISIBLE_ROWS) top = pos - VISIBLE_ROWS + 1;
+    if (top != scrollTop) {
+        scrollTop = top;
+        fmHotRow = -1;
+        fmInvalidate(REG_LIST);
+    }
+}
+
+/* Selects the entry at a sorted position; the details panel follows. */
+void fmSelectPos(int pos, int ensureVisible)
+{
+    if (pos < 0 || pos >= fmEntryCount) return;
+    int id = fmOrder[pos];
+    if (ensureVisible) fmEnsureVisible(pos);
+    if (id == selectedEntry) return;
+    fmInvalidateEntry(selectedEntry);
+    selectedEntry = id;
+    fmInvalidateRowPos(pos);
+    fmLoadEntrySize(id);
+    fmInvalidate(REG_DETAILS | REG_TOOLBAR);
+    if (statusCode != 0) { statusCode = 0; fmInvalidate(REG_STATUS); }
+}
+
+void fmSetPendingSelect(char name[], int len)
+{
+    if (len > 47) len = 47;
+    for (int i = 0; i < len; ++i) fmPendingSelect[i] = name[i];
+    fmPendingSelect[len] = 0;
+    fmPendingSelectLen = len;
+}
+
+void fmAddEntry()
+{
+    int id = fmEntryCount;
+    char *dst = &fmNames[id * 48];
+    for (int i = 0; i < 48; ++i) dst[i] = entryName[i];
+    dst[47] = 0;
+    int len = entryLen;
+    int truncated = entryStatus != (uint)1 || len > 47;
+    if (len > 47) len = 47;
+    fmNameLen[id] = len;
+    int isDir = entryType == 1;
+    fmEntryInfo[id] = (isDir ? FM_INFO_DIR : 0) | (truncated ? FM_INFO_TRUNCATED : 0) |
+                      (fmClassify(dst, len, isDir) << FM_INFO_KIND_SHIFT);
+    fmEntrySize[id] = 0;
+    /* Binary search for the sorted position, then shift the tail. */
+    int lo = 0;
+    int hi = id;
+    while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        if (fmCompareEntries(fmOrder[mid], id) < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    for (int k = id; k > lo; --k) fmOrder[k] = fmOrder[k - 1];
+    fmOrder[lo] = id;
+    fmEntryCount = id + 1;
+    if (lo < scrollTop + VISIBLE_ROWS) fmInvalidate(REG_LIST);
+    if (fmPendingSelectLen > 0 && fmPendingSelectLen == len) {
+        int j = 0;
+        while (j < len && dst[j] == fmPendingSelect[j]) j = j + 1;
+        if (j == len) { int keep = statusCode; fmPendingSelectLen = 0; fmSelectPos(lo, 1); statusCode = keep; }
+    }
 }
 
 void startRefresh()
 {
     fmCancelMouse();
-    entryCount = 0;
-    scanIndex = 0;
-    scanActive = 1;
-    scanDone = 0;
-    quickMoveDirty = 0;
-    selectedInfoDirty = 1;
-    selectedInfoValid = 0;
-    previewLen = (uint)0;
-    clearChars(previewBuf, 192);
-    nextSdMs = (uint)0;
+    if (fmOverlay != 0) fmCloseOverlay();
+    fmEntryCount = 0;
+    fmScanIndex = 0;
+    fmScanning = 1;
+    fmScanFull = 0;
+    selectedEntry = -1;
+    scrollTop = 0;
+    fmHotRow = -1;
+    selectedSize = (uint)0;
     dirty = 1;
-    clampSelectionAndScroll();
-    requestVisibleCache();
 }
 
 void mountActiveStorage()
@@ -1831,217 +1528,71 @@ void mountActiveStorage()
     if (activeStorage == (uint)1) sdMount();
 }
 
-void serviceVisibleCache()
+/* Reads directory entries for at most ~4 ms per main-loop iteration. */
+void serviceScan()
 {
-    int n;
-    int idx;
-    int changed;
-
-    if (cacheLoading == 0) return;
-
-    n = 0;
-    changed = 0;
-    while (n < 4)
-    {
-        if (cacheLoadRow >= cacheLoadStop)
-        {
-            cacheLoading = 0;
-            if (changed != 0) dirty = 1;
-            return;
+    if (!fmScanning) return;
+    uint start = millis();
+    while (1) {
+        if (fmEntryCount >= FM_MAX_ENTRIES) {
+            fmScanning = 0; fmScanFull = 1; statusCode = 31;
+            break;
         }
-
-        idx = cacheStart + cacheLoadRow;
         clearChars(entryName, 48);
         entryLen = 0;
         entryType = 0;
-        entryStatus = dirEntry(cwd, (uint)idx, entryName, entryLen, entryType, activeStorage);
-
-        if (entryStatus != (uint)0)
-        {
-            copyEntryNameToCache(cacheLoadRow);
-            if (idx + 1 > entryCount) entryCount = idx + 1;
-            if (idx == scanIndex) scanIndex = scanIndex + 1;
-        }
-        else
-        {
-            clearCacheSlot(cacheLoadRow);
-            cacheLoading = 0;
-            if (idx == scanIndex)
-            {
-                scanActive = 0;
-                scanDone = 1;
-                entryCount = idx;
-            }
-            clampSelectionAndScroll();
-            if (cacheStart != scrollIndex) requestVisibleCache();
-            selectedInfoDirty = 1;
-            dirty = 1;
-            return;
-        }
-
-        cacheLoadRow = cacheLoadRow + 1;
-        n = n + 1;
-        changed = 1;
+        entryStatus = dirEntry(cwd, (uint)fmScanIndex, entryName, entryLen, entryType, activeStorage);
+        if (entryStatus == (uint)0) { fmScanning = 0; break; }
+        fmScanIndex = fmScanIndex + 1;
+        fmAddEntry();
+        if ((int)(millis() - start) >= 4) break;
     }
-
-    if (changed != 0) dirty = 1;
-}
-
-void serviceCountScan()
-{
-    int n;
-
-    if (scanActive == 0) return;
-
-    n = 0;
-    while (n < 1)
-    {
-        clearChars(entryName, 48);
-        entryLen = 0;
-        entryType = 0;
-        entryStatus = dirEntry(cwd, (uint)scanIndex, entryName, entryLen, entryType, activeStorage);
-
-        if (entryStatus == (uint)0)
-        {
-            scanActive = 0;
-            scanDone = 1;
-            entryCount = scanIndex;
-            clampSelectionAndScroll();
-            if (cacheStart != scrollIndex) requestVisibleCache();
-            selectedInfoDirty = 1;
-            dirty = 1;
-            return;
-        }
-
-        scanIndex = scanIndex + 1;
-        entryCount = scanIndex;
-        n = n + 1;
-        /* Do not redraw on every counted entry. Redraw when visible cache changes,
-           when the user moves, or when the scan finishes. */
+    if (!fmScanning) {
+        fmPendingSelectLen = 0;
+        if (selectedEntry < 0 && fmEntryCount > 0) { int keep = statusCode; fmSelectPos(0, 1); statusCode = keep; }
+        fmInvalidate(REG_LIST | REG_DETAILS | REG_STATUS | REG_TOOLBAR);
     }
 }
 
-void loadSelectedInfo()
+/* Loads one unknown size among the visible rows per call. */
+void serviceSizes()
 {
-    int slot;
-
-    selectedInfoDirty = 0;
-    selectedInfoValid = 0;
-    selectedType = 0;
-    selectedIsProgram = 0;
-    selectedSize = (uint)0;
-    previewLen = (uint)0;
-    clearChars(selectedDisplayName, 48);
-
-    if (getSelectedCachedEntry() == 0)
-    {
-        selectedInfoDirty = 1;
-        return;
-    }
-
-    selectedInfoValid = 1;
-    selectedType = entryType;
-    slot = selectedIndex - cacheStart;
-    copyBuffer(selectedDisplayName, entryName, 48);
-    buildPathFromName(selectedPath, entryName, entryLen);
-    buildRelPathFromName(selectedRelPath, entryName, entryLen);
-
-    if (entryType == 0)
-    {
-        selectedSize = fileSize(selectedPath, activeStorage);
-        if (selectedSize == (uint)0)
-            selectedSize = fileSize(selectedRelPath, activeStorage);
-        if (slot >= 0)
-        {
-            if (slot < VISIBLE_ROWS)
-            {
-                if (cacheProgramKnown[slot] == 0)
-                {
-                    copyBuffer(scratchPath, selectedPath, 128);
-                    copyBuffer(scratchRelPath, selectedRelPath, 128);
-                    cachePrograms[slot] = validateScratchProgram();
-                    cacheProgramKnown[slot] = 1;
-                }
-                selectedIsProgram = cachePrograms[slot];
-            }
+    for (int row = 0; row < VISIBLE_ROWS; ++row) {
+        int pos = scrollTop + row;
+        if (pos >= fmEntryCount) return;
+        int id = fmOrder[pos];
+        if (!(fmEntryInfo[id] & (FM_INFO_SIZE | FM_INFO_DIR | FM_INFO_TRUNCATED))) {
+            fmLoadEntrySize(id);
+            fmInvalidateRowPos(pos);
+            return;
         }
     }
-    dirty = 1;
-
-    /* Do not read the file here. Browser selection must stay cheap and must
-       not leave the file busy before a delete/rename operation. The file
-       viewer loads bytes only after it is opened. */
 }
 
 void serviceSd()
 {
     if (mode != 0) return;
-
-    if (inputNow < nextSdMs)
-    {
-        if (selectedInfoDirty != 0) loadSelectedInfo();
-        return;
-    }
-    nextSdMs = inputNow + (uint)3;
-
-    serviceVisibleCache();
-    if (cacheLoading == 0) serviceCountScan();
-
-    if (selectedInfoDirty != 0)
-    {
-        loadSelectedInfo();
-    }
+    serviceScan();
+    if (!fmScanning) serviceSizes();
 }
 
-void startFilePageLoad()
+/* Copies the selection into entryName/entryLen/entryType and its paths.
+   Returns 0 when nothing usable is selected. */
+int getSelectedCachedEntry()
 {
-    clearChars(previewBuf, 192);
-    clearChars(viewBuf, 128);
-    previewLen = (uint)0;
-    viewLoadIndex = 0;
-    viewError = 0;
-
-    selectedSize = fileSize(selectedPath, activeStorage);
-    if (selectedSize == (uint)0)
-    {
-        selectedSize = fileSize(selectedRelPath, activeStorage);
-    }
-
-    if (selectedSize != (uint)0)
-    {
-        if ((uint)viewOffset >= selectedSize)
-        {
-            viewOffset = 0;
-        }
-    }
-
-    /* Always try a read even when fileSize returns 0.  Some storage wrappers
-       return 0 both for an empty file and for a size query failure. */
-    viewLoading = 1;
-    dirty = 1;
-}
-
-void serviceFileViewLoad()
-{
-    uint got;
-
-    if (mode != 1) return;
-    if (viewLoading == 0) return;
-
-    clearChars(viewBuf, 128);
-    got = fileRead(selectedPath, viewBuf, (uint)viewOffset, activeStorage);
-    if (got == (uint)0)
-    {
-        got = fileRead(selectedRelPath, viewBuf, (uint)viewOffset, activeStorage);
-    }
-
-    previewLen = got;
-    if (previewLen > (uint)128) previewLen = (uint)128;
-
-    viewLoading = 0;
-    if (got == (uint)0) viewError = 1;
-    else viewError = 0;
-    dirty = 1;
+    if (selectedEntry < 0 || selectedEntry >= fmEntryCount) return 0;
+    int id = selectedEntry;
+    clearChars(entryName, 48);
+    for (int i = 0; i < fmNameLen[id]; ++i) entryName[i] = fmNames[id * 48 + i];
+    entryLen = fmNameLen[id];
+    entryType = (fmEntryInfo[id] & FM_INFO_DIR) ? 1 : 0;
+    entryStatus = (fmEntryInfo[id] & FM_INFO_TRUNCATED) ? (uint)2 : (uint)1;
+    if (entryStatus != (uint)1) return 0;
+    buildPathFromName(selectedPath, entryName, entryLen);
+    buildRelPathFromName(selectedRelPath, entryName, entryLen);
+    selectedType = entryType;
+    if (fmEntryInfo[id] & FM_INFO_SIZE) selectedSize = fmEntrySize[id];
+    return 1;
 }
 
 int validateSelectedWav()
@@ -2068,107 +1619,95 @@ int validateSelectedWav()
     return 1;
 }
 
+/* Opens path for streaming; the stream keeps a pointer to audioPath. */
+int openWavPath(const char *path)
+{
+    copyBuffer(audioPath, path, 128);
+    return aud_wav_open(&audioStream, audioPath, activeStorage, &audioRing[0], 16384,
+                        &audioScratch[0], 4096);
+}
+
+/* Starts the loaded track at frame; keeps it paused when asked. */
+int startAudioAt(uint frame, int paused)
+{
+    if (!aud_wav_start(&audioStream, &audioVoices[0], frame, 1.0f, 1.0f)) return -1;
+    if (paused != 0) aud_wav_pause(&audioStream, 1);
+    audioCurrentFrame = frame;
+    audioPlaying = paused == 0;
+    audioPaused = paused;
+    audioStopped = 0;
+    audioNextPollMs = millis() + 100;
+    audioPanelDirty = 1;
+    return 0;
+}
+
 int playSelectedWav()
 {
-    int result;
-
-    if (activeStorage != (uint)1) return -1;
-    if (audioVoice < 0)
+    if (audioRegistered == 0)
     {
-        result = narm_audio_allocate_voice();
-        if (result < 0) return result;
-        audioVoice = result;
+        if (narm_audio_voices(&audioVoices[0], 1) < 0) return -1;
+        audioRegistered = 1;
     }
-    result = narm_audio_play_wav(selectedPath);
-    if (result >= 0) copyBuffer(audioPath, selectedPath, 128);
-    if (result < 0)
+    aud_wav_stop(&audioStream);
+    if (!openWavPath(selectedPath) && !openWavPath(selectedRelPath))
     {
-        result = narm_audio_play_wav(selectedRelPath);
-        if (result >= 0) copyBuffer(audioPath, selectedRelPath, 128);
-    }
-    if (result < 0)
-    {
-        /* A rejected replacement may leave our previous source alive.
-           Stop our voice before updating the player state.
-           Keep the previous track metadata so its controls remain available. */
-        narm_audio_stop(audioVoice);
+        /* Keep the previous track's metadata so its controls remain available. */
         audioPlaying = 0;
         audioPaused = 0;
         audioStopped = 1;
-        audioAwaitingStart = 0;
         audioPanelDirty = 1;
-        return result;
+        return -1;
     }
     copyBuffer(audioName, entryName, 48);
     audioLoaded = 1;
-    audioPlaying = 1;
-    audioPaused = 0;
-    audioStopped = 0;
-    audioAwaitingStart = 1;
-    audioCurrentFrame = 0;
-    audioTotalFrames = 0;
-    audioSampleRate = 0;
-    audioNextPollMs = millis();
-    audioStartDeadline = millis() + 1000;
-    audioPanelDirty = 1;
-    return result;
+    audioTotalFrames = audioStream.frames;
+    audioSampleRate = audioStream.sample_rate;
+    return startAudioAt(0, 0);
 }
 
+/* Every loop iteration: keep the ring ahead of the voice; refresh the
+   panel at most every 100 ms. */
 void serviceAudio()
 {
     uint now;
-    uint position = 0;
-    uint total = 0;
-    uint rate = 0;
-    uint flags = 0;
-    int playing;
-    int paused;
-    int result;
+    uint position;
     if (audioLoaded == 0 || audioStopped != 0) return;
+    if (!aud_wav_pump(&audioStream))
+    {
+        aud_wav_stop(&audioStream);
+        audioStopped = 1;
+        audioPlaying = 0;
+        statusCode = 24;
+        dirty = 1;
+        audioPanelDirty = 1;
+        return;
+    }
+    if (audioStream.playing == 0)
+    {
+        audioCurrentFrame = audioTotalFrames;
+        audioStopped = 1;
+        audioPlaying = 0;
+        audioPaused = 0;
+        statusCode = 29;
+        dirty = 1;
+        audioPanelDirty = 1;
+        return;
+    }
     now = millis();
     if ((int)(now - audioNextPollMs) < 0) return;
     audioNextPollMs = now + 100;
-    result = narm_audio_position(audioVoice, &position, &total, &rate, &flags);
-    if (result < 0) return; /* queued commands still settling: keep the UI state */
-    if (total == 0 || rate == 0) return;
-    playing = (flags & 1) != 0;
-    paused = playing != 0 && (flags & 2) != 0;
-    if (audioAwaitingStart != 0 && playing == 0 && (int)(now - audioStartDeadline) < 0) return;
-    audioAwaitingStart = 0;
-    if (position > total) position = total;
-    if (playing == 0)
-    {
-        /* A completed voice retains its source metadata in the mixer. */
-        position = total;
-        audioStopped = 1;
-        statusCode = 29;
-        dirty = 1;
-    }
-    if (audioCurrentFrame != position || audioTotalFrames != total ||
-        audioSampleRate != rate || audioPaused != paused ||
-        audioPlaying != (playing != 0 && paused == 0)) audioPanelDirty = 1;
+    position = aud_wav_frame(&audioStream);
+    if (audioCurrentFrame != position) audioPanelDirty = 1;
     audioCurrentFrame = position;
-    audioTotalFrames = total;
-    audioSampleRate = rate;
-    audioPaused = paused;
-    audioPlaying = playing != 0 && paused == 0;
 }
 
 void stopAudioPlayback()
 {
-    int result;
     if (audioLoaded == 0) return;
-    result = narm_audio_stop(audioVoice);
-    if (result < 0)
-    {
-        statusCode = 24;
-        dirty = 1;
-        return;
-    }
+    aud_wav_stop(&audioStream);
     audioPlaying = 0;
     audioPaused = 0;
     audioStopped = 1;
-    audioAwaitingStart = 0;
     audioCurrentFrame = 0;
     audioPanelDirty = 1;
     statusCode = 26;
@@ -2177,8 +1716,6 @@ void stopAudioPlayback()
 
 int audioSeekTo(uint frame)
 {
-    int result;
-    int remainPaused;
     if (audioLoaded == 0 || audioTotalFrames == 0) return -1;
     if (frame >= audioTotalFrames) frame = audioTotalFrames - 1;
     if (audioStopped != 0)
@@ -2187,22 +1724,12 @@ int audioSeekTo(uint frame)
         audioPanelDirty = 1;
         return 0;
     }
-    remainPaused = audioPaused;
-    result = narm_audio_play_wav_from(audioPath, frame);
-    if (result < 0)
+    if (startAudioAt(frame, audioPaused) < 0)
     {
         statusCode = 24;
         dirty = 1;
-        return result;
+        return -1;
     }
-    if (remainPaused != 0) narm_audio_pause(audioVoice, 1);
-    audioCurrentFrame = frame;
-    audioPlaying = remainPaused == 0;
-    audioPaused = remainPaused;
-    audioAwaitingStart = 1;
-    audioStartDeadline = millis() + 1000;
-    audioNextPollMs = millis() + 100;
-    audioPanelDirty = 1;
     return 0;
 }
 
@@ -2231,37 +1758,21 @@ int seekAudioBy(int seconds)
 
 void toggleAudioPause()
 {
-    int result;
     uint start;
     if (audioLoaded == 0) return;
     if (audioStopped != 0)
     {
         start = audioCurrentFrame;
         if (start >= audioTotalFrames) start = 0;
-        result = narm_audio_play_wav_from(audioPath, start);
-        if (result >= 0)
-        {
-            audioCurrentFrame = start;
-            audioPlaying = 1;
-            audioPaused = 0;
-            audioStopped = 0;
-            audioAwaitingStart = 1;
-            audioStartDeadline = millis() + 1000;
-            audioNextPollMs = millis() + 100;
-            statusCode = 23;
-        }
+        statusCode = startAudioAt(start, 0) < 0 ? 24 : 23;
     }
     else
     {
-        result = narm_audio_pause(audioVoice, audioPaused == 0);
-        if (result >= 0)
-        {
-            audioPaused = audioPaused == 0;
-            audioPlaying = audioPaused == 0;
-            statusCode = audioPaused != 0 ? 27 : 23;
-        }
+        aud_wav_pause(&audioStream, audioPaused == 0);
+        audioPaused = audioPaused == 0;
+        audioPlaying = audioPaused == 0;
+        statusCode = audioPaused != 0 ? 27 : 23;
     }
-    if (result < 0) statusCode = 24;
     audioPanelDirty = 1;
     dirty = 1;
 }
@@ -2279,10 +1790,8 @@ void openSelected()
     if (entryType == 1)
     {
         copyBuffer(cwd, selectedPath, 96);
-        selectedIndex = 0;
-        scrollIndex = 0;
-        confirmDelete = 0;
-        statusCode = 1;
+        fmPendingSelectLen = 0;
+        statusCode = 0;
         startRefresh();
     }
     else
@@ -2297,14 +1806,12 @@ void openSelected()
             else lastLaunchPid = runProg(scratchPath, activeStorage);
             if (lastLaunchPid < 0) statusCode = 28;
             dirty = 1;
-            quickMoveDirty = 0;
             return;
         }
 
         if (validateSelectedWav() != 0)
         {
-            if (activeStorage != (uint)1) statusCode = 25;
-            else if (playSelectedWav() < 0) statusCode = 24;
+            if (playSelectedWav() < 0) statusCode = 24;
             else statusCode = 23;
             dirty = 1;
             return;
@@ -2328,11 +1835,7 @@ void openSelected()
             return;
         }
 
-        viewOffset = 0;
-        mode = 1;
-        statusCode = 0;
-        dirty = 1;
-        startFilePageLoad();
+        fmOpenEditor(0);
     }
 }
 
@@ -2343,7 +1846,6 @@ void createFileNamed()
     if (editLen <= 0)
     {
         statusCode = 14;
-        nameEditQuickDirty = 0;
         dirty = 1;
         return;
     }
@@ -2360,6 +1862,7 @@ void createFileNamed()
     if (ok != (uint)0)
     {
         createFileCounter = createFileCounter + 1;
+        fmSetPendingSelect(editName, editLen);
         statusCode = 6;
         mode = 0;
         startRefresh();
@@ -2369,7 +1872,6 @@ void createFileNamed()
         if (fileExists(scratchPath, activeStorage) != (uint)0) statusCode = 16;
         else if (fileExists(scratchRelPath, activeStorage) != (uint)0) statusCode = 16;
         else statusCode = 7;
-        nameEditQuickDirty = 0;
         dirty = 1;
     }
 }
@@ -2381,7 +1883,6 @@ void createDirNamed()
     if (editLen <= 0)
     {
         statusCode = 14;
-        nameEditQuickDirty = 0;
         dirty = 1;
         return;
     }
@@ -2398,6 +1899,7 @@ void createDirNamed()
     if (ok != (uint)0)
     {
         createDirCounter = createDirCounter + 1;
+        fmSetPendingSelect(editName, editLen);
         statusCode = 8;
         mode = 0;
         startRefresh();
@@ -2405,7 +1907,6 @@ void createDirNamed()
     else
     {
         statusCode = 9;
-        nameEditQuickDirty = 0;
         dirty = 1;
     }
 }
@@ -2413,46 +1914,33 @@ void createDirNamed()
 void deleteSelected()
 {
     uint ok;
+    int pos;
+    int next;
 
     if (getSelectedCachedEntry() == 0)
     {
-        statusCode = 12;
-        return;
-    }
-
-    if (confirmDelete == 0)
-    {
-        confirmDelete = 1;
-        statusCode = 3;
+        statusCode = 30;
         dirty = 1;
         return;
     }
-
-    buildPathFromName(selectedPath, entryName, entryLen);
-    buildRelPathFromName(selectedRelPath, entryName, entryLen);
-
     ok = (uint)0;
     if (entryType == 1)
     {
         ok = dirDelete(selectedPath, activeStorage);
         if (ok == (uint)0) ok = dirDelete(selectedRelPath, activeStorage);
-        if (ok == (uint)0) ok = fileDelete(selectedPath, activeStorage);
-        if (ok == (uint)0) ok = fileDelete(selectedRelPath, activeStorage);
     }
     else
     {
         ok = fileDelete(selectedPath, activeStorage);
         if (ok == (uint)0) ok = fileDelete(selectedRelPath, activeStorage);
-        if (ok == (uint)0) ok = dirDelete(selectedPath, activeStorage);
-        if (ok == (uint)0) ok = dirDelete(selectedRelPath, activeStorage);
     }
-
-    confirmDelete = 0;
     if (ok != (uint)0)
     {
         statusCode = 4;
-        if (selectedIndex > 0) selectedIndex = selectedIndex - 1;
-        selectedInfoDirty = 1;
+        pos = fmPositionOf(selectedEntry);
+        next = pos + 1 < fmEntryCount ? pos + 1 : pos - 1;
+        fmPendingSelectLen = 0;
+        if (next >= 0) fmSetPendingSelect(&fmNames[fmOrder[next] * 48], fmNameLen[fmOrder[next]]);
         startRefresh();
     }
     else
@@ -2462,33 +1950,49 @@ void deleteSelected()
     }
 }
 
+int fmNameTaken(char name[], int len)
+{
+    for (int id = 0; id < fmEntryCount; ++id) {
+        if (fmNameLen[id] != len) continue;
+        int i = 0;
+        while (i < len && fmLower((int)fmNames[id * 48 + i]) == fmLower((int)name[i])) i = i + 1;
+        if (i == len) return 1;
+    }
+    return 0;
+}
+
+/* "New folder", "New folder 2", ... or "New file.txt", "New file 2.txt". */
+void fmDefaultName(int kind)
+{
+    char *base = kind == 2 ? "New folder" : "New file";
+    for (int n = 1; n < 100; ++n) {
+        int len = 0;
+        clearChars(editName, 48);
+        while (base[len]) { editName[len] = base[len]; len = len + 1; }
+        if (n > 1) {
+            editName[len++] = ' ';
+            if (n >= 10) editName[len++] = (char)(48 + n / 10);
+            editName[len++] = (char)(48 + n % 10);
+        }
+        if (kind != 2) { editName[len++] = '.'; editName[len++] = 't'; editName[len++] = 'x'; editName[len++] = 't'; }
+        editLen = len;
+        if (!fmNameTaken(editName, len)) return;
+    }
+}
+
 void startNameEdit(int kind)
 {
     createMode = kind;
-    clearChars(editName, 48);
-
-    if (kind == 1)
-    {
-        makeFileName(createFileCounter % 100);
-    }
-    else
-    {
-        makeDirName(createDirCounter % 100);
-    }
-
-    copyBuffer(editName, newName, 48);
-    editLen = strLenLimit(editName, 48);
+    fmDefaultName(kind);
+    editFresh = 1;
     mode = 2;
-    nameEditQuickDirty = 0;
     statusCode = 13;
     dirty = 1;
 }
-
 void cancelNameEdit()
 {
     mode = 0;
     createMode = 0;
-    nameEditQuickDirty = 0;
     statusCode = 15;
     dirty = 1;
 }
@@ -2503,112 +2007,60 @@ void startRenameEdit()
 
     buildPathFromName(renameOldPath, entryName, entryLen);
     buildRelPathFromName(renameOldRelPath, entryName, entryLen);
-    renameSourceType = entryType;
     clearChars(editName, 48);
     copyBuffer(editName, entryName, 48);
     editLen = entryLen;
     if (editLen > 47) editLen = 47;
     editName[editLen] = 0;
 
+    editFresh = 0;
     if (entryType == 0) createMode = 3;
     else createMode = 4;
 
     mode = 2;
-    nameEditQuickDirty = 0;
     statusCode = 13;
     dirty = 1;
 }
 
-void startFileRenameCopy()
+/* Files and folders rename in one firmware call on both drives. */
+void renameNow()
 {
-    uint ok;
+    int ok;
+    int same;
+    int i;
 
     if (editLen <= 0)
     {
         statusCode = 14;
-        nameEditQuickDirty = 0;
         dirty = 1;
         return;
     }
-
     buildPathFromName(renameNewPath, editName, editLen);
     buildRelPathFromName(renameNewRelPath, editName, editLen);
-
-    renameNewUsesRel = 0;
-    ok = fileMake(renameNewPath, activeStorage);
-    if (ok == (uint)0)
+    /* A case-only change names the same FAT entry. */
+    same = strLenLimit(renameOldPath, 128) == strLenLimit(renameNewPath, 128);
+    for (i = 0; same && i < 128 && renameOldPath[i] != 0; ++i)
+        if (fmLower((int)renameOldPath[i]) != fmLower((int)renameNewPath[i])) same = 0;
+    if (!same && (fileExists(renameNewPath, activeStorage) != 0 || fileExists(renameNewRelPath, activeStorage) != 0))
     {
-        ok = fileMake(renameNewRelPath, activeStorage);
-        if (ok != (uint)0) renameNewUsesRel = 1;
-    }
-
-    if (ok == (uint)0)
-    {
-        if (fileExists(renameNewPath, activeStorage) != (uint)0) statusCode = 16;
-        else if (fileExists(renameNewRelPath, activeStorage) != (uint)0) statusCode = 16;
-        else statusCode = 18;
-        nameEditQuickDirty = 0;
+        statusCode = 16;
         dirty = 1;
         return;
     }
-
-    renameSize = fileSize(renameOldPath, activeStorage);
-    if (renameSize == (uint)0)
-    {
-        renameSize = fileSize(renameOldRelPath, activeStorage);
-    }
-
-    renameOffset = 0;
-    renameDeleteWait = 0;
-    renameBusy = 1;
-    renameUnknownSize = 0;
-    if (renameSize == (uint)0) renameUnknownSize = 1;
-    mode = 3;
-    statusCode = 19;
-    nextRenameMs = (uint)0;
-    dirty = 1;
-}
-
-void renameDirectoryNow()
-{
-    uint ok;
-
-    if (editLen <= 0)
-    {
-        statusCode = 14;
-        nameEditQuickDirty = 0;
-        dirty = 1;
-        return;
-    }
-
-    buildPathFromName(renameNewPath, editName, editLen);
-    buildRelPathFromName(renameNewRelPath, editName, editLen);
-
-    ok = dirMake(renameNewPath, activeStorage);
-    if (ok == (uint)0) ok = dirMake(renameNewRelPath, activeStorage);
-    if (ok == (uint)0)
-    {
-        statusCode = 18;
-        nameEditQuickDirty = 0;
-        dirty = 1;
-        return;
-    }
-
-    ok = dirDelete(renameOldPath, activeStorage);
-    if (ok == (uint)0) ok = dirDelete(renameOldRelPath, activeStorage);
-    if (ok != (uint)0)
+    ok = narm_file_rename(renameOldPath, renameNewPath, activeStorage);
+    if (ok <= 0) ok = narm_file_rename(renameOldRelPath, renameNewRelPath, activeStorage);
+    if (ok > 0)
     {
         mode = 0;
+        createMode = 0;
         statusCode = 17;
+        fmSetPendingSelect(editName, editLen);
         startRefresh();
     }
     else
     {
-        dirDelete(renameNewPath, activeStorage);
-        dirDelete(renameNewRelPath, activeStorage);
-        mode = 0;
         statusCode = 18;
-        startRefresh();
+        dirty = 1;
     }
 }
 
@@ -2616,232 +2068,17 @@ void finishNameEdit()
 {
     if (createMode == 1) createFileNamed();
     else if (createMode == 2) createDirNamed();
-    else if (createMode == 3) startFileRenameCopy();
-    else renameDirectoryNow();
-}
-
-void finishRenameDeleteOld()
-{
-    uint ok;
-
-    if (renameDeleteWait < 20)
-    {
-        renameDeleteWait = renameDeleteWait + 1;
-        return;
-    }
-
-    ok = fileDelete(renameOldPath, activeStorage);
-    if (ok == (uint)0) ok = fileDelete(renameOldRelPath, activeStorage);
-
-    if (ok != (uint)0)
-    {
-        renameBusy = 0;
-        mode = 0;
-        statusCode = 17;
-        startRefresh();
-    }
-    else
-    {
-        renameBusy = 0;
-        mode = 0;
-        statusCode = 18;
-        startRefresh();
-    }
-}
-
-void failRenameCopy()
-{
-    if (renameNewUsesRel == 0) fileDelete(renameNewPath, activeStorage);
-    else fileDelete(renameNewRelPath, activeStorage);
-    renameBusy = 0;
-    mode = 0;
-    statusCode = 18;
-    startRefresh();
-}
-
-void serviceFileRenameCopy()
-{
-    uint got;
-    uint wrote;
-    uint remaining;
-
-    if (mode != 3) return;
-    if (renameBusy == 0) return;
-    if (inputNow < nextRenameMs) return;
-    nextRenameMs = inputNow + (uint)2;
-
-    if (renameUnknownSize != 0)
-    {
-        copyByte[0] = 0;
-        got = fileRead(renameOldPath, copyByte, (uint)renameOffset, activeStorage);
-        if (got == (uint)0) got = fileRead(renameOldRelPath, copyByte, (uint)renameOffset, activeStorage);
-
-        if (got == (uint)0)
-        {
-            finishRenameDeleteOld();
-            return;
-        }
-
-        if (renameNewUsesRel == 0) wrote = fileWrite(renameNewPath, copyByte, (uint)renameOffset, activeStorage);
-        else wrote = fileWrite(renameNewRelPath, copyByte, (uint)renameOffset, activeStorage);
-
-        if (wrote == (uint)0)
-        {
-            failRenameCopy();
-            return;
-        }
-
-        renameOffset = renameOffset + 1;
-        dirty = 1;
-        return;
-    }
-
-    if ((uint)renameOffset >= renameSize)
-    {
-        finishRenameDeleteOld();
-        return;
-    }
-
-    remaining = renameSize - (uint)renameOffset;
-
-    if (remaining >= (uint)32)
-    {
-        got = fileRead(renameOldPath, copy32, (uint)renameOffset, activeStorage);
-        if (got == (uint)0) got = fileRead(renameOldRelPath, copy32, (uint)renameOffset, activeStorage);
-        if (got != (uint)32)
-        {
-            failRenameCopy();
-            return;
-        }
-        if (renameNewUsesRel == 0) wrote = fileWrite(renameNewPath, copy32, (uint)renameOffset, activeStorage);
-        else wrote = fileWrite(renameNewRelPath, copy32, (uint)renameOffset, activeStorage);
-        if (wrote == (uint)0)
-        {
-            failRenameCopy();
-            return;
-        }
-        renameOffset = renameOffset + 32;
-        dirty = 1;
-        return;
-    }
-
-    if (remaining >= (uint)16)
-    {
-        got = fileRead(renameOldPath, copy16, (uint)renameOffset, activeStorage);
-        if (got == (uint)0) got = fileRead(renameOldRelPath, copy16, (uint)renameOffset, activeStorage);
-        if (got != (uint)16)
-        {
-            failRenameCopy();
-            return;
-        }
-        if (renameNewUsesRel == 0) wrote = fileWrite(renameNewPath, copy16, (uint)renameOffset, activeStorage);
-        else wrote = fileWrite(renameNewRelPath, copy16, (uint)renameOffset, activeStorage);
-        if (wrote == (uint)0)
-        {
-            failRenameCopy();
-            return;
-        }
-        renameOffset = renameOffset + 16;
-        dirty = 1;
-        return;
-    }
-
-    if (remaining >= (uint)8)
-    {
-        got = fileRead(renameOldPath, copy8, (uint)renameOffset, activeStorage);
-        if (got == (uint)0) got = fileRead(renameOldRelPath, copy8, (uint)renameOffset, activeStorage);
-        if (got != (uint)8)
-        {
-            failRenameCopy();
-            return;
-        }
-        if (renameNewUsesRel == 0) wrote = fileWrite(renameNewPath, copy8, (uint)renameOffset, activeStorage);
-        else wrote = fileWrite(renameNewRelPath, copy8, (uint)renameOffset, activeStorage);
-        if (wrote == (uint)0)
-        {
-            failRenameCopy();
-            return;
-        }
-        renameOffset = renameOffset + 8;
-        dirty = 1;
-        return;
-    }
-
-    if (remaining >= (uint)4)
-    {
-        got = fileRead(renameOldPath, copy4, (uint)renameOffset, activeStorage);
-        if (got == (uint)0) got = fileRead(renameOldRelPath, copy4, (uint)renameOffset, activeStorage);
-        if (got != (uint)4)
-        {
-            failRenameCopy();
-            return;
-        }
-        if (renameNewUsesRel == 0) wrote = fileWrite(renameNewPath, copy4, (uint)renameOffset, activeStorage);
-        else wrote = fileWrite(renameNewRelPath, copy4, (uint)renameOffset, activeStorage);
-        if (wrote == (uint)0)
-        {
-            failRenameCopy();
-            return;
-        }
-        renameOffset = renameOffset + 4;
-        dirty = 1;
-        return;
-    }
-
-    if (remaining >= (uint)2)
-    {
-        got = fileRead(renameOldPath, copy2, (uint)renameOffset, activeStorage);
-        if (got == (uint)0) got = fileRead(renameOldRelPath, copy2, (uint)renameOffset, activeStorage);
-        if (got != (uint)2)
-        {
-            failRenameCopy();
-            return;
-        }
-        if (renameNewUsesRel == 0) wrote = fileWrite(renameNewPath, copy2, (uint)renameOffset, activeStorage);
-        else wrote = fileWrite(renameNewRelPath, copy2, (uint)renameOffset, activeStorage);
-        if (wrote == (uint)0)
-        {
-            failRenameCopy();
-            return;
-        }
-        renameOffset = renameOffset + 2;
-        dirty = 1;
-        return;
-    }
-
-    copyByte[0] = 0;
-    got = fileRead(renameOldPath, copyByte, (uint)renameOffset, activeStorage);
-    if (got == (uint)0) got = fileRead(renameOldRelPath, copyByte, (uint)renameOffset, activeStorage);
-    if (got != (uint)1)
-    {
-        failRenameCopy();
-        return;
-    }
-    if (renameNewUsesRel == 0) wrote = fileWrite(renameNewPath, copyByte, (uint)renameOffset, activeStorage);
-    else wrote = fileWrite(renameNewRelPath, copyByte, (uint)renameOffset, activeStorage);
-    if (wrote == (uint)0)
-    {
-        failRenameCopy();
-        return;
-    }
-    renameOffset = renameOffset + 1;
+    else renameNow();
 }
 
 /* ------------------------------------------------------------------------- */
 /* Input                                                                     */
 /* ------------------------------------------------------------------------- */
 
-/* Event-based input uses the firmware's normalized keyboard queue. */
-void initKeys()
-{
-    int i;
-    for (i = 0; i < 128; i = i + 1)
-    {
-        keyWas[i] = 0;
-        keyNextPulse[i] = 0;
-        keyCoolUntil[i] = 0;
-    }
-}
+int hitCut = 0;
+int hitCopy = 0;
+int hitPaste = 0;
+int hitSave = 0;
 
 void clearHits()
 {
@@ -2851,8 +2088,15 @@ void clearHits()
     hitZoomIn = 0; hitZoomOut = 0; typedChar = 0;
     hitAudioPause = 0; hitAudioStop = 0; hitAudioHome = 0; hitAudioEnd = 0;
     hitPageUp = 0; hitPageDown = 0; hitCancel = 0;
+    hitCut = 0; hitCopy = 0; hitPaste = 0; hitSave = 0;
 }
 
+int fmPrintable(uint character)
+{
+    return character >= 32 && character <= 126;
+}
+
+/* One normalized key event per main-loop iteration. */
 void updateInput()
 {
     uint eventKey = 0;
@@ -2865,14 +2109,24 @@ void updateInput()
     while (narm_next_key_event(&eventKey, &action, &modifiers, &character) > 0)
     {
         if (action != NARM_KEY_ACTION_PRESS && action != NARM_KEY_ACTION_REPEAT) continue;
-        if ((modifiers & (NARM_KEY_MOD_ALT | NARM_KEY_MOD_CONTROL)) != 0) continue;
         repeat = action == NARM_KEY_ACTION_REPEAT;
+        if ((modifiers & NARM_KEY_MOD_ALT) != 0) continue;
+        if ((modifiers & NARM_KEY_MOD_CONTROL) != 0)
+        {
+            if (repeat) continue;
+            if (eventKey == NARM_KEY_X) hitCut = 1;
+            else if (eventKey == NARM_KEY_C) hitCopy = 1;
+            else if (eventKey == NARM_KEY_V) hitPaste = 1;
+            else if (eventKey == NARM_KEY_S) hitSave = 1;
+            else continue;
+            return;
+        }
         if (mode == 2)
         {
             if (eventKey == NARM_KEY_ENTER && repeat == 0) hitOpen = 1;
             else if (eventKey == NARM_KEY_BACKSPACE) hitBack = 1;
             else if (eventKey == NARM_KEY_ESCAPE && repeat == 0) hitCancel = 1;
-            else if (character >= 32 && character <= 126 &&
+            else if (fmPrintable(character) &&
                      character != 47 && character != 92 && character != 58 &&
                      character != 42 && character != 63 && character != 34 &&
                      character != 60 && character != 62 && character != 124)
@@ -2880,14 +2134,35 @@ void updateInput()
             else continue;
             return;
         }
+        if (mode == 1)
+        {
+            /* The editor: navigation keys, then text. */
+            if (eventKey == NARM_KEY_UP) hitUp = 1;
+            else if (eventKey == NARM_KEY_DOWN) hitDown = 1;
+            else if (eventKey == NARM_KEY_LEFT) hitLeft = 1;
+            else if (eventKey == NARM_KEY_RIGHT) hitRight = 1;
+            else if (eventKey == 0x4b) hitPageUp = 1;
+            else if (eventKey == 0x4e) hitPageDown = 1;
+            else if (eventKey == 0x4a) hitAudioHome = 1;
+            else if (eventKey == 0x4d) hitAudioEnd = 1;
+            else if (eventKey == NARM_KEY_ENTER) hitOpen = 1;
+            else if (eventKey == NARM_KEY_BACKSPACE) hitBack = 1;
+            else if (eventKey == 0x4c) hitDelete = 1;
+            else if (eventKey == NARM_KEY_TAB) hitStorage = 1;
+            else if (eventKey == NARM_KEY_ESCAPE && repeat == 0) hitCancel = 1;
+            else if (fmPrintable(character)) typedChar = (int)character;
+            else continue;
+            return;
+        }
         if (eventKey == NARM_KEY_UP || eventKey == NARM_KEY_W) hitUp = 1;
         else if (eventKey == NARM_KEY_DOWN || eventKey == NARM_KEY_S) hitDown = 1;
         else if (eventKey == NARM_KEY_ENTER && repeat == 0) hitOpen = 1;
-        else if (eventKey == NARM_KEY_BACKSPACE || eventKey == NARM_KEY_ESCAPE) hitBack = 1;
+        else if (eventKey == NARM_KEY_ESCAPE && repeat == 0) hitCancel = 1;
+        else if (eventKey == NARM_KEY_BACKSPACE) hitBack = 1;
         else if (eventKey == NARM_KEY_LEFT || (mode == 4 && eventKey == NARM_KEY_A)) hitLeft = 1;
         else if (eventKey == NARM_KEY_RIGHT || (mode == 4 && eventKey == NARM_KEY_D)) hitRight = 1;
-        else if (eventKey == NARM_KEY_I && mode == 4) hitZoomIn = 1;
-        else if (eventKey == NARM_KEY_K && mode == 4) hitZoomOut = 1;
+        else if ((eventKey == NARM_KEY_I || character == 43) && mode == 4) hitZoomIn = 1;
+        else if ((eventKey == NARM_KEY_K || character == 45) && mode == 4) hitZoomOut = 1;
         else if (eventKey == 0x4b) hitPageUp = 1;
         else if (eventKey == 0x4e) hitPageDown = 1;
         else if (eventKey == NARM_KEY_SPACE && repeat == 0) hitAudioPause = 1;
@@ -2896,7 +2171,7 @@ void updateInput()
         else if (eventKey == 0x4d && repeat == 0) hitAudioEnd = 1;
         else if (eventKey == NARM_KEY_F && repeat == 0) hitFile = 1;
         else if (eventKey == NARM_KEY_D && repeat == 0) hitDir = 1;
-        else if (eventKey == NARM_KEY_E && repeat == 0) hitRename = 1;
+        else if ((eventKey == NARM_KEY_E || eventKey == NARM_KEY_F2) && repeat == 0) hitRename = 1;
         else if ((eventKey == NARM_KEY_X || eventKey == 0x4c) && repeat == 0) hitDelete = 1;
         else if (eventKey == NARM_KEY_R && repeat == 0) hitRefresh = 1;
         else if ((eventKey == NARM_KEY_T || eventKey == NARM_KEY_TAB) && repeat == 0) hitStorage = 1;
@@ -2909,190 +2184,59 @@ void toggleStorage()
 {
     if (activeStorage == (uint)0) activeStorage = (uint)1;
     else activeStorage = (uint)0;
-
     initRoot();
-    selectedIndex = 0;
-    scrollIndex = 0;
-    confirmDelete = 0;
-    statusCode = 21;
+    fmPendingSelectLen = 0;
+    mountActiveStorage();
+    statusCode = 0;
     startRefresh();
 }
 
-void applyBrowserInput()
+void fmMoveSelection(int delta)
 {
-    int oldScroll;
-    int oldSelected;
-    int allowQuickMove;
-
-    /* Cache loading, focus changes, or another action may already require a
-       full repaint. A new key must not downgrade that pending invalidation. */
-    allowQuickMove = dirty == 0;
-    if (allowQuickMove == 0) quickMoveDirty = 0;
-    if (statusCode == 3 &&
-        (hitUp != 0 || hitDown != 0 || hitPageUp != 0 || hitPageDown != 0))
-        statusCode = 0;
-
-    if (hitPageUp != 0 || hitPageDown != 0)
-    {
-        oldScroll = scrollIndex;
-        if (hitPageUp != 0) selectedIndex = selectedIndex - VISIBLE_ROWS;
-        else selectedIndex = selectedIndex + VISIBLE_ROWS;
-        clampSelectionAndScroll();
-        selectedInfoDirty = 1;
-        confirmDelete = 0;
-        quickMoveDirty = 0;
-        requestVisibleCacheAfterScroll(oldScroll);
-        dirty = 1;
-    }
-
-    if (hitUp != 0)
-    {
-        oldSelected = selectedIndex;
-        oldScroll = scrollIndex;
-        if (selectedIndex > 0) selectedIndex = selectedIndex - 1;
-        clampSelectionAndScroll();
-        selectedInfoDirty = 1;
-        confirmDelete = 0;
-        if (scrollIndex != oldScroll)
-        {
-            quickMoveDirty = 0;
-            requestVisibleCacheAfterScroll(oldScroll);
-        }
-        else if (selectedIndex != oldSelected)
-        {
-            loadSelectedInfo();
-            if (selectedInfoDirty == 0 && allowQuickMove != 0)
-            {
-                quickOldSlot = oldSelected - scrollIndex;
-                quickNewSlot = selectedIndex - scrollIndex;
-                quickMoveDirty = 1;
-            }
-        }
-        dirty = 1;
-    }
-
-    if (hitDown != 0)
-    {
-        oldSelected = selectedIndex;
-        oldScroll = scrollIndex;
-        if (selectedIndex < entryCount - 1) selectedIndex = selectedIndex + 1;
-        else if (scanDone == 0)
-        {
-            if (entryCount > 0) selectedIndex = selectedIndex + 1;
-        }
-        clampSelectionAndScroll();
-        selectedInfoDirty = 1;
-        confirmDelete = 0;
-        if (scrollIndex != oldScroll)
-        {
-            quickMoveDirty = 0;
-            requestVisibleCacheAfterScroll(oldScroll);
-        }
-        else if (selectedIndex != oldSelected)
-        {
-            loadSelectedInfo();
-            if (selectedInfoDirty == 0 && allowQuickMove != 0)
-            {
-                quickOldSlot = oldSelected - scrollIndex;
-                quickNewSlot = selectedIndex - scrollIndex;
-                quickMoveDirty = 1;
-            }
-        }
-        dirty = 1;
-    }
-
-    if (hitOpen != 0) openSelected();
-    if (hitBack != 0)
-    {
-        goParent();
-        startRefresh();
-    }
-    if (hitFile != 0) startNameEdit(1);
-    if (hitDir != 0) startNameEdit(2);
-    if (hitRename != 0) startRenameEdit();
-    if (hitDelete != 0) deleteSelected();
-    if (hitStorage != 0) toggleStorage();
-
-    if (hitRefresh != 0)
-    {
-        mountActiveStorage();
-        confirmDelete = 0;
-        statusCode = 10;
-        startRefresh();
-    }
-}
-
-void applyFileViewInput()
-{
-    if (hitBack != 0)
-    {
-        mode = 0;
-        statusCode = 0;
-        selectedInfoDirty = 1;
-        dirty = 1;
-        return;
-    }
-
-    if (hitUp != 0 || hitPageUp != 0)
-    {
-        if (viewOffset >= 128) viewOffset = viewOffset - 128;
-        else viewOffset = 0;
-        startFilePageLoad();
-    }
-
-    if (hitDown != 0 || hitPageDown != 0)
-    {
-        if ((uint)(viewOffset + 128) < selectedSize)
-        {
-            viewOffset = viewOffset + 128;
-            startFilePageLoad();
-        }
-    }
+    if (fmEntryCount <= 0) return;
+    int pos = fmPositionOf(selectedEntry);
+    if (pos < 0) pos = delta > 0 ? -1 : fmEntryCount;
+    pos = pos + delta;
+    if (pos < 0) pos = 0;
+    if (pos >= fmEntryCount) pos = fmEntryCount - 1;
+    fmSelectPos(pos, 1);
 }
 
 void applyNameEditInput()
 {
-    int allowQuickEdit;
-    allowQuickEdit = dirty == 0;
-    if (allowQuickEdit == 0) nameEditQuickDirty = 0;
     if (hitCancel != 0)
     {
         cancelNameEdit();
         return;
     }
-    if (typedChar != 0)
+    if (editFresh && (typedChar != 0 || hitBack != 0))
     {
-        if (editLen < 47)
-        {
-            editName[editLen] = (char)typedChar;
-            editLen = editLen + 1;
-            editName[editLen] = 0;
-            if (allowQuickEdit != 0) nameEditQuickDirty = 1;
-            dirty = 1;
-        }
+        editFresh = 0;
+        editLen = 0;
+        clearChars(editName, 48);
+        fmInvalidate(REG_OVERLAY);
+        if (hitBack != 0) return;
     }
-
+    if (typedChar != 0 && editLen < 47)
+    {
+        editName[editLen] = (char)typedChar;
+        editLen = editLen + 1;
+        editName[editLen] = 0;
+        statusCode = 13;
+        fmInvalidate(REG_OVERLAY);
+    }
     if (hitBack != 0)
     {
         if (editLen > 0)
         {
             editLen = editLen - 1;
             editName[editLen] = 0;
-            if (allowQuickEdit != 0) nameEditQuickDirty = 1;
-            dirty = 1;
-        }
-        else
-        {
-            cancelNameEdit();
+            statusCode = 13;
+            fmInvalidate(REG_OVERLAY);
         }
         return;
     }
-
-    if (hitOpen != 0)
-    {
-        finishNameEdit();
-        return;
-    }
+    if (hitOpen != 0) finishNameEdit();
 }
 
 void applyImageViewInput()
@@ -3100,54 +2244,33 @@ void applyImageViewInput()
     int step;
     int changed;
 
-    if (hitBack != 0)
+    if (hitBack != 0 || hitCancel != 0)
     {
+        /* The listing never contained the viewer's temporary files. */
         deleteImageCacheTemp();
+        cancelCompressedDecode();
+        imageCacheActive = 0;
         mode = 0;
         statusCode = 0;
-        selectedInfoDirty = 1;
-        startRefresh();
         dirty = 1;
         return;
     }
-
     if (hitOpen != 0)
     {
         fitImageToScreen();
-        imageLookupValid = 0;
-        invalidateImageRowCaches();
         dirty = 1;
         return;
     }
-
     if (imageCacheReady == 0) return;
     if (imageCacheError != 0) return;
 
     step = (16 * 256) / imageScale;
     if (step < 1) step = 1;
-
     changed = 0;
-
-    if (hitUp != 0)
-    {
-        imageCenterY = imageCenterY - step;
-        changed = 1;
-    }
-    if (hitDown != 0)
-    {
-        imageCenterY = imageCenterY + step;
-        changed = 1;
-    }
-    if (hitLeft != 0)
-    {
-        imageCenterX = imageCenterX - step;
-        changed = 1;
-    }
-    if (hitRight != 0)
-    {
-        imageCenterX = imageCenterX + step;
-        changed = 1;
-    }
+    if (hitUp != 0) { imageCenterY = imageCenterY - step; changed = 1; }
+    if (hitDown != 0) { imageCenterY = imageCenterY + step; changed = 1; }
+    if (hitLeft != 0) { imageCenterX = imageCenterX - step; changed = 1; }
+    if (hitRight != 0) { imageCenterX = imageCenterX + step; changed = 1; }
     if (hitZoomIn != 0)
     {
         imageScale = (imageScale * 5) / 4;
@@ -3160,25 +2283,216 @@ void applyImageViewInput()
         if (imageScale < 1) imageScale = 1;
         changed = 1;
     }
-
     if (changed != 0)
     {
         clampImageView();
-        imageLookupValid = 0;
-        invalidateImageRowCaches();
         dirty = 1;
     }
 }
 
+/* ------------------------------------------------------------------------- */
+/* Editor, jobs, rendering and mouse                                         */
+/* ------------------------------------------------------------------------- */
+
+#include "filemgr_editor.tch"
+#include "filemgr_jobs.tch"
+#include "filemgr_ui.tch"
 #include "filemgr_mouse.tch"
+
+void fmCloseEditor()
+{
+    mode = 0;
+    fmOverlay = 0;
+    statusCode = 0;
+    dirty = 1;
+}
+
+/* Every button, menu item and shortcut ends up here. */
+void fmActivate(int action)
+{
+    if (action >= A_MENU)
+    {
+        int item = action - A_MENU;
+        if (item >= fmMenuCount) return;
+        action = fmMenuActions[item];
+        int target = fmMenuTarget;
+        fmCloseOverlay();
+        if (target >= 0 && target != selectedEntry) return;
+    }
+    if (action == A_UP)
+    {
+        if (strLenLimit(cwd, 96) > 1) { goParent(); startRefresh(); }
+        else { statusCode = 2; fmInvalidate(REG_STATUS); }
+    }
+    else if (action == A_REFRESH)
+    {
+        if (selectedEntry >= 0) fmSetPendingSelect(&fmNames[selectedEntry * 48], fmNameLen[selectedEntry]);
+        mountActiveStorage();
+        statusCode = 10;
+        startRefresh();
+    }
+    else if (action == A_NEW_FOLDER) startNameEdit(2);
+    else if (action == A_NEW_FILE) startNameEdit(1);
+    else if (action == A_RENAME)
+    {
+        if (getSelectedCachedEntry() != 0) startRenameEdit();
+        else if (selectedEntry >= 0) { statusCode = 30; fmInvalidate(REG_STATUS); }
+    }
+    else if (action == A_DELETE)
+    {
+        if (getSelectedCachedEntry() != 0)
+        {
+            fmOverlay = 2;
+            fmConfirmEntry = selectedEntry;
+            fmHot = -1;
+            fmPressed = -1;
+            fmInvalidate(REG_OVERLAY);
+        }
+        else if (selectedEntry >= 0) { statusCode = 30; fmInvalidate(REG_STATUS); }
+    }
+    else if (action == A_CUT || action == A_COPY) fmClipboardSet(action == A_CUT);
+    else if (action == A_PASTE) fmPaste();
+    else if (action == A_FLASH || action == A_SD)
+    {
+        uint want = action == A_SD ? (uint)1 : (uint)0;
+        if (activeStorage != want) toggleStorage();
+        else if (strLenLimit(cwd, 96) > 1) { initRoot(); fmPendingSelectLen = 0; startRefresh(); }
+    }
+    else if (action >= A_CRUMB && action < A_MENU)
+    {
+        int w = fmWidgetFor(action);
+        if (w < 0) return;
+        int end = wCrumbStart[w] + wCrumbLen[w];
+        int len = strLenLimit(cwd, 96);
+        if (end >= len) return;
+        int child = end + 1;
+        int childEnd = child;
+        while (childEnd < len && cwd[childEnd] != '/') childEnd = childEnd + 1;
+        fmSetPendingSelect(&cwd[child], childEnd - child);
+        for (int i = end; i < 96; ++i) cwd[i] = 0;
+        statusCode = 0;
+        startRefresh();
+    }
+    else if (action == A_BACK)
+    {
+        if (mode == 1)
+        {
+            if (fmEdModified) { fmOverlay = 3; fmHot = -1; fmPressed = -1; fmInvalidate(REG_OVERLAY); }
+            else fmCloseEditor();
+        }
+        else if (mode == 4) { hitBack = 1; applyImageViewInput(); clearHits(); }
+    }
+    else if (action == A_ZOOM_IN || action == A_ZOOM_OUT)
+    {
+        if (action == A_ZOOM_IN) hitZoomIn = 1; else hitZoomOut = 1;
+        applyImageViewInput();
+        clearHits();
+    }
+    else if (action == A_FIT) { fitImageToScreen(); dirty = 1; }
+    else if (action == A_ACTUAL) { imageScale = 256; clampImageView(); dirty = 1; }
+    else if (action == A_OPEN)
+    {
+        if (getSelectedCachedEntry() != 0) openSelected();
+        else if (selectedEntry >= 0) { statusCode = 30; fmInvalidate(REG_STATUS); }
+    }
+    else if (action == A_EDIT)
+    {
+        if (getSelectedCachedEntry() != 0 && entryType != 1) fmOpenEditor(0);
+    }
+    else if (action == A_TEXT || action == A_HEX) fmEdSetHex(action == A_HEX);
+    else if (action == A_SAVE) fmEdSave();
+    else if (action == A_PLAY) toggleAudioPause();
+    else if (action == A_STOP) stopAudioPlayback();
+    else if (action == A_DISCARD)
+    {
+        fmEdModified = 0;
+        fmCloseEditor();
+    }
+    else if (action == A_OK)
+    {
+        if (mode == 2) finishNameEdit();
+        else if (fmOverlay == 3)
+        {
+            if (fmEdSave()) fmCloseEditor();
+            else { fmOverlay = 0; fmInvalidateAll(); }
+        }
+        else if (fmOverlay == 2)
+        {
+            int target = fmConfirmEntry;
+            fmCloseOverlay();
+            if (target == selectedEntry)
+            {
+                if (fmEntryInfo[target] & FM_INFO_DIR) fmDeleteTree();
+                else deleteSelected();
+            }
+        }
+    }
+    else if (action == A_CANCEL)
+    {
+        if (fmJob) fmJobCancel();
+        else if (mode == 2) cancelNameEdit();
+        else fmCloseOverlay();
+    }
+}
+
+void applyBrowserInput()
+{
+    if (!(hitUp || hitDown || hitPageUp || hitPageDown || hitOpen || hitBack || hitCancel ||
+          hitFile || hitDir || hitRename || hitDelete || hitStorage || hitRefresh ||
+          hitCut || hitCopy || hitPaste)) return;
+    if (fmJob)
+    {
+        if (hitCancel != 0) fmActivate(A_CANCEL);
+        return;
+    }
+    if (fmOverlay == 2)
+    {
+        if (hitOpen != 0 || hitDelete != 0) fmActivate(A_OK);
+        else if (hitBack != 0 || hitCancel != 0) fmActivate(A_CANCEL);
+        return;
+    }
+    if (fmOverlay == 1)
+    {
+        fmCloseOverlay();
+        if (hitBack != 0 || hitCancel != 0) return;
+    }
+    if (hitUp != 0) fmMoveSelection(-1);
+    if (hitDown != 0) fmMoveSelection(1);
+    if (hitPageUp != 0) fmMoveSelection(-VISIBLE_ROWS);
+    if (hitPageDown != 0) fmMoveSelection(VISIBLE_ROWS);
+    if (hitOpen != 0) fmActivate(A_OPEN);
+    if (hitBack != 0 || hitCancel != 0) fmActivate(A_UP);
+    if (hitFile != 0) fmActivate(A_NEW_FILE);
+    if (hitDir != 0) fmActivate(A_NEW_FOLDER);
+    if (hitRename != 0) fmActivate(A_RENAME);
+    if (hitDelete != 0) fmActivate(A_DELETE);
+    if (hitStorage != 0) fmActivate(activeStorage == (uint)0 ? A_SD : A_FLASH);
+    if (hitRefresh != 0) fmActivate(A_REFRESH);
+    if (hitCut != 0) fmActivate(A_CUT);
+    if (hitCopy != 0) fmActivate(A_COPY);
+    if (hitPaste != 0) fmActivate(A_PASTE);
+}
+
+void applyEditorInput()
+{
+    if (fmOverlay == 3)
+    {
+        if (hitOpen != 0 || hitSave != 0) fmActivate(A_OK);
+        else if (hitCancel != 0) fmActivate(A_CANCEL);
+        return;
+    }
+    if (hitCancel != 0) { fmActivate(A_BACK); return; }
+    if (hitSave != 0) { fmEdSave(); return; }
+    fmEdKeys();
+}
 
 void applyInput()
 {
-    if (fmApplyMenuKeyboard() != 0) return;
-    if (hitUp || hitDown || hitPageUp || hitPageDown || hitOpen || hitBack ||
-        hitStorage || hitRefresh || hitRename || hitDelete || hitFile || hitDir || hitZoomIn || hitZoomOut)
-    { fmMouseLastRow = -1; fmMouseGesture = 0; }
-    if (mode != 2)
+    int keys = hitUp || hitDown || hitPageUp || hitPageDown || hitOpen || hitBack || hitCancel ||
+               hitStorage || hitRefresh || hitRename || hitDelete || hitFile || hitDir ||
+               hitZoomIn || hitZoomOut || typedChar || hitCut || hitCopy || hitPaste || hitSave;
+    if (keys) fmCancelMouse();
+    if ((mode == 0 || mode == 4) && fmOverlay == 0 && !fmJob)
     {
         if (hitAudioPause != 0) toggleAudioPause();
         if (hitAudioStop != 0) stopAudioPlayback();
@@ -3191,52 +2505,57 @@ void applyInput()
         }
     }
     if (mode == 0) applyBrowserInput();
-    else if (mode == 1) applyFileViewInput();
+    else if (mode == 1) applyEditorInput();
     else if (mode == 2) applyNameEditInput();
     else if (mode == 4) applyImageViewInput();
 }
 
-/* ------------------------------------------------------------------------- */
-/* Rendering                                                                 */
-/* ------------------------------------------------------------------------- */
-
-#include "filemgr_ui.tch"
+void fmInvalidateGraphics()
+{
+    gpu_draw_invalidate_assets();
+    fmInvalidateLabels();
+    fmInvalidatePreview();
+    fmInvalidateAll();
+    fmDrawnPointerX = -1;
+    fmDrawnPointerY = -1;
+    audioPanelDirty = 1;
+}
 
 /* System events are handled even while background music is playing. */
 int handleSystemEvents()
 {
+    int focusChanged = 0;
     int event = narm_poll_system_event();
     while (event != NARM_EVENT_NONE)
     {
         if (event == NARM_EVENT_CLOSE_REQUESTED) return 0;
-        if (event == NARM_EVENT_FOCUS_LOST) fmResetMouse();
-        if (event == NARM_EVENT_FOCUS_GAINED)
-        {
-            fmResetMouse();
-            dirty = 1;
-            quickMoveDirty = 0;
-            nameEditQuickDirty = 0;
-            audioPanelDirty = 1;
-            initKeys();
-        }
-        if (event == NARM_EVENT_MODE_CHANGED) dirty = 1;
+        if (event == NARM_EVENT_FOCUS_LOST || event == NARM_EVENT_FOCUS_GAINED)
+            focusChanged = 1;
+        if (event == NARM_EVENT_MODE_CHANGED || event == NARM_EVENT_REDRAW_REQUESTED)
+            fmInvalidateAll();
         event = narm_poll_system_event();
+    }
+    if (focusChanged)
+    {
+        /* Discard any interrupted frame. Another app may reuse the GPU heap. */
+        fmResetMouse();
+        fmInvalidateGraphics();
     }
     return 1;
 }
 
-void main()
+int main()
 {
     initImagePalette();
     initRoot();
-    initKeys();
+    fmInvalidateLabels();
     fmResetMouse();
-    selectedIndex = 0;
-    scrollIndex = 0;
     mode = 0;
     statusCode = 0;
     mountActiveStorage();
     startRefresh();
+    int gpuFailure = 0;
+    int retryGpuFrame = 1;
     while (handleSystemEvents() != 0)
     {
         serviceAudio();
@@ -3248,14 +2567,39 @@ void main()
         }
         updateInput();
         applyInput();
-        if (narm_has_focus() != 0) fmUpdateMouse();
+        /* Either input path can hand focus to a newly spawned child. */
+        if (narm_has_focus() == 0) continue;
+        fmUpdateMouse();
+        if (handleSystemEvents() == 0) break;
+        if (narm_has_focus() == 0) continue;
         render();
+        if (!gdFault && fmPointerMoved()) fmPresent();
+        if (gdFault)
+        {
+            /* A focus switch can interrupt drawing or GPU recovery. */
+            if (handleSystemEvents() == 0) break;
+            if (!gdFault || narm_has_focus() == 0) continue;
+            unsigned char gpuStatus[64];
+            // Abort clears the fault and the abandoned frame. Rebuild the
+            // frame from current UI state, including assets in the GPU heap.
+            if (retryGpuFrame && narm_gpu_link_status(gpuStatus) >= 0 &&
+                (gpuStatus[NARM_GPU_STATUS_FLAGS] & 0x88u) && narm_gpu_abort() >= 0)
+            {
+                retryGpuFrame = 0;
+                fmInvalidateGraphics();
+                continue;
+            }
+            if (handleSystemEvents() == 0) break;
+            if (!gdFault || narm_has_focus() == 0) continue;
+            gpuFailure = -1;
+            break;
+        }
         serviceImageCacheBuild();
-        serviceFileViewLoad();
-        serviceFileRenameCopy();
-        serviceSd();
+        serviceJob();
+        if (!fmJob) serviceSd();
         narm_sleep_ms(2);
     }
     stopAudioPlayback();
     deleteImageCacheTemp();
+    return gpuFailure;
 }

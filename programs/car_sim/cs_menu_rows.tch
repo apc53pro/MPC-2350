@@ -1,0 +1,362 @@
+#ifndef CS_MENU_ROWS_TCH
+#define CS_MENU_ROWS_TCH
+
+// The Esc menu's five tabs as rows of controls, and what each row reads
+// and writes. cs_menu.tch draws and drives them; this file has no GPU calls,
+// so tests/physics_test.c includes it.
+//
+//   VEHICLES  the setup of one car (csMenuCar): 14 numbers, ABS, traction
+//             control, limited-slip differential, drivetrain, paint swatches
+//             and paint red/green/blue.
+//   PHYSICS   WHEEL CONTACT (ray or tyre shape) and STEP RATE (240/120 Hz).
+//   GRAPHICS  map detail, draw distance, the detail cap of your car and of
+//             the other cars, the car detail switch size, shadows, checker.
+//   AUDIO     MASTER, ENGINE and EFFECTS volume in percent (csVol*, in
+//             cs_audio_rules.tch, which is included before this file).
+//   CONTROLS  the 18 key bindings (cs_controls.tch) and the gear stick's
+//             sensitivity (cs_stick.tch).
+//
+// Every row is addressed as (tab, row); a value is read and written with
+// cs_row_get/cs_row_set for a car (VEHICLES rows) and a part (the colour
+// channel of PAINT RGB, the swatch of PAINT; otherwise 0). Setting clamps
+// to the row's range, snaps to its step and applies the value at once.
+
+#define CS_TAB_VEHICLES 0
+#define CS_TAB_PHYSICS 1
+#define CS_TAB_GRAPHICS 2
+#define CS_TAB_AUDIO 3
+#define CS_TAB_CONTROLS 4
+#define CS_TABS 5
+
+#define CS_ROW_NUMBER 0
+#define CS_ROW_SWITCH 1
+#define CS_ROW_CHOICE 2
+#define CS_ROW_SWATCH 3
+#define CS_ROW_RGB 4
+#define CS_ROW_BIND 5      // a key binding; its value is the code
+
+#define CS_ROW_H 16
+
+int csMenuTab;      // the tab shown
+int csMenuCar;      // the car shown on VEHICLES
+
+// ---- VEHICLES: each car's setup, in menu units --------------------------------------
+
+#define CS_PARAMS 14
+#define CS_VROW_ABS 14
+#define CS_VROW_TC 15
+#define CS_VROW_LSD 16
+#define CS_VROW_DRIVE 17
+#define CS_VROW_PAINT 18
+#define CS_VROW_RGB 19
+#define CS_VEHICLE_ROWS 20
+
+float csCarParam[CS_CARS * CS_PARAMS];
+float csParamDefault[CS_PARAMS] = {
+    0.0f, 35.0f, 30.0f, 100.0f, 14.0f, 7.0f, 100.0f, 7000.0f, 3.90f, 100.0f, 65.0f, 1.05f, 1250.0f, 32.0f
+};
+float csParamMin[CS_PARAMS] = {
+    -6.0f, 15.0f, 15.0f, 40.0f, 0.0f, 0.0f, 50.0f, 5000.0f, 2.50f, 40.0f, 40.0f, 0.50f, 800.0f, 15.0f
+};
+float csParamMax[CS_PARAMS] = {
+    10.0f, 80.0f, 80.0f, 200.0f, 40.0f, 40.0f, 250.0f, 8000.0f, 5.50f, 150.0f, 80.0f, 1.60f, 2200.0f, 45.0f
+};
+float csParamStep[CS_PARAMS] = {
+    1.0f, 1.0f, 1.0f, 5.0f, 1.0f, 1.0f, 5.0f, 250.0f, 0.05f, 5.0f, 1.0f, 0.05f, 25.0f, 1.0f
+};
+int csParamDecimals[CS_PARAMS] = { 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 2, 0, 0 };
+
+#define CS_SWATCHES 10
+
+// Paint presets, 0xBBGGRR: the two cars' own red and blue first.
+uint cs_swatch(int k) {
+    switch (k) {
+    case 0: return 0x121accu;   // red
+    case 1: return 0xc05a1eu;   // blue
+    case 2: return 0xe6e6e6u;   // white
+    case 3: return 0x262626u;   // black
+    case 4: return 0xa8a8a8u;   // silver
+    case 5: return 0x1ec8f0u;   // yellow
+    case 6: return 0x1a74f0u;   // orange
+    case 7: return 0x34a034u;   // green
+    case 8: return 0x7a2e78u;   // purple
+    }
+    return 0x2a5c18u;            // racing green
+}
+
+// A car's own paint: red for the first, blue for the second, then the rest.
+uint cs_default_paint(int car) { return cs_swatch(car % CS_SWATCHES); }
+
+// Car car's menu values -> its physics parameters.
+void cs_vehicle_apply(int car) {
+    struct CsCar *keep = csC;
+    csC = &csCars[car];
+    float *v = &csCarParam[car * CS_PARAMS];
+    csRideOffset = v[0] * 0.01f;
+    csSpringF = v[1] * 1000.0f;
+    csSpringR = v[2] * 1000.0f;
+    csDamp = v[3] * 0.01f;
+    csArbF = v[4] * 1000.0f;
+    csArbR = v[5] * 1000.0f;
+    csTorqueScale = v[6] * 0.01f;
+    csRedline = v[7];
+    csFinal = v[8];
+    csBrakeScale = v[9] * 0.01f;
+    csBrakeBias = v[10] * 0.01f;
+    csMu = v[11];
+    csMass = v[12];
+    float a = v[13] * (3.1415927f / 180.0f);
+    csSteerMax = cs_sin_slow(a) / cs_sin_slow(a + 1.5707963f);
+    cs_apply_params();
+    csC = keep;
+    cs_wake_all();      // parked cars settle to the new setup
+}
+
+// ---- Rows ---------------------------------------------------------------------------------
+
+#define CS_CROW_SENS CS_ACTIONS         // CONTROLS: the row after the bindings
+
+int cs_row_y(int tab, int row) { return (tab == CS_TAB_VEHICLES ? 66 : 46) + row * 18; }
+
+int cs_tab_rows(int tab) {
+    if (tab == CS_TAB_VEHICLES) return CS_VEHICLE_ROWS;
+    if (tab == CS_TAB_PHYSICS) return 2;
+    if (tab == CS_TAB_AUDIO) return 3;
+    if (tab == CS_TAB_CONTROLS) return CS_ACTIONS + 1;
+    return 7;
+}
+
+int cs_row_kind(int tab, int row) {
+    if (tab == CS_TAB_VEHICLES) {
+        if (row < CS_PARAMS) return CS_ROW_NUMBER;
+        if (row <= CS_VROW_LSD) return CS_ROW_SWITCH;
+        if (row == CS_VROW_DRIVE) return CS_ROW_CHOICE;
+        if (row == CS_VROW_PAINT) return CS_ROW_SWATCH;
+        return CS_ROW_RGB;
+    }
+    if (tab == CS_TAB_PHYSICS) return CS_ROW_CHOICE;
+    if (tab == CS_TAB_AUDIO) return CS_ROW_NUMBER;
+    if (tab == CS_TAB_CONTROLS) return row < CS_ACTIONS ? CS_ROW_BIND : CS_ROW_NUMBER;
+    if (row == 0 || row == 1 || row == 4) return CS_ROW_NUMBER;
+    if (row == 2 || row == 3) return CS_ROW_CHOICE;
+    return CS_ROW_SWITCH;
+}
+
+const char *cs_row_label(int tab, int row) {
+    if (tab == CS_TAB_VEHICLES) {
+        switch (row) {
+        case 0: return "RIDE HEIGHT CM";
+        case 1: return "SPRING FRONT KN/M";
+        case 2: return "SPRING REAR KN/M";
+        case 3: return "DAMPING %";
+        case 4: return "ANTI-ROLL FRONT KN/M";
+        case 5: return "ANTI-ROLL REAR KN/M";
+        case 6: return "ENGINE TORQUE %";
+        case 7: return "REDLINE RPM";
+        case 8: return "FINAL DRIVE RATIO";
+        case 9: return "BRAKE FORCE %";
+        case 10: return "BRAKE BIAS FRONT %";
+        case 11: return "TYRE GRIP MU";
+        case 12: return "MASS KG";
+        case 13: return "STEERING LOCK DEG";
+        case 14: return "ABS";
+        case 15: return "TRACTION CONTROL";
+        case 16: return "LIMITED SLIP DIFF";
+        case 17: return "DRIVETRAIN";
+        case 18: return "PAINT";
+        }
+        return "PAINT RGB";
+    }
+    if (tab == CS_TAB_PHYSICS) return row == 0 ? "WHEEL CONTACT" : "STEP RATE";
+    if (tab == CS_TAB_AUDIO) return row == 0 ? "MASTER %" : row == 1 ? "ENGINE %" : "EFFECTS %";
+    if (tab == CS_TAB_CONTROLS) return row < CS_ACTIONS ? cs_act_label(row) : "STICK SENSITIVITY %";
+    switch (row) {
+    case 0: return "MAP DETAIL PX";
+    case 1: return "DRAW DISTANCE M";
+    case 2: return "YOUR CAR";
+    case 3: return "OTHER CARS";
+    case 4: return "CAR DETAIL PX";
+    case 5: return "SHADOWS";
+    }
+    return "GROUND CHECKER";
+}
+
+// Number rows' range, step and decimals (RGB channels: 0-255 by 1).
+float cs_row_min(int tab, int row) {
+    if (tab == CS_TAB_VEHICLES) return row < CS_PARAMS ? csParamMin[row] : 0.0f;
+    if (tab == CS_TAB_AUDIO) return 0.0f;
+    if (tab == CS_TAB_CONTROLS) return 25.0f;
+    return row == 0 ? 16.0f : row == 1 ? 60.0f : 40.0f;
+}
+
+float cs_row_max(int tab, int row) {
+    if (tab == CS_TAB_VEHICLES) return row < CS_PARAMS ? csParamMax[row] : 255.0f;
+    if (tab == CS_TAB_AUDIO) return 100.0f;
+    if (tab == CS_TAB_CONTROLS) return 400.0f;
+    return row == 0 ? 128.0f : row == 1 ? 300.0f : 400.0f;
+}
+
+float cs_row_step(int tab, int row) {
+    if (tab == CS_TAB_VEHICLES) return row < CS_PARAMS ? csParamStep[row] : 1.0f;
+    if (tab == CS_TAB_AUDIO) return 5.0f;
+    if (tab == CS_TAB_CONTROLS) return 5.0f;
+    return row == 0 ? 8.0f : 10.0f;
+}
+
+int cs_row_decimals(int tab, int row) {
+    if (tab == CS_TAB_VEHICLES && row < CS_PARAMS) return csParamDecimals[row];
+    return 0;
+}
+
+int cs_row_choices(int tab, int row) {
+    if (tab == CS_TAB_VEHICLES) return 3;          // drivetrain
+    if (tab == CS_TAB_PHYSICS) return 2;
+    return 3;                                      // detail caps
+}
+
+const char *cs_row_choice(int tab, int row, int k) {
+    if (tab == CS_TAB_VEHICLES) return k == 0 ? "RWD" : k == 1 ? "FWD" : "AWD";
+    if (tab == CS_TAB_PHYSICS) {
+        if (row == 0) return k == 0 ? "RAY" : "SHAPE";
+        return k == 0 ? "240 HZ" : "120 HZ";
+    }
+    return k == 0 ? "LOW" : k == 1 ? "MEDIUM" : "HIGH";
+}
+
+int cs_round(float v) { return (int)(v < 0.0f ? v - 0.5f : v + 0.5f); }
+
+float cs_row_get(int tab, int row, int car, int part) {
+    if (tab == CS_TAB_VEHICLES) {
+        struct CsCar *c = &csCars[car];
+        if (row < CS_PARAMS) return csCarParam[car * CS_PARAMS + row];
+        if (row == CS_VROW_ABS) return (float)c->abs;
+        if (row == CS_VROW_TC) return (float)c->tc;
+        if (row == CS_VROW_LSD) return (float)c->lsd;
+        if (row == CS_VROW_DRIVE) return (float)c->drive;
+        if (row == CS_VROW_PAINT) {
+            for (int k = 0; k < CS_SWATCHES; ++k) if (cs_swatch(k) == c->paint) return (float)k;
+            return -1.0f;
+        }
+        return (float)((c->paint >> (part * 8)) & 255u);
+    }
+    if (tab == CS_TAB_PHYSICS) return row == 0 ? (float)csWheelShape : (csStepHz == 120 ? 1.0f : 0.0f);
+    if (tab == CS_TAB_AUDIO) {
+        float vol = row == 0 ? csVolMaster : row == 1 ? csVolEngine : csVolEffects;
+        return (float)cs_round(vol * 100.0f);
+    }
+    if (tab == CS_TAB_CONTROLS) return row < CS_ACTIONS ? (float)csBind[row] : csStickSens;
+    switch (row) {
+    case 0: return csGfxMapPixels;
+    case 1: return csGfxDrawDistance;
+    case 2: return (float)csGfxCapPlayer;
+    case 3: return (float)csGfxCapOther;
+    case 4: return csGfxCarSize;
+    case 5: return (float)csGfxShadows;
+    }
+    return (float)csGfxChecker;
+}
+
+// v clamped to the number row's range and snapped to its step.
+float cs_row_snap(int tab, int row, float v) {
+    float lo = cs_row_min(tab, row), hi = cs_row_max(tab, row), step = cs_row_step(tab, row);
+    v = cs_clampf(v, lo, hi);
+    v = (float)cs_round(v / step) * step;
+    return cs_clampf(v, lo, hi);
+}
+
+void cs_row_set(int tab, int row, int car, int part, float v) {
+    int kind = cs_row_kind(tab, row);
+    if (kind == CS_ROW_NUMBER || kind == CS_ROW_RGB) v = cs_row_snap(tab, row, v);
+    int on = v != 0.0f;
+    int pick = cs_round(v);
+    if (kind == CS_ROW_CHOICE) {
+        if (pick < 0) pick = 0;
+        if (pick >= cs_row_choices(tab, row)) pick = cs_row_choices(tab, row) - 1;
+    }
+    if (tab == CS_TAB_VEHICLES) {
+        struct CsCar *c = &csCars[car];
+        if (row < CS_PARAMS) {
+            csCarParam[car * CS_PARAMS + row] = v;
+            cs_vehicle_apply(car);
+            return;
+        }
+        if (row == CS_VROW_ABS) c->abs = on;
+        else if (row == CS_VROW_TC) c->tc = on;
+        else if (row == CS_VROW_LSD) c->lsd = on;
+        else if (row == CS_VROW_DRIVE) c->drive = pick;
+        else if (row == CS_VROW_PAINT) {
+            if (part >= 0 && part < CS_SWATCHES) c->paint = cs_swatch(part);
+        } else if (part >= 0 && part < 3) {
+            uint shift = (uint)(part * 8);
+            c->paint = (c->paint & ~(255u << shift)) | ((uint)cs_round(v) << shift);
+        }
+        return;
+    }
+    if (tab == CS_TAB_PHYSICS) {
+        if (row == 0) { csWheelShape = pick; cs_wake_all(); }   // parked cars settle on the new contact
+        else cs_set_step_rate(pick == 1 ? 120 : 240);
+        return;
+    }
+    if (tab == CS_TAB_AUDIO) {
+        float vol = v * 0.01f;
+        if (row == 0) csVolMaster = vol;
+        else if (row == 1) csVolEngine = vol;
+        else csVolEffects = vol;
+        return;
+    }
+    if (tab == CS_TAB_CONTROLS) {
+        if (row < CS_ACTIONS) cs_bind_set(row, pick);
+        else csStickSens = v;
+        return;
+    }
+    switch (row) {
+    case 0: csGfxMapPixels = v; break;
+    case 1: csGfxDrawDistance = v; break;
+    case 2: csGfxCapPlayer = pick; break;
+    case 3: csGfxCapOther = pick; break;
+    case 4: csGfxCarSize = v; break;
+    case 5: csGfxShadows = on; break;
+    default: csGfxChecker = on; break;
+    }
+}
+
+// DEFAULTS on a tab: VEHICLES resets car car only (setup and paint).
+void cs_tab_defaults(int tab, int car) {
+    if (tab == CS_TAB_VEHICLES) {
+        for (int i = 0; i < CS_PARAMS; ++i) csCarParam[car * CS_PARAMS + i] = csParamDefault[i];
+        struct CsCar *c = &csCars[car];
+        c->abs = 0; c->tc = 0; c->lsd = 1;
+        c->drive = CS_DRIVE_RWD;
+        c->paint = cs_default_paint(car);
+        cs_vehicle_apply(car);
+    } else if (tab == CS_TAB_PHYSICS) {
+        csWheelShape = 1;
+        cs_set_step_rate(240);
+    } else if (tab == CS_TAB_AUDIO) {
+        csVolMaster = CS_VOL_MASTER;
+        csVolEngine = CS_VOL_ENGINE;
+        csVolEffects = CS_VOL_EFFECTS;
+    } else if (tab == CS_TAB_CONTROLS) {
+        cs_bind_defaults();
+        csStickSens = 100.0f;
+    } else {
+        csGfxMapPixels = CS_GFX_MAP_PIXELS;
+        csGfxDrawDistance = CS_GFX_DRAW_DISTANCE;
+        csGfxCapPlayer = CS_LEVEL_MEDIUM;
+        csGfxCapOther = CS_LEVEL_MEDIUM;
+        csGfxCarSize = CS_GFX_CAR_SIZE;
+        csGfxShadows = 1;
+        csGfxChecker = 1;
+    }
+}
+
+// Everything to its defaults: every car and every tab.
+void cs_menu_defaults_all() {
+    for (int i = 0; i < CS_CARS; ++i) cs_tab_defaults(CS_TAB_VEHICLES, i);
+    cs_tab_defaults(CS_TAB_PHYSICS, 0);
+    cs_tab_defaults(CS_TAB_GRAPHICS, 0);
+    cs_tab_defaults(CS_TAB_AUDIO, 0);
+    cs_tab_defaults(CS_TAB_CONTROLS, 0);
+}
+
+#endif

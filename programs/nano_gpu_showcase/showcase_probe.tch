@@ -1,0 +1,243 @@
+#ifndef NANO_GPU_SHOWCASE_PROBE_TCH
+#define NANO_GPU_SHOWCASE_PROBE_TCH
+
+#define SHOW_PROBE_CAPS 31
+#define SHOW_PROBE_STATUS 32
+#define SHOW_PROBE_CLEAR_STORE 33
+#define SHOW_PROBE_DEPTH_ONLY 34
+#define SHOW_PROBE_LOAD 35
+#define SHOW_PROBE_DEPTH_LESS 36
+#define SHOW_PROBE_DEPTH_LEQUAL 37
+#define SHOW_PROBE_DEPTH_ALWAYS 38
+#define SHOW_PROBE_COPY_HEAP 39
+#define SHOW_PROBE_COPY_FRONT 40
+#define SHOW_PROBE_DISCARD 41
+#define SHOW_PROBE_COPY_OVERLAP 42
+
+// Scratch belongs to the probe. The show begins with a fresh clear and bin table.
+#define SP_PASS 0x4e0000u
+#define SP_TABLE (SP_PASS + NARM_GPU_PASS_BYTES)
+#define SP_LIST (SP_TABLE + NARM_GPU_TABLE_BYTES)
+#define SP_RECORDS (SP_LIST + 32u)
+#define SP_BACKGROUND 0x1125u
+#define SP_NEAR 0x400000u
+#define SP_MID 0x800000u
+#define SP_FAR 0xffffffu
+#define SP_X 8
+#define SP_Y 8
+#define SP_FENCE_STORE 0x53500001u
+#define SP_FENCE_LOAD 0x53500002u
+#define SP_FENCE_COPY 0x53500003u
+#define SP_FENCE_DISCARD 0x53500004u
+
+unsigned char spQuery[NARM_GPU_QUERY_BYTES];
+unsigned char spTable[NARM_GPU_TABLE_BYTES];
+unsigned char spPass[NARM_GPU_PASS_BYTES];
+unsigned char spRecord[NARM_GPU_RECTANGLE_BYTES];
+
+unsigned sp_get16(const unsigned char *bytes) {
+    return (unsigned)bytes[0] | ((unsigned)bytes[1] << 8);
+}
+
+unsigned sp_get32(const unsigned char *bytes) {
+    return sp_get16(bytes) | (sp_get16(bytes + 2) << 16);
+}
+
+void sp_put32(unsigned char *bytes, unsigned value) {
+    for (int i = 0; i < 4; ++i) bytes[i] = value >> (8 * i);
+}
+
+unsigned sp_color_address(unsigned target, unsigned x, unsigned y) {
+    return (target ? NARM_GPU_COLOR1_BASE : NARM_GPU_COLOR0_BASE) +
+           y * NARM_GPU_COLOR_PITCH + 2 * x;
+}
+
+int sp_status() {
+    if (narm_gpu_get_status(spQuery) != 0) return 0;
+    return (spQuery[NARM_GPU_STATUS_FLAGS] & (NARM_GPU_READY | NARM_GPU_CORE_FAULT)) ==
+               NARM_GPU_READY &&
+           sp_get32(spQuery + NARM_GPU_STATUS_CORE_FAULT) == 0u &&
+           spQuery[NARM_GPU_STATUS_LINK_FAULT] == 0;
+}
+
+int sp_rect(unsigned slot, int x0, int x1, unsigned flags, unsigned compare,
+            unsigned rgb, unsigned depth) {
+    struct NarmGpuPrimitive rect;
+    memset(&rect, 0, sizeof(rect));
+    rect.kind = NARM_GPU_KIND_RECTANGLE;
+    rect.flags = flags;
+    rect.shade = NARM_GPU_SHADE_FLAT;
+    rect.depth_function = compare;
+    rect.rgb888 = rgb;
+    rect.scissor[2] = NARM_GPU_WIDTH;
+    rect.scissor[3] = NARM_GPU_HEIGHT;
+    rect.bounds[0] = x0;
+    rect.bounds[1] = SP_Y;
+    rect.bounds[2] = x1;
+    rect.bounds[3] = SP_Y + 1;
+    rect.depth = depth;
+    return narm_gpu_encode_primitive(spRecord, &rect) == 0 &&
+           narm_gpu_write_heap(SP_RECORDS + slot * NARM_GPU_RECTANGLE_BYTES,
+                               spRecord, NARM_GPU_RECTANGLE_BYTES) == 0;
+}
+
+int sp_run_pass(unsigned target, unsigned flags, unsigned count, unsigned token) {
+    unsigned char list[12];
+    for (unsigned i = 0; i < count; ++i)
+        sp_put32(list + i * 4, SP_RECORDS + i * NARM_GPU_RECTANGLE_BYTES);
+    // All records occupy a few pixels inside tile 0. Other bins stay empty.
+    if (narm_gpu_encode_tile(spTable, count ? SP_LIST : 0u, count) != 0)
+        return 0;
+    if (count && narm_gpu_write_heap(SP_LIST, list, count * 4) != 0) return 0;
+    if (narm_gpu_write_heap(SP_TABLE, spTable, NARM_GPU_TILE_BYTES) != 0)
+        return 0;
+    unsigned clear = (flags & NARM_GPU_COLOR_CLEAR) ? SP_BACKGROUND : 0u;
+    return narm_gpu_encode_pass(spPass, target, flags, clear, SP_FAR, SP_TABLE) == 0 &&
+           narm_gpu_write_heap(SP_PASS, spPass, NARM_GPU_PASS_BYTES) == 0 &&
+           narm_gpu_submit_pass(SP_PASS) == 0 && narm_gpu_fence(token) == 0;
+}
+
+int sp_copy_checks(unsigned back, unsigned front) {
+    unsigned char expected[12], copied[14];
+    struct NarmGpuCopy copy;
+    memset(&copy, 0, sizeof(copy));
+
+    // A negative destination x clips two columns from the left of the logo.
+    // Compare against VRAM directly to check the exact source correspondence.
+    // This span crosses the color change in the logo's top border.
+    unsigned logo_source = SHOW_LOGO + 15u * 2u;
+    if (narm_gpu_read_memory(logo_source, 12, expected) != 0)
+        return SHOW_PROBE_COPY_HEAP;
+    copy.source_kind = NARM_GPU_COPY_HEAP;
+    copy.target = back;
+    copy.source_x = 13;
+    copy.dest_x = -2;
+    copy.dest_y = 0;
+    copy.width = 8;
+    copy.height = 1;
+    copy.base = SHOW_LOGO;
+    copy.image_width = SHOW_ART_SIDE;
+    copy.image_height = SHOW_LOGO_HEIGHT;
+    copy.pitch = SHOW_ART_PITCH;
+    if (narm_gpu_copy_rect(&copy) != 0 ||
+        narm_gpu_read_memory(sp_color_address(back, 0, 0), 14, copied) != 0 ||
+        sp_get16(copied + 12) != SP_BACKGROUND)
+        return SHOW_PROBE_COPY_HEAP;
+    for (int i = 0; i < 12; ++i)
+        if (copied[i] != expected[i]) return SHOW_PROBE_COPY_HEAP;
+
+    // Move the six known pixels two columns right within the back buffer.
+    // Its overlapping destination must behave as if the source was snapshotted.
+    memset(&copy, 0, sizeof(copy));
+    copy.source_kind = NARM_GPU_COPY_FRAMEBUFFER;
+    copy.source_target = back;
+    copy.target = back;
+    copy.dest_x = 2;
+    copy.width = 6;
+    copy.height = 1;
+    if (narm_gpu_copy_rect(&copy) != 0 ||
+        narm_gpu_read_memory(sp_color_address(back, 2, 0), 12, copied) != 0)
+        return SHOW_PROBE_COPY_OVERLAP;
+    for (int i = 0; i < 12; ++i)
+        if (copied[i] != expected[i]) return SHOW_PROBE_COPY_OVERLAP;
+
+    // Use the current screen as a read-only source. Preserve its display.
+    if (narm_gpu_read_memory(sp_color_address(front, 0, 0), 12, expected) != 0)
+        return SHOW_PROBE_COPY_FRONT;
+    memset(&copy, 0, sizeof(copy));
+    copy.source_kind = NARM_GPU_COPY_FRAMEBUFFER;
+    copy.source_target = front;
+    copy.target = back;
+    copy.dest_y = 1;
+    copy.width = 6;
+    copy.height = 1;
+    if (narm_gpu_copy_rect(&copy) != 0 || narm_gpu_fence(SP_FENCE_COPY) != 0 ||
+        narm_gpu_read_memory(sp_color_address(back, 0, 1), 12, copied) != 0)
+        return SHOW_PROBE_COPY_FRONT;
+    for (int i = 0; i < 12; ++i)
+        if (copied[i] != expected[i]) return SHOW_PROBE_COPY_FRONT;
+    return 0;
+}
+
+int show_probe_check_caps() {
+    if (narm_gpu_get_caps(spQuery) != 0 ||
+        spQuery[NARM_GPU_CAPS_MAJOR] != NARM_GPU_PROTOCOL_MAJOR ||
+        spQuery[NARM_GPU_CAPS_MINOR] != NARM_GPU_PROTOCOL_MINOR ||
+        spQuery[NARM_GPU_CAPS_BUS_BITS] != 8 || spQuery[NARM_GPU_CAPS_TILE_SIDE] != 32 ||
+        sp_get32(spQuery + NARM_GPU_CAPS_SDRAM_BYTES) != NARM_GPU_SDRAM_BYTES ||
+        sp_get32(spQuery + NARM_GPU_CAPS_PRIMITIVE_BYTES) != NARM_GPU_PRIMITIVE_BYTES ||
+        sp_get32(spQuery + NARM_GPU_CAPS_WIDTH) != NARM_GPU_WIDTH ||
+        sp_get32(spQuery + NARM_GPU_CAPS_HEIGHT) != NARM_GPU_HEIGHT ||
+        (sp_get32(spQuery + NARM_GPU_CAPS_FEATURE_MASK) & 0x100u) == 0)
+        return SHOW_PROBE_CAPS;
+    return 0;
+}
+
+int show_probe() {
+    int target = narm_gpu_back_target();
+    if (target < 0 || target > 1 || !sp_status()) return SHOW_PROBE_STATUS;
+    unsigned back = (unsigned)target;
+    unsigned front = back ^ 1u;
+    if (spQuery[NARM_GPU_STATUS_FRONT] != front ||
+        !(spQuery[NARM_GPU_STATUS_VALID] & (1u << front))) return SHOW_PROBE_STATUS;
+
+    // Clear both attachments and write depth without writing color. All four
+    // pixels must retain the clear color. The depth read also tests STORE.
+    for (unsigned at = NARM_GPU_TILE_BYTES; at < NARM_GPU_TABLE_BYTES; at += 792u) {
+        unsigned bytes = NARM_GPU_TABLE_BYTES - at;
+        if (bytes > 792u) bytes = 792u;
+        if (narm_gpu_write_heap(SP_TABLE + at, spTable + at, bytes) != 0)
+            return SHOW_PROBE_CLEAR_STORE;
+    }
+    if (!sp_rect(0, SP_X, SP_X + 4, NARM_GPU_DEPTH_WRITE,
+                 NARM_GPU_DEPTH_ALWAYS, 0x0000ffu, SP_NEAR) ||
+        !sp_run_pass(back, NARM_GPU_COLOR_CLEAR | NARM_GPU_DEPTH_CLEAR, 1u, SP_FENCE_STORE))
+        return SHOW_PROBE_CLEAR_STORE;
+    unsigned char row[8], depth[4];
+    unsigned color_address = sp_color_address(back, SP_X, SP_Y);
+    unsigned depth_address = NARM_GPU_DEPTH_BASE +
+                             SP_Y * NARM_GPU_DEPTH_PITCH + 4 * SP_X;
+    if (narm_gpu_read_memory(color_address, 8, row) != 0 ||
+        narm_gpu_read_memory(depth_address, 4, depth) != 0 ||
+        sp_get32(depth) != SP_NEAR) return SHOW_PROBE_DEPTH_ONLY;
+    for (int i = 0; i < 8; i += 2)
+        if (sp_get16(row + i) != SP_BACKGROUND) return SHOW_PROBE_DEPTH_ONLY;
+
+    // Same stored depth at all pixels. Equal LESS fails, equal LEQUAL passes,
+    // farther ALWAYS passes. The fourth pixel is untouched by the LOAD pass.
+    unsigned color_test = NARM_GPU_COLOR_WRITE | NARM_GPU_DEPTH_TEST;
+    if (!sp_rect(0, SP_X, SP_X + 1, color_test, NARM_GPU_DEPTH_LESS, 0x0000ffu, SP_NEAR) ||
+        !sp_rect(1, SP_X + 1, SP_X + 2, color_test, NARM_GPU_DEPTH_LEQUAL, 0x00ff00u, SP_NEAR) ||
+        !sp_rect(2, SP_X + 2, SP_X + 3, color_test | NARM_GPU_DEPTH_WRITE,
+                 NARM_GPU_DEPTH_ALWAYS, 0xff0000u, SP_MID) ||
+        !sp_run_pass(back, NARM_GPU_COLOR_LOAD | NARM_GPU_DEPTH_LOAD, 3u, SP_FENCE_LOAD) ||
+        narm_gpu_read_memory(color_address, 8, row) != 0 ||
+        sp_get16(row + 6) != SP_BACKGROUND) return SHOW_PROBE_LOAD;
+    if (sp_get16(row) != SP_BACKGROUND) return SHOW_PROBE_DEPTH_LESS;
+    if (sp_get16(row + 2) != 0x07e0u) return SHOW_PROBE_DEPTH_LEQUAL;
+    if (sp_get16(row + 4) != 0x001fu ||
+        narm_gpu_read_memory(depth_address + 8, 4, depth) != 0 ||
+        sp_get32(depth) != SP_MID) return SHOW_PROBE_DEPTH_ALWAYS;
+
+    int result = sp_copy_checks(back, front);
+    if (result) return result;
+
+    // This depth-only update must retain back color, leave physical depth
+    // unchanged despite writing a new tile depth, and invalidate depth LOAD.
+    if (!sp_rect(0, SP_X + 2, SP_X + 3, NARM_GPU_DEPTH_WRITE,
+                 NARM_GPU_DEPTH_ALWAYS, 0, SP_NEAR) ||
+        !sp_run_pass(back, NARM_GPU_COLOR_LOAD | NARM_GPU_DEPTH_CLEAR | NARM_GPU_DEPTH_DISCARD,
+                     1u, SP_FENCE_DISCARD) ||
+        narm_gpu_read_memory(depth_address + 8, 4, depth) != 0 ||
+        sp_get32(depth) != SP_MID ||
+        narm_gpu_read_memory(color_address, 8, row) != 0 ||
+        sp_get16(row + 2) != 0x07e0u || sp_get16(row + 4) != 0x001fu)
+        return SHOW_PROBE_DISCARD;
+    if (!sp_status() || spQuery[NARM_GPU_STATUS_FRONT] != front ||
+        sp_get32(spQuery + NARM_GPU_STATUS_FENCE_TOKEN) != SP_FENCE_DISCARD ||
+        !(spQuery[NARM_GPU_STATUS_VALID] & (1u << back)) ||
+        (spQuery[NARM_GPU_STATUS_VALID] & NARM_GPU_DEPTH_VALID)) return SHOW_PROBE_DISCARD;
+    return 0;
+}
+
+#endif

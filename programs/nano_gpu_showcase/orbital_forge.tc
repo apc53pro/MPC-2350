@@ -1,0 +1,500 @@
+// Orbital Forge | MPC-2350 / Nano GPU
+#include "narm.tch"
+
+#define GD_MAX_RECORDS 192u
+#define GD_MAX_REFS 4096u
+#define GD_MASK_CACHE_ENTRIES 16u
+#include "narm_gpu_draw.tch"
+
+#define SHOW_LEFT 32
+#define SHOW_TOP 96
+#define SHOW_RIGHT 608
+#define SHOW_BOTTOM 416
+#include "showcase_triangles.tch"
+#include "showcase_assets.tch"
+#include "showcase_probe.tch"
+
+#define INK 0x170d08u
+#define STEEL 0x594031u
+#define DIM 0x935a3bu
+#define ICE 0xffdd69u
+#define WHITE 0xf9f3dau
+#define AMBER 0x4ca7ffu
+#define HOT 0x3377ffu
+#define ZWRITE (NARM_GPU_COLOR_WRITE | NARM_GPU_DEPTH_TEST | NARM_GPU_DEPTH_WRITE)
+#define COLOR NARM_GPU_COLOR_WRITE
+#define TAU 6.2831853f
+#define SCENE_MS 16000u
+#define TEXT_BASE 0x430000u
+#define TEXT_WIDTH 512u
+#define TEXT_HEIGHT 128u
+#define TEXT_PITCH (TEXT_WIDTH * 2u)
+
+// Five bits per row, least significant bit at the left. The seventh row
+// lives in a separate byte so no wide shifts are needed when making the atlas.
+const uint fontRows[39] = {
+    0x00000000u, 0x233ae62eu, 0x084210c4u, 0x0444422eu, 0x2107420fu,
+    0x11f4a988u, 0x2107843fu, 0x2317842eu, 0x0422221fu, 0x2317462eu,
+    0x210f462eu, 0x231fc62eu, 0x2317c62fu, 0x0210843eu, 0x2318c62fu,
+    0x0217843fu, 0x0217843fu, 0x231e843eu, 0x231fc631u, 0x0842108eu,
+    0x1284211cu, 0x12519531u, 0x02108421u, 0x231ad771u, 0x231cd671u,
+    0x2318c62eu, 0x0217c62fu, 0x1358c62eu, 0x1257c62fu, 0x2107043eu,
+    0x0842109fu, 0x2318c631u, 0x1518c631u, 0x375ac631u, 0x22a22a31u,
+    0x08422a31u, 0x0222221fu, 0x02222210u, 0x000f8000u
+};
+const uint fontLast[39] = {
+    0x00u, 0x0eu, 0x0eu, 0x1fu, 0x0fu, 0x08u, 0x0fu, 0x0eu, 0x02u, 0x0eu,
+    0x0eu, 0x11u, 0x0fu, 0x1eu, 0x0fu, 0x1fu, 0x01u, 0x1eu, 0x11u, 0x0eu,
+    0x06u, 0x11u, 0x1fu, 0x11u, 0x11u, 0x0eu, 0x01u, 0x16u, 0x11u, 0x0fu,
+    0x04u, 0x0eu, 0x04u, 0x11u, 0x11u, 0x04u, 0x1fu, 0x01u, 0x00u
+};
+
+const char *stripText[8];
+const int stripRow[8] = {0, 28, 44, 60, 76, 92, 100, 116};
+const int stripScale[8] = {4, 2, 2, 2, 2, 1, 2, 1};
+const uint stripColor[8] = {WHITE, ICE, WHITE, WHITE, WHITE, WHITE, WHITE, AMBER};
+const char *sceneNotes[3];
+
+uint textRow[TEXT_WIDTH / 2u];
+#define NOTE_BASE (TEXT_BASE + TEXT_PITCH * TEXT_HEIGHT)
+
+int glyph_index(int letter) {
+    if (letter >= '0' && letter <= '9') return letter - '0' + 1;
+    if (letter >= 'A' && letter <= 'Z') return letter - 'A' + 11;
+    if (letter == '/') return 37;
+    if (letter == '-') return 38;
+    return 0;
+}
+
+int text_length(const char *text) {
+    int count = 0;
+    while (text[count]) ++count;
+    return count;
+}
+
+int upload_text_row(uint address, const char *text, int count, int row, int scale, uint rgb) {
+    // Only the used width is uploaded. Texel zero starts each atlas strip.
+    int stride = 6 * scale;
+    int pixels = count * stride;
+    int glyphRow = row / scale;
+    uint color = gpu_rgb565(rgb);
+    uint mask = 0;
+    for (int x = 0; x < pixels; ++x) {
+        int column = x % stride;
+        if (!column) {
+            int glyph = glyph_index(text[x / stride]);
+            mask = glyphRow == 6 ? fontLast[glyph] : (fontRows[glyph] >> (5 * glyphRow)) & 31u;
+        }
+        int bit = column / scale;
+        uint value = (bit < 5 && (mask & (1u << bit))) ? color : SHOW_ART_KEY;
+        if (x & 1) textRow[x >> 1] |= value << 16;
+        else textRow[x >> 1] = value;
+    }
+    return gd_upload(address, textRow, (uint)pixels * 2u);
+}
+
+int load_text() {
+    for (int i = 0; i < 8; ++i) {
+        int count = text_length(stripText[i]), scale = stripScale[i];
+        for (int y = 0; y < 7 * scale; ++y)
+            if (!upload_text_row(TEXT_BASE + (uint)(stripRow[i] + y) * TEXT_PITCH,
+                                 stripText[i], count, y, scale, stripColor[i])) return 0;
+    }
+    for (int i = 0; i < 3; ++i) {
+        int count = text_length(sceneNotes[i]);
+        for (int y = 0; y < 7; ++y)
+            if (!upload_text_row(NOTE_BASE + (uint)(i * 8 + y) * TEXT_PITCH,
+                                 sceneNotes[i], count, y, 1, ICE)) return 0;
+    }
+    return 1;
+}
+
+void sprite(uint base, uint width, uint height, uint pitch,
+            int sx, int sy, int x, int y, int w, int h, int clip) {
+    int left = gd_max(x, clip ? SHOW_LEFT : 0), top = gd_max(y, clip ? SHOW_TOP : 0);
+    int right = gd_min(x + w, clip ? SHOW_RIGHT : 640);
+    int bottom = gd_min(y + h, clip ? SHOW_BOTTOM : 480);
+    if (left >= right || top >= bottom) return;
+    uint *r = gd_record(left, top, right, bottom, COLOR | NARM_GPU_COLOR_KEY | NARM_GPU_KIND_SPRITE,
+                        0x40000u | NARM_GPU_SHADE_TEXTURE_REPLACE, 0);
+    if (!r) return;
+    r[3] = SHOW_ART_KEY;
+    if (clip) { r[4] = SHOW_LEFT; r[5] = SHOW_TOP; r[6] = SHOW_RIGHT; r[7] = SHOW_BOTTOM; }
+    // Keep the unclipped sprite bounds and source origin for the GPU scissor.
+    gd_rect_bounds(r, x, y, x + w, y + h);
+    r[12] = base; r[13] = width; r[14] = height; r[15] = pitch;
+    r[17] = (uint)sx; r[18] = (uint)sy;
+}
+
+void flare(int x, int y, int frame) {
+    sprite(SHOW_SPRITES, SHOW_ART_SIDE, SHOW_ART_SIDE, SHOW_ART_PITCH,
+           (frame & 3) * 32, (frame >> 2) * 32, x - 16, y - 16, 32, 32, 1);
+}
+
+void caption(int strip, int x, int y) {
+    int scale = stripScale[strip];
+    sprite(TEXT_BASE, TEXT_WIDTH, TEXT_HEIGHT, TEXT_PITCH, 0, stripRow[strip], x, y,
+           text_length(stripText[strip]) * 6 * scale, 7 * scale, 0);
+}
+
+void chrome(int scene, unsigned age, int paused) {
+    caption(0, 35, 22);
+    caption(1, 37, 60);
+    caption(6, 500, 40);
+    if (paused) caption(7, 563, 62);
+    gpu_draw_rect(31, 88, 608, 88, STEEL);
+    gpu_draw_rect(31, 88, 137, 89, ICE);
+    gpu_draw_rect(31, 423, 608, 423, STEEL);
+    gpu_draw_rect(503, 422, 608, 423, AMBER);
+    gpu_draw_line(31, 89, 31, 102, ICE);
+    gpu_draw_line(608, 410, 608, 422, AMBER);
+    gpu_draw_line(31, 410, 31, 422, STEEL);
+    gpu_draw_line(608, 89, 608, 102, STEEL);
+    caption(scene + 2, 36, 433);
+    sprite(NOTE_BASE, TEXT_WIDTH, 32, TEXT_PITCH, 0, scene * 8,
+           37, 452, text_length(sceneNotes[scene]) * 6, 7, 0);
+    caption(5, 382, 452);
+    int bar = (int)(age * 24u / SCENE_MS);
+    for (int i = 0; i < 3; ++i) {
+        int x = 506 + i * 34;
+        gpu_draw_rect(x, 28, x + 24, 29, i == scene ? ICE : STEEL);
+        if (i == scene && bar) gpu_draw_rect(x, 28, x + bar - 1, 29, WHITE);
+    }
+}
+
+void stars(unsigned phase, int fast) {
+    for (uint i = 0; i < 28; ++i) {
+        uint speed = 4u + (i & 7u);
+        int x = 39 + (int)((1104u + i * 1297u - ((phase * speed) >> (fast ? 6 : 9))) % 553u);
+        int y = 100 + (int)((i * 829u + i * i * 19u) % 302u);
+        uint rgb = (i & 3u) == 0 ? 0xb28b65u : 0x473324u;
+        int length = (i & 3u) == 0 ? 2 : 1;
+        gpu_draw_rect(x, y, x + length - 1, y, rgb);
+    }
+}
+
+struct ShowVertex projected[18];
+
+struct CameraBasis {
+    float yawCos;
+    float yawSin;
+    float bankCos;
+    float bankSin;
+};
+
+void camera_basis(struct CameraBasis *basis, float yaw, float bank) {
+    basis->yawCos = cos(yaw);
+    basis->yawSin = sin(yaw);
+    basis->bankCos = cos(bank);
+    basis->bankSin = sin(bank);
+}
+
+void project(struct ShowVertex *p, float x, float y, float z, const struct CameraBasis *basis,
+             int cx, int cy, float scale) {
+    // The fixed camera pitch reveals the top surfaces.
+    float rx = x * basis->yawCos + z * basis->yawSin;
+    float rz = z * basis->yawCos - x * basis->yawSin;
+    float ry = y * 0.78f + rz * 0.63f;
+    float distance = 7.2f + rz * 0.78f - y * 0.63f;
+    p->q = 1.0f / distance;
+    float k = scale * p->q;
+    p->x = cx + (int)((rx * basis->bankCos - ry * basis->bankSin) * k);
+    p->y = cy - (int)((ry * basis->bankCos + rx * basis->bankSin) * k);
+    p->z = 0x500000u - (uint)(p->q * 12582912.0f);
+    p->rgb = WHITE;
+    p->u = 0.0f;
+    p->v = 0.0f;
+}
+
+void compact(int a, int b, int c, uint rgb, int cull) {
+    const struct ShowVertex *p = projected + a, *q = projected + b, *r = projected + c;
+    gpu_draw_vertex_triangle(p->x * 16, p->y * 16, p->z << 8,
+                             q->x * 16, q->y * 16, q->z << 8,
+                             r->x * 16, r->y * 16, r->z << 8, ZWRITE, rgb, cull);
+}
+
+void surface(int i, int j, int k, uint shade, uint tex, uint addressing, uint flags) {
+    show_triangle(projected + i, projected + j, projected + k, shade, flags, NARM_GPU_DEPTH_LESS,
+                  tex, SHOW_ART_SIDE, addressing, SHOW_ART_KEY);
+}
+
+// Local spacecraft mesh, packed xyz per vertex for NARMCC.
+const float ship[54] = {
+     0.00f,  0.02f,  2.90f,
+    -0.68f, -0.12f,  0.55f,
+     0.68f, -0.12f,  0.55f,
+     0.00f,  0.50f,  1.22f,
+     0.00f,  0.66f, -0.67f,
+    -0.48f, -0.12f, -1.65f,
+     0.48f, -0.12f, -1.65f,
+    -2.38f, -0.13f, -0.84f,
+     2.38f, -0.13f, -0.84f,
+    -1.85f, -0.04f, -1.42f,
+     1.85f, -0.04f, -1.42f,
+    -0.90f,  0.13f, -0.45f,
+     0.90f,  0.13f, -0.45f,
+    -0.53f,  0.92f, -1.39f,
+     0.53f,  0.92f, -1.39f,
+     0.00f, -0.24f, -2.98f,
+    -0.24f,  0.02f, -1.69f,
+     0.24f,  0.02f, -1.69f
+};
+
+void interceptor(float t, unsigned age) {
+    stars(age, 0);
+    sprite(SHOW_PLANET, SHOW_ART_SIDE, SHOW_ART_SIDE, SHOW_ART_PITCH,
+           0, 0, 83 + (int)(cos(t * 0.4f) * 12.0f), 117, 128, 128, 1);
+    for (int i = 0; i < 6; ++i) {
+        int x = 53 + 18 * i;
+        gpu_draw_line(x, 393, x + 9, 393, i == ((age / 180u) % 6u) ? ICE : DIM);
+    }
+    gpu_draw_line(320, 256, 332, 256, DIM);
+    gpu_draw_line(342, 256, 354, 256, DIM);
+    gpu_draw_line(337, 238, 337, 249, DIM);
+    gpu_draw_line(337, 263, 337, 274, DIM);
+
+    struct CameraBasis basis;
+    camera_basis(&basis, 0.82f + 0.80f * sin(t * 0.72f), -0.44f + 0.37f * sin(t * 1.05f));
+    int cx = 365 + (int)(sin(t * 0.71f) * 47.0f);
+    int cy = 254 + (int)(cos(t * 0.82f) * 21.0f);
+    for (int i = 0; i < 18; ++i) {
+        int at = 3 * i;
+        float z = ship[at + 2];
+        if (i == 15) z -= 0.43f * sin(t * 13.0f);
+        project(projected + i, ship[at], ship[at + 1], z, &basis, cx, cy, 407.0f);
+    }
+    projected[15].rgb = HOT;
+    projected[16].rgb = WHITE;
+    projected[17].rgb = AMBER;
+    surface(16, 17, 15, NARM_GPU_SHADE_GOURAUD, 0, 0, ZWRITE);
+    flare(projected[16].x, projected[16].y, 3);
+    compact(0, 1, 3, 0xb2955au, 0);
+    compact(0, 3, 2, 0xffdc8fu, 0);
+    compact(1, 5, 3, 0x6c4436u, 0);
+    compact(2, 3, 6, 0xa46d53u, 0);
+    compact(3, 5, 4, 0x633d28u, 0);
+    compact(3, 4, 6, 0x856148u, 0);
+    compact(4, 5, 6, 0x9f582fu, 0);
+    compact(1, 7, 11, 0x5b392eu, 0);
+    compact(2, 12, 8, 0xad7155u, 0);
+    compact(7, 9, 11, 0x865c3cu, 0);
+    compact(8, 12, 10, 0xd0956fu, 0);
+    compact(11, 9, 5, 0x593c2au, 0);
+    compact(12, 6, 10, 0x78442cu, 0);
+    compact(7, 1, 9, 0x382a22u, 1);
+    compact(8, 10, 2, 0x412d25u, 1);
+    compact(13, 5, 11, AMBER, 0);
+    compact(14, 12, 6, ICE, 0);
+    projected[3].rgb = WHITE;
+    projected[4].rgb = ICE;
+    projected[11].rgb = 0x856322u;
+    projected[12].rgb = 0xf3ae40u;
+    projected[3].z -= 512u;
+    projected[4].z -= 512u;
+    surface(3, 11, 4, NARM_GPU_SHADE_GOURAUD, 0, 0, ZWRITE);
+    surface(3, 4, 12, NARM_GPU_SHADE_GOURAUD, 0, 0, ZWRITE);
+    flare(projected[7].x, projected[7].y, 0);
+    flare(projected[8].x, projected[8].y, 1);
+}
+
+void orbit_lines(float t, int x, int y) {
+    for (int ring = 0; ring < 2; ++ring) {
+        float angle = t * (ring ? 0.29f : -0.24f);
+        float tiltX = cos(angle) * 0.34f;
+        float tiltY = sin(angle) * 0.34f;
+        int prevX = x + 182, prevY = y + (int)(182.0f * tiltY);
+        for (int i = 1; i <= 16; ++i) {
+            float p = (float)i * (TAU / 16.0f);
+            float u = cos(p), v = sin(p);
+            int xx = x + (int)(u * 182.0f);
+            int yy = y + (int)(v * (ring ? 79.0f : 100.0f) + 182.0f * (v * tiltX + u * tiltY));
+            gpu_draw_line(prevX, prevY, xx, yy, i & 1 ? DIM : STEEL);
+            prevX = xx; prevY = yy;
+        }
+    }
+}
+
+void reactor(float t, unsigned age) {
+    stars(age, 0);
+    orbit_lines(t, 318, 257);
+    float yaw = t * 0.84f, bank = 0.28f * sin(t * 0.64f);
+    struct CameraBasis basis;
+    camera_basis(&basis, yaw, bank);
+    project(projected, 0.0f, 1.93f, 0.0f, &basis, 318, 255, 383.0f);
+    project(projected + 7, 0.0f, -1.93f, 0.0f, &basis, 318, 255, 383.0f);
+    for (int i = 1; i <= 6; ++i) {
+        float a = (float)i * (TAU / 6.0f);
+        project(projected + i, cos(a) * 1.76f, 0.0f, sin(a) * 1.76f,
+                &basis, 318, 255, 383.0f);
+    }
+    for (int i = 1; i <= 6; ++i) {
+        int j = i == 6 ? 1 : i + 1;
+        projected[0].u = 64.0f; projected[0].v = -36.0f;
+        projected[7].u = 64.0f; projected[7].v = 180.0f;
+        projected[i].u = -32.0f; projected[i].v = 87.0f;
+        projected[j].u = 192.0f; projected[j].v = 87.0f;
+        projected[0].rgb = WHITE;
+        projected[i].rgb = (i & 1) ? ICE : AMBER;
+        projected[j].rgb = 0x948a5au;
+        projected[7].rgb = (i & 1) ? 0xc78237u : 0x4f95d7u;
+        surface(0, i, j, NARM_GPU_SHADE_TEXTURE_GOURAUD_MODULATE, SHOW_METAL,
+                NARM_GPU_U_REPEAT | NARM_GPU_V_REPEAT, ZWRITE);
+        surface(7, j, i, NARM_GPU_SHADE_TEXTURE_FLAT_MODULATE, SHOW_METAL,
+                NARM_GPU_V_REPEAT, ZWRITE);
+    }
+
+    // Project a rotating second shell. Transparent texels reveal the metal
+    // and do not stamp depth over it. Clamp and repeat are independent.
+    camera_basis(&basis, yaw * -0.67f, bank + 0.25f);
+    for (int i = 8; i < 12; ++i) {
+        float a = (float)(i - 8) * (TAU * 0.25f) + 0.52f;
+        project(projected + i, 2.19f * cos(a), 0.13f * sin(a * 2.0f), 2.19f * sin(a),
+                &basis, 318, 255, 383.0f);
+        projected[i].u = i == 9 || i == 10 ? 254.0f : -32.0f;
+        projected[i].v = ((i - 8) & 2) ? 156.0f : -28.0f;
+    }
+    surface(8, 9, 10, NARM_GPU_SHADE_TEXTURE_REPLACE, SHOW_ENERGY, NARM_GPU_U_REPEAT,
+            ZWRITE | NARM_GPU_COLOR_KEY);
+    surface(8, 10, 11, NARM_GPU_SHADE_TEXTURE_REPLACE, SHOW_ENERGY, NARM_GPU_U_REPEAT,
+            ZWRITE | NARM_GPU_COLOR_KEY);
+    flare(145 + (int)(23.0f * cos(t * 2.6f)), 258 + (int)(68.0f * sin(t * 2.6f)), 2);
+    flare(499 + (int)(29.0f * cos(t * 1.9f)), 255 + (int)(73.0f * sin(t * 1.9f)), 3);
+}
+
+const int tunnelX[8] = { 39, 92, 92, 39, -39, -92, -92, -39 };
+const int tunnelY[8] = {-92,-39, 39, 92,  92,  39, -39, -92 };
+
+void gate_line(int x0, int y0, int x1, int y1, uint rgb) {
+    uint *r = gd_record(gd_max(SHOW_LEFT, gd_min(x0, x1)),
+                        gd_max(SHOW_TOP, gd_min(y0, y1)),
+                        gd_min(SHOW_RIGHT, gd_max(x0, x1) + 1),
+                        gd_min(SHOW_BOTTOM, gd_max(y0, y1) + 1),
+                        COLOR | NARM_GPU_KIND_LINE, NARM_GPU_SHADE_FLAT, rgb);
+    if (!r) return;
+    r[4] = SHOW_LEFT; r[5] = SHOW_TOP; r[6] = SHOW_RIGHT; r[7] = SHOW_BOTTOM;
+    r[17] = (uint)x0; r[18] = (uint)y0;
+    r[20] = (uint)x1; r[21] = (uint)y1;
+}
+
+void gate_ring(int cx, int cy, int radius, float cs, float sn, uint rgb,
+               int *previousX, int *previousY, int connect) {
+    int px[8], py[8];
+    for (int i = 0; i < 8; ++i) {
+        float xx = (float)tunnelX[i], yy = (float)tunnelY[i];
+        px[i] = cx + (int)((xx * cs - yy * sn) * (float)radius * 0.01f);
+        py[i] = cy + (int)((yy * cs + xx * sn) * (float)radius * 0.0067f);
+        if (connect && !(i & 1)) gate_line(previousX[i], previousY[i], px[i], py[i], STEEL);
+        previousX[i] = px[i];
+        previousY[i] = py[i];
+    }
+    for (int i = 0; i < 8; ++i) {
+        int j = (i + 1) & 7;
+        gate_line(px[i], py[i], px[j], py[j], rgb);
+    }
+}
+
+void gate(float t, unsigned age) {
+    int cx = 320 + (int)(54.0f * sin(t * 0.62f));
+    int cy = 254 + (int)(26.0f * cos(t * 0.81f));
+    stars(age, 1);
+    int previousX[8], previousY[8];
+    for (int ring = 8; ring >= 0; --ring) {
+        float z = (float)ring + 1.1f - (float)(age % 620u) / 620.0f;
+        int radius = (int)(604.0f / (2.2f + z));
+        float a = 0.24f * sin(t * 1.4f) - z * 0.095f;
+        uint color = ring > 5 ? STEEL : (ring & 1 ? ICE : AMBER);
+        gate_ring(cx, cy, radius, cos(a), sin(a), color, previousX, previousY, ring < 8);
+    }
+    for (int i = 0; i < 10; ++i) {
+        uint phase = (age + (unsigned)i * 213u) % 1990u;
+        float distance = 1.0f + (float)(1990u - phase) * 0.003f;
+        float a = (float)i * (TAU * 0.1f) + 0.42f * sin(t * 1.4f);
+        int x = cx + (int)(cos(a) * 266.0f / distance);
+        int y = cy + (int)(sin(a) * 167.0f / distance);
+        flare(x, y, i & 1);
+    }
+    flare(cx, cy, 4 + (int)((age / 310u) & 1u));
+    for (int i = 0; i < 4; ++i) {
+        int y = 131 + i * 22;
+        gpu_draw_line(42, y, 50, y, DIM);
+        gpu_draw_line(589, y, 597, y, DIM);
+    }
+}
+
+int acquire() {
+    gpu_draw_invalidate_assets();
+    int result = show_probe_check_caps();
+    if (result) return result;
+    // The offscreen probe uses the resident art plate for its copy check.
+    if (!show_load_art() || !load_text()) return 19;
+    return show_probe();
+}
+
+int main() {
+    stripText[0] = "ORBITAL FORGE";
+    stripText[1] = "MPC-2350 / NANO GPU";
+    stripText[2] = "01 / INTERCEPTOR";
+    stripText[3] = "02 / REACTOR";
+    stripText[4] = "03 / VECTOR GATE";
+    stripText[5] = "ARROWS SCENE / SPACE PAUSE / ESC EXIT";
+    stripText[6] = "640 / 480";
+    stripText[7] = "HOLD";
+    sceneNotes[0] = "VERTEX SETUP / GOURAUD / D24";
+    sceneNotes[1] = "PERSPECTIVE / MODULATION / KEY";
+    sceneNotes[2] = "LINES / SPRITES / SCISSOR";
+    unsigned last = narm_millis(), age = 0, pressed = 0;
+    int scene = 0, paused = 0, resident = 0, needsFrame = 1;
+    while (1) {
+        int event = narm_poll_system_event();
+        if (event == NARM_EVENT_CLOSE_REQUESTED) return 0;
+        if (event == NARM_EVENT_FOCUS_GAINED || event == NARM_EVENT_FOCUS_LOST) resident = 0;
+        if (!narm_has_focus()) { narm_sleep_ms(20); continue; }
+        if (narm_key_down(NARM_KEY_ESCAPE)) return 0;
+        if (!resident) {
+            int result = acquire();
+            if (result) {
+                if (!narm_has_focus()) continue;
+                return result;
+            }
+            resident = 1;
+            last = narm_millis();
+            needsFrame = 1;
+        }
+        unsigned keys = (narm_key_down(NARM_KEY_LEFT) ? 1u : 0u)
+                      | (narm_key_down(NARM_KEY_RIGHT) ? 2u : 0u)
+                      | (narm_key_down(NARM_KEY_SPACE) ? 4u : 0u)
+                      | (narm_key_down(NARM_KEY_R) ? 8u : 0u);
+        unsigned edge = keys & ~pressed;
+        pressed = keys;
+        unsigned now = narm_millis();
+        unsigned elapsed = now - last;
+        last = now;
+        if (edge & 4u) { paused = !paused; needsFrame = 1; }
+        if (!paused) age += elapsed;
+        if (edge & 8u) {
+            scene = 0;
+            age = 0;
+            needsFrame = 1;
+        } else if ((edge & 3u) || age >= SCENE_MS) {
+            scene = (scene + ((edge & 1u) ? 2 : 1)) % 3;
+            age = 0;
+            needsFrame = 1;
+        }
+        if (paused && !needsFrame) { narm_sleep_ms(15); continue; }
+        float t = (float)age * 0.001f;
+        gpu_draw_clear(INK);
+        if (scene == 0) interceptor(t, age);
+        else if (scene == 1) reactor(t, age);
+        else gate(t, age);
+        chrome(scene, age, paused);
+        if (!gpu_draw_prepare_frame() || !gpu_draw_submit_frame()) {
+            if (!narm_has_focus()) { resident = 0; continue; }
+            return 20;
+        }
+        needsFrame = 0;
+        if (paused && !gpu_draw_present_submitted()) {
+            if (!narm_has_focus()) { resident = 0; continue; }
+            return 20;
+        }
+    }
+}

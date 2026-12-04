@@ -1,0 +1,71 @@
+#include "narm.tch"
+#define GD_MAX_RECORDS 8u
+#define GD_MAX_REFS 1024u
+#define GD_MASK_CACHE_ENTRIES 1u
+#include "narm_gpu_draw.tch"
+
+// Move the square with a left click. R switches relative mode; in that mode
+// raw movement moves the square and the GPU cursor is hidden. The wheel
+// changes square size; its motion also works in relative mode. Esc exits.
+int main(void) {
+    struct NarmMouseState state;
+    struct NarmMouseEvent event;
+    struct NarmMouseMotion motion;
+    unsigned key = 0;
+    unsigned action = 0;
+    unsigned modifiers = 0;
+    unsigned character = 0;
+    unsigned relative = 0;
+    int x = 304;
+    int y = 224;
+    int status = 0;
+    int size = 32;
+    while (1) {
+        int systemEvent = narm_poll_system_event();
+        while (systemEvent != NARM_EVENT_NONE) {
+            if (systemEvent == NARM_EVENT_CLOSE_REQUESTED) return 0;
+            if (systemEvent == NARM_EVENT_FOCUS_GAINED) gpu_draw_invalidate_assets();
+            systemEvent = narm_poll_system_event();
+        }
+        while (narm_next_key_event(&key, &action, &modifiers, &character) == 1) {
+            if (action == NARM_KEY_ACTION_PRESS) {
+                if (key == NARM_KEY_ESCAPE) return 0;
+                if (key == NARM_KEY_R) {
+                    relative = !relative;
+                    status = narm_mouse_set_relative_mode(relative);
+                    if (status < 0) return status;
+                }
+            }
+        }
+        while ((status = narm_mouse_poll_event(&event)) == 1) {
+            if (!relative && (event.type & NARM_MOUSE_EVENT_PRESS) &&
+                (event.changed_buttons & NARM_MOUSE_BUTTON_LEFT)) {
+                x = event.x - size / 2;
+                y = event.y - size / 2;
+            }
+        }
+        if (status < 0) return status;
+        status = narm_mouse_read_motion(&motion);
+        if (status < 0) return status;
+        int wheel = motion.wheel;
+        if (wheel > 8) wheel = 8;
+        if (wheel < -8) wheel = -8;
+        size = size + wheel * 4;
+        if (size < 8) size = 8;
+        if (size > 96) size = 96;
+        if (relative) { x = x + motion.dx; y = y + motion.dy; }
+        if (x < 0) x = 0;
+        if (x > 640 - size) x = 640 - size;
+        if (y < 0) y = 0;
+        if (y > 480 - size) y = 480 - size;
+        status = narm_mouse_get_state(&state);
+        if (status < 0) return status;
+        gpu_draw_clear(0);
+        gpu_draw_rect(x, y, x + size - 1, y + size - 1,
+                      gpu_rgb332((state.buttons & NARM_MOUSE_BUTTON_LEFT) ? 73 : 146));
+        if (relative) gpu_draw_rect(0, 0, 639, 5, gpu_rgb332(7));
+        gpu_draw_present_pointer(state.x, state.y, !relative && (state.flags & NARM_MOUSE_CONNECTED));
+        narm_sleep_ms(16);
+    }
+}
+

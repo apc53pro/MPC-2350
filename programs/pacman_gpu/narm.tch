@@ -1,0 +1,341 @@
+#ifndef NARM_TCH
+#define NARM_TCH
+
+// Stable NARMCC source-level runtime surface.  These are compiler built-ins;
+// programs do not link against firmware symbols or an RP2350 SDK.
+int narm_yield(void);
+unsigned narm_millis(void);
+unsigned narm_micros(void);
+unsigned narm_random_u32(void);
+int narm_sleep_ms(unsigned milliseconds);
+void narm_exit(int status);
+int narm_run_program(const char *path, unsigned storage);
+// Starts a focused child and preserves this process. Returns child PID or a
+// negative load/service error. Requires firmware API 1.11 or newer.
+int narm_spawn_program(const char *path, unsigned storage);
+float narm_sin(float value);
+float narm_cos(float value);
+
+// Process identity, focus and scheduler state (firmware API 1.10+).
+#define NARM_RUN_MODE_AUTO 0
+#define NARM_RUN_MODE_FOREGROUND 1
+#define NARM_RUN_MODE_BACKGROUND 2
+#define NARM_EVENT_NONE 0
+#define NARM_EVENT_FOCUS_GAINED 1
+#define NARM_EVENT_FOCUS_LOST 2
+#define NARM_EVENT_CLOSE_REQUESTED 3
+#define NARM_EVENT_MODE_CHANGED 4
+unsigned narm_get_pid(void);
+int narm_has_focus(void);
+int narm_get_run_mode(void);
+int narm_get_effective_run_mode(void);
+int narm_poll_system_event(void);
+
+// Audio (API 1.20, audio interface 2.0). A program owns its voices: it
+// registers an array of NarmAudioVoice in its own memory, and the firmware's
+// Core-1 mixer plays them at 48 kHz, reading each voice at every 128-frame
+// block (2.67 ms). Change rate and gains by writing them; the mixer ramps
+// gains across a block. Start a sound by setting samples, frames, channels,
+// the loop fields and start_frame, then incrementing `start`; increment
+// `stop` to stop it (it fades out over one block). Samples are signed 16-bit,
+// interleaved when stereo, in the program's code or data; they must stay
+// valid while the voice plays. Output reaches the DAC about 20-25 ms after a
+// change. The program's volume (Alt+F5/F6, AUDIO_VOLUME) scales all voices.
+// sdk/narm_audio.tch has helpers and an SD WAV streamer.
+#define NARM_AUDIO_RATE_HZ 48000
+#define NARM_AUDIO_MAX_VOICES 64
+#define NARM_AUDIO_RUNTIME_READY 1
+#define NARM_AUDIO_OUTPUT_READY 2
+#define NARM_AUDIO_VOICE_IDLE 0
+#define NARM_AUDIO_VOICE_PLAYING 1
+#define NARM_AUDIO_VOICE_ENDED 2
+#define NARM_AUDIO_VOICE_REJECTED 3
+struct NarmAudioVoice {
+    // Set by the program.
+    const short *samples;    // PCM, interleaved when stereo
+    unsigned frames;         // frames in samples, 1..2^24
+    unsigned channels;       // 1 or 2
+    unsigned loop_start;     // loop region [loop_start, loop_end) in frames;
+    unsigned loop_end;       //   0 = no loop: play once to `frames`
+    float rate;              // source frames per output frame: source_hz / 48000 (0..8)
+    float gain_left;         // 0..4
+    float gain_right;
+    unsigned start;          // increment to start at start_frame
+    unsigned start_frame;
+    unsigned stop;           // increment to stop
+    // Written by the mixer.
+    unsigned state;          // NARM_AUDIO_VOICE_*
+    unsigned position;       // current frame
+    unsigned fraction;       // sub-frame position (Q32)
+    unsigned seen_start;     // last `start` applied
+    unsigned seen_stop;      // last `stop` applied
+    float applied_left;      // gains applied at the end of the last block
+    float applied_right;
+};
+unsigned narm_audio_status(void);
+int narm_audio_ready(void);
+// Registers the voice table (in the program's data), or unregisters it with
+// count 0. At most NARM_AUDIO_MAX_VOICES. Returns 0 or a negative error.
+int narm_audio_voices(struct NarmAudioVoice *table, unsigned count);
+// Output blocks the mixer missed while something was playing.
+unsigned narm_audio_underruns(void);
+
+// Runtime-neutral file I/O. Storage 0 is LittleFS and storage 1 is SD.
+#define NARM_STORAGE_LITTLEFS 0
+#define NARM_STORAGE_SD 1
+#define NARM_FILE_ENTRY 0
+#define NARM_DIRECTORY_ENTRY 1
+int narm_storage_mount(unsigned storage);
+int narm_file_exists(const char *path, unsigned storage);
+int narm_file_create(const char *path, unsigned storage);
+int narm_file_delete(const char *path, unsigned storage);
+int narm_file_rename(const char *from, const char *to, unsigned storage);
+int narm_file_size(const char *path, unsigned storage, unsigned *size_out);
+int narm_file_read(const char *path, void *buffer, unsigned file_offset,
+                   unsigned byte_count, unsigned storage);
+int narm_file_write(const char *path, const void *buffer, unsigned file_offset,
+                    unsigned byte_count, unsigned storage);
+int narm_dir_make(const char *path, unsigned storage);
+int narm_dir_delete(const char *path, unsigned storage);
+int narm_dir_entry(const char *path, unsigned index, char *name_out,
+                   unsigned name_capacity, unsigned *name_length_out,
+                   unsigned *type_out, unsigned storage);
+
+#define sin(value) narm_sin((value))
+#define cos(value) narm_cos((value))
+
+// VMCC-compatible explicit-byte spellings. NARM pointers are ordinary byte
+// addresses, so the VM-only packed-memory address variants are unnecessary.
+#define sdMount() narm_storage_mount(NARM_STORAGE_SD)
+#define sdFileExists(path) narm_file_exists((path), NARM_STORAGE_SD)
+#define sdFileMake(path) narm_file_create((path), NARM_STORAGE_SD)
+#define sdFileCreate(path) narm_file_create((path), NARM_STORAGE_SD)
+#define sdFileDelete(path) narm_file_delete((path), NARM_STORAGE_SD)
+#define sdFileSize(path, out) narm_file_size((path), NARM_STORAGE_SD, (out))
+#define sdFileReadBytes(path, ptr, off, len) narm_file_read((path), (ptr), (off), (len), NARM_STORAGE_SD)
+#define sdFileWriteBytes(path, ptr, off, len) narm_file_write((path), (ptr), (off), (len), NARM_STORAGE_SD)
+#define sdDirMake(path) narm_dir_make((path), NARM_STORAGE_SD)
+#define sdDirDelete(path) narm_dir_delete((path), NARM_STORAGE_SD)
+#define fsFileExists(path) narm_file_exists((path), NARM_STORAGE_LITTLEFS)
+#define fsFileMake(path) narm_file_create((path), NARM_STORAGE_LITTLEFS)
+#define fsFileCreate(path) narm_file_create((path), NARM_STORAGE_LITTLEFS)
+#define fsFileDelete(path) narm_file_delete((path), NARM_STORAGE_LITTLEFS)
+#define fsFileSize(path, out) narm_file_size((path), NARM_STORAGE_LITTLEFS, (out))
+#define fsFileReadBytes(path, ptr, off, len) narm_file_read((path), (ptr), (off), (len), NARM_STORAGE_LITTLEFS)
+#define fsFileWriteBytes(path, ptr, off, len) narm_file_write((path), (ptr), (off), (len), NARM_STORAGE_LITTLEFS)
+#define fsDirMake(path) narm_dir_make((path), NARM_STORAGE_LITTLEFS)
+#define fsDirDelete(path) narm_dir_delete((path), NARM_STORAGE_LITTLEFS)
+
+// Keyboard key IDs are the stable USB HID Keyboard/Keypad usage values. They
+// are independent of the physical keyboard transport used by the firmware.
+#define NARM_KEY_A 0x04
+#define NARM_KEY_B 0x05
+#define NARM_KEY_C 0x06
+#define NARM_KEY_D 0x07
+#define NARM_KEY_E 0x08
+#define NARM_KEY_F 0x09
+#define NARM_KEY_G 0x0a
+#define NARM_KEY_H 0x0b
+#define NARM_KEY_I 0x0c
+#define NARM_KEY_J 0x0d
+#define NARM_KEY_K 0x0e
+#define NARM_KEY_L 0x0f
+#define NARM_KEY_M 0x10
+#define NARM_KEY_N 0x11
+#define NARM_KEY_O 0x12
+#define NARM_KEY_P 0x13
+#define NARM_KEY_Q 0x14
+#define NARM_KEY_R 0x15
+#define NARM_KEY_S 0x16
+#define NARM_KEY_T 0x17
+#define NARM_KEY_U 0x18
+#define NARM_KEY_V 0x19
+#define NARM_KEY_W 0x1a
+#define NARM_KEY_X 0x1b
+#define NARM_KEY_Y 0x1c
+#define NARM_KEY_Z 0x1d
+#define NARM_KEY_ENTER 0x28
+#define NARM_KEY_ESCAPE 0x29
+#define NARM_KEY_BACKSPACE 0x2a
+#define NARM_KEY_TAB 0x2b
+#define NARM_KEY_SPACE 0x2c
+#define NARM_KEY_F1 0x3a
+#define NARM_KEY_F2 0x3b
+#define NARM_KEY_F3 0x3c
+#define NARM_KEY_F4 0x3d
+#define NARM_KEY_F5 0x3e
+#define NARM_KEY_F6 0x3f
+#define NARM_KEY_F7 0x40
+#define NARM_KEY_F8 0x41
+#define NARM_KEY_F9 0x42
+#define NARM_KEY_F10 0x43
+#define NARM_KEY_F11 0x44
+#define NARM_KEY_F12 0x45
+#define NARM_KEY_RIGHT 0x4f
+#define NARM_KEY_LEFT 0x50
+#define NARM_KEY_DOWN 0x51
+#define NARM_KEY_UP 0x52
+#define NARM_KEY_LEFT_CONTROL 0xe0
+#define NARM_KEY_LEFT_SHIFT 0xe1
+#define NARM_KEY_LEFT_ALT 0xe2
+#define NARM_KEY_RIGHT_CONTROL 0xe4
+#define NARM_KEY_RIGHT_SHIFT 0xe5
+#define NARM_KEY_RIGHT_ALT 0xe6
+
+#define NARM_KEY_ACTION_PRESS 1
+#define NARM_KEY_ACTION_RELEASE 2
+#define NARM_KEY_ACTION_REPEAT 3
+#define NARM_KEY_MOD_SHIFT 0x01
+#define NARM_KEY_MOD_CONTROL 0x02
+#define NARM_KEY_MOD_ALT 0x04
+#define NARM_KEY_MOD_GUI 0x08
+#define NARM_KEY_MOD_CAPS_LOCK 0x10
+#define NARM_KEY_MOD_NUM_LOCK 0x20
+
+// State queries are immediate. Event polling returns one normalized event,
+// zero when the queue is empty, or a negative service error.
+int narm_key_down(unsigned key);
+int narm_ps2_key_down(unsigned scan_code, unsigned extended);
+int narm_next_key_event(unsigned *key, unsigned *action,
+                        unsigned *modifiers, unsigned *character);
+
+int narm_clear(unsigned color_index);
+int narm_pixel(int x, int y, unsigned color_index);
+int narm_fill_rect(int x0, int y0, int x1, int y1, unsigned color_index);
+int narm_line(int x0, int y0, int x1, int y1, unsigned color_index);
+int narm_present(void);
+
+// Shared 320x240 RGB332 framebuffer. These calls never allocate framebuffer
+// memory in the process; every foreground NARM program uses the firmware's
+// existing color, depth, and depth-stamp buffers.
+int narm_half_present(void);
+int narm_half_clear(unsigned color);
+int narm_half_pixel(unsigned pixel_index, unsigned color);
+int narm_half_fill_rect(int x0, int y0, int x1, int y1, unsigned color);
+int narm_half_line(int x0, int y0, int x1, int y1, unsigned color);
+int narm_half_fill_triangle(int x0, int y0, int x1, int y1,
+                            int x2, int y2, unsigned color);
+int narm_half_blit(int x, int y, int width, int height,
+                   const unsigned *texture);
+int narm_half_blit_masked(int x, int y, int width, int height,
+                          const unsigned *texture, const unsigned *mask);
+int narm_half_glyph(int x, int y, int width, int height,
+                    const unsigned *glyph, unsigned color);
+int narm_vga4_glyph(int x, int y, int width, int height,
+                    const unsigned *glyph, unsigned palette_index);
+
+// VMCC-compatible graphics spellings. Existing Tiny-C rendering code can be
+// compiled by NARMCC without acquiring private buffers or firmware addresses.
+void drawBuffer(void);
+void present(void);
+void clearBuffer(unsigned color);
+void clear(unsigned color);
+void putPixel(unsigned pixel_index, unsigned color);
+void fillRect2D(int x0, int y0, int x1, int y1, unsigned color);
+void fillRect2DTex(int x, int y, int width, int height,
+                   const unsigned *texture);
+void fillRect2DTexMasking(int x, int y, int width, int height,
+                          const unsigned *texture, const unsigned *mask);
+void putFont(int x, int y, int width, int height,
+             const unsigned *glyph, unsigned color);
+void putGlyph(int x, int y, int width, int height,
+              const unsigned *glyph, unsigned color);
+void drawLine(int x0, int y0, int x1, int y1, unsigned color);
+void fillTri(int x0, int y0, int x1, int y1,
+             int x2, int y2, unsigned color);
+
+void presentVga4(void);
+void clearVga4(unsigned palette_index);
+void putPixelVga4(int x, int y, unsigned palette_index);
+void fillRectVga4(int x0, int y0, int x1, int y1, unsigned palette_index);
+void drawLineVga4(int x0, int y0, int x1, int y1, unsigned palette_index);
+void putFontVga4(int x, int y, int width, int height,
+                 const unsigned *glyph, unsigned palette_index);
+void putGlyphVga4(int x, int y, int width, int height,
+                  const unsigned *glyph, unsigned palette_index);
+
+void fillTriGouraud(int x0, int y0, unsigned z0, unsigned color0,
+                    int x1, int y1, unsigned z1, unsigned color1,
+                    int x2, int y2, unsigned z2, unsigned color2);
+void fillTri3DZ(float x0, float y0, float z0,
+                 float x1, float y1, float z1,
+                 float x2, float y2, float z2,
+                 unsigned color, const float *transform);
+void fillQuad3DZ(float x0, float y0, float z0,
+                  float x1, float y1, float z1,
+                  float x2, float y2, float z2,
+                  float x3, float y3, float z3,
+                  unsigned color, const float *transform);
+void fillTri3DGouraudZ(float x0, float y0, float z0, unsigned color0,
+                        float x1, float y1, float z1, unsigned color1,
+                        float x2, float y2, float z2, unsigned color2,
+                        const float *transform);
+void fillTri3DShadedZ(float x0, float y0, float z0, unsigned color0,
+                       float x1, float y1, float z1, unsigned color1,
+                       float x2, float y2, float z2, unsigned color2,
+                       const float *transform);
+void fillQuad3DGouraudZ(float x0, float y0, float z0, unsigned color0,
+                         float x1, float y1, float z1, unsigned color1,
+                         float x2, float y2, float z2, unsigned color2,
+                         float x3, float y3, float z3, unsigned color3,
+                         const float *transform);
+void fillQuad3DShadedZ(float x0, float y0, float z0, unsigned color0,
+                        float x1, float y1, float z1, unsigned color1,
+                        float x2, float y2, float z2, unsigned color2,
+                        float x3, float y3, float z3, unsigned color3,
+                        const float *transform);
+void fillTri3DTexZ(float x0, float y0, float z0, float u0, float v0,
+                    float x1, float y1, float z1, float u1, float v1,
+                    float x2, float y2, float z2, float u2, float v2,
+                    const unsigned *texture, unsigned width, unsigned height,
+                    unsigned flags, const float *transform);
+void fillQuad3DTexZ(float x0, float y0, float z0, float u0, float v0,
+                     float x1, float y1, float z1, float u1, float v1,
+                     float x2, float y2, float z2, float u2, float v2,
+                     float x3, float y3, float z3, float u3, float v3,
+                     const unsigned *texture, unsigned width, unsigned height,
+                     unsigned flags, const float *transform);
+void fillQuad3DTexZTiled(float x0, float y0, float z0, float u0, float v0,
+                          float x1, float y1, float z1, float u1, float v1,
+                          float x2, float y2, float z2, float u2, float v2,
+                          float x3, float y3, float z3, float u3, float v3,
+                          const unsigned *texture, unsigned width, unsigned height,
+                          unsigned flags, const float *transform);
+void fillTri3DTexZMask(float x0, float y0, float z0, float u0, float v0,
+                        float x1, float y1, float z1, float u1, float v1,
+                        float x2, float y2, float z2, float u2, float v2,
+                        const unsigned *texture, unsigned width, unsigned height,
+                        unsigned flags, const float *transform,
+                        const unsigned *mask);
+void fillTri3DTexZMasked(float x0, float y0, float z0, float u0, float v0,
+                          float x1, float y1, float z1, float u1, float v1,
+                          float x2, float y2, float z2, float u2, float v2,
+                          const unsigned *texture, unsigned width, unsigned height,
+                          unsigned flags, const float *transform,
+                          const unsigned *mask);
+void fillQuad3DTexZMask(float x0, float y0, float z0, float u0, float v0,
+                         float x1, float y1, float z1, float u1, float v1,
+                         float x2, float y2, float z2, float u2, float v2,
+                         float x3, float y3, float z3, float u3, float v3,
+                         const unsigned *texture, unsigned width, unsigned height,
+                         unsigned flags, const float *transform,
+                         const unsigned *mask);
+void fillQuad3DTexZMasked(float x0, float y0, float z0, float u0, float v0,
+                           float x1, float y1, float z1, float u1, float v1,
+                           float x2, float y2, float z2, float u2, float v2,
+                           float x3, float y3, float z3, float u3, float v3,
+                           const unsigned *texture, unsigned width, unsigned height,
+                           unsigned flags, const float *transform,
+                           const unsigned *mask);
+void fillPackedTerrainMeshList(int head,
+                               const unsigned *p0, const unsigned *p1,
+                               const int *next, unsigned mesh_limit,
+                               const float *config,
+                               const unsigned **top_textures,
+                               const unsigned **bottom_textures,
+                               const unsigned **side_textures,
+                               const float *transform);
+void renderStats(unsigned enabled);
+unsigned renderStat(unsigned index);
+
+#endif

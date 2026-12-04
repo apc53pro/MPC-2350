@@ -1,3 +1,9 @@
+/* SRAM placement hints are NARM-only; host fixtures compile this file too. */
+#ifndef __NARM__
+#ifndef __prefer_sram
+#define __prefer_sram
+#endif
+#endif
 /*
  * Minecraft 1.0 World/ChunkProvider read-only bootstrap for NARM.
  *
@@ -17,6 +23,18 @@
 #define MC_RUNTIME_ERR_TRACE -43
 
 void mc_render_static_world_wait(struct MCWorldInfo *world);
+#ifdef MC10_WORLD_EDIT
+void mc_save_capture_level(int data,int player);
+void mc_save_capture_chunk(int slot,int level);
+void mc_items_reset(void);
+void mc_tiles_reset(void);
+void mc_save_capture_empty(int slot);
+void mc_pop_begin_world(struct MCWorldInfo *world);
+int mc_pop_generate(int cx,int cz,char *blocks,char *metadata,char *sky,char *blocklight,char *height);
+void mc_pop_mark_generated(int slot);
+void mc_pop_after_load(int cx,int cz);
+int mc_edit_take_render(void);
+#endif
 
 struct MCWorldRuntime {
     struct MCWorldInfo *info;
@@ -68,6 +86,9 @@ struct MCResidentChunk {
 struct MCPlayerState mc_runtime_player;
 struct MCWorldRuntime mc_runtime_world;
 struct MCResidentChunk mc_runtime_chunks[MC_RUNTIME_CHUNKS];
+#ifdef MC10_WORLD_EDIT
+void mc_pop_bind(struct MCResidentChunk *r,char *blocks,char *metadata,char *sky,char *blocklight,char *height,int cx,int cz);
+#endif
 char mc_runtime_blocks[MC_RUNTIME_CHUNKS * MC_CHUNK_BLOCK_COUNT];
 char mc_runtime_metadata[MC_RUNTIME_CHUNKS * MC_CHUNK_NIBBLE_BYTES];
 char mc_runtime_skylight[MC_RUNTIME_CHUNKS * MC_CHUNK_NIBBLE_BYTES];
@@ -172,6 +193,9 @@ int mc_runtime_load_player(struct MCWorldInfo *world)
     }
     if (result < 0) return MC_RUNTIME_ERR_LEVEL;
     player = mc_nbt_compound_find(data, "Player");
+#ifdef MC10_WORLD_EDIT
+    mc_save_capture_level(data, player >= 0 && mc_nbt_tags[player].type == MC_NBT_COMPOUND ? player : -1);
+#endif
     if (player < 0) return MC_RUNTIME_OK;
     if (mc_nbt_tags[player].type != MC_NBT_COMPOUND)
         return MC_RUNTIME_ERR_PLAYER;
@@ -221,14 +245,22 @@ int mc_runtime_load_player(struct MCWorldInfo *world)
     return MC_RUNTIME_OK;
 }
 
-struct MCResidentChunk *mc_runtime_find_chunk(int chunk_x, int chunk_z)
+/* Neighbour lookups come in runs within one chunk: try the last hit first.
+ * The state and position are rechecked, so a reused slot never matches. */
+int mc_runtime_find_last;
+__prefer_sram struct MCResidentChunk *mc_runtime_find_chunk(int chunk_x, int chunk_z)
 {
     int i;
+    struct MCResidentChunk *resident = &mc_runtime_chunks[mc_runtime_find_last];
+    if (resident->state == 1 && resident->chunk.x_position == chunk_x &&
+        resident->chunk.z_position == chunk_z) return resident;
     for (i = 0; i < MC_RUNTIME_CHUNKS; i = i + 1)
-        if (mc_runtime_chunks[i].state == 1 &&
-            mc_chunk_is_at_location(&mc_runtime_chunks[i].chunk,
-                                    chunk_x, chunk_z))
-            return &mc_runtime_chunks[i];
+    {
+        resident = &mc_runtime_chunks[i];
+        if (resident->state == 1 && resident->chunk.x_position == chunk_x &&
+            resident->chunk.z_position == chunk_z)
+        { mc_runtime_find_last = i; return resident; }
+    }
     return 0;
 }
 
@@ -237,7 +269,7 @@ int mc_runtime_chunk_exists(int chunk_x, int chunk_z)
     return mc_runtime_find_chunk(chunk_x, chunk_z) != 0;
 }
 
-int mc_runtime_try_get_block(int x, int y, int z, uint *value)
+__prefer_sram int mc_runtime_try_get_block(int x, int y, int z, uint *value)
 {
     struct MCResidentChunk *resident;
     *value = 0;
@@ -250,7 +282,7 @@ int mc_runtime_try_get_block(int x, int y, int z, uint *value)
     return 1;
 }
 
-int mc_runtime_try_get_metadata(int x, int y, int z, uint *value)
+__prefer_sram int mc_runtime_try_get_metadata(int x, int y, int z, uint *value)
 {
     struct MCResidentChunk *resident;
     *value = 0;
@@ -264,7 +296,7 @@ int mc_runtime_try_get_metadata(int x, int y, int z, uint *value)
     return 1;
 }
 
-int mc_runtime_try_get_height(int x, int z, uint *value)
+__prefer_sram int mc_runtime_try_get_height(int x, int z, uint *value)
 {
     struct MCResidentChunk *resident;
     *value = 0;
@@ -277,7 +309,7 @@ int mc_runtime_try_get_height(int x, int z, uint *value)
     return 1;
 }
 
-int mc_runtime_try_get_saved_light(int sky, int x, int y, int z, uint *value)
+__prefer_sram int mc_runtime_try_get_saved_light(int sky, int x, int y, int z, uint *value)
 {
     struct MCResidentChunk *resident;
     *value = sky ? 15 : 0;
@@ -358,11 +390,17 @@ int mc_runtime_bootstrap(struct MCWorldInfo *world)
     int index = 0;
     int result;
     struct MCResidentChunk *resident;
+    int generated = 0;
 #ifdef MC10_STARTUP_DIAGNOSTIC
     if(!mc_startup_checkpoint("bootstrap_enter",0))return MC_RUNTIME_ERR_TRACE;
 #endif
     result = mc_runtime_init_world(world);
     if (result < 0) return result;
+#ifdef MC10_WORLD_EDIT
+    mc_items_reset(); /* chunk loads below restore saved item entities */
+    mc_tiles_reset(); /* and their chests and furnaces */
+    mc_pop_begin_world(world); /* ChunkProviderGenerate for missing chunks */
+#endif
     result = mc_runtime_load_player(world);
 #ifdef MC10_STARTUP_DIAGNOSTIC
     if(!mc_startup_checkpoint("player_loaded",result))return MC_RUNTIME_ERR_TRACE;
@@ -415,6 +453,27 @@ int mc_runtime_bootstrap(struct MCWorldInfo *world)
 #ifdef MC10_STARTUP_DIAGNOSTIC
             if(!mc_startup_checkpoint("chunk_load_return",resident->status))return MC_RUNTIME_ERR_TRACE;
 #endif
+#ifdef MC10_WORLD_EDIT
+            /* ChunkProvider.loadChunk: a chunk not on disk is generated. */
+            generated = 0;
+            if (resident->status == MC_REGION_ERR_MISSING &&
+                mc_pop_generate(mc_runtime_center_x + dx, mc_runtime_center_z + dz,
+                    &mc_runtime_blocks[index * MC_CHUNK_BLOCK_COUNT],
+                    &mc_runtime_metadata[index * MC_CHUNK_NIBBLE_BYTES],
+                    &mc_runtime_skylight[index * MC_CHUNK_NIBBLE_BYTES],
+                    &mc_runtime_blocklight[index * MC_CHUNK_NIBBLE_BYTES],
+                    &mc_runtime_heightmap[index * 256]))
+            {
+                mc_pop_bind(resident,
+                    &mc_runtime_blocks[index * MC_CHUNK_BLOCK_COUNT],
+                    &mc_runtime_metadata[index * MC_CHUNK_NIBBLE_BYTES],
+                    &mc_runtime_skylight[index * MC_CHUNK_NIBBLE_BYTES],
+                    &mc_runtime_blocklight[index * MC_CHUNK_NIBBLE_BYTES],
+                    &mc_runtime_heightmap[index * 256],
+                    mc_runtime_center_x + dx, mc_runtime_center_z + dz);
+                resident->status = MC_REGION_OK; generated = 1;
+            }
+#endif
             if (resident->status == MC_REGION_OK)
             {
                 resident->state = 1;
@@ -422,6 +481,11 @@ int mc_runtime_bootstrap(struct MCWorldInfo *world)
                 resident->relocated = mc_region_relocated;
                 resident->timestamp = mc_region_timestamp;
                 resident->raw_bytes = mc_region_raw_bytes;
+#ifdef MC10_WORLD_EDIT
+                if (generated) { mc_save_capture_empty(index); mc_pop_mark_generated(index); }
+                else mc_save_capture_chunk(index, mc_region_level);
+                mc_pop_after_load(mc_runtime_center_x + dx, mc_runtime_center_z + dz);
+#endif
                 mc_runtime_loaded = mc_runtime_loaded + 1;
                 mc_runtime_entities = mc_runtime_entities +
                                       resident->chunk.entity_count;
@@ -444,6 +508,9 @@ int mc_runtime_bootstrap(struct MCWorldInfo *world)
         }
 #ifdef MC10_STARTUP_DIAGNOSTIC
     if(!mc_startup_checkpoint("verify_access_begin",mc_runtime_loaded))return MC_RUNTIME_ERR_TRACE;
+#endif
+#ifdef MC10_WORLD_EDIT
+    mc_edit_take_render(); /* the first rebuild covers every slot */
 #endif
     mc_runtime_access_ok = mc_runtime_verify_access();
 #ifdef MC10_STARTUP_DIAGNOSTIC
@@ -500,13 +567,15 @@ void mc_runtime_draw_grid(void)
     mc_menu_draw_string("resident chunks", 220, 137, 0xa0a0a0);
 }
 
+/* Minecraft.startWorld: a new world preloads under "Generating level". */
+int mc_runtime_new_world;
 void mc_runtime_draw_loading(struct MCWorldInfo *world, int loaded)
 {
 #ifdef MC10_PLAYER_FOUNDATION
     /* LoadingScreenRenderer's original layout at this port's 320x240 size.
      * Keep this image during cache preparation; no separate debug stage. */
     mc_options_draw_background();
-    mc_menu_draw_centered_string("Loading level",160,100,0xffffff);
+    mc_menu_draw_centered_string(mc_runtime_new_world?"Generating level":"Loading level",160,100,0xffffff);
     mc_menu_draw_centered_string("Building terrain",160,124,0xffffff);
     narm_half_fill_rect(110,136,209,137,mc_menu_rgb888_to_rgb332(0x808080));
     if(loaded>0)narm_half_fill_rect(110,136,109+loaded*100/9,137,mc_menu_rgb888_to_rgb332(0x80ff80));

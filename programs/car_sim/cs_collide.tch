@@ -1,0 +1,576 @@
+#ifndef CS_COLLIDE_TCH
+#define CS_COLLIDE_TCH
+
+// Collisions between cars and walls, sleeping, and the step of all cars.
+// Plain C: the host tests compile it.
+//
+// Each car's body is a box (CS_BOX_*) with 30 sample points: its corners,
+// edge midpoints, face centres and two more points along each side, pulled
+// 5% in across the car so that two cars meeting exactly square still have
+// points strictly inside each other's box. A point of one body
+// inside another box is a contact whose normal is the nearest face of that
+// box. Contacts are resolved with impulses: restitution only above 1.5 m/s,
+// Coulomb friction, both bodies' mass and inertia (a wall is immovable),
+// then the deepest penetration is pushed out. At 240 Hz a car moves at most
+// 0.3 m per step, less than half a wall's or car's thickness. At 120 Hz a
+// fast car moves farther than half a wall's 1 m thickness, so a point can
+// land past the wall's mid-plane, where the nearest face is the far one (or
+// near the 1.2 m wall's top, which launches the car over): a wall contact
+// therefore pushes a point back out through the face it entered by, found
+// from where it was before the step (cs_wall_depth). Two cars do the
+// same, each point seen from the other car.
+//
+// With WHEEL CONTACT = SHAPE the tyres collide too (a steered front wheel
+// sticks out past the body box): each tyre against each nearby wall and the
+// other car's body box, as a rigid contact at the tyre's deepest point. The
+// impulse acts on the car like any other, and its moment about the axle turns
+// the wheel: friction against a wall is friction of the tread, which may be
+// rolling.
+//
+// A car nobody drives falls asleep after a second at rest and costs nothing
+// until a contact wakes it.
+
+#define CS_BOX_HX 0.92f
+#define CS_BOX_HY 0.59f
+#define CS_BOX_HZ 2.07f
+#define CS_BOX_Y 0.21f            // box centre above the centre of mass
+#define CS_BOX_POINTS 30
+#define CS_WALL_MU 0.50f
+#define CS_CAR_MU 0.35f
+#define CS_RESTITUTION 0.15f
+#define CS_MAX_WALLS 8
+
+float csBoxPoint[CS_BOX_POINTS * 3];
+
+int csWallCount;
+float csWallCentre[CS_MAX_WALLS * 3];
+float csWallHalf[CS_MAX_WALLS * 3];
+float csWallRot[CS_MAX_WALLS * 9];    // columns: local x, y, z axes
+float csWallRadius[CS_MAX_WALLS];     // bounding sphere radius
+uint csWallColour[CS_MAX_WALLS];
+
+int csActive;                         // the driven car
+
+void cs_wall_add(float x, float z, float hx, float hy, float hz, float yaw, uint colour) {
+    if (csWallCount >= CS_MAX_WALLS) return;
+    int w = csWallCount++;
+    float c = cs_sin_slow(yaw + 1.5707963f), s = cs_sin_slow(yaw);
+    float *r = &csWallRot[w * 9];
+    // Columns: x = (c, 0, -s), y = (0, 1, 0), z = (s, 0, c).
+    r[0] = c;    r[1] = 0.0f; r[2] = s;
+    r[3] = 0.0f; r[4] = 1.0f; r[5] = 0.0f;
+    r[6] = -s;   r[7] = 0.0f; r[8] = c;
+    csWallCentre[w * 3] = x; csWallCentre[w * 3 + 1] = hy; csWallCentre[w * 3 + 2] = z;
+    csWallHalf[w * 3] = hx; csWallHalf[w * 3 + 1] = hy; csWallHalf[w * 3 + 2] = hz;
+    csWallRadius[w] = sqrtf(hx * hx + hy * hy + hz * hz);
+    csWallColour[w] = colour;
+}
+
+// The crash-test area west of the features (teleport 9): a long wall to
+// scrape along, a head-on wall at the end of a 100 m run-up, an angled wall
+// and a block. Walls stand on the flat baseplate.
+void cs_walls_init() {
+    csWallCount = 0;
+    cs_wall_add(-100.0f, 10.0f, 0.5f, 0.6f, 40.0f, 0.0f, 0xa8acb0u);     // long wall
+    cs_wall_add(-112.0f, 62.0f, 14.0f, 0.6f, 0.5f, 0.0f, 0xa8acb0u);     // head-on wall
+    cs_wall_add(-126.0f, 22.0f, 0.5f, 0.6f, 10.0f, 0.5f, 0xa8acb0u);     // angled wall
+    cs_wall_add(-120.0f, -4.0f, 1.0f, 0.5f, 1.0f, 0.3f, 0x20c0e0u);      // block
+    int k = 0;
+    for (int ix = -1; ix <= 1; ++ix)
+        for (int iy = -1; iy <= 1; ++iy)
+            for (int iz = -1; iz <= 1; ++iz) {
+                int zeros = (ix == 0) + (iy == 0) + (iz == 0);
+                if (zeros > 2) continue;      // corners, edge midpoints, face centres
+                csBoxPoint[k * 3] = (float)ix * CS_BOX_HX * 0.95f;
+                csBoxPoint[k * 3 + 1] = (float)iy * CS_BOX_HY * 0.95f + CS_BOX_Y;
+                csBoxPoint[k * 3 + 2] = (float)iz * CS_BOX_HZ;
+                ++k;
+            }
+    // Two more points along each side at mid height, for scraping.
+    for (int sx = -1; sx <= 1; sx += 2)
+        for (int sz = -1; sz <= 1; sz += 2) {
+            csBoxPoint[k * 3] = (float)sx * CS_BOX_HX * 0.95f;
+            csBoxPoint[k * 3 + 1] = CS_BOX_Y;
+            csBoxPoint[k * 3 + 2] = (float)sz * CS_BOX_HZ * 0.5f;
+            ++k;
+        }
+}
+
+// ---- Helpers on an explicit car -------------------------------------------------------
+
+CS_HOT void cs_car_point(const struct CsCar *c, const float *local, float *out) {
+    const float *r = &c->rot[0];
+    out[0] = c->pos[0] + r[0] * local[0] + r[1] * local[1] + r[2] * local[2];
+    out[1] = c->pos[1] + r[3] * local[0] + r[4] * local[1] + r[5] * local[2];
+    out[2] = c->pos[2] + r[6] * local[0] + r[7] * local[1] + r[8] * local[2];
+}
+
+// R I^-1 R^T v for car c.
+CS_HOT void cs_car_inv_inertia(const struct CsCar *c, float *out, const float *v) {
+    const float *r = &c->rot[0];
+    float bx = (r[0] * v[0] + r[3] * v[1] + r[6] * v[2]) / c->ixx;
+    float by = (r[1] * v[0] + r[4] * v[1] + r[7] * v[2]) / c->iyy;
+    float bz = (r[2] * v[0] + r[5] * v[1] + r[8] * v[2]) / c->izz;
+    out[0] = r[0] * bx + r[1] * by + r[2] * bz;
+    out[1] = r[3] * bx + r[4] * by + r[5] * bz;
+    out[2] = r[6] * bx + r[7] * by + r[8] * bz;
+}
+
+// Impulse j (world) at offset r from car c's centre of mass.
+CS_HOT void cs_car_impulse(struct CsCar *c, const float *r, const float *j) {
+    float t[3], dw[3];
+    float im = 1.0f / c->mass;
+    c->vel[0] += j[0] * im; c->vel[1] += j[1] * im; c->vel[2] += j[2] * im;
+    cs_cross3(t, r, j);
+    cs_car_inv_inertia(c, dw, t);
+    c->ang[0] += dw[0]; c->ang[1] += dw[1]; c->ang[2] += dw[2];
+}
+
+// n . ((I^-1 (r x n)) x r): the rotational part of the effective mass.
+CS_HOT float cs_car_angular_k(const struct CsCar *c, const float *r, const float *n) {
+    float t[3], u[3];
+    cs_cross3(t, r, n);
+    cs_car_inv_inertia(c, u, t);
+    cs_cross3(t, u, r);
+    return cs_dot3(n, t);
+}
+
+// Penetration of world point p into a box (centre, axes as matrix columns,
+// half sizes); 0 when outside. Writes the outward normal of the nearest face.
+CS_HOT float cs_box_depth(const float *p, const float *centre, const float *ax, const float *half, float *n) {
+    float dx = p[0] - centre[0], dy = p[1] - centre[1], dz = p[2] - centre[2];
+    float lx = ax[0] * dx + ax[3] * dy + ax[6] * dz;
+    float ly = ax[1] * dx + ax[4] * dy + ax[7] * dz;
+    float lz = ax[2] * dx + ax[5] * dy + ax[8] * dz;
+    float px = half[0] - cs_absf(lx), py = half[1] - cs_absf(ly), pz = half[2] - cs_absf(lz);
+    if (px <= 0.0f || py <= 0.0f || pz <= 0.0f) return 0.0f;
+    int axis = 0;
+    float depth = px, sign = lx < 0.0f ? -1.0f : 1.0f;
+    if (py < depth) { axis = 1; depth = py; sign = ly < 0.0f ? -1.0f : 1.0f; }
+    if (pz < depth) { axis = 2; depth = pz; sign = lz < 0.0f ? -1.0f : 1.0f; }
+    n[0] = ax[axis] * sign; n[1] = ax[3 + axis] * sign; n[2] = ax[6 + axis] * sign;
+    return depth;
+}
+
+// Car c's point local as it was before this step's motion.
+CS_HOT void cs_car_point_prev(const struct CsCar *c, const float *local, float *out) {
+    const float *r = &c->prevRot[0];
+    out[0] = c->prevPos[0] + r[0] * local[0] + r[1] * local[1] + r[2] * local[2];
+    out[1] = c->prevPos[1] + r[3] * local[0] + r[4] * local[1] + r[5] * local[2];
+    out[2] = c->prevPos[2] + r[6] * local[0] + r[7] * local[1] + r[8] * local[2];
+}
+
+// cs_box_depth for a point p that was at prev before the step. A point that
+// was outside the box entered it through the face it crossed last along its
+// path; it is pushed back out through that face, however deep it got. Only a
+// point already inside before the step uses the nearest face. (At 120 Hz a
+// fast car moves up to 0.7 m per step into a wall 1 m thick and 1.2 m tall:
+// the nearest face may then be the far one or the top, which would pass the
+// car through or launch it over.)
+CS_HOT float cs_wall_depth(const float *p, const float *prev, const float *centre, const float *ax,
+                           const float *half, float *n) {
+    float d = cs_box_depth(p, centre, ax, half, n);
+    if (d <= 0.0f) return 0.0f;
+    int entry = -1;
+    float latest = -1.0f, side = 0.0f, depth = 0.0f;
+    for (int k = 0; k < 3; ++k) {
+        float l = ax[k] * (p[0] - centre[0]) + ax[3 + k] * (p[1] - centre[1]) + ax[6 + k] * (p[2] - centre[2]);
+        float lp = ax[k] * (prev[0] - centre[0]) + ax[3 + k] * (prev[1] - centre[1]) + ax[6 + k] * (prev[2] - centre[2]);
+        float s = lp < 0.0f ? -1.0f : 1.0f;
+        float out = s * lp - half[k];          // how far outside face s of axis k the point was
+        if (out <= 0.0f) continue;
+        float t = out / (s * lp - s * l);      // fraction of the path at which it crossed that face
+        if (t > latest) { latest = t; entry = k; side = s; depth = half[k] - s * l; }
+    }
+    if (entry < 0) return d;                   // inside before the step too
+    n[0] = ax[entry] * side; n[1] = ax[3 + entry] * side; n[2] = ax[6 + entry] * side;
+    return depth;
+}
+
+// Resolves a contact at world point p with normal n pointing towards car a
+// (away from car b, or from a wall when b is 0).
+CS_HOT void cs_contact(struct CsCar *a, struct CsCar *b, const float *p, const float *n, float mu) {
+    float ra[3], rb[3], va[3], vr[3];
+    ra[0] = p[0] - a->pos[0]; ra[1] = p[1] - a->pos[1]; ra[2] = p[2] - a->pos[2];
+    cs_cross3(va, &a->ang[0], ra);
+    vr[0] = a->vel[0] + va[0]; vr[1] = a->vel[1] + va[1]; vr[2] = a->vel[2] + va[2];
+    float k = 1.0f / a->mass + cs_car_angular_k(a, ra, n);
+    if (b) {
+        float vb[3];
+        rb[0] = p[0] - b->pos[0]; rb[1] = p[1] - b->pos[1]; rb[2] = p[2] - b->pos[2];
+        cs_cross3(vb, &b->ang[0], rb);
+        vr[0] -= b->vel[0] + vb[0]; vr[1] -= b->vel[1] + vb[1]; vr[2] -= b->vel[2] + vb[2];
+        k += 1.0f / b->mass + cs_car_angular_k(b, rb, n);
+    }
+    float vn = cs_dot3(vr, n);
+    if (vn >= 0.0f) return;                       // already separating
+    float e = vn < -1.5f ? CS_RESTITUTION : 0.0f;
+    float jn = -(1.0f + e) * vn / k;
+    // Friction against the sliding direction, within mu * jn.
+    float vt[3], t[3], jt = 0.0f;
+    vt[0] = vr[0] - n[0] * vn; vt[1] = vr[1] - n[1] * vn; vt[2] = vr[2] - n[2] * vn;
+    float vtl = sqrtf(cs_dot3(vt, vt));
+    if (vtl > a->scrape) a->scrape = vtl;
+    if (b && vtl > b->scrape) b->scrape = vtl;
+    t[0] = 0.0f; t[1] = 0.0f; t[2] = 0.0f;
+    if (vtl > 1e-4f) {
+        t[0] = vt[0] / vtl; t[1] = vt[1] / vtl; t[2] = vt[2] / vtl;
+        float kt = 1.0f / a->mass + cs_car_angular_k(a, ra, t);
+        if (b) kt += 1.0f / b->mass + cs_car_angular_k(b, rb, t);
+        jt = vtl / kt;
+        if (jt > mu * jn) jt = mu * jn;
+    }
+    float j[3];
+    j[0] = n[0] * jn - t[0] * jt; j[1] = n[1] * jn - t[1] * jt; j[2] = n[2] * jn - t[2] * jt;
+    cs_car_impulse(a, ra, j);
+    float dv = jn / a->mass;
+    if (dv > a->impact) a->impact = dv;
+    a->sleeping = 0; a->restTime = 0.0f;
+    if (b) {
+        j[0] = -j[0]; j[1] = -j[1]; j[2] = -j[2];
+        cs_car_impulse(b, rb, j);
+        dv = jn / b->mass;
+        if (dv > b->impact) b->impact = dv;
+        b->sleeping = 0; b->restTime = 0.0f;
+    }
+}
+
+// The body box of car c: centre and half sizes; its axes are c->rot.
+CS_HOT void cs_car_box(const struct CsCar *c, float *centre) {
+    float local[3];
+    local[0] = 0.0f; local[1] = CS_BOX_Y; local[2] = 0.0f;
+    cs_car_point(c, local, centre);
+}
+
+float csBoxHalf[3] = { CS_BOX_HX, CS_BOX_HY, CS_BOX_HZ };
+
+// ---- Tyres against boxes ----------------------------------------------------------------
+
+#define CS_TYRE_WALL_MU 0.9f      // rubber on concrete or on a car body
+#define CS_TYRE_RESTITUTION 0.2f
+#define CS_TYRE_BOUND 0.327f      // radius of a sphere around the tyre
+
+// Tyre w of car c as the queries take it: centre and axle (world). The wheel
+// stands where its spring left it (fully drooped in the air).
+CS_HOT void cs_tyre_pose(const struct CsCar *c, int w, float *tyre) {
+    float local[3], axle[3];
+    float comp = c->comp[w] > 0.0f ? c->comp[w] : 0.0f;
+    local[0] = csWheelPos[w * 3];
+    local[1] = CS_MOUNT_Y - (c->rest[w] - comp);   // c's own spring (csC may be another car)
+    local[2] = csWheelPos[w * 3 + 2];
+    cs_car_point(c, local, tyre);
+    float st = c->steerTan[w];
+    float ic = 1.0f / sqrtf(1.0f + st * st);
+    axle[0] = ic; axle[1] = 0.0f; axle[2] = -st * ic;
+    const float *r = &c->rot[0];
+    tyre[3] = r[0] * axle[0] + r[1] * axle[1] + r[2] * axle[2];
+    tyre[4] = r[3] * axle[0] + r[4] * axle[1] + r[5] * axle[2];
+    tyre[5] = r[6] * axle[0] + r[7] * axle[1] + r[8] * axle[2];
+}
+
+// Contact of a tyre with a box (centre, axes as matrix columns, half sizes).
+// Returns the penetration depth, or 0 if they do not touch. GJK decides
+// exactly whether they overlap; the normal (from the box towards the tyre) is
+// then the axis of least overlap among the box's faces and the tyre's axle,
+// and the contact point the tyre's deepest point, kept inside the box.
+CS_HOT float cs_tyre_box(const float *tyre, const float *centre, const float *rot, const float *half,
+                         float *n, float *p) {
+    float rel[3], local[6];
+    rel[0] = centre[0] - tyre[0]; rel[1] = centre[1] - tyre[1]; rel[2] = centre[2] - tyre[2];
+    float reach = CS_TYRE_BOUND + sqrtf(half[0] * half[0] + half[1] * half[1] + half[2] * half[2]);
+    if (cs_dot3(rel, rel) > reach * reach) return 0.0f;
+    // Relative to the tyre's centre.
+    local[0] = 0.0f; local[1] = 0.0f; local[2] = 0.0f;
+    local[3] = tyre[3]; local[4] = tyre[4]; local[5] = tyre[5];
+    csShapeKind = CS_SHAPE_BOX;
+    csShape[0] = rel[0]; csShape[1] = rel[1]; csShape[2] = rel[2];
+    for (int k = 0; k < 9; ++k) csShape[3 + k] = rot[k];
+    csShape[12] = half[0]; csShape[13] = half[1]; csShape[14] = half[2];
+    float probe[3];
+    probe[0] = 0.0f; probe[1] = 1.0f; probe[2] = 0.0f;
+    if (cs_gjk_cast(local, probe, 0.0f) < 0.0f) return 0.0f;
+    float best = 3.4e38f, u[3], nn[3];
+    for (int axis = 0; axis < 4; ++axis) {
+        float boxExtent;
+        if (axis < 3) {
+            u[0] = rot[axis]; u[1] = rot[3 + axis]; u[2] = rot[6 + axis];
+            boxExtent = half[axis];
+        } else {
+            u[0] = tyre[3]; u[1] = tyre[4]; u[2] = tyre[5];
+            boxExtent = 0.0f;
+            for (int k = 0; k < 3; ++k)
+                boxExtent += half[k] * cs_absf(rot[k] * u[0] + rot[3 + k] * u[1] + rot[6 + k] * u[2]);
+        }
+        // From the box towards the tyre.
+        float side = cs_dot3(rel, u) > 0.0f ? -1.0f : 1.0f;
+        nn[0] = u[0] * side; nn[1] = u[1] * side; nn[2] = u[2] * side;
+        float depth = cs_dot3(rel, nn) + boxExtent + cs_tyre_extent(&tyre[3], nn);
+        if (depth < best) { best = depth; n[0] = nn[0]; n[1] = nn[1]; n[2] = nn[2]; }
+    }
+    if (best <= 0.0f) return 0.0f;
+    float neg[3], deep[3];
+    neg[0] = -n[0]; neg[1] = -n[1]; neg[2] = -n[2];
+    cs_tyre_support(local, neg, deep);
+    // Keep the point inside the box (in its frame), then back to world.
+    float dx = deep[0] - rel[0], dy = deep[1] - rel[1], dz = deep[2] - rel[2];
+    for (int k = 0; k < 3; ++k) {
+        float l = rot[k] * dx + rot[3 + k] * dy + rot[6 + k] * dz;
+        l = cs_clampf(l, -half[k], half[k]);
+        deep[k] = l;
+    }
+    for (int k = 0; k < 3; ++k)
+        p[k] = centre[k] + rot[k * 3] * deep[0] + rot[k * 3 + 1] * deep[1] + rot[k * 3 + 2] * deep[2];
+    return best;
+}
+
+// Effective inverse mass of car c's tyre w at the contact (offset ra from the
+// centre of mass, rw from the wheel centre) along direction e: the car, and
+// the wheel spinning on its axle.
+CS_HOT float cs_tyre_k(const struct CsCar *c, const float *ra, const float *rw, const float *axle, const float *e) {
+    float t[3];
+    cs_cross3(t, rw, e);
+    float s = cs_dot3(t, axle);
+    return 1.0f / c->mass + cs_car_angular_k(c, ra, e) + s * s / CS_WHEEL_INERTIA;
+}
+
+// Rigid contact of car a's tyre w (pose tyre) at p with normal n (towards a),
+// against a wall (b = 0) or car b's body.
+CS_HOT void cs_tyre_contact(struct CsCar *a, int w, const float *tyre, struct CsCar *b,
+                            const float *p, const float *n, float mu) {
+    const float *axle = &tyre[3];
+    float ra[3], rw[3], rb[3], vr[3], t[3];
+    for (int k = 0; k < 3; ++k) { ra[k] = p[k] - a->pos[k]; rw[k] = p[k] - tyre[k]; }
+    // The tread point: the car's motion plus the wheel's spin.
+    cs_cross3(vr, &a->ang[0], ra);
+    cs_cross3(t, axle, rw);
+    float spin = a->wheelSpin[w];
+    for (int k = 0; k < 3; ++k) vr[k] += a->vel[k] + spin * t[k];
+    if (b) {
+        float vb[3];
+        for (int k = 0; k < 3; ++k) rb[k] = p[k] - b->pos[k];
+        cs_cross3(vb, &b->ang[0], rb);
+        for (int k = 0; k < 3; ++k) vr[k] -= b->vel[k] + vb[k];
+    }
+    float vn = cs_dot3(vr, n);
+    if (vn >= 0.0f) return;
+    float kn = cs_tyre_k(a, ra, rw, axle, n);
+    if (b) kn += 1.0f / b->mass + cs_car_angular_k(b, rb, n);
+    float e = vn < -1.5f ? CS_TYRE_RESTITUTION : 0.0f;
+    float jn = -(1.0f + e) * vn / kn;
+    float vt[3], dir[3], jt = 0.0f;
+    for (int k = 0; k < 3; ++k) vt[k] = vr[k] - n[k] * vn;
+    float vtl = sqrtf(cs_dot3(vt, vt));
+    if (vtl > a->scrape) a->scrape = vtl;
+    if (b && vtl > b->scrape) b->scrape = vtl;
+    dir[0] = 0.0f; dir[1] = 0.0f; dir[2] = 0.0f;
+    if (vtl > 1e-4f) {
+        for (int k = 0; k < 3; ++k) dir[k] = vt[k] / vtl;
+        float kt = cs_tyre_k(a, ra, rw, axle, dir);
+        if (b) kt += 1.0f / b->mass + cs_car_angular_k(b, rb, dir);
+        jt = vtl / kt;
+        if (jt > mu * jn) jt = mu * jn;
+    }
+    float j[3];
+    for (int k = 0; k < 3; ++k) j[k] = n[k] * jn - dir[k] * jt;
+    cs_car_impulse(a, ra, j);
+    cs_cross3(t, rw, j);
+    a->wheelSpin[w] += cs_dot3(t, axle) / CS_WHEEL_INERTIA;
+    float dv = jn / a->mass;
+    if (dv > a->impact) a->impact = dv;
+    a->sleeping = 0; a->restTime = 0.0f;
+    if (b) {
+        j[0] = -j[0]; j[1] = -j[1]; j[2] = -j[2];
+        cs_car_impulse(b, rb, j);
+        dv = jn / b->mass;
+        if (dv > b->impact) b->impact = dv;
+        b->sleeping = 0; b->restTime = 0.0f;
+    }
+}
+
+// Car a's tyres against a box (b: the box's car, or 0 for a wall). Keeps the
+// deepest contact in *push and pn (pn towards a when flip is 0, towards the
+// box when flip is 1).
+CS_HOT void cs_tyres_box(struct CsCar *a, struct CsCar *b, const float *centre, const float *rot,
+                         const float *half, float mu, float *push, float *pn, int flip) {
+    float tyre[6], n[3], p[3];
+    for (int w = 0; w < 4; ++w) {
+        cs_tyre_pose(a, w, tyre);
+        float d = cs_tyre_box(tyre, centre, rot, half, n, p);
+        if (d <= 0.0f) continue;
+        cs_tyre_contact(a, w, tyre, b, p, n, mu);
+        if (d > *push) {
+            *push = d;
+            float s = flip ? -1.0f : 1.0f;
+            pn[0] = n[0] * s; pn[1] = n[1] * s; pn[2] = n[2] * s;
+        }
+    }
+}
+
+// Car a against every wall near it.
+CS_HOT void cs_collide_walls(struct CsCar *a) {
+    float n[3], p[3], push = 0.0f, pn[3];
+    for (int w = 0; w < csWallCount; ++w) {
+        const float *c = &csWallCentre[w * 3], *r = &csWallRot[w * 9], *h = &csWallHalf[w * 3];
+        // Quick test in the wall's frame: is the car within 2.4 m of its box?
+        float dx = a->pos[0] - c[0], dz = a->pos[2] - c[2];
+        float lx = r[0] * dx + r[6] * dz, lz = r[2] * dx + r[8] * dz;
+        if (cs_absf(lx) > h[0] + 2.4f || cs_absf(lz) > h[2] + 2.4f) continue;
+        for (int i = 0; i < CS_BOX_POINTS; ++i) {
+            cs_car_point(a, &csBoxPoint[i * 3], p);
+            float d = cs_box_depth(p, c, &csWallRot[w * 9], &csWallHalf[w * 3], n);
+            if (d <= 0.0f) continue;
+            float q[3];
+            cs_car_point_prev(a, &csBoxPoint[i * 3], q);
+            d = cs_wall_depth(p, q, c, &csWallRot[w * 9], &csWallHalf[w * 3], n);
+            cs_contact(a, 0, p, n, CS_WALL_MU);
+            if (d > push) { push = d; pn[0] = n[0]; pn[1] = n[1]; pn[2] = n[2]; }
+        }
+        if (csWheelShape) cs_tyres_box(a, 0, c, r, h, CS_TYRE_WALL_MU, &push, &pn[0], 0);
+    }
+    if (push > 0.0f) {
+        a->pos[0] += pn[0] * push * 0.8f; a->pos[1] += pn[1] * push * 0.8f; a->pos[2] += pn[2] * push * 0.8f;
+    }
+}
+
+// Car a's point local, as it was before this step as seen from car b, given
+// in b's frame of now.
+CS_HOT void cs_point_prev_from(const struct CsCar *a, const float *local, const struct CsCar *b, float *out) {
+    float q[3], l[3];
+    cs_car_point_prev(a, local, q);
+    q[0] -= b->prevPos[0]; q[1] -= b->prevPos[1]; q[2] -= b->prevPos[2];
+    for (int k = 0; k < 3; ++k)
+        l[k] = b->prevRot[k] * q[0] + b->prevRot[3 + k] * q[1] + b->prevRot[6 + k] * q[2];
+    cs_car_point(b, l, out);
+}
+
+// Cars a and b against each other: points of each inside the other's box.
+CS_HOT void cs_collide_cars(struct CsCar *a, struct CsCar *b) {
+    float dx = a->pos[0] - b->pos[0], dy = a->pos[1] - b->pos[1], dz = a->pos[2] - b->pos[2];
+    if (dx * dx + dy * dy + dz * dz > 5.0f * 5.0f) return;
+    float ca[3], cb[3], n[3], p[3], push = 0.0f, pn[3];
+    cs_car_box(a, ca);
+    cs_car_box(b, cb);
+    for (int i = 0; i < CS_BOX_POINTS; ++i) {
+        // A point of a inside b: the normal points out of b, towards a.
+        cs_car_point(a, &csBoxPoint[i * 3], p);
+        float d = cs_box_depth(p, cb, &b->rot[0], csBoxHalf, n), q[3];
+        if (d > 0.0f) {
+            cs_point_prev_from(a, &csBoxPoint[i * 3], b, q);
+            d = cs_wall_depth(p, q, cb, &b->rot[0], csBoxHalf, n);
+            cs_contact(a, b, p, n, CS_CAR_MU);
+            if (d > push) { push = d; pn[0] = n[0]; pn[1] = n[1]; pn[2] = n[2]; }
+        }
+        // A point of b inside a: the normal points out of a, so flip it.
+        cs_car_point(b, &csBoxPoint[i * 3], p);
+        d = cs_box_depth(p, ca, &a->rot[0], csBoxHalf, n);
+        if (d > 0.0f) {
+            cs_point_prev_from(b, &csBoxPoint[i * 3], a, q);
+            d = cs_wall_depth(p, q, ca, &a->rot[0], csBoxHalf, n);
+            n[0] = -n[0]; n[1] = -n[1]; n[2] = -n[2];
+            cs_contact(a, b, p, n, CS_CAR_MU);
+            if (d > push) { push = d; pn[0] = n[0]; pn[1] = n[1]; pn[2] = n[2]; }
+        }
+    }
+    if (csWheelShape) {
+        // a's tyres against b's body, and b's tyres against a's body.
+        cs_tyres_box(a, b, cb, &b->rot[0], csBoxHalf, CS_TYRE_WALL_MU, &push, &pn[0], 0);
+        cs_tyres_box(b, a, ca, &a->rot[0], csBoxHalf, CS_TYRE_WALL_MU, &push, &pn[0], 1);
+    }
+    if (push > 0.0f) {
+        float h = push * 0.4f;
+        a->pos[0] += pn[0] * h; a->pos[1] += pn[1] * h; a->pos[2] += pn[2] * h;
+        b->pos[0] -= pn[0] * h; b->pos[1] -= pn[1] * h; b->pos[2] -= pn[2] * h;
+    }
+}
+
+// Nobody drives car c: pedals, steering and starter released. Its gear,
+// ignition, engine and handbrake stay as they are.
+void cs_park(struct CsCar *c) {
+    c->inThrottle = 0.0f; c->inBrake = 0.0f; c->inSteer = 0.0f;
+    cs_engine_key_cancel(c);
+}
+
+// Car c's engine is off and stopped, the gearbox in neutral.
+void cs_engine_off(struct CsCar *c) {
+    cs_select_gear(c, CS_GEAR_N);
+    c->ignition = 0;
+    c->firing = 0;
+    cs_engine_key_cancel(c);
+    c->engineRpm = 0.0f;
+}
+
+// Moves the current car like cs_car_reset, but keeps its gear, ignition and
+// engine speed. Its clutch is open if the engine fires; a dead engine in gear
+// stops with the car.
+void cs_car_move(float x, float z, float dx, float dz) {
+    struct CsCar *c = csC;
+    int gear = c->gear, ignition = c->ignition, firing = c->firing, phase = c->keyPhase;
+    float rpm = c->engineRpm, keyTime = c->keyTime;
+    cs_car_reset(x, z, dx, dz);
+    c->gear = gear;
+    c->ignition = ignition;
+    c->firing = firing;
+    c->keyPhase = phase;
+    c->keyTime = keyTime;
+    c->engineRpm = firing || gear == CS_GEAR_N ? rpm : 0.0f;
+}
+
+// Whether nothing changes in car c's engine while it stands: stopped, or
+// idling steadily (no net torque) and not joined to the wheels.
+CS_HOT int cs_engine_steady(struct CsCar *c) {
+    if (!c->firing) return c->engineRpm < 1.0f;
+    return c->clutchCap == 0.0f && cs_absf(c->engineTorque) < 0.2f;
+}
+
+// One physics step of every car, then their collisions. Leaves csC on the
+// driven car.
+CS_HOT void cs_world_step(float dt) {
+    for (int i = 0; i < CS_CARS; ++i) {
+        struct CsCar *c = &csCars[i];
+        c->impact = 0.0f;
+        c->scrape = 0.0f;
+        for (int k = 0; k < 3; ++k) c->prevPos[k] = c->pos[k];
+        for (int k = 0; k < 9; ++k) c->prevRot[k] = c->rot[k];
+        if (i != csActive && c->sleeping) continue;
+        csC = c;
+        cs_car_step(dt);
+        if (i != csActive) {
+            float v2 = cs_dot3(&c->vel[0], &c->vel[0]), w2 = cs_dot3(&c->ang[0], &c->ang[0]);
+            c->restTime = v2 < 0.0025f && w2 < 0.0025f ? c->restTime + dt : 0.0f;
+            if (c->restTime > 1.0f && cs_engine_steady(c)) {
+                c->sleeping = 1;
+                if (!c->firing) c->engineRpm = 0.0f;
+            }
+        } else {
+            c->sleeping = 0;
+        }
+    }
+    for (int i = 0; i < CS_CARS; ++i)
+        if (i == csActive || !csCars[i].sleeping) cs_collide_walls(&csCars[i]);
+    for (int i = 0; i < CS_CARS; ++i)
+        for (int k = i + 1; k < CS_CARS; ++k)
+            if (!csCars[i].sleeping || !csCars[k].sleeping || i == csActive || k == csActive)
+                cs_collide_cars(&csCars[i], &csCars[k]);
+    for (int i = 0; i < CS_CARS; ++i) {
+        struct CsCar *c = &csCars[i];
+        if (c->impact > c->soundImpact) c->soundImpact = c->impact;
+        if (c->scrape > c->soundScrape) c->soundScrape = c->scrape;
+    }
+    csC = &csCars[csActive];
+}
+
+// Wakes every car (after a setup change).
+void cs_wake_all() {
+    for (int i = 0; i < CS_CARS; ++i) { csCars[i].sleeping = 0; csCars[i].restTime = 0.0f; }
+}
+
+// Sets the physics step rate: 240 or 120 (anything else means 240).
+void cs_set_step_rate(int hz) {
+    if (hz != 120) hz = 240;
+    csStepHz = hz;
+    csStep = 1.0f / (float)hz;
+    csStepReset = 1;
+    cs_wake_all();
+}
+
+#endif

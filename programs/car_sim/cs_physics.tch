@@ -1,0 +1,878 @@
+#ifndef CS_PHYSICS_TCH
+#define CS_PHYSICS_TCH
+
+// Vehicle dynamics of car_sim. Plain C (binary32 only, sqrtf the only math
+// call), so tests/physics_test.c runs the same code on the host.
+//
+// Model, per fixed step (CS_STEP seconds):
+//   - Chassis: one 6-DOF rigid body (position, velocity, rotation matrix,
+//     angular velocity) with a diagonal body-frame inertia tensor.
+//     Semi-implicit Euler; the rotation is re-orthonormalized every step.
+//   - Suspension: per wheel a spring, bump/rebound damper, bump stop and an
+//     anti-roll bar per axle. Where the wheel stands comes from one of two
+//     contact models (the WHEEL CONTACT setting, csWheelShape):
+//       ray:   a ray along the body's down axis against the terrain
+//              triangles; the suspension force is the tyre load, along the
+//              ground normal;
+//       shape: the tyre's solid shape cast along the strut (cs_tyre.tch);
+//              the contact normal is the true one (an edge pushes back), and
+//              the load follows from the strut's balance: the spring
+//              carries the part of the contact force along the strut, the
+//              suspension links the rest.
+//   - Tyres: combined slip. Slip ratio and slip angle (as tan) are scaled by
+//     their peak values; one normalized slip vector feeds one force curve
+//     that peaks at 1 and falls to CS_TYRE_FALL when sliding, with load
+//     sensitivity. The force points against the slip vector, so braking
+//     while cornering trades grip like a friction circle.
+//   - Wheel spin: integrated implicitly against the tyre's slip stiffness,
+//     so it stays stable at any load; brakes and rolling resistance are
+//     friction torques that can lock the wheel but never reverse it.
+//   - Drivetrain (cs_drivetrain.tch): the engine as its own spinning mass
+//     (torque curve, rev limiter, engine braking, compression), an invisible
+//     clutch that slips or locks, a manual 6-speed box with reverse, a viscous
+//     limited-slip differential, RWD/FWD/AWD. A locked clutch reflects the
+//     engine inertia to the driven wheels through the current ratio.
+//   - Steering: speed-sensitive lock, rate limited, Ackermann geometry
+//     without trigonometry (steering is carried as tan of the angle).
+//   - Body contacts: 12 hull points with impulse contacts (restitution and
+//     friction) and position correction, for roll-overs and hard landings.
+//   - Aerodynamic drag.
+//
+//   - Driver aids (optional): ABS and traction control, both acting on the
+//     previous step's slip ratios.
+//
+// The CS_ constants below are the defaults. Each car has its own setup
+// (mass, springs, dampers, anti-roll bars, ride height, engine, brakes,
+// grip, steering, driver aids, drivetrain) in struct CsCar, read through the
+// cs* macros on the current car csC; the menu's VEHICLES tab changes it
+// through cs_apply_params().
+//
+// Car coordinates: x right, y up, z forward, origin at the centre of mass.
+
+// The fixed step: STEP RATE on the PHYSICS tab, 240 Hz or 120 Hz
+// (cs_set_step_rate() in cs_collide.tch). csStepReset asks the game loop to
+// drop its leftover time after a change.
+int csStepHz = 240;
+float csStep = 1.0f / 240.0f;
+int csStepReset;
+#define CS_G 9.81f
+#define CS_MASS 1250.0f
+#define CS_IXX 1900.0f            // pitch inertia (about the right axis)
+#define CS_IYY 2100.0f            // yaw
+#define CS_IZZ 520.0f             // roll
+#define CS_WHEELBASE 2.5f
+#define CS_CG_FRONT 1.125f        // centre of mass to front axle (55% front)
+#define CS_CG_REAR 1.375f
+#define CS_HALF_TRACK 0.80f
+#define CS_WHEEL_RADIUS 0.31f
+#define CS_WHEEL_INERTIA 1.1f     // wheel, tyre, brake disc
+#define CS_ENGINE_INERTIA 0.16f
+#define CS_MOUNT_Y (-0.05f)       // suspension top mount, car y
+#define CS_RIDE_WHEEL_Y (-0.19f)  // static wheel centre, car y
+#define CS_SPRING_F 35000.0f
+#define CS_SPRING_R 30000.0f
+#define CS_BUMP_F 2100.0f         // damper, compression (N s/m)
+#define CS_REBOUND_F 3500.0f
+#define CS_BUMP_R 1900.0f
+#define CS_REBOUND_R 3100.0f
+#define CS_ARB_F 14000.0f         // anti-roll bars (N/m of difference)
+#define CS_ARB_R 7000.0f
+#define CS_TRAVEL_UP 0.09f        // wheel travel above static before the bump stop
+#define CS_BUMPSTOP_K 250000.0f
+#define CS_BUMPSTOP_C 6000.0f
+#define CS_TYRE_MU 1.05f
+#define CS_TYRE_LOAD0 3000.0f     // nominal load for load sensitivity
+#define CS_TYRE_LOAD_SENS 0.08f
+#define CS_TYRE_KAPPA 0.11f       // slip ratio at peak force
+#define CS_TYRE_ALPHA 0.15f       // tan(slip angle) at peak force (8.5 deg)
+#define CS_TYRE_FALL 0.78f        // sliding force / peak force
+#define CS_TYRE_VMIN 2.0f         // slip denominators never go below this (m/s)
+#define CS_ROLL_RESIST 0.013f
+#define CS_DRAG_CDA 0.62f         // drag coefficient x frontal area (m^2)
+#define CS_AIR_DENSITY 1.2f
+#define CS_BRAKE_F 1500.0f        // max brake torque per wheel (N m)
+#define CS_BRAKE_R 800.0f
+#define CS_HANDBRAKE 1800.0f
+#define CS_FINAL_DRIVE 3.9f
+#define CS_DRIVELINE_EFF 0.90f
+#define CS_IDLE_RPM 900.0f
+#define CS_REDLINE_RPM 7000.0f
+#define CS_FIRE_RPM 540.0f         // combustion runs at or above this speed
+#define CS_CLUTCH_MAX_TORQUE 200.0f // N m at full capacity (times the torque setup): holds the engine, little more
+#define CS_CLUTCH_PULL_AWAY 1.25f  // capacity per second closing: 0.8 s open to full
+#define CS_CLUTCH_QUICK 6.667f     // after a gear change while moving: 0.15 s
+#define CS_CLUTCH_LOCK_RPM 60.0f   // slip below this may lock
+#define CS_ENGINE_BREAKAWAY 80.0f  // N m: a stopped engine's compression and friction
+#define CS_BREAKAWAY_RPM 5.0f      // below this the friction is a steep viscous term
+#define CS_ENGINE_FRICTION 12.0f   // N m at low speed, once it turns (and for the starter)
+#define CS_STARTER_STALL_TORQUE 80.0f // N m at the engine, at 0 rpm
+#define CS_STARTER_FREE_RPM 800.0f // where the starter's torque reaches 0
+#define CS_RPM_PER_RADS 9.5492966f // 60 / 2 pi
+#define CS_TC_RECOVER 1.0f         // traction control: torque share won back per second
+#define CS_LSD_COUPLING 30.0f     // viscous LSD torque per rad/s of difference
+#define CS_STEER_MAX 0.62f        // tan of the low-speed lock (32 deg)
+#define CS_BODY_MU 0.55f
+#define CS_ANCHOR_K 190000.0f     // static-friction spring per tyre (N/m)
+#define CS_ANCHOR_SPEED 0.2f      // contact speed below which the tyre sticks
+
+#define CS_DRIVE_RWD 0
+#define CS_DRIVE_FWD 1
+#define CS_DRIVE_AWD 2
+
+// Wheels: 0 front left, 1 front right, 2 rear left, 3 rear right.
+float csWheelPos[12] = {
+    -CS_HALF_TRACK, CS_MOUNT_Y, CS_CG_FRONT,
+     CS_HALF_TRACK, CS_MOUNT_Y, CS_CG_FRONT,
+    -CS_HALF_TRACK, CS_MOUNT_Y, -CS_CG_REAR,
+     CS_HALF_TRACK, CS_MOUNT_Y, -CS_CG_REAR
+};
+
+// Hull points for body contacts (car coordinates).
+#define CS_HULL_POINTS 12
+float csHull[CS_HULL_POINTS * 3] = {
+    -0.72f, -0.36f, 1.95f,   0.72f, -0.36f, 1.95f,
+    -0.72f, -0.36f, -1.95f,  0.72f, -0.36f, -1.95f,
+    -0.80f, 0.04f, 2.05f,    0.80f, 0.04f, 2.05f,
+    -0.80f, 0.10f, -2.05f,   0.80f, 0.10f, -2.05f,
+    -0.58f, 0.80f, 0.22f,    0.58f, 0.80f, 0.22f,
+    -0.58f, 0.78f, -0.72f,   0.58f, 0.78f, -0.72f
+};
+
+// Torque curve, N m at 0, 1000, ..., 8000 rpm.
+float csTorqueCurve[9] = { 90.0f, 125.0f, 148.0f, 166.0f, 180.0f, 184.0f, 175.0f, 155.0f, 120.0f };
+// Gear ratios: index 0 is reverse, 1..6 forward. The gearbox is manual: a
+// car's gear is CS_GEAR_N (neutral), CS_GEAR_R or 1..6, changed only by
+// cs_select_gear (the HUD stick, or a test driver).
+float csGearRatio[7] = { -3.30f, 3.36f, 2.10f, 1.48f, 1.15f, 0.94f, 0.79f };
+#define CS_GEAR_N (-1)
+#define CS_GEAR_R 0
+
+// ---- State ------------------------------------------------------------------------
+//
+// Each car's state is one struct CsCar. The physics code works on the
+// current car, csC: the cs* names below are macros for its fields, so the
+// single-car code reads as before and every car runs the same code.
+
+#define CS_CARS 2
+
+struct CsCar {
+    float pos[3];          // centre of mass, world
+    float vel[3];
+    float rot[9];          // rotation, row-major: columns are the car's right, up, forward
+    float ang[3];          // angular velocity, world
+    float wheelSpin[4];    // rad/s
+    float wheelAngle[4];   // rad, for drawing
+    float comp[4];         // spring compression (m); <= 0 means no ground contact
+    float compPrev[4];
+    float load[4];         // tyre load (N)
+    float slipRatio[4];
+    float slipTan[4];
+    float steerTan[4];     // tan of each wheel's steering angle
+    int contact[4];
+    // Static friction: below CS_ANCHOR_SPEED a tyre sticks to the point where
+    // it stopped (sideways always, lengthwise when braked) through a stiff
+    // spring, until the force needs more than the grip allows. Without it,
+    // slip-based forces (zero at zero slip) let a parked car creep downhill.
+    float anchor[12];
+    int anchored[4];
+    float steer;           // smoothed steering, -1..1 (right positive)
+    float throttle;
+    float brake;
+    int gear;              // CS_GEAR_N, CS_GEAR_R or 1..6
+    float engineRpm;       // the engine's own speed (a state), never below 0
+    float engineTorque;    // net engine torque last step (combustion - friction)
+    int firing;            // combustion runs: ignition on and at or above CS_FIRE_RPM
+    int ignition;
+    int inStarter;         // the starter motor cranks (E held; cs_engine_key)
+    int keyPhase;          // what E is doing (CS_KEY_*, cs_engine_key)
+    float keyTime;         // s since E went down, while it waits for tap or hold
+    float clutchCap;       // clutch capacity, 0..1 of CS_CLUTCH_MAX_TORQUE
+    float clutchRate;      // capacity per second while it closes
+    int clutchLocked;      // the engine turns with the gearbox input
+    int clutchOpened;      // opened for the driver: closes on W or above idle + 300
+    float clutchTorque;    // passed by the clutch last step (N m, at the engine)
+    float gearboxRpm;      // the gearbox input's speed last step (signed)
+    float speed;           // forward speed, m/s (signed)
+    int bodyHits;          // hull contacts in the last step
+    float maxPenetration;
+    float tcCut;           // traction control torque factor
+    // Driver input, set by the game loop before each step.
+    float inThrottle;
+    float inBrake;
+    float inSteer;
+    int inHandbrake;
+    // Collisions and sleeping (cs_collide.tch).
+    float impact;          // largest speed change from a hit in the last step (m/s)
+    float scrape;          // largest sliding speed of a body or tyre-side contact in the last step (m/s)
+    // For the sound code (cs_audio_rules.tch), which takes and clears them once
+    // a frame: the largest impact and scrape since then, over every step.
+    float soundImpact;
+    float soundScrape;
+    int sleeping;          // at rest and not driven: not stepped until disturbed
+    float restTime;
+    uint paint;            // body colour 0xBBGGRR
+    float prevPos[3];      // pose before this step's motion (wall entry side)
+    float prevRot[9];
+    // Setup (the Esc menu's VEHICLES tab); cs_apply_params() derives the
+    // inertias, spring free lengths and per-wheel brake torques.
+    float mass;
+    float ixx;
+    float iyy;
+    float izz;
+    float springF;
+    float springR;
+    float damp;            // damper scale (bump and rebound)
+    float arbF;
+    float arbR;
+    float rideOffset;      // ride height change (m)
+    float torqueScale;
+    float redline;
+    float finalDrive;
+    float brakeScale;
+    float brakeBias;       // front share of brake torque
+    float brakeF;          // per wheel, from scale and bias
+    float brakeR;
+    float mu;
+    float steerMax;        // tan of the low-speed lock
+    int abs;
+    int tc;
+    int lsd;
+    int drive;
+    float rest[4];         // spring free length (m), from the static load
+    float staticComp[4];   // static spring compression (m)
+};
+
+struct CsCar csCars[CS_CARS];
+struct CsCar *csC;     // the current car; cs_cars_init() points it at car 0
+
+
+#define csPos (&csC->pos[0])
+#define csVel (&csC->vel[0])
+#define csRot (&csC->rot[0])
+#define csAng (&csC->ang[0])
+#define csWheelSpin (&csC->wheelSpin[0])
+#define csWheelAngle (&csC->wheelAngle[0])
+#define csComp (&csC->comp[0])
+#define csCompPrev (&csC->compPrev[0])
+#define csLoad (&csC->load[0])
+#define csSlipRatio (&csC->slipRatio[0])
+#define csSlipTan (&csC->slipTan[0])
+#define csSteerTan (&csC->steerTan[0])
+#define csContact (&csC->contact[0])
+#define csAnchor (&csC->anchor[0])
+#define csAnchored (&csC->anchored[0])
+#define csSteer (csC->steer)
+#define csThrottle (csC->throttle)
+#define csBrake (csC->brake)
+#define csGear (csC->gear)
+#define csEngineRpm (csC->engineRpm)
+#define csEngineTorque (csC->engineTorque)
+#define csSpeed (csC->speed)
+#define csBodyHits (csC->bodyHits)
+#define csMaxPenetration (csC->maxPenetration)
+#define csTcCut (csC->tcCut)
+#define csInThrottle (csC->inThrottle)
+#define csInBrake (csC->inBrake)
+#define csInSteer (csC->inSteer)
+#define csInHandbrake (csC->inHandbrake)
+
+// ---- Setup: each car's own (fields of struct CsCar) ---------------------------------
+
+#define csMass (csC->mass)
+#define csIxx (csC->ixx)
+#define csIyy (csC->iyy)
+#define csIzz (csC->izz)
+#define csSpringF (csC->springF)
+#define csSpringR (csC->springR)
+#define csDamp (csC->damp)
+#define csArbF (csC->arbF)
+#define csArbR (csC->arbR)
+#define csRideOffset (csC->rideOffset)
+#define csTorqueScale (csC->torqueScale)
+#define csRedline (csC->redline)
+#define csFinal (csC->finalDrive)
+#define csBrakeScale (csC->brakeScale)
+#define csBrakeBias (csC->brakeBias)
+#define csBrakeF (csC->brakeF)
+#define csBrakeR (csC->brakeR)
+#define csMu (csC->mu)
+#define csSteerMax (csC->steerMax)
+#define csAbs (csC->abs)
+#define csTc (csC->tc)
+#define csLsd (csC->lsd)
+#define csDrive (csC->drive)
+#define csRest (&csC->rest[0])
+#define csStaticComp (&csC->staticComp[0])
+
+// Derived values: inertia scales with mass; spring free lengths keep the
+// design ride height (plus csRideOffset) under the static load; brake torque
+// per wheel from total and bias. Call after changing any parameter.
+void cs_apply_params() {
+    float k = csMass / CS_MASS;
+    csIxx = CS_IXX * k; csIyy = CS_IYY * k; csIzz = CS_IZZ * k;
+    float frontLoad = csMass * CS_G * CS_CG_REAR / CS_WHEELBASE * 0.5f;
+    float rearLoad = csMass * CS_G * CS_CG_FRONT / CS_WHEELBASE * 0.5f;
+    for (int w = 0; w < 4; ++w) {
+        float load = w < 2 ? frontLoad : rearLoad;
+        float spring = w < 2 ? csSpringF : csSpringR;
+        csStaticComp[w] = load / spring;
+        csRest[w] = (CS_MOUNT_Y - CS_RIDE_WHEEL_Y) + csRideOffset + csStaticComp[w];
+    }
+    float total = (CS_BRAKE_F + CS_BRAKE_R) * csBrakeScale;   // per side pair
+    csBrakeF = total * csBrakeBias;
+    csBrakeR = total * (1.0f - csBrakeBias);
+}
+
+// Car c's setup back to the defaults (paint is kept), derived values included.
+void cs_car_defaults(struct CsCar *c) {
+    c->mass = CS_MASS;
+    c->springF = CS_SPRING_F; c->springR = CS_SPRING_R;
+    c->damp = 1.0f;
+    c->arbF = CS_ARB_F; c->arbR = CS_ARB_R;
+    c->rideOffset = 0.0f;
+    c->torqueScale = 1.0f;
+    c->redline = CS_REDLINE_RPM;
+    c->finalDrive = CS_FINAL_DRIVE;
+    c->brakeScale = 1.0f;
+    c->brakeBias = 0.65f;
+    c->mu = CS_TYRE_MU;
+    c->steerMax = CS_STEER_MAX;
+    c->abs = 0; c->tc = 0; c->lsd = 1;
+    c->drive = CS_DRIVE_RWD;
+    struct CsCar *keep = csC;
+    csC = c;
+    cs_apply_params();
+    csC = keep;
+}
+
+// Call once before using the physics.
+void cs_cars_init() {
+    for (int i = 0; i < CS_CARS; ++i) {
+        csCars[i].gear = 1;
+        cs_car_defaults(&csCars[i]);
+    }
+    csCars[0].paint = 0x121accu;   // the model's own red
+    csCars[1].paint = 0xc05a1eu;   // blue
+    csC = &csCars[0];
+}
+
+CS_HOT float cs_dot3(const float *a, const float *b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+
+CS_HOT void cs_cross3(float *out, const float *a, const float *b) {
+    float x = a[1] * b[2] - a[2] * b[1];
+    float y = a[2] * b[0] - a[0] * b[2];
+    float z = a[0] * b[1] - a[1] * b[0];
+    out[0] = x; out[1] = y; out[2] = z;
+}
+
+// World vector of car vector v: R v.
+CS_HOT void cs_to_world(float *out, const float *v) {
+    float x = csRot[0] * v[0] + csRot[1] * v[1] + csRot[2] * v[2];
+    float y = csRot[3] * v[0] + csRot[4] * v[1] + csRot[5] * v[2];
+    float z = csRot[6] * v[0] + csRot[7] * v[1] + csRot[8] * v[2];
+    out[0] = x; out[1] = y; out[2] = z;
+}
+
+// Car vector of world vector v: R^T v.
+CS_HOT void cs_to_car(float *out, const float *v) {
+    float x = csRot[0] * v[0] + csRot[3] * v[1] + csRot[6] * v[2];
+    float y = csRot[1] * v[0] + csRot[4] * v[1] + csRot[7] * v[2];
+    float z = csRot[2] * v[0] + csRot[5] * v[1] + csRot[8] * v[2];
+    out[0] = x; out[1] = y; out[2] = z;
+}
+
+// World inverse inertia applied to a world vector: R I^-1 R^T v.
+CS_HOT void cs_inv_inertia(float *out, const float *v) {
+    float b[3];
+    cs_to_car(b, v);
+    b[0] /= csIxx; b[1] /= csIyy; b[2] /= csIzz;
+    cs_to_world(out, b);
+}
+
+#include "cs_tyre.tch"
+
+// ---- Set-up -------------------------------------------------------------------------
+
+// Places the car at (x, z) facing the horizontal direction (dx, dz) (unit),
+// on its static ride height above the ground there, at rest.
+void cs_car_reset(float x, float z, float dx, float dz) {
+    float n[3];
+    float h = cs_ground(x, z, n);
+    cs_apply_params();
+    csPos[0] = x; csPos[1] = h + 0.50f + csRideOffset + 0.02f; csPos[2] = z;
+    // Columns: right = (dz, 0, -dx), up = (0, 1, 0), forward = (dx, 0, dz).
+    csRot[0] = dz;  csRot[1] = 0.0f; csRot[2] = dx;
+    csRot[3] = 0.0f; csRot[4] = 1.0f; csRot[5] = 0.0f;
+    csRot[6] = -dx; csRot[7] = 0.0f; csRot[8] = dz;
+    for (int i = 0; i < 3; ++i) { csVel[i] = 0.0f; csAng[i] = 0.0f; }
+    for (int w = 0; w < 4; ++w) {
+        csWheelSpin[w] = 0.0f;
+        csComp[w] = 0.0f;
+        csCompPrev[w] = 0.0f;
+        csLoad[w] = 0.0f;
+        csContact[w] = 0;
+        csSteerTan[w] = 0.0f;
+        csAnchored[w] = 0;
+    }
+    csSteer = 0.0f;
+    csSpeed = 0.0f;
+    csGear = CS_GEAR_N;
+    csEngineRpm = CS_IDLE_RPM;
+    csC->engineTorque = 0.0f;
+    csC->ignition = 1;
+    csC->inStarter = 0;
+    csC->keyPhase = 0;
+    csC->keyTime = 0.0f;
+    csC->firing = 1;
+    csC->clutchCap = 0.0f;
+    csC->clutchRate = CS_CLUTCH_PULL_AWAY;
+    csC->clutchLocked = 0;
+    csC->clutchOpened = 1;
+    csC->clutchTorque = 0.0f;
+    csC->gearboxRpm = 0.0f;
+    csThrottle = 0.0f;
+    csBrake = 0.0f;
+    csTcCut = 1.0f;
+    csC->impact = 0.0f;
+    csC->scrape = 0.0f;
+    csC->soundImpact = 0.0f;
+    csC->soundScrape = 0.0f;
+    csC->sleeping = 0;
+    csC->restTime = 0.0f;
+}
+
+// ---- Engine and gearbox -----------------------------------------------------------
+
+// Combustion torque at rpm (at or above CS_FIRE_RPM) and throttle 0..1. It
+// also wins back the pumping loss that cs_engine_friction charges: the net is
+// throttle * full - (1 - throttle) * loss, the closed-throttle engine braking.
+// Below idle the full-load torque falls linearly to 0 at CS_FIRE_RPM, so an
+// engine dragged down by too tall a gear loses the fight and stalls.
+CS_HOT float cs_engine_torque(float rpm, float throttle) {
+    float loss = CS_ENGINE_FRICTION + rpm * 0.0045f;
+    if (rpm >= csRedline + 200.0f) return 0.0f;   // limiter: cut, only friction is left
+    float full;
+    if (rpm < CS_IDLE_RPM) {
+        float idle = (csTorqueCurve[0] + (csTorqueCurve[1] - csTorqueCurve[0]) * (CS_IDLE_RPM * 0.001f)) * csTorqueScale;
+        full = cs_maxf(0.0f, idle * (rpm - CS_FIRE_RPM) * (1.0f / (CS_IDLE_RPM - CS_FIRE_RPM)));
+    } else {
+        float f = rpm * 0.001f;
+        int i = (int)f;
+        if (i > 7) i = 7;
+        float t = f - (float)i;
+        full = (csTorqueCurve[i] + (csTorqueCurve[i + 1] - csTorqueCurve[i]) * t) * csTorqueScale;
+    }
+    return throttle * (full + loss);
+}
+
+// Selects car c's gear: CS_GEAR_N, CS_GEAR_R or 1..6; anything else is
+// ignored. The only way a gear changes.
+// A new gear unlocks the clutch; selected while moving, the clutch closes
+// again from open over 0.15 s (a quick release), so a gear too low for the
+// speed over-revs the engine.
+void cs_select_gear(struct CsCar *c, int gear) {
+    if (gear < CS_GEAR_N || gear > 6 || gear == c->gear) return;
+    c->gear = gear;
+    c->clutchLocked = 0;
+    float forward = c->vel[0] * c->rot[2] + c->vel[1] * c->rot[5] + c->vel[2] * c->rot[8];
+    if (cs_absf(forward) > 1.0f) {
+        c->clutchCap = 0.0f;
+        c->clutchRate = CS_CLUTCH_QUICK;
+        c->clutchOpened = 0;
+    }
+}
+
+// The engine-to-wheel ratio of car c's gear: 0 in neutral.
+CS_HOT float cs_gear_ratio(const struct CsCar *c) {
+    if (c->gear < CS_GEAR_R || c->gear > 6) return 0.0f;
+    return csGearRatio[c->gear] * c->finalDrive;
+}
+
+#include "cs_drivetrain.tch"
+
+// Driver input to throttle, brake and steering. dt is the physics step. W is
+// always the throttle (R drives backwards) and S always the brake.
+CS_HOT void cs_update_controls(float dt) {
+    float forward = csSpeed;
+    // Pedal rates: keyboard input is on/off.
+    float tThrottle = csInThrottle, tBrake = csInBrake;
+    csThrottle += cs_clampf(tThrottle - csThrottle, -dt * 6.0f, dt * 4.0f);
+    csBrake += cs_clampf(tBrake - csBrake, -dt * 8.0f, dt * 5.0f);
+    // Steering: rate limited, quicker back to centre; the lock shrinks with
+    // speed like a driver's hands would.
+    float target = csInSteer;
+    float rate = (target == 0.0f || target * csSteer < 0.0f) ? 4.0f : 2.4f;
+    csSteer += cs_clampf(target - csSteer, -dt * rate, dt * rate);
+    float v = cs_absf(forward);
+    float lock = csSteerMax / (1.0f + v * v * (1.0f / 500.0f));
+    float t = csSteer * lock;
+    // Ackermann: turning centre at x = L / t; each wheel points at it.
+    float a = t * CS_HALF_TRACK / CS_WHEELBASE;
+    csSteerTan[0] = t / (1.0f + a);   // left
+    csSteerTan[1] = t / (1.0f - a);   // right
+    csSteerTan[2] = 0.0f;
+    csSteerTan[3] = 0.0f;
+}
+
+
+// ---- One wheel ------------------------------------------------------------------------
+
+// Tyre force curve over the normalized slip s, divided by s (force per unit
+// of slip vector): rises linearly with slope 2, peaks at s = 1, falls to
+// CS_TYRE_FALL.
+CS_HOT float cs_tyre_gain(float s) {
+    float q = 2.0f / (1.0f + s * s);
+    if (s <= 1.0f) return q;
+    return (CS_TYRE_FALL + (1.0f - CS_TYRE_FALL) * q * s) / s;
+}
+
+// Accumulates the wheel's force and torque on the chassis into force and
+// torque (world). driveTorque is the drivetrain torque on this wheel,
+// inertia its effective spin inertia.
+// damping: N m per rad/s of spin against the wheel (the stopped engine's
+// compression through a locked clutch), integrated implicitly. hold: the
+// torque that engine holds before it turns (N m at this wheel); while it is
+// above 0 the tyre sticks lengthwise too, up to that torque, and slides on
+// from there.
+CS_HOT void cs_wheel(int w, float dt, float driveTorque, float inertia, float damping, float hold, float *force, float *torque) {
+    float up[3], d[3], m[3], local[3];
+    up[0] = csRot[1]; up[1] = csRot[4]; up[2] = csRot[7];
+    d[0] = -up[0]; d[1] = -up[1]; d[2] = -up[2];
+    cs_to_world(m, &csWheelPos[w * 3]);
+    m[0] += csPos[0]; m[1] += csPos[1]; m[2] += csPos[2];
+    float reach = csRest[w] + CS_WHEEL_RADIUS;
+    float n[3], p[3];
+    float comp, t = 0.0f;
+    float rolling = CS_WHEEL_RADIUS;   // axle to contact point
+    if (csWheelShape) {
+        comp = cs_tyre_terrain(w, m, d, n, p, &rolling);
+    } else {
+        // Ray along the body's down axis: intersect the plane of the triangle
+        // under the mount, then once more under that hit (enough on these slopes).
+        float h = cs_ground(m[0], m[2], n);
+        float nd = cs_dot3(n, d);
+        t = 1e9f;
+        if (nd < -0.2f) {
+            t = n[1] * (h - m[1]) / nd;
+            if (t > 0.0f && t < reach + 0.3f) {
+                float px = m[0] + d[0] * t, pz = m[2] + d[2] * t;
+                h = cs_ground(px, pz, n);
+                nd = cs_dot3(n, d);
+                if (nd < -0.2f) t = (n[0] * (px - m[0]) + n[1] * (h - m[1]) + n[2] * (pz - m[2])) / nd;
+                else t = 1e9f;
+            }
+        }
+        comp = reach - t;
+    }
+    float spin = csWheelSpin[w];
+    float tb = (w < 2 ? csBrakeF : csBrakeR) * csBrake;
+    if (csAbs && tb > 0.0f) {
+        // ABS: ease this wheel's brake as its slip passes the peak (locking).
+        float slip = -csSlipRatio[w];
+        if (slip > 0.08f) tb *= cs_clampf(1.0f - (slip - 0.08f) * 12.0f, 0.15f, 1.0f);
+    }
+    if (w >= 2 && csInHandbrake) tb += CS_HANDBRAKE;
+    if (comp <= 0.0f) {
+        // In the air: the wheel droops fully; drive and brakes act on spin only.
+        csComp[w] = 0.0f;
+        csCompPrev[w] = 0.0f;
+        csContact[w] = 0;
+        csLoad[w] = 0.0f;
+        csSlipRatio[w] = 0.0f;
+        csSlipTan[w] = 0.0f;
+        csAnchored[w] = 0;
+        spin = (spin + dt * driveTorque / inertia) / (1.0f + dt * damping / inertia);
+        float stop = dt * (tb + 5.0f) / inertia;
+        if (spin > stop) spin -= stop; else if (spin < -stop) spin += stop; else spin = 0.0f;
+        csWheelSpin[w] = spin;
+        return;
+    }
+    csContact[w] = 1;
+    float rate = (comp - csCompPrev[w]) / dt;
+    if (csCompPrev[w] <= 0.0f) rate = 0.0f;   // just touched down: no damper spike
+    csCompPrev[w] = comp;
+    csComp[w] = comp;
+    int front = w < 2;
+    float k = front ? csSpringF : csSpringR;
+    float c = (rate > 0.0f ? (front ? CS_BUMP_F : CS_BUMP_R) : (front ? CS_REBOUND_F : CS_REBOUND_R)) * csDamp;
+    float fs = k * comp + c * rate;
+    float stopAt = csStaticComp[w] + CS_TRAVEL_UP;
+    if (comp > stopAt) fs += CS_BUMPSTOP_K * (comp - stopAt) + (rate > 0.0f ? CS_BUMPSTOP_C * rate : 0.0f);
+    // Anti-roll bar: the other wheel of the axle is w ^ 1.
+    float arb = front ? csArbF : csArbR;
+    fs += arb * (comp - csComp[w ^ 1]);
+    if (fs < 0.0f) fs = 0.0f;
+    // Contact point and its velocity.
+    float r[3], vp[3];
+    if (!csWheelShape) { p[0] = m[0] + d[0] * t; p[1] = m[1] + d[1] * t; p[2] = m[2] + d[2] * t; }
+    r[0] = p[0] - csPos[0]; r[1] = p[1] - csPos[1]; r[2] = p[2] - csPos[2];
+    cs_cross3(vp, csAng, r);
+    vp[0] += csVel[0]; vp[1] += csVel[1]; vp[2] += csVel[2];
+    // Wheel heading in the contact plane: forward f and right s = n x f.
+    float st = csSteerTan[w];
+    float ic = 1.0f / sqrtf(1.0f + st * st);
+    local[0] = st * ic; local[1] = 0.0f; local[2] = ic;
+    float f[3], s[3];
+    cs_to_world(f, local);
+    float fn = cs_dot3(f, n);
+    f[0] -= n[0] * fn; f[1] -= n[1] * fn; f[2] -= n[2] * fn;
+    float fl = 1.0f / sqrtf(cs_dot3(f, f));
+    f[0] *= fl; f[1] *= fl; f[2] *= fl;
+    cs_cross3(s, n, f);
+    float vx = cs_dot3(vp, f), vy = cs_dot3(vp, s);
+    // Combined slip. With the tyre shape the normal force N satisfies the
+    // strut's balance: the spring carries N's share along the strut, so a
+    // contact at an angle cn = cos(normal, strut) needs N = fs / cn (and
+    // the links take N's sideways part). Contacts steeper than
+    // CS_TYRE_CN_MIN are capped there.
+    float load = fs;
+    float cn = 1.0f;
+    if (csWheelShape) {
+        cn = cs_maxf(-cs_dot3(n, d), CS_TYRE_CN_MIN);
+        load = fs / cn;
+    }
+    float mu = csMu * (1.0f - CS_TYRE_LOAD_SENS * (load - CS_TYRE_LOAD0) / CS_TYRE_LOAD0);
+    if (mu < 0.6f) mu = 0.6f;
+    float fmax = mu * load;
+    float den = cs_absf(vx);
+    if (den < CS_TYRE_VMIN) den = CS_TYRE_VMIN;
+    float sx = (spin * rolling - vx) / (den * CS_TYRE_KAPPA);
+    float sy = vy / (den * CS_TYRE_ALPHA);
+    float sl = sqrtf(sx * sx + sy * sy);
+    float g = cs_tyre_gain(sl);
+    float fx = fmax * g * sx;
+    float fy = -fmax * g * sy;
+    // Implicit spin update: the tyre force is linearized in spin with the
+    // secant stiffness kx (N per rad/s), which is never negative.
+    float kx = fmax * g * rolling / (den * CS_TYRE_KAPPA);
+    float a = dt * rolling * kx / inertia;
+    float b = dt * damping / inertia;
+    float inv = 1.0f / (1.0f + a + b);
+    float next = spin + (dt / inertia * (driveTorque - rolling * fx) - b * spin) * inv;
+    float friction = tb + CS_ROLL_RESIST * load * rolling;
+    float stop = dt * friction / inertia * inv;
+    if (next > stop) next -= stop; else if (next < -stop) next += stop; else next = 0.0f;
+    fx += kx * (next - spin);
+    csWheelSpin[w] = next;
+    if (vx * vx + vy * vy < CS_ANCHOR_SPEED * CS_ANCHOR_SPEED) {
+        float *anchor = &csAnchor[w * 3];
+        if (!csAnchored[w]) {
+            anchor[0] = p[0]; anchor[1] = p[1]; anchor[2] = p[2];
+            csAnchored[w] = 1;
+        }
+        float e[3];
+        e[0] = p[0] - anchor[0]; e[1] = p[1] - anchor[1]; e[2] = p[2] - anchor[2];
+        fy -= CS_ANCHOR_K * cs_dot3(e, s);
+        if (next == 0.0f && tb > 0.0f) {
+            fx -= CS_ANCHOR_K * cs_dot3(e, f);
+        } else if (hold > 0.0f) {
+            float ef = cs_dot3(e, f), lim = hold / (rolling * CS_ANCHOR_K);
+            if (ef > lim || ef < -lim) {
+                // Past the engine's hold: the anchor slides to where it holds.
+                float move = ef > 0.0f ? ef - lim : ef + lim;
+                anchor[0] += f[0] * move; anchor[1] += f[1] * move; anchor[2] += f[2] * move;
+                ef = ef > 0.0f ? lim : -lim;
+            }
+            fx -= CS_ANCHOR_K * ef;
+        }
+    } else {
+        csAnchored[w] = 0;
+    }
+    float fl2 = fx * fx + fy * fy;
+    if (fl2 > fmax * fmax) {
+        float q = fmax / sqrtf(fl2);
+        fx *= q; fy *= q;
+        csAnchored[w] = 0;     // breaks away: slides from here
+    }
+    float normal = fs;
+    if (csWheelShape) {
+        // The tyre forces have a share along the strut too (on a tilted
+        // contact plane): the spring balances the sum, so N takes the rest.
+        float alongF = -cs_dot3(f, d), alongS = -cs_dot3(s, d);
+        normal = (fs - fx * alongF - fy * alongS) / cn;
+        if (normal < 0.0f) normal = 0.0f;
+        float cap = fmax * normal / load;   // friction within the corrected load
+        float fl3 = fx * fx + fy * fy;
+        if (fl3 > cap * cap) {
+            float q = fl3 > 0.0f ? cap / sqrtf(fl3) : 0.0f;
+            fx *= q; fy *= q;
+        }
+        load = normal;
+    }
+    csLoad[w] = load;
+    csSlipRatio[w] = sx * CS_TYRE_KAPPA;
+    csSlipTan[w] = sy * CS_TYRE_ALPHA;
+    float fw[3], tq[3];
+    fw[0] = f[0] * fx + s[0] * fy + n[0] * normal;
+    fw[1] = f[1] * fx + s[1] * fy + n[1] * normal;
+    fw[2] = f[2] * fx + s[2] * fy + n[2] * normal;
+    force[0] += fw[0]; force[1] += fw[1]; force[2] += fw[2];
+    cs_cross3(tq, r, fw);
+    torque[0] += tq[0]; torque[1] += tq[1]; torque[2] += tq[2];
+}
+
+// ---- Body contacts ----------------------------------------------------------------------
+
+CS_HOT void cs_body_contacts() {
+    float deepest = 0.0f, dn[3];
+    dn[0] = 0.0f; dn[1] = 1.0f; dn[2] = 0.0f;
+    csBodyHits = 0;
+    for (int i = 0; i < CS_HULL_POINTS; ++i) {
+        float r[3], n[3];
+        cs_to_world(r, &csHull[i * 3]);
+        float px = csPos[0] + r[0], py = csPos[1] + r[1], pz = csPos[2] + r[2];
+        if (py > csTerrainTop + 0.1f) continue;
+        float h = cs_ground(px, pz, n);
+        float pen = (h - py) * n[1];
+        if (pen <= 0.0f) continue;
+        ++csBodyHits;
+        if (pen > deepest) { deepest = pen; dn[0] = n[0]; dn[1] = n[1]; dn[2] = n[2]; }
+        float vp[3], rn[3], tmp[3];
+        cs_cross3(vp, csAng, r);
+        vp[0] += csVel[0]; vp[1] += csVel[1]; vp[2] += csVel[2];
+        float vn = cs_dot3(vp, n);
+        if (vn >= 0.0f) continue;
+        // Normal impulse.
+        cs_cross3(rn, r, n);
+        cs_inv_inertia(tmp, rn);
+        cs_cross3(tmp, tmp, r);
+        float kn = 1.0f / csMass + cs_dot3(n, tmp);
+        float e = vn < -2.0f ? 0.25f : 0.0f;
+        float jn = -(1.0f + e) * vn / kn;
+        // Friction impulse along the sliding direction, within mu * jn.
+        float vt[3];
+        vt[0] = vp[0] - n[0] * vn; vt[1] = vp[1] - n[1] * vn; vt[2] = vp[2] - n[2] * vn;
+        float vtl = sqrtf(cs_dot3(vt, vt));
+        if (vtl > csC->scrape) csC->scrape = vtl;
+        if (jn / csMass > csC->soundImpact) csC->soundImpact = jn / csMass;   // the body slamming down
+        float jt = 0.0f, tdir[3];
+        tdir[0] = 0.0f; tdir[1] = 0.0f; tdir[2] = 0.0f;
+        if (vtl > 1e-4f) {
+            tdir[0] = vt[0] / vtl; tdir[1] = vt[1] / vtl; tdir[2] = vt[2] / vtl;
+            cs_cross3(rn, r, tdir);
+            cs_inv_inertia(tmp, rn);
+            cs_cross3(tmp, tmp, r);
+            float kt = 1.0f / csMass + cs_dot3(tdir, tmp);
+            jt = vtl / kt;
+            if (jt > CS_BODY_MU * jn) jt = CS_BODY_MU * jn;
+        }
+        float j[3], dw[3];
+        j[0] = n[0] * jn - tdir[0] * jt;
+        j[1] = n[1] * jn - tdir[1] * jt;
+        j[2] = n[2] * jn - tdir[2] * jt;
+        csVel[0] += j[0] / csMass; csVel[1] += j[1] / csMass; csVel[2] += j[2] / csMass;
+        cs_cross3(rn, r, j);
+        cs_inv_inertia(dw, rn);
+        csAng[0] += dw[0]; csAng[1] += dw[1]; csAng[2] += dw[2];
+    }
+    // Push out of the ground along the deepest contact's normal.
+    if (deepest > 0.0f) {
+        float push = deepest * 0.6f;
+        csPos[0] += dn[0] * push; csPos[1] += dn[1] * push; csPos[2] += dn[2] * push;
+    }
+    csMaxPenetration = deepest;
+}
+
+// ---- Step -------------------------------------------------------------------------------
+
+CS_HOT void cs_orthonormalize() {
+    // Gram-Schmidt on the forward and up columns; right = up x forward.
+    float fx = csRot[2], fy = csRot[5], fz = csRot[8];
+    float l = 1.0f / sqrtf(fx * fx + fy * fy + fz * fz);
+    fx *= l; fy *= l; fz *= l;
+    float ux = csRot[1], uy = csRot[4], uz = csRot[7];
+    float k = ux * fx + uy * fy + uz * fz;
+    ux -= fx * k; uy -= fy * k; uz -= fz * k;
+    l = 1.0f / sqrtf(ux * ux + uy * uy + uz * uz);
+    ux *= l; uy *= l; uz *= l;
+    csRot[2] = fx; csRot[5] = fy; csRot[8] = fz;
+    csRot[1] = ux; csRot[4] = uy; csRot[7] = uz;
+    csRot[0] = uy * fz - uz * fy;
+    csRot[3] = uz * fx - ux * fz;
+    csRot[6] = ux * fy - uy * fx;
+}
+
+CS_HOT void cs_car_step(float dt) {
+    float fwd[3];
+    fwd[0] = csRot[2]; fwd[1] = csRot[5]; fwd[2] = csRot[8];
+    csSpeed = cs_dot3(csVel, fwd);
+    cs_update_controls(dt);
+    // Drivetrain: engine speed from the driven wheels through the ratio.
+    float shares[4];
+    float frontShare = csDrive == CS_DRIVE_RWD ? 0.0f : csDrive == CS_DRIVE_FWD ? 1.0f : 0.4f;
+    shares[0] = shares[1] = frontShare * 0.5f;
+    shares[2] = shares[3] = (1.0f - frontShare) * 0.5f;
+    float ratio = cs_gear_ratio(csC);
+    float wheelSpin = 0.0f;
+    for (int w = 0; w < 4; ++w) wheelSpin += csWheelSpin[w] * shares[w];
+    float gearboxRpm = wheelSpin * ratio * CS_RPM_PER_RADS;
+    // Traction control: cut the engine's drive while a driven wheel's slip
+    // ratio (last step) is past the peak (cs_drivetrain_step applies it). It
+    // cuts at once and recovers slowly: a slipping clutch drives only the
+    // light wheels, so a quick recovery would spin them up again each time.
+    float cut = 1.0f;
+    if (csTc && csThrottle > 0.0f) {
+        float slip = 0.0f;
+        for (int w = 0; w < 4; ++w)
+            if (shares[w] > 0.0f && csSlipRatio[w] > slip) slip = csSlipRatio[w];
+        if (slip > 0.10f) cut = cs_clampf(1.0f - (slip - 0.10f) * 10.0f, 0.1f, 1.0f);
+    }
+    csTcCut = csTc ? cs_minf(cut, csTcCut + dt * CS_TC_RECOVER) : 1.0f;
+    float axle, reflected, damping;
+    cs_drivetrain_step(dt, gearboxRpm, &axle, &reflected, &damping);
+    // The stopped engine's breakaway torque at the driven axle.
+    float hold = damping > 0.0f && !csC->inStarter ? CS_ENGINE_BREAKAWAY * cs_absf(ratio) * CS_DRIVELINE_EFF : 0.0f;
+    float force[3], torque[3];
+    force[0] = 0.0f; force[1] = -csMass * CS_G; force[2] = 0.0f;
+    torque[0] = 0.0f; torque[1] = 0.0f; torque[2] = 0.0f;
+    for (int w = 0; w < 4; ++w) {
+        float drive = axle * shares[w];
+        float inertia = CS_WHEEL_INERTIA;
+        if (shares[w] > 0.0f) {
+            // Viscous limited slip between the wheels of the axle.
+            if (csLsd) drive += CS_LSD_COUPLING * (csWheelSpin[w ^ 1] - csWheelSpin[w]);
+            inertia += reflected * shares[w];
+        }
+        cs_wheel(w, dt, drive, inertia, damping * shares[w], hold * shares[w], force, torque);
+    }
+    // Aerodynamic drag.
+    float v2 = sqrtf(cs_dot3(csVel, csVel));
+    float drag = 0.5f * CS_AIR_DENSITY * CS_DRAG_CDA * v2;
+    force[0] -= drag * csVel[0]; force[1] -= drag * csVel[1]; force[2] -= drag * csVel[2];
+    // Linear motion.
+    csVel[0] += force[0] * (dt / csMass);
+    csVel[1] += force[1] * (dt / csMass);
+    csVel[2] += force[2] * (dt / csMass);
+    // Angular motion in car coordinates (Euler's equations).
+    float wb[3], tb[3];
+    cs_to_car(wb, csAng);
+    cs_to_car(tb, torque);
+    float lx = csIxx * wb[0], ly = csIyy * wb[1], lz = csIzz * wb[2];
+    tb[0] -= wb[1] * lz - wb[2] * ly;
+    tb[1] -= wb[2] * lx - wb[0] * lz;
+    tb[2] -= wb[0] * ly - wb[1] * lx;
+    wb[0] += tb[0] * (dt / csIxx);
+    wb[1] += tb[1] * (dt / csIyy);
+    wb[2] += tb[2] * (dt / csIzz);
+    cs_to_world(csAng, wb);
+    float wl = cs_dot3(csAng, csAng);
+    if (wl > 900.0f) {                       // 30 rad/s cap
+        float q = 30.0f / sqrtf(wl);
+        csAng[0] *= q; csAng[1] *= q; csAng[2] *= q;
+    }
+    // Integrate position and rotation: each column c += dt * (w x c).
+    csPos[0] += csVel[0] * dt; csPos[1] += csVel[1] * dt; csPos[2] += csVel[2] * dt;
+    for (int c = 0; c < 3; ++c) {
+        float col[3], dc[3];
+        col[0] = csRot[c]; col[1] = csRot[3 + c]; col[2] = csRot[6 + c];
+        cs_cross3(dc, csAng, col);
+        csRot[c] = col[0] + dc[0] * dt;
+        csRot[3 + c] = col[1] + dc[1] * dt;
+        csRot[6 + c] = col[2] + dc[2] * dt;
+    }
+    cs_orthonormalize();
+    cs_body_contacts();
+    for (int w = 0; w < 4; ++w) csWheelAngle[w] += csWheelSpin[w] * dt;
+}
+
+#endif

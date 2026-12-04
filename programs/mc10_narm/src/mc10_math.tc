@@ -1,16 +1,37 @@
+/* SRAM placement hints are NARM-only; host fixtures compile this file too. */
+#ifndef __NARM__
+#ifndef __prefer_sram
+#define __prefer_sram
+#endif
+#endif
 /* Original MathHelper SIN_TABLE, exported on the host from the owned source. */
 uint mc_math_sine[65536];
 int mc_math_ready;
+/* Table-driven CRC-32 (IEEE, reflected): the same value as the bitwise
+ * form, one table lookup per byte instead of eight shift/xor steps. */
+uint mc_crc32_table[256];
+int mc_crc32_table_ready;
+__prefer_sram uint mc_crc32_update(uint crc,const unsigned char *bytes,uint length)
+{
+    uint i,c;int bit;
+    if(!mc_crc32_table_ready)
+    {
+        for(i=0;i<256;i=i+1)
+        {c=i;for(bit=0;bit<8;bit=bit+1)c=(c>>1)^((c&1)?0xedb88320:0);mc_crc32_table[i]=c;}
+        mc_crc32_table_ready=1;
+    }
+    for(i=length;i;i=i-1){crc=mc_crc32_table[(crc^*bytes)&255]^(crc>>8);bytes=bytes+1;}
+    return crc;
+}
 uint mc_math_crc32(void)
 {
-    char *bytes=(char *)&mc_math_sine[0];uint crc=0xffffffff;int i,bit;
-    for(i=0;i<262144;i=i+1)
-    {crc=crc^((uint)bytes[i]&255);for(bit=0;bit<8;bit=bit+1)crc=(crc>>1)^((crc&1)?0xedb88320:0);}
-    return crc^0xffffffff;
+    return mc_crc32_update(0xffffffff,(const unsigned char *)&mc_math_sine[0],262144)^0xffffffff;
 }
 int mc_math_init(void)
 {
     uint header[4];
+    /* The table is read-only once verified: entering another world keeps it. */
+    if(mc_math_ready)return 1;
     mc_math_ready=0;
     if(narm_file_read(mc_math_path,&header[0],0,16,mc_game_storage)!=16) return 0;
     if(header[0]!=0x544d434d || header[1]!=1 || header[2]!=65536) return 0;

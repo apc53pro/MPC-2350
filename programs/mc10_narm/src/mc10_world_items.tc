@@ -1,0 +1,959 @@
+/*
+ * Dropped items and survival mining, from Minecraft 1.0:
+ * PlayerControllerSP (clickBlock, sendBlockRemoving, sendBlockRemoved,
+ * updateController), Block.blockStrength with EntityPlayer/InventoryPlayer
+ * getStrVsBlock and canHarvestBlock, ItemTool/ItemPickaxe/ItemSpade/ItemAxe/
+ * ItemSword/ItemShears and EnumToolMaterial, EnchantmentHelper levels read
+ * from the item's "ench" NBT, ItemStack.damageItem, Block.harvestBlock and
+ * dropBlockAsItem(WithChance) with every idDropped/quantityDropped/
+ * damageDropped/fortune override, EntityItem (Entity.onEntityUpdate,
+ * moveEntity without steps, pushOutOfBlocks, water acceleration, fire, lava,
+ * web, soul sand, cactus, despawn at 6000 ticks), EntityPlayer item pickup
+ * (InventoryPlayer.addItemStackToInventory) and dropCurrentItem, the
+ * neighbor checks that pop torches, ladders, plants, snow, cactus and reeds,
+ * and RenderItem.doRenderItem.
+ *
+ * Not ported: statistics, potion
+ * mining-speed effects, particles, sounds, pickup fly-in animation,
+ * container contents, and saving item entities (with world saving).
+ * At most MC_ITEM_MAX items exist; a new one replaces the oldest.
+ */
+#ifdef MC10_WORLD_EDIT
+#define MC_ITEM_MAX 96
+struct MCWorldItem {
+    int active;int id;int count;int damage;int tag_offset;int tag_bytes;
+    struct MCJDouble pos[3];struct MCJDouble prev[3];struct MCJDouble motion[3];
+    struct MCJDouble low[3];struct MCJDouble high[3];
+    int ground;int age;int delay;int health;int fire;int web;int water;float spin;float yaw;
+};
+struct MCWorldItem mc_items[MC_ITEM_MAX];
+struct MCJavaRandom mc_world_rand,mc_entity_rand,mc_render_item_rand;
+int mc_items_seeded;
+/* PlayerControllerSP block damage state. */
+int mc_mine_x=-1,mc_mine_y=-1,mc_mine_z=-1,mc_mine_wait;
+float mc_mine_damage,mc_mine_previous,mc_mine_steps;
+/* Item kinds whose icon must be cached at the next frame boundary. */
+struct MCItemStack mc_items_icon_queue[8];
+int mc_items_icon_queue_count;
+
+int mc_ui_cache_item(struct MCItemStack *stack);
+int mc_player_ui_icon(struct MCItemStack *stack,uint **pixels,uint **mask);
+
+float mc_items_randf(struct MCJavaRandom *r){return mc_java_random_next_float(r);}
+int mc_items_randi(struct MCJavaRandom *r,int bound){return mc_java_random_next_int_bound(r,bound);}
+void mc_items_seed(void)
+{
+    uint t=narm_micros();
+    mc_java_random_seed_u32(&mc_world_rand,t);mc_java_random_seed_u32(&mc_entity_rand,t*2654435761u+1);
+    mc_items_seeded=1;
+}
+
+/* ------------------------------------------------------------ item NBT */
+/* Skip one NBT payload of a type; returns the new offset or -1. */
+int mc_items_nbt_skip(unsigned char *d,int at,int end,int type)
+{
+    int n,i,element,length;
+    if(at<0)return -1;
+    if(type==1)return at+1;if(type==2)return at+2;if(type==3||type==5)return at+4;if(type==4||type==6)return at+8;
+    if(type==7){if(at+4>end)return -1;n=(d[at]<<24)|(d[at+1]<<16)|(d[at+2]<<8)|d[at+3];return at+4+n;}
+    if(type==8){if(at+2>end)return -1;return at+2+((d[at]<<8)|d[at+1]);}
+    if(type==9)
+    {
+        if(at+5>end)return -1;element=d[at];n=(d[at+1]<<24)|(d[at+2]<<16)|(d[at+3]<<8)|d[at+4];at=at+5;
+        for(i=0;i<n&&at>=0;i=i+1)at=mc_items_nbt_skip(d,at,end,element);
+        return at;
+    }
+    if(type==10)
+    {
+        while(at>=0&&at<end)
+        {
+            element=d[at];at=at+1;if(element==0)return at;
+            if(at+2>end)return -1;length=(d[at]<<8)|d[at+1];at=at+2+length;
+            at=mc_items_nbt_skip(d,at,end,element);
+        }
+        return -1;
+    }
+    if(type==11){if(at+4>end)return -1;n=(d[at]<<24)|(d[at+1]<<16)|(d[at+2]<<8)|d[at+3];return at+4+n*4;}
+    return -1;
+}
+int mc_items_name_is(unsigned char *d,int at,char *name)
+{
+    int length=(d[at]<<8)|d[at+1],i;
+    for(i=0;i<length;i=i+1)if(!name[i]||d[at+2+i]!=(unsigned char)name[i])return 0;
+    return name[length]==0;
+}
+/* EnchantmentHelper.getEnchantmentLevel: the stack tag's "ench" list. */
+int mc_items_enchant(struct MCItemStack *stack,int enchant)
+{
+    unsigned char *d;int at,end,type,length,count,i,id,level,entry,inner;
+    if(stack->count<=0||stack->tag_bytes<=0)return 0;
+    d=&mc_inventory_tags[stack->tag_offset];end=stack->tag_bytes;
+    if(d[0]!=10)return 0;
+    at=3+((d[1]<<8)|d[2]);
+    while(at>=0&&at<end)
+    {
+        type=d[at];if(type==0)return 0;
+        length=(d[at+1]<<8)|d[at+2];
+        if(type==9&&mc_items_name_is(d,at+1,"ench"))
+        {
+            at=at+3+length;
+            if(d[at]!=10)return 0;
+            count=(d[at+1]<<24)|(d[at+2]<<16)|(d[at+3]<<8)|d[at+4];at=at+5;
+            for(i=0;i<count&&at>=0&&at<end;i=i+1)
+            {
+                id=-1;level=0;
+                while(at>=0&&at<end)
+                {
+                    entry=d[at];if(entry==0){at=at+1;break;}
+                    inner=at+3+((d[at+1]<<8)|d[at+2]);
+                    if(entry==2&&mc_items_name_is(d,at+1,"id"))id=(short)((d[inner]<<8)|d[inner+1]);
+                    if(entry==2&&mc_items_name_is(d,at+1,"lvl"))level=(short)((d[inner]<<8)|d[inner+1]);
+                    at=mc_items_nbt_skip(d,inner,end,entry);
+                }
+                if(id==enchant)return level;
+            }
+            return 0;
+        }
+        at=mc_items_nbt_skip(d,at+3+length,end,type);
+    }
+    return 0;
+}
+
+/* --------------------------------------------------------------- tools */
+int mc_mine_hardness_x10(uint id)
+{
+    /* Block.blockHardness * 10 (every 1.0 hardness is a multiple of 0.1).
+     * -10 is unbreakable. */
+    if(id==7||id==90||id==119||id==120||id==36)return -10;
+    if(id==1||id==47||id==98||id==109)return 15;
+    if(id==2||id==13||id==19||id==60||id==82||id==110)return 6;
+    if(id==3||id==12||id==69||id==70||id==72||id==77||id==79||id==88||id==92||id==117||id==29||id==33||id==34)return 5;
+    if(id==4||id==5||id==17||id==43||id==44||id==45||id==48||id==53||id==67||id==84||id==85||id==107||id==108||id==112||id==113||id==114||id==118)return 20;
+    if(id==8||id==9||id==11)return 1000;
+    if(id==14||id==15||id==16||id==21||id==22||id==41||id==56||id==64||id==73||id==74||id==96||id==121||id==122)return 30;
+    if(id==20||id==89||id==102)return 3;
+    if(id==23||id==61||id==62)return 35;
+    if(id==24||id==25||id==35)return 8;
+    if(id==26||id==18||id==80||id==99||id==100||id==106)return 2;
+    if(id==27||id==28||id==66)return 7;
+    if(id==30)return 40;
+    if(id==42||id==52||id==57||id==71||id==101||id==116)return 50;
+    if(id==49)return 500;
+    if(id==54||id==58)return 25;
+    if(id==63||id==68||id==86||id==91||id==103)return 10;
+    if(id==65||id==81||id==87)return 4;
+    if(id==78)return 1;
+    return 0;
+}
+float mc_mine_hardness(uint id)
+{return (float)mc_mine_hardness_x10(id)/10.0f;}
+/* EnumToolMaterial by item id: 0 wood, 1 stone, 2 iron, 3 diamond, 4 gold. */
+int mc_mine_tool_material(int item)
+{
+    if(item==268||item==269||item==270||item==271||item==290)return 0;
+    if(item==272||item==273||item==274||item==275||item==291)return 1;
+    if(item==256||item==257||item==258||item==267||item==292)return 2;
+    if(item==276||item==277||item==278||item==279||item==293)return 3;
+    if(item==283||item==284||item==285||item==286||item==294)return 4;
+    return -1;
+}
+float mc_mine_efficiency(int material)
+{if(material==0)return 2.0f;if(material==1)return 4.0f;if(material==2)return 6.0f;if(material==3)return 8.0f;return 12.0f;}
+int mc_mine_level(int material){return material==4?0:material;}
+int mc_mine_is_pick(int i){return i==257||i==270||i==274||i==278||i==285;}
+int mc_mine_is_shovel(int i){return i==256||i==269||i==273||i==277||i==284;}
+int mc_mine_is_axe(int i){return i==258||i==271||i==275||i==279||i==286;}
+int mc_mine_is_sword(int i){return i==267||i==268||i==272||i==276||i==283;}
+/* ItemStack.getStrVsBlock for the held item (1 when empty). */
+float mc_mine_item_speed(struct MCItemStack *s,uint id)
+{
+    int item=s->count>0?s->id:0,m=mc_blocks[id].material;float e;
+    if(!item)return 1.0f;
+    if(mc_mine_is_sword(item))return id==30?15.0f:1.5f;
+    if(item==359)return (id==30||id==18)?15.0f:(id==35?5.0f:1.0f);
+    if(mc_mine_tool_material(item)<0)return 1.0f;
+    e=mc_mine_efficiency(mc_mine_tool_material(item));
+    if(mc_mine_is_pick(item))
+    {
+        if(m==MC_MATERIAL_IRON||m==MC_MATERIAL_ROCK)return e;
+        if(id==4||id==43||id==44||id==1||id==24||id==48||id==15||id==42||id==16||id==41||id==14||id==56||id==57||
+           id==79||id==87||id==21||id==22||id==73||id==74||id==66||id==28||id==27)return e;
+        return 1.0f;
+    }
+    if(mc_mine_is_axe(item))
+    {
+        if(m==MC_MATERIAL_WOOD)return e;
+        if(id==5||id==47||id==17||id==54||id==43||id==44||id==86||id==91)return e;
+        return 1.0f;
+    }
+    if(mc_mine_is_shovel(item))
+    {
+        if(id==2||id==3||id==12||id==13||id==78||id==80||id==82||id==60||id==88||id==110)return e;
+        return 1.0f;
+    }
+    return 1.0f;
+}
+/* InventoryPlayer.canHarvestBlock */
+int mc_mine_can_harvest(uint id)
+{
+    struct MCItemStack *s=mc_inventory_current();int item=s->count>0?s->id:0,level;
+    if(mc_materials[mc_blocks[id].material].harvestable)return 1;
+    if(!item)return 0;
+    if(mc_mine_is_pick(item))
+    {
+        level=mc_mine_level(mc_mine_tool_material(item));
+        if(id==49)return level==3;
+        if(id==57||id==56||id==41||id==14||id==73||id==74)return level>=2;
+        if(id==42||id==15||id==22||id==21)return level>=1;
+        return mc_blocks[id].material==MC_MATERIAL_ROCK||mc_blocks[id].material==MC_MATERIAL_IRON;
+    }
+    if(mc_mine_is_shovel(item))return id==78||id==80;
+    if(mc_mine_is_sword(item)||item==359)return id==30;
+    return 0;
+}
+/* EntityPlayer.getCurrentPlayerStrVsBlock. Potion effects are not ported. */
+float mc_mine_player_speed(uint id)
+{
+    struct MCItemStack *s=mc_inventory_current();
+    float speed=mc_mine_item_speed(s,id),result=speed;int efficiency=mc_items_enchant(s,32),i,aqua=0;
+    if(efficiency>0&&mc_mine_can_harvest(id))result=speed+(float)(efficiency*efficiency+1);
+    for(i=36;i<40;i=i+1)if(mc_items_enchant(&mc_inventory_slots[i],6)>aqua)aqua=mc_items_enchant(&mc_inventory_slots[i],6);
+    if(mc_hud_underwater&&!aqua)result=result/5.0f;
+    if(!mc_player.grounded)result=result/5.0f;
+    return result;
+}
+/* Block.blockStrength */
+float mc_mine_strength(uint id)
+{
+    float hardness=mc_mine_hardness(id);
+    if(hardness<0)return 0;
+    if(!mc_mine_can_harvest(id))return 1.0f/hardness/100.0f;
+    return mc_mine_player_speed(id)/hardness/30.0f;
+}
+
+/* ------------------------------------------------------------- spawning */
+int mc_items_slot(void)
+{
+    int i,oldest=0;
+    for(i=0;i<MC_ITEM_MAX;i=i+1){if(!mc_items[i].active)return i;if(mc_items[i].age>mc_items[oldest].age)oldest=i;}
+    return oldest;
+}
+void mc_items_keep_prev(struct MCWorldItem *e)
+{int i;for(i=0;i<3;i=i+1){e->prev[i].lo=e->pos[i].lo;e->prev[i].hi=e->pos[i].hi;}}
+void mc_items_store(struct MCJDouble *d,int h){d->lo=mc_fp_values[h].lo;d->hi=mc_fp_values[h].hi;}
+int mc_items_load(struct MCJDouble *d){return mc_fp_bits(d->lo,d->hi);}
+void mc_items_need_icon(int id,int damage)
+{
+    struct MCItemStack s;uint *p,*m;int i;
+    s.id=id;s.count=1;s.damage=damage;s.tag_offset=0;s.tag_bytes=0;
+    if(mc_item_icon(id,damage)<0||mc_player_ui_icon(&s,&p,&m))return;
+    for(i=0;i<mc_items_icon_queue_count;i=i+1)if(mc_items_icon_queue[i].id==id&&mc_item_icon_key(id,mc_items_icon_queue[i].damage)==mc_item_icon_key(id,damage))return;
+    if(mc_items_icon_queue_count<8){mc_inventory_copy(&mc_items_icon_queue[mc_items_icon_queue_count],&s);mc_items_icon_queue_count=mc_items_icon_queue_count+1;}
+}
+/* new EntityItem(world, x, y, z, stack): Math.random draws use the entity rand. */
+struct MCWorldItem *mc_items_spawn(int px,int py,int pz,int id,int count,int damage,int tag_offset,int tag_bytes)
+{
+    struct MCWorldItem *e;int half,mark=mc_fp_next;
+    if(!mc_items_seeded)mc_items_seed();
+    e=&mc_items[mc_items_slot()];
+    e->active=1;e->id=id;e->count=count;e->damage=damage;e->tag_offset=tag_offset;e->tag_bytes=tag_bytes;
+    half=mc_fp_f32(.125f);
+    mc_items_store(&e->pos[0],px);mc_items_store(&e->pos[1],py);mc_items_store(&e->pos[2],pz);
+    mc_items_keep_prev(e);
+    mc_items_store(&e->low[0],mc_fp_sub(px,half));mc_items_store(&e->high[0],mc_fp_add(px,half));
+    mc_items_store(&e->low[1],mc_fp_sub(py,half));mc_items_store(&e->high[1],mc_fp_add(mc_fp_sub(py,half),mc_fp_f32(.25f)));
+    mc_items_store(&e->low[2],mc_fp_sub(pz,half));mc_items_store(&e->high[2],mc_fp_add(pz,half));
+    e->yaw=mc_items_randf(&mc_entity_rand)*360.0f;
+    mc_items_store(&e->motion[0],mc_fp_f32(mc_items_randf(&mc_entity_rand)*.2f-.1f));
+    mc_items_store(&e->motion[1],mc_fp_f32(.2f));
+    mc_items_store(&e->motion[2],mc_fp_f32(mc_items_randf(&mc_entity_rand)*.2f-.1f));
+    e->spin=mc_items_randf(&mc_entity_rand)*3.1415927f*2.0f;
+    e->ground=0;e->age=0;e->delay=0;e->health=5;e->fire=0;e->web=0;e->water=0;
+    mc_items_need_icon(id,damage);
+    mc_fp_next=mark;
+    return e;
+}
+/* Block.dropBlockAsItem_do */
+void mc_items_drop_at(int x,int y,int z,int id,int count,int damage)
+{
+    struct MCWorldItem *e;int mark=mc_fp_next,p[3],i,half;float r;
+    if(!mc_items_seeded)mc_items_seed();
+    half=mc_fp_mul(mc_fp_f32(1.0f-.7f),mc_fp_bits(0,0x3fe00000));
+    for(i=0;i<3;i=i+1)
+    {
+        r=mc_items_randf(&mc_world_rand)*.7f;
+        p[i]=mc_fp_add(mc_fp_i32(i==0?x:(i==1?y:z)),mc_fp_add(mc_fp_f32(r),half));
+    }
+    e=mc_items_spawn(p[0],p[1],p[2],id,count,damage,0,0);
+    e->delay=10;
+    mc_fp_next=mark;
+}
+
+/* ------------------------------------------------------------- drop tables */
+/* Block.quantityDropped and the fortune variants (func_40198_a). */
+int mc_drops_quantity(uint id,uint meta,int fortune)
+{
+    struct MCJavaRandom *r=&mc_world_rand;int q,extra;
+    if(id==8||id==9||id==10||id==11||id==20||id==46||id==51||id==52||id==79||id==90||id==92||id==97||
+       id==34||id==119||id==78||id==106||id==115)return 0;
+    if(id==47)return 3;
+    if(id==82||id==80)return 4;
+    if(id==43)return 2;
+    if(id==18)return mc_items_randi(r,20)==0?1:0;
+    if(id==89){q=2+mc_items_randi(r,3)+mc_items_randi(r,fortune+1);if(q<1)q=1;if(q>4)q=4;return q;}
+    if(id==73||id==74){q=4+mc_items_randi(r,2);return q+mc_items_randi(r,fortune+1);}
+    if(id==103){q=3+mc_items_randi(r,5)+mc_items_randi(r,1+fortune);if(q>9)q=9;return q;}
+    if(id==99||id==100){q=mc_items_randi(r,10)-7;return q<0?0:q;}
+    if(id==31)return 1+mc_items_randi(r,fortune*2+1);
+    if(id==16||id==56||id==21)
+    {
+        /* BlockOre.func_40198_a draws the bonus before quantityDropped. */
+        extra=-1;
+        if(fortune>0){extra=mc_items_randi(r,fortune+2)-1;if(extra<0)extra=0;}
+        q=id==21?4+mc_items_randi(r,5):1;
+        if(extra>=0)q=q*(extra+1);
+        return q;
+    }
+    return 1;
+}
+/* Block.idDropped (<= 0 drops nothing). */
+int mc_drops_id(uint id,uint meta,int fortune)
+{
+    struct MCJavaRandom *r=&mc_world_rand;
+    if(id==1)return 4;
+    if(id==2||id==3||id==60||id==110)return 3;
+    if(id==13)return mc_items_randi(r,10-fortune*3)==0?318:13;
+    if(id==16)return 263;if(id==56)return 264;if(id==21)return 351;
+    if(id==18)return 6;
+    if(id==26)return (meta&8)!=0?0:355;
+    if(id==30)return 287;
+    if(id==31)return mc_items_randi(r,8)==0?295:-1;
+    if(id==32||id==104||id==105)return -1;
+    if(id==43||id==44)return 44;
+    if(id==47)return 340;
+    if(id==55)return 331;
+    if(id==59)return meta==7?296:-1;
+    if(id==61||id==62)return 61;
+    if(id==63||id==68)return 323;
+    if(id==64)return (meta&8)!=0?0:324;
+    if(id==71)return (meta&8)!=0?0:330;
+    if(id==73||id==74)return 331;
+    if(id==75||id==76)return 76;
+    if(id==78||id==80)return 332;
+    if(id==82)return 337;
+    if(id==83)return 338;
+    if(id==89)return 348;
+    if(id==93||id==94)return 356;
+    if(id==99)return 39;if(id==100)return 40;
+    if(id==102)return 0;
+    if(id==103)return 360;
+    if(id==117)return 379;if(id==118)return 380;
+    if(id==8||id==9||id==10||id==11||id==34||id==36||id==52||id==106||id==115||id==120)return 0;
+    return (int)id;
+}
+/* Block.damageDropped */
+int mc_drops_damage(uint id,uint meta)
+{
+    if(id==35||id==17||id==43||id==44||id==98)return (int)meta;
+    if(id==18||id==6)return (int)(meta&3);
+    if(id==21)return 4;
+    return 0;
+}
+/* Block.dropBlockAsItem (chance 1) and the overrides that change it. */
+void mc_drops_block(uint id,uint meta,int x,int y,int z,int fortune)
+{
+    int count,i,did,extra,seed,bonus=fortune;
+    if(id==26&&(meta&8)!=0)return;
+    if(id==84||id==59)fortune=0; /* these pass 0 to the base drop */
+    if(id==115)
+    {
+        count=1;if(meta>=3){count=2+mc_items_randi(&mc_world_rand,3);if(fortune>0)count=count+mc_items_randi(&mc_world_rand,fortune+1);}
+        for(i=0;i<count;i=i+1)mc_items_drop_at(x,y,z,372,1,0);
+        return;
+    }
+    if(id==36){mc_edit_pending=mc_edit_pending+1;return;} /* TileEntityPiston contents */
+    count=mc_drops_quantity(id,meta,fortune);
+    for(i=0;i<count;i=i+1)
+        if(mc_items_randf(&mc_world_rand)<=1.0f)
+        {
+            did=mc_drops_id(id,meta,fortune);
+            if(did>0)mc_items_drop_at(x,y,z,did,1,mc_drops_damage(id,meta));
+        }
+    if(id==59)
+    {
+        extra=3+bonus;
+        for(i=0;i<extra;i=i+1)if(mc_items_randi(&mc_world_rand,15)<=(int)meta)mc_items_drop_at(x,y,z,295,1,0);
+    }
+    if(id==104||id==105)
+    {
+        seed=id==104?361:362;
+        for(i=0;i<3;i=i+1)if(mc_items_randi(&mc_world_rand,15)<=(int)meta)mc_items_drop_at(x,y,z,seed,1,0);
+    }
+}
+/* Block.onBlockDestroyedByPlayer (PlayerController.sendBlockRemoved, creative too). */
+void mc_drops_destroyed_by_player(uint id,uint meta,int x,int y,int z)
+{
+    if(id==46)
+    {
+        if((meta&1)==0)mc_items_drop_at(x,y,z,46,1,0);
+        else mc_edit_pending=mc_edit_pending+1; /* EntityTNTPrimed */
+    }
+    else if(id==97||id==94)mc_edit_pending=mc_edit_pending+1; /* silverfish, repeater power */
+}
+int mc_drops_container(uint id)
+{return id==23||id==25||id==36||id==52||id==54||id==61||id==62||id==63||id==68||id==84||id==116||id==117||id==119;}
+/* Block.harvestBlock and its overrides (statistics not ported). */
+void mc_drops_harvest(uint id,uint meta,int x,int y,int z)
+{
+    struct MCItemStack *held=mc_inventory_current();int shears=held->count>0&&held->id==359;
+    int silk=mc_items_enchant(held,33),fortune=mc_items_enchant(held,35),below;
+    if(id==18&&shears){mc_items_drop_at(x,y,z,18,1,(int)(meta&3));return;}
+    if(id==31&&shears){mc_items_drop_at(x,y,z,31,1,(int)meta);return;}
+    if(id==106&&shears){mc_items_drop_at(x,y,z,106,1,0);return;}
+    if(id==78){mc_items_drop_at(x,y,z,332,1,0);mc_edit_set_notify(x,y,z,0);return;}
+    mc_sv_exhaust(.025f); /* Block.harvestBlock (the shears and snow overrides skip it) */
+    if(mc_blocks[id].normal_block&&!mc_drops_container(id)&&silk)
+        mc_items_drop_at(x,y,z,(int)id,1,mc_item_subtypes((int)id)?(int)meta:0);
+    else mc_drops_block(id,meta,x,y,z,fortune);
+    if(id==79)
+    {
+        below=mc_blocks[mc_edit_id(x,y-1,z)].material;
+        if(mc_edit_id(x,y-1,z)&&(mc_materials[below].solid||mc_materials[below].liquid))mc_edit_set_notify(x,y,z,8);
+    }
+}
+
+/* ------------------------------------------------------ neighbor reactions */
+void mc_drops_pop(int x,int y,int z,uint id)
+{
+    uint meta=mc_edit_meta(x,y,z);
+    mc_drops_block(id,meta,x,y,z,0);
+    mc_edit_set_notify(x,y,z,0);
+}
+int mc_drops_full_light(int x,int y,int z)
+{int s=mc_edit_light(1,x,y,z),b=mc_edit_light(0,x,y,z);return s>b?s:b;}
+int mc_drops_plant_stays(uint id,int x,int y,int z)
+{
+    uint below=mc_edit_id(x,y-1,z);
+    if(id==39||id==40)
+    {
+        if(y<0||y>=MC_WORLD_HEIGHT)return 0;
+        return below==110||(mc_drops_full_light(x,y,z)<13&&mc_block_is_opaque(below));
+    }
+    if(!(mc_drops_full_light(x,y,z)>=8||mc_edit_sees_sky(x,y,z)))return 0;
+    if(id==32)return below==12;
+    if(id==59||id==104||id==105)return below==60;
+    return below==2||below==3||below==60;
+}
+int mc_drops_water(int x,int y,int z)
+{uint id=mc_edit_id(x,y,z);return id&&mc_blocks[id].material==MC_MATERIAL_WATER;}
+/* Returns 1 when the block's onNeighborBlockChange is ported. */
+int mc_drops_neighbor(int x,int y,int z,uint id)
+{
+    uint meta,below;int stays;
+    if(id==50)
+    {
+        if(!mc_edit_torch_can_place(x,y,z)){mc_drops_pop(x,y,z,id);return 1;}
+        meta=mc_edit_meta(x,y,z);stays=1;
+        if(!mc_edit_normal_cube_default(x-1,y,z,1)&&meta==1)stays=0;
+        if(!mc_edit_normal_cube_default(x+1,y,z,1)&&meta==2)stays=0;
+        if(!mc_edit_normal_cube_default(x,y,z-1,1)&&meta==3)stays=0;
+        if(!mc_edit_normal_cube_default(x,y,z+1,1)&&meta==4)stays=0;
+        if(!mc_edit_torch_floor(x,y-1,z)&&meta==5)stays=0;
+        if(!stays)mc_drops_pop(x,y,z,id);
+        return 1;
+    }
+    if(id==65)
+    {
+        meta=mc_edit_meta(x,y,z);
+        stays=(meta==2&&mc_edit_normal_cube(x,y,z+1))||(meta==3&&mc_edit_normal_cube(x,y,z-1))||
+              (meta==4&&mc_edit_normal_cube(x+1,y,z))||(meta==5&&mc_edit_normal_cube(x-1,y,z));
+        if(!stays)mc_drops_pop(x,y,z,id);
+        return 1;
+    }
+    if(id==6||id==31||id==32||id==37||id==38||id==39||id==40||id==59||id==104||id==105)
+    {if(!mc_drops_plant_stays(id,x,y,z))mc_drops_pop(x,y,z,id);return 1;}
+    if(id==78){if(!mc_edit_can_place_at(78,x,y,z,0))mc_drops_pop(x,y,z,id);return 1;}
+    if(id==81)
+    {
+        below=mc_edit_id(x,y-1,z);
+        stays=!mc_materials[mc_blocks[mc_edit_id(x-1,y,z)].material].solid&&!mc_materials[mc_blocks[mc_edit_id(x+1,y,z)].material].solid&&
+              !mc_materials[mc_blocks[mc_edit_id(x,y,z-1)].material].solid&&!mc_materials[mc_blocks[mc_edit_id(x,y,z+1)].material].solid&&
+              (below==81||below==12);
+        if(!stays)mc_drops_pop(x,y,z,id);
+        return 1;
+    }
+    if(id==83)
+    {
+        below=mc_edit_id(x,y-1,z);
+        stays=below==83||((below==2||below==3||below==12)&&
+              (mc_drops_water(x-1,y-1,z)||mc_drops_water(x+1,y-1,z)||mc_drops_water(x,y-1,z-1)||mc_drops_water(x,y-1,z+1)));
+        if(!stays)mc_drops_pop(x,y,z,id);
+        return 1;
+    }
+    return 0;
+}
+
+/* -------------------------------------------------------- survival mining */
+/* ItemStack.damageItem by the player, honoring Unbreaking. */
+void mc_mine_damage_item(struct MCItemStack *s,int amount)
+{
+    int maximum=mc_item_max_damage(s->id),unbreaking;
+    if(s->count<=0||maximum<=0||mc_item_subtypes(s->id))return;
+    unbreaking=mc_items_enchant(s,34);
+    if(amount>0&&unbreaking>0&&mc_items_randi(&mc_world_rand,unbreaking+1)>0)return;
+    s->damage=s->damage+amount;
+    if(s->damage>maximum)
+    {
+        s->count=s->count-1;if(s->count<0)s->count=0;s->damage=0;
+    }
+    mc_inventory_changed=1;
+}
+/* Item.onBlockDestroyed for the held stack. */
+void mc_mine_tool_used(uint id)
+{
+    struct MCItemStack *s=mc_inventory_current();int item=s->count>0?s->id:0;
+    if(!item)return;
+    if(mc_mine_is_sword(item))mc_mine_damage_item(s,2);
+    else if(item==359){if(id==18||id==30||id==31||id==106)mc_mine_damage_item(s,1);}
+    else if(mc_mine_is_pick(item)||mc_mine_is_shovel(item)||mc_mine_is_axe(item))mc_mine_damage_item(s,1);
+    if(s->count==0)mc_inventory_empty(s);
+}
+/* PlayerControllerSP.sendBlockRemoved */
+int mc_mine_remove(int x,int y,int z)
+{
+    uint id=mc_edit_id(x,y,z),meta=mc_edit_meta(x,y,z);int removed,harvest;
+    if(!id)return 0;
+    removed=mc_edit_set_notify(x,y,z,0);
+    if(removed)mc_drops_destroyed_by_player(id,meta,x,y,z);
+    harvest=mc_mine_can_harvest(id);
+    mc_mine_tool_used(id);
+    if(removed&&harvest)mc_drops_harvest(id,meta,x,y,z);
+    return removed;
+}
+/* PlayerControllerSP.clickBlock (onBlockClicked effects are not ported). */
+void mc_mine_click(int x,int y,int z)
+{
+    uint id=mc_edit_id(x,y,z);
+    if(id>0&&mc_mine_strength(id)>=1.0f)mc_mine_remove(x,y,z);
+}
+void mc_mine_reset(void){mc_mine_damage=0;mc_mine_wait=0;}
+/* PlayerControllerSP.sendBlockRemoving */
+void mc_mine_removing(int x,int y,int z)
+{
+    uint id;
+    if(mc_mine_wait>0){mc_mine_wait=mc_mine_wait-1;return;}
+    if(x==mc_mine_x&&y==mc_mine_y&&z==mc_mine_z)
+    {
+        id=mc_edit_id(x,y,z);if(!id)return;
+        mc_mine_damage=mc_mine_damage+mc_mine_strength(id);
+        mc_mine_steps=mc_mine_steps+1.0f;
+        if(mc_mine_damage>=1.0f)
+        {
+            mc_mine_remove(x,y,z);
+            mc_mine_damage=0;mc_mine_previous=0;mc_mine_steps=0;mc_mine_wait=5;
+        }
+    }
+    else
+    {
+        mc_mine_damage=0;mc_mine_previous=0;mc_mine_steps=0;
+        mc_mine_x=x;mc_mine_y=y;mc_mine_z=z;
+    }
+}
+void mc_mine_update(void){mc_mine_previous=mc_mine_damage;}
+
+/* ---------------------------------------------------------- item entities */
+int mc_items_liquid(struct MCAABB *box,int material,int *motion)
+{
+    int x0=mc_fp_floor(box->low[0]),x1=mc_fp_floor(mc_fp_add(box->high[0],D1));
+    int y0=mc_fp_floor(box->low[1]),y1=mc_fp_floor(mc_fp_add(box->high[1],D1));
+    int z0=mc_fp_floor(box->low[2]),z1=mc_fp_floor(mc_fp_add(box->high[2],D1));
+    int x,y,z,found=0,vx=D0,vy=D0,vz=D0,tx,ty,tz;uint metadata;float surface;
+    if(!mc_edit_chunks_exist(x0,y0,z0,x1,y1,z1))return 0;
+    for(x=x0;x<x1;x=x+1)for(y=y0;y<y1;y=y+1)for(z=z0;z<z1;z=z+1)
+        if(mc_player_material(x,y,z)==material)
+        {
+            mc_runtime_try_get_metadata(x,y,z,&metadata);
+            surface=(float)(y+1)-(float)((metadata>=8?0:metadata)+1)/9.0f;
+            if((float)y1>=surface){found=1;mc_fluid_flow(material,x,y,z,&tx,&ty,&tz);vx=mc_fp_add(vx,tx);vy=mc_fp_add(vy,ty);vz=mc_fp_add(vz,tz);}
+        }
+    if(!mc_fp_zero(vx)||!mc_fp_zero(vy)||!mc_fp_zero(vz))
+    {
+        mc_vector_normalize(&vx,&vy,&vz);tx=mc_fp_bits(0x3126e979,0x3f8cac08);
+        motion[0]=mc_fp_add(motion[0],mc_fp_mul(vx,tx));motion[1]=mc_fp_add(motion[1],mc_fp_mul(vy,tx));motion[2]=mc_fp_add(motion[2],mc_fp_mul(vz,tx));
+    }
+    return found;
+}
+int mc_items_normal(int x,int y,int z){return mc_edit_normal_cube(x,y,z);}
+/* Entity.pushOutOfBlocks */
+void mc_items_push_out(int px,int py,int pz,int *motion)
+{
+    int x=mc_fp_floor(px),y=mc_fp_floor(py),z=mc_fp_floor(pz),side=-1;
+    int fx=mc_fp_sub(px,mc_fp_i32(x)),fy=mc_fp_sub(py,mc_fp_i32(y)),fz=mc_fp_sub(pz,mc_fp_i32(z)),best=mc_fp_i32(9999),one=D1,v;
+    float push;
+    if(!mc_items_normal(x,y,z))return;
+    if(!mc_items_normal(x-1,y,z)&&mc_fp_lt(fx,best)){best=fx;side=0;}
+    v=mc_fp_sub(one,fx);if(!mc_items_normal(x+1,y,z)&&mc_fp_lt(v,best)){best=v;side=1;}
+    if(!mc_items_normal(x,y-1,z)&&mc_fp_lt(fy,best)){best=fy;side=2;}
+    v=mc_fp_sub(one,fy);if(!mc_items_normal(x,y+1,z)&&mc_fp_lt(v,best)){best=v;side=3;}
+    if(!mc_items_normal(x,y,z-1)&&mc_fp_lt(fz,best)){best=fz;side=4;}
+    v=mc_fp_sub(one,fz);if(!mc_items_normal(x,y,z+1)&&mc_fp_lt(v,best)){best=v;side=5;}
+    push=mc_items_randf(&mc_entity_rand)*.2f+.1f;
+    if(side==0)motion[0]=mc_fp_f32(0.0f-push);if(side==1)motion[0]=mc_fp_f32(push);
+    if(side==2)motion[1]=mc_fp_f32(0.0f-push);if(side==3)motion[1]=mc_fp_f32(push);
+    if(side==4)motion[2]=mc_fp_f32(0.0f-push);if(side==5)motion[2]=mc_fp_f32(push);
+}
+int mc_items_material_at(int px,int py,int pz)
+{uint id=mc_edit_id(mc_fp_floor(px),mc_fp_floor(py),mc_fp_floor(pz));return id?mc_blocks[id].material:MC_MATERIAL_AIR;}
+/* Entity.moveEntity for an item (stepHeight 0, never sneaking). Returns 0
+ * when a block outside the loaded window would be needed. */
+int mc_items_move(struct MCWorldItem *e,struct MCAABB *box,int *motion,int *pos)
+{
+    struct MCAABB query,inner;int dx=motion[0],dy=motion[1],dz=motion[2],ox,oy,oz,x,y,z,x0,y0,z0,x1,y1,z1,burning=0;uint id;
+    if(e->web)
+    {
+        e->web=0;dx=mc_fp_mul(dx,mc_fp_bits(0,0x3fd00000));dy=mc_fp_mul(dy,mc_fp_f32(.05f));dz=mc_fp_mul(dz,mc_fp_bits(0,0x3fd00000));
+        motion[0]=D0;motion[1]=D0;motion[2]=D0;
+    }
+    ox=dx;oy=dy;oz=dz;
+    mc_collision_error=0;mc_box_sweep(&query,box,dx,dy,dz);mc_collision_query(&query);
+    if(mc_collision_error){mc_collision_error=0;return 0;}
+    dy=mc_collision_resolve(box,dy,1);mc_box_offset(box,D0,dy,D0);
+    dx=mc_collision_resolve(box,dx,0);mc_box_offset(box,dx,D0,D0);
+    dz=mc_collision_resolve(box,dz,2);mc_box_offset(box,D0,D0,dz);
+    pos[0]=mc_fp_mul(mc_fp_add(box->low[0],box->high[0]),mc_fp_bits(0,0x3fe00000));
+    pos[1]=mc_fp_add(box->low[1],mc_fp_f32(.125f));
+    pos[2]=mc_fp_mul(mc_fp_add(box->low[2],box->high[2]),mc_fp_bits(0,0x3fe00000));
+    e->ground=!mc_fp_eq(oy,dy)&&mc_fp_lt(oy,D0);
+    if(!mc_fp_eq(ox,dx))motion[0]=D0;if(!mc_fp_eq(oy,dy))motion[1]=D0;if(!mc_fp_eq(oz,dz))motion[2]=D0;
+    /* Block.onEntityCollidedWithBlock over the box shrunk by 0.001. */
+    x0=mc_fp_floor(mc_fp_add(box->low[0],D0001));y0=mc_fp_floor(mc_fp_add(box->low[1],D0001));z0=mc_fp_floor(mc_fp_add(box->low[2],D0001));
+    x1=mc_fp_floor(mc_fp_sub(box->high[0],D0001));y1=mc_fp_floor(mc_fp_sub(box->high[1],D0001));z1=mc_fp_floor(mc_fp_sub(box->high[2],D0001));
+    if(mc_edit_chunks_exist(x0,y0,z0,x1,y1,z1))
+        for(x=x0;x<=x1;x=x+1)for(y=y0;y<=y1;y=y+1)for(z=z0;z<=z1;z=z+1)
+        {
+            id=mc_edit_id(x,y,z);
+            if(id==30)e->web=1;
+            else if(id==81)e->health=e->health-1;
+            else if(id==88){motion[0]=mc_fp_mul(motion[0],mc_fp_bits(0x9999999a,0x3fd99999));motion[2]=mc_fp_mul(motion[2],mc_fp_bits(0x9999999a,0x3fd99999));}
+        }
+    /* World.isBoundingBoxBurning on the same shrunk box. */
+    mc_box_expand(&inner,box,mc_fp_neg(D0001),mc_fp_neg(D0001),mc_fp_neg(D0001));
+    x0=mc_fp_floor(inner.low[0]);x1=mc_fp_floor(mc_fp_add(inner.high[0],D1));y0=mc_fp_floor(inner.low[1]);y1=mc_fp_floor(mc_fp_add(inner.high[1],D1));
+    z0=mc_fp_floor(inner.low[2]);z1=mc_fp_floor(mc_fp_add(inner.high[2],D1));
+    if(mc_edit_chunks_exist(x0,y0,z0,x1,y1,z1))
+        for(x=x0;x<x1;x=x+1)for(y=y0;y<y1;y=y+1)for(z=z0;z<z1;z=z+1)
+        {id=mc_edit_id(x,y,z);if(id==51||id==10||id==11)burning=1;}
+    if(burning)
+    {
+        e->health=e->health-1;
+        if(!e->water){e->fire=e->fire+1;if(e->fire==0)e->fire=160;}
+    }
+    else if(e->fire<=0)e->fire=-1;
+    if(e->water&&e->fire>0)e->fire=-1;
+    return 1;
+}
+/* EntityItem.onUpdate (with Entity.onEntityUpdate). */
+void mc_items_tick_one(struct MCWorldItem *e)
+{
+    struct MCAABB box,lava;int pos[3],motion[3],i,mark=mc_fp_next,cx,cz,friction;uint below;float f;
+    cx=mc_region_floor_div(mc_java_double_floor_i32(&e->pos[0]),16);cz=mc_region_floor_div(mc_java_double_floor_i32(&e->pos[2]),16);
+    /* World.updateEntity skips an entity unless every chunk within 32
+     * blocks is loaded. The port holds only a 3x3 chunk window, so the
+     * item's own chunk must be loaded instead (adaptation). */
+    if(!mc_runtime_chunk_exists(cx,cz))return;
+    for(i=0;i<3;i=i+1)
+    {
+        pos[i]=mc_items_load(&e->pos[i]);motion[i]=mc_items_load(&e->motion[i]);
+        box.low[i]=mc_items_load(&e->low[i]);box.high[i]=mc_items_load(&e->high[i]);
+    }
+    mc_items_keep_prev(e);
+    e->water=mc_items_liquid(&box,MC_MATERIAL_WATER,motion);
+    if(e->water)e->fire=0;
+    if(e->fire>0){if(e->fire%20==0)e->health=e->health-1;e->fire=e->fire-1;}
+    mc_box_expand(&lava,&box,mc_fp_f32(-.1f),mc_fp_f32(-.4f),mc_fp_f32(-.1f));
+    if(mc_player_liquid(&lava,MC_MATERIAL_LAVA,0)){e->health=e->health-4;if(e->fire<300)e->fire=300;}
+    if(mc_fp_lt(pos[1],mc_fp_i32(-64)))e->health=0;
+    if(e->delay>0)e->delay=e->delay-1;
+    motion[1]=mc_fp_sub(motion[1],mc_fp_f32(.04f));
+    if(mc_items_material_at(pos[0],pos[1],pos[2])==MC_MATERIAL_LAVA)
+    {
+        motion[1]=mc_fp_f32(.2f);
+        f=mc_items_randf(&mc_entity_rand);motion[0]=mc_fp_f32((f-mc_items_randf(&mc_entity_rand))*.2f);
+        f=mc_items_randf(&mc_entity_rand);motion[2]=mc_fp_f32((f-mc_items_randf(&mc_entity_rand))*.2f);
+    }
+    mc_items_push_out(pos[0],mc_fp_mul(mc_fp_add(box.low[1],box.high[1]),mc_fp_bits(0,0x3fe00000)),pos[2],motion);
+    if(!mc_items_move(e,&box,motion,pos)){mc_fp_next=mark;return;}
+    f=.98f;
+    if(e->ground)
+    {
+        f=.1f*.1f*58.8f;
+        below=mc_edit_id(mc_fp_floor(pos[0]),mc_fp_floor(box.low[1])-1,mc_fp_floor(pos[2]));
+        if(below>0)f=mc_block_slipperiness(below)*.98f;
+    }
+    friction=mc_fp_f32(f);
+    motion[0]=mc_fp_mul(motion[0],friction);motion[1]=mc_fp_mul(motion[1],mc_fp_f32(.98f));motion[2]=mc_fp_mul(motion[2],friction);
+    if(e->ground)motion[1]=mc_fp_mul(motion[1],mc_fp_bits(0,0xbfe00000));
+    e->age=e->age+1;
+    for(i=0;i<3;i=i+1)
+    {
+        mc_items_store(&e->pos[i],pos[i]);mc_items_store(&e->motion[i],motion[i]);
+        mc_items_store(&e->low[i],box.low[i]);mc_items_store(&e->high[i],box.high[i]);
+    }
+    if(e->age>=6000||e->health<=0)e->active=0;
+    mc_fp_next=mark;
+}
+
+/* ItemStack.isItemDamaged */
+int mc_items_damaged(struct MCItemStack *s)
+{return mc_item_max_damage(s->id)>0&&!mc_item_subtypes(s->id)&&s->damage>0;}
+/* InventoryPlayer.storeItemStack / getFirstEmptyStack / storePartialItemStack */
+int mc_items_store_slot(struct MCItemStack *s)
+{
+    int i;struct MCItemStack *t;int limit=mc_item_limit(s->id);
+    for(i=0;i<36;i=i+1)
+    {
+        t=&mc_inventory_slots[i];
+        if(t->count>0&&t->id==s->id&&mc_item_limit(t->id)>1&&!mc_items_damaged(t)&&
+           t->count<limit&&t->count<64&&(!mc_item_subtypes(t->id)||t->damage==s->damage))return i;
+    }
+    return -1;
+}
+int mc_items_empty_slot(void)
+{int i;for(i=0;i<36;i=i+1)if(mc_inventory_slots[i].count<=0)return i;return -1;}
+int mc_items_store_partial(struct MCItemStack *s)
+{
+    int slot,count=s->count,move,limit;struct MCItemStack *t;
+    if(mc_item_limit(s->id)==1)
+    {
+        slot=mc_items_empty_slot();if(slot<0)return count;
+        mc_inventory_copy(&mc_inventory_slots[slot],s);return 0;
+    }
+    slot=mc_items_store_slot(s);if(slot<0)slot=mc_items_empty_slot();
+    if(slot<0)return count;
+    t=&mc_inventory_slots[slot];
+    /* new ItemStack(id, 0, damage): a stackable pickup keeps no tag. */
+    if(t->count<=0){t->id=s->id;t->count=0;t->damage=s->damage;t->tag_offset=0;t->tag_bytes=0;}
+    limit=mc_item_limit(t->id);move=count;
+    if(move>limit-t->count)move=limit-t->count;
+    if(move>64-t->count)move=64-t->count;
+    if(move==0)return count;
+    t->count=t->count+move;return count-move;
+}
+/* InventoryPlayer.addItemStackToInventory (depleteBuckets is creative). */
+int mc_items_add_to_inventory(struct MCItemStack *s)
+{
+    int slot,before;
+    mc_items_need_icon(s->id,s->damage);
+    if(mc_items_damaged(s))
+    {
+        slot=mc_items_empty_slot();
+        if(slot>=0){mc_inventory_copy(&mc_inventory_slots[slot],s);s->count=0;mc_inventory_changed=1;return 1;}
+        if(mc_inventory_creative){s->count=0;return 1;}
+        return 0;
+    }
+    do{before=s->count;s->count=mc_items_store_partial(s);}while(s->count>0&&s->count<before);
+    if(s->count==before&&mc_inventory_creative){s->count=0;return 1;}
+    if(s->count<before)mc_inventory_changed=1;
+    return s->count<before;
+}
+/* EntityPlayer.onLivingUpdate: items in the player's box expanded (1,0,1). */
+void mc_items_pickup(void)
+{
+    struct MCAABB area,box;int i,a,mark;struct MCWorldItem *e;struct MCItemStack s;
+    if(mc_runtime_player.health<=0)return;
+    mc_box_expand(&area,&mc_player.box,D1,D0,D1);mark=mc_fp_next;
+    for(i=0;i<MC_ITEM_MAX;i=i+1)
+    {
+        e=&mc_items[i];if(!e->active||e->delay!=0)continue;
+        for(a=0;a<3;a=a+1){box.low[a]=mc_items_load(&e->low[a]);box.high[a]=mc_items_load(&e->high[a]);}
+        if(mc_box_intersects(&box,&area))
+        {
+            s.id=e->id;s.count=e->count;s.damage=e->damage;s.tag_offset=e->tag_offset;s.tag_bytes=e->tag_bytes;
+            if(mc_items_add_to_inventory(&s)){e->count=s.count;if(e->count<=0)e->active=0;}
+        }
+        mc_fp_next=mark;
+    }
+}
+int mc_items_drop_presses;
+void mc_items_drop_current(void);
+void mc_items_tick(void)
+{
+    int i;
+    while(mc_items_drop_presses>0){mc_items_drop_presses=mc_items_drop_presses-1;mc_items_drop_current();}
+    mc_fp_reset();
+    /* The player entity updates first: its onLivingUpdate collects items,
+     * then World.updateEntities moves the items. */
+    mc_items_pickup();
+    for(i=0;i<MC_ITEM_MAX;i=i+1)if(mc_items[i].active)mc_items_tick_one(&mc_items[i]);
+}
+/* EntityPlayer.dropPlayerItem: dropPlayerItemWithRandomChoice(stack, false). */
+void mc_items_drop_player(struct MCItemStack *stack)
+{
+    struct MCWorldItem *e;
+    int mark,y;float yaw,pitch,speed,angle,amount,r;
+    if(stack->count<=0)return;
+    if(!mc_items_seeded)mc_items_seed();
+    mc_fp_reset();mark=mc_fp_next;
+    y=mc_fp_add(mc_fp_sub(1,mc_fp_f32(.3f)),mc_fp_f32(.12f));
+    e=mc_items_spawn(0,y,2,stack->id,stack->count,stack->damage,stack->tag_offset,stack->tag_bytes);
+    e->delay=40;
+    yaw=mc_player.yaw/180.0f*3.141593f;pitch=mc_player.pitch/180.0f*3.141593f;speed=.3f;
+    mc_items_store(&e->motion[0],mc_fp_f32(0.0f-mc_math_sin(yaw)*mc_math_cos(pitch)*speed));
+    mc_items_store(&e->motion[2],mc_fp_f32(mc_math_cos(yaw)*mc_math_cos(pitch)*speed));
+    mc_items_store(&e->motion[1],mc_fp_f32(0.0f-mc_math_sin(pitch)*speed+.1f));
+    amount=.02f;angle=mc_items_randf(&mc_entity_rand)*3.141593f*2.0f;amount=amount*mc_items_randf(&mc_entity_rand);
+    mc_items_store(&e->motion[0],mc_fp_add(mc_items_load(&e->motion[0]),mc_fp_mul(mc_fp_f32(narm_cos(angle)),mc_fp_f32(amount))));
+    r=mc_items_randf(&mc_entity_rand);
+    mc_items_store(&e->motion[1],mc_fp_add(mc_items_load(&e->motion[1]),mc_fp_f32((r-mc_items_randf(&mc_entity_rand))*.1f)));
+    mc_items_store(&e->motion[2],mc_fp_add(mc_items_load(&e->motion[2]),mc_fp_mul(mc_fp_f32(narm_sin(angle)),mc_fp_f32(amount))));
+    mc_fp_next=mark;
+}
+/* EntityPlayer.dropCurrentItem: one item of the selected stack. */
+void mc_items_drop_current(void)
+{
+    struct MCItemStack *held=mc_inventory_current(),one;
+    if(held->count<=0)return;
+    mc_inventory_copy(&one,held);one.count=1;
+    held->count=held->count-1;if(held->count<=0)mc_inventory_empty(held);
+    mc_inventory_changed=1;
+    mc_items_drop_player(&one);
+}
+/* Frame boundary: cache icons of newly seen item kinds (one sheet read each). */
+void mc_items_frame_boundary(void)
+{
+    int i,pass;struct MCItemStack *s;
+    if(!mc_items_icon_queue_count)return;
+    for(pass=0;pass<2;pass=pass+1)
+    {
+        int wanted=0;
+        for(i=0;i<mc_items_icon_queue_count;i=i+1)if((mc_items_icon_queue[i].id>=256)==(pass==0))wanted=1;
+        if(!wanted)continue;
+        if(!mc_asset_load_image(pass==0?"gui/items.png":"terrain.png"))continue;
+        for(i=0;i<mc_items_icon_queue_count;i=i+1)
+        {s=&mc_items_icon_queue[i];if((s->id>=256)==(pass==0))mc_ui_cache_item(s);}
+    }
+    /* New icon texels: re-register so no stale static memo survives. */
+    mc_gpu_static_region(mc_ui_icon_pixels,sizeof(mc_ui_icon_pixels));
+    mc_gpu_static_region(mc_ui_icon_masks,sizeof(mc_ui_icon_masks));
+    mc_items_icon_queue_count=0;
+}
+void mc_items_reset(void)
+{
+    int i;for(i=0;i<MC_ITEM_MAX;i=i+1)mc_items[i].active=0;
+    mc_mine_x=-1;mc_mine_y=-1;mc_mine_z=-1;mc_mine_damage=0;mc_mine_previous=0;mc_mine_wait=0;mc_mine_steps=0;
+    mc_items_icon_queue_count=0;
+}
+
+/* --------------------------------------------------------------- drawing */
+/* RenderItem.doRenderItem through the shared model/item renderer with the
+ * world camera, as third person draws the player. */
+void mc_items_world_light(int x,int y,int z)
+{
+    uint sky=15,block=0;int level;
+    mc_runtime_try_get_saved_light(1,x,y,z,&sky);mc_runtime_try_get_saved_light(0,x,y,z,&block);
+    level=(int)sky-mc_render_sky_subtracted;if(level<0)level=0;if((int)block>level)level=(int)block;if(level>15)level=15;
+    mc_vm_world_light=(float)mc_render_light_lookup[(level<<3)|1]/15.0f;
+}
+void mc_items_draw(float partial)
+{
+    int i,k,copies,type,mark,j;float x,y,z,bob,spin,scale,dx,dy,dz,px,py,pz,qx,qz;struct MCWorldItem *e;
+    struct MCItemStack s;uint *pixels,*mask;float base[16];
+    if(!mc_items_seeded)return;
+    mc_fp_reset();
+    for(j=0;j<16;j=j+1)base[j]=0;
+    for(j=0;j<12;j=j+1)base[j]=(j>=8?-1.0f:1.0f)*mc_render_camera[j];
+    base[15]=1;
+    for(j=0;j<6;j=j+1)mc_tp_projection[j]=mc_render_camera[12+j];
+    mc_vm_prepare_lights(partial);mc_tp_camera_lights(mc_render_camera);
+    mc_tp_projection_active=1;mc_tp_gui_active=0;
+    for(i=0;i<MC_ITEM_MAX;i=i+1)
+    {
+        e=&mc_items[i];if(!e->active||e->count<=0)continue;
+        mark=mc_fp_next;
+        px=mc_fp_to_f32(mc_items_load(&e->prev[0]));qx=mc_fp_to_f32(mc_items_load(&e->pos[0]));
+        py=mc_fp_to_f32(mc_items_load(&e->prev[1]));
+        pz=mc_fp_to_f32(mc_items_load(&e->prev[2]));qz=mc_fp_to_f32(mc_items_load(&e->pos[2]));
+        x=px+(qx-px)*partial-(float)mc_render_origin_x;
+        y=py+(mc_fp_to_f32(mc_items_load(&e->pos[1]))-py)*partial;
+        z=pz+(qz-pz)*partial-(float)mc_render_origin_z;
+        dx=x-mc_render_view_x;dy=y-mc_render_view_y;dz=z-mc_render_view_z;
+        /* Entity.isInRangeToRenderDist: average box edge 0.25 * 64 = 16. */
+        if(dx*dx+dy*dy+dz*dz>=16.0f*16.0f){mc_fp_next=mark;continue;}
+        mc_items_world_light(mc_fp_floor(mc_items_load(&e->pos[0])),
+                             mc_fp_floor(mc_fp_add(mc_items_load(&e->low[1]),mc_fp_f32(.165f))),
+                             mc_fp_floor(mc_items_load(&e->pos[2])));
+        mc_fp_next=mark;
+        mc_java_random_seed_u32(&mc_render_item_rand,187);
+        bob=mc_math_sin(((float)e->age+partial)/10.0f+e->spin)*.1f+.1f;
+        spin=(((float)e->age+partial)/20.0f+e->spin)*(180.0f/3.1415927f);
+        copies=1;if(e->count>1)copies=2;if(e->count>5)copies=3;if(e->count>20)copies=4;
+        s.id=e->id;s.count=e->count;s.damage=e->damage;s.tag_offset=0;s.tag_bytes=0;
+        type=e->id<256?(mc_item_flat_block_icon(e->id,e->damage)>=0?100:mc_vm_block_type(e->id)):-1;
+        for(j=0;j<16;j=j+1)mc_vm_matrix[j]=base[j];
+        mc_vm_translate(x,y+bob,z);
+        if(e->id<256&&type>=0&&type!=100)
+        {
+            if(type==22?!mc_tp_object_load(1):!mc_vm_load_block(e->id,e->damage))continue;
+            mc_vm_rotate(1,spin);scale=.25f;mc_vm_scale(scale,scale,scale);
+            for(k=0;k<copies;k=k+1)
+            {
+                float saved[16];int m;for(m=0;m<16;m=m+1)saved[m]=mc_vm_matrix[m];
+                if(k>0)
+                {
+                    float a=(mc_items_randf(&mc_render_item_rand)*2.0f-1.0f)*.2f/scale;
+                    float b=(mc_items_randf(&mc_render_item_rand)*2.0f-1.0f)*.2f/scale;
+                    float c=(mc_items_randf(&mc_render_item_rand)*2.0f-1.0f)*.2f/scale;
+                    mc_vm_translate(a,b,c);
+                }
+                mc_vm_block(e->id,e->damage,type);
+                for(m=0;m<16;m=m+1)mc_vm_matrix[m]=saved[m];
+            }
+        }
+        else if(mc_player_ui_icon(&s,&pixels,&mask))
+        {
+            mc_vm_scale(.5f,.5f,.5f);
+            for(k=0;k<copies;k=k+1)
+            {
+                float saved[16];int m;for(m=0;m<16;m=m+1)saved[m]=mc_vm_matrix[m];
+                if(k>0)
+                {
+                    float a=(mc_items_randf(&mc_render_item_rand)*2.0f-1.0f)*.3f;
+                    float b=(mc_items_randf(&mc_render_item_rand)*2.0f-1.0f)*.3f;
+                    float c=(mc_items_randf(&mc_render_item_rand)*2.0f-1.0f)*.3f;
+                    mc_vm_translate(a,b,c);
+                }
+                mc_vm_rotate(1,180.0f-mc_player.yaw);
+                mc_vm_vertex(0,-.5f,-.25f,0,0,15.99f);mc_vm_vertex(1,.5f,-.25f,0,15.99f,15.99f);
+                mc_vm_vertex(2,.5f,.75f,0,15.99f,0);mc_vm_vertex(3,-.5f,.75f,0,0,0);
+                mc_vm_submit(&mc_vm_vertices[0],pixels,mask,16,16,0,1,0,0xffffff);
+                for(m=0;m<16;m=m+1)mc_vm_matrix[m]=saved[m];
+            }
+        }
+    }
+    mc_tp_projection_active=0;
+}
+/* RenderGlobal.drawBlockBreaking: terrain tiles 240..249 over the block.
+ * Adaptation: the GPU has no multiplicative blend, so the crack texels are
+ * drawn opaque through the atlas color key. */
+void mc_mine_draw_cracks(float partial)
+{
+    float damage,lo[3],hi[3];int stage,tile;uint id,meta;float u0,v0,u1,v1,x0,y0,z0,x1,y1,z1;
+    if(mc_inventory_creative||mc_mine_damage<=0)return;
+    damage=mc_mine_previous+(mc_mine_damage-mc_mine_previous)*partial;
+    if(damage<=0)return;
+    id=mc_edit_id(mc_mine_x,mc_mine_y,mc_mine_z);if(!id)return;
+    meta=mc_edit_meta(mc_mine_x,mc_mine_y,mc_mine_z);
+    stage=(int)(damage*10.0f);if(stage>9)stage=9;tile=240+stage;
+    mc_block_bounds_at(id,meta,mc_mine_x,mc_mine_y,mc_mine_z,&lo[0],&lo[1],&lo[2],&hi[0],&hi[1],&hi[2]);
+    x0=(float)(mc_mine_x-mc_render_origin_x)+lo[0]-.002f;x1=(float)(mc_mine_x-mc_render_origin_x)+hi[0]+.002f;
+    y0=(float)mc_mine_y+lo[1]-.002f;y1=(float)mc_mine_y+hi[1]+.002f;
+    z0=(float)(mc_mine_z-mc_render_origin_z)+lo[2]-.002f;z1=(float)(mc_mine_z-mc_render_origin_z)+hi[2]+.002f;
+    u0=(float)((tile&15)*16);v0=(float)(tile&240);u1=u0+15.99f;v1=v0+15.99f;
+    fillQuad3DTexZMask(x0,y0,z0,u0,v1,x1,y0,z0,u1,v1,x1,y0,z1,u1,v0,x0,y0,z1,u0,v0,MC_RENDER_ATLAS,256,256,MC_RENDER_LIGHT,mc_render_camera,MC_RENDER_MASK);
+    fillQuad3DTexZMask(x0,y1,z1,u0,v1,x1,y1,z1,u1,v1,x1,y1,z0,u1,v0,x0,y1,z0,u0,v0,MC_RENDER_ATLAS,256,256,MC_RENDER_LIGHT,mc_render_camera,MC_RENDER_MASK);
+    fillQuad3DTexZMask(x1,y1,z0,u0,v0,x1,y0,z0,u0,v1,x0,y0,z0,u1,v1,x0,y1,z0,u1,v0,MC_RENDER_ATLAS,256,256,MC_RENDER_LIGHT,mc_render_camera,MC_RENDER_MASK);
+    fillQuad3DTexZMask(x0,y1,z1,u0,v0,x0,y0,z1,u0,v1,x1,y0,z1,u1,v1,x1,y1,z1,u1,v0,MC_RENDER_ATLAS,256,256,MC_RENDER_LIGHT,mc_render_camera,MC_RENDER_MASK);
+    fillQuad3DTexZMask(x0,y1,z0,u0,v0,x0,y0,z0,u0,v1,x0,y0,z1,u1,v1,x0,y1,z1,u1,v0,MC_RENDER_ATLAS,256,256,MC_RENDER_LIGHT,mc_render_camera,MC_RENDER_MASK);
+    fillQuad3DTexZMask(x1,y1,z1,u0,v0,x1,y0,z1,u0,v1,x1,y0,z0,u1,v1,x1,y1,z0,u1,v0,MC_RENDER_ATLAS,256,256,MC_RENDER_LIGHT,mc_render_camera,MC_RENDER_MASK);
+}
+#endif

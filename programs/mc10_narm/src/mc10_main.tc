@@ -27,13 +27,20 @@ int mc_main_startup_error(char *heading, char *detail, int status)
 {
     if (mc_ui_draw_startup_error(heading, detail))
         mc_wait_for_return();
+#ifdef MC10_NANO_GPU
+    if (mc_gpu_error==-5) return mc_gpu_exit_status();
+#endif
     return status;
 }
 
 int mc_main_video_error(void)
 {
+#ifdef MC10_NANO_GPU
+    return mc_gpu_exit_status();
+#else
     return mc_main_startup_error("MINECRAFT VIDEO FAILED",
                                  "320X240 FRAMEBUFFER UNAVAILABLE", 2);
+#endif
 }
 
 int mc_main_find_paths(void)
@@ -46,10 +53,11 @@ int mc_main_find_paths(void)
     length = length - 1;
     while (directory[length] != '/') length = length - 1;
     directory[length + 1] = 0;
-    return mc_game_join_path(mc_asset_path, directory, "assets.mc10") &&
+    return mc_game_join_path(mc_asset_path, directory, MC_ASSET_FILENAME) &&
            mc_game_join_path(mc_options_path, directory, "options.txt") &&
            mc_game_join_path(mc_block_mesh_path, directory, "blocks10.dat") &&
-           mc_game_join_path(mc_block_tint_path, directory, "blocktint10.dat") &&
+           mc_game_join_path(mc_block_index_path, directory, "blocks10.idx") &&
+           mc_game_join_path(mc_block_tint_path, directory, MC_BLOCK_TINT_FILENAME) &&
            mc_game_join_path(mc_block_color_path, directory, "biomecolor10.dat") &&
            mc_game_join_path(mc_math_path, directory, "math10.dat") &&
            mc_game_join_path(mc_sky_path, directory, "sky10.dat") &&
@@ -98,6 +106,9 @@ int main(void)
 #ifdef MC10_MOUSE
     int mouse_event, mouse_count;
 #endif
+#ifdef MC10_NANO_GPU
+    if (!mc_gpu_check()) return mc_main_video_error();
+#endif
 
     if (!mc_main_find_paths())
         return mc_main_startup_error("MINECRAFT PATH FAILED",
@@ -145,6 +156,9 @@ int main(void)
             if (mouse_event!=1) continue;
             button_id=mc_menu_mouse_pressed(0);
             if (mc_main_activate_button(button_id)) return 0;
+#ifdef MC10_NANO_GPU
+            if (mc_gpu_error) return mc_main_video_error();
+#endif
             if (button_id>=0) last_tick=narm_millis();
         }
 #endif
@@ -157,6 +171,9 @@ int main(void)
             {
                 button_id = mc_menu_mouse_pressed(0);
                 if (mc_main_activate_button(button_id)) return 0;
+#ifdef MC10_NANO_GPU
+                if (mc_gpu_error) return mc_main_video_error();
+#endif
                 if (button_id >= 0)
                 {
                     last_tick = narm_millis();

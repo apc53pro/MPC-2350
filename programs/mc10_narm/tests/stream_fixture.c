@@ -53,6 +53,8 @@ int mc_runtime_verify_access(void)
 void mc_render_rebuild_cancel(void)
 {fixture_cache_cancel++;fixture_cache_pumps=0;mc_render_rebuild_bad_id=0;}
 void mc_render_rebuild_begin(void){fixture_cache_begin++;fixture_cache_pumps=0;}
+void mc_render_rebuild_begin_stream(void){mc_render_rebuild_begin();}
+void mc_render_forget_cache(void){}
 int mc_render_rebuild_step(void)
 {
  fixture_cache_pumps++;
@@ -83,6 +85,8 @@ int mc_region_load_chunk(struct MCWorldInfo *world,int x,int z,
  mc_region_compression=2;mc_region_relocated=(x+z)&1;mc_region_timestamp=(uint)(x^z);mc_region_raw_bytes=82200;
  return 0;
 }
+/* mc10_region.tc: region header cache (Build 66); no region files here. */
+void mc_region_headers_reset(void){}
 #include "mc10_stream.tc"
 void fixture_init(int x,int z)
 {

@@ -1,0 +1,43 @@
+// Replay a run_bench.py --trace capture through the firmware NanoGpu
+// client and the clocked software oracle; write the last presented frame.
+#define main nano_gpu_test_main
+#include "tests/gpu/nano_gpu_test.cpp"
+#undef main
+#include <fstream>
+
+int main(int argc, char **argv) {
+  if (argc != 3) return 2;
+  std::ifstream input(argv[1], std::ios::binary);
+  if (!input) return 2;
+  try {
+    Bus bus; bus.boot(); NanoGpu gpu;
+    if (!gpu.begin(bus.transport(), font)) { std::cerr << "begin " << gpu.error() << "\n"; return 3; }
+    uint32_t f[3], last = 0; unsigned passes = 0, presents = 0;
+    std::vector<uint8_t> bytes;
+    while (input.read(reinterpret_cast<char *>(f), sizeof f)) {
+      if (f[0] == 3) {
+        bytes.resize(f[2]);
+        if (!input.read(reinterpret_cast<char *>(bytes.data()), f[2])) return 4;
+        if (!gpu.write_heap(f[1], bytes.data(), f[2])) { std::cerr << "heap " << gpu.error() << "\n"; return 5; }
+      } else if (f[0] == 4) {
+        if (!gpu.submit_pass(f[1])) { std::cerr << "pass " << gpu.error() << "\n"; return 6; }
+        ++passes;
+      } else if (f[0] == 6) {
+        if (!gpu.fence(f[1])) { std::cerr << "fence " << gpu.error() << "\n"; return 7; }
+      } else if (f[0] == 0x108) {
+        last = f[1]; ++presents;
+        if (!gpu.present(f[1], f[2])) { std::cerr << "present " << gpu.error() << "\n"; return 8; }
+      } else return 9;
+    }
+    std::vector<uint8_t> frame(640 * 480 * 2);
+    for (uint32_t at = 0; at < frame.size(); at += 512)
+      if (!gpu.read_memory(last * 0x96000u + at, 512, frame.data() + at)) return 10;
+    std::ofstream(argv[2], std::ios::binary).write(reinterpret_cast<char *>(frame.data()), frame.size());
+    std::cout << "replayed " << passes << " passes, " << presents << " presents; frame target " << last << "\n";
+  } catch (const std::exception &e) { std::cerr << e.what() << "\n"; return 1; }
+  return 0;
+}
+// Build from MPC-2350_Firmware (GPU = Nano-20K-GPU checkout with built oracle objects):
+//   g++ -std=c++17 -O2 -I . -I $GPU/reference/include programs/mc10_narm/tools/gpu_frame_bench/replay.cpp
+//       nano_gpu.cpp font.cpp $GPU/build/{setup,renderer,hw_*}.o -o replay.exe
+// Usage: replay.exe trace.bin frame.raw   (writes the last presented 640x480 RGB565 frame)

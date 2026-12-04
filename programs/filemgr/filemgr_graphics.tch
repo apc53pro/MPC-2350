@@ -1,171 +1,365 @@
-/* FILEMGR's drawing primitives target the firmware-owned 640x480 VGA4 surface.
- * Text is packed into a transparent bit mask and sent in one service call per
- * string. There is no private framebuffer or per-pixel firmware call loop. */
+/* FILEMGR drawing layer.
+ *
+ * Text is drawn with the firmware terminal font (filemgr_font.tch). Each
+ * distinct string, color and spacing is composed once into an RGB565 strip
+ * in VRAM and drawn as ONE keyed sprite record. Steady-state frames upload
+ * no text; a label is uploaded only on first use or after eviction/focus
+ * loss. Icons are uploaded once and stay resident.
+ *
+ * VRAM (user heap) used by FILEMGR:
+ *   0x2f0000  up to 32 icons, 16x16 RGB565    (16 KiB)
+ *   0x2f4000  up to 24 icons doubled to 32x32 (48 KiB)
+ *   0x3f0000  128 short labels, 128x16 RGB565 (512 KiB)
+ *   0x470000  96 long labels, 512x16 RGB565   (1.5 MiB)
+ *   0x600000  image preview tiles (filemgr640.tc)
+ */
+#include "filemgr_font.tch"
+#include "filemgr_icons.tch"
 
-#define FM_TEXT_MAX 96
-uint fmTextBits[384];
+/* Colors are 0xBBGGRR, as gpu_draw_* expects. */
+#define FM_RGB(r, g, b) ((uint)(r) | ((uint)(g) << 8) | ((uint)(b) << 16))
+#define C_BG FM_RGB(231, 235, 240)
+#define C_PANEL FM_RGB(255, 255, 255)
+#define C_BAR FM_RGB(248, 250, 252)
+#define C_BORDER FM_RGB(203, 210, 219)
+#define C_TEXT FM_RGB(30, 41, 59)
+#define C_MUTED FM_RGB(100, 116, 139)
+#define C_ACCENT FM_RGB(37, 99, 235)
+#define C_ACCENT_DARK FM_RGB(29, 78, 216)
+#define C_WHITE FM_RGB(255, 255, 255)
+#define C_SELECT FM_RGB(214, 230, 255)
+#define C_HOVER FM_RGB(240, 245, 251)
+#define C_HEADER FM_RGB(241, 245, 249)
+#define C_DANGER FM_RGB(220, 38, 38)
+#define C_DANGER_SOFT FM_RGB(254, 226, 226)
+#define C_OK FM_RGB(21, 128, 61)
+#define C_WARN FM_RGB(180, 83, 9)
+#define C_STATUS FM_RGB(226, 232, 240)
+#define C_TRACK FM_RGB(203, 213, 225)
+#define C_SHADOW FM_RGB(148, 163, 184)
+#define C_HOT FM_RGB(233, 241, 255)
+
+/* The image preview still uses the original 16-color palette. */
+uint fmPalette[16] = {255,0,2,16,224,128,97,236,252,28,9,159,7,227,73,146};
+uint fmRgb(uint color) { return gpu_rgb332(fmPalette[color & 15u]); }
+
+/* ---- Rectangles ------------------------------------------------------- */
+
+void fmRect(int x, int y, int w, int h, uint rgb)
+{
+    if (w <= 0 || h <= 0) return;
+    if (x + w <= 0 || y + h <= 0 || x >= 640 || y >= 480) return;
+    gpu_draw_rect(x, y, x + w - 1, y + h - 1, rgb);
+}
+
+/* Rectangle with one-pixel chamfered corners. */
+void fmRound(int x, int y, int w, int h, uint rgb)
+{
+    fmRect(x + 1, y, w - 2, h, rgb);
+    fmRect(x, y + 1, 1, h - 2, rgb);
+    fmRect(x + w - 1, y + 1, 1, h - 2, rgb);
+}
+
+void fmBox(int x, int y, int w, int h, uint fill, uint border)
+{
+    fmRound(x, y, w, h, border);
+    fmRect(x + 1, y + 1, w - 2, h - 2, fill);
+}
+
+/* ---- Keyed sprites ---------------------------------------------------- */
+
+void fmBlit(uint address, int texW, int texH, int sx, int sy, int x, int y, int w, int h)
+{
+    int left = gd_max(x, 0);
+    int top = gd_max(y, 0);
+    int right = gd_min(x + w, 640);
+    int bottom = gd_min(y + h, 480);
+    if (left >= right || top >= bottom) return;
+    uint *r = gd_record(left, top, right, bottom, 0x90003u, 0x40002u, 0);
+    if (!r) return;
+    gd_rect_bounds(r, left, top, right, bottom);
+    r[3] = 0; /* RGB565 key 0: blank texels keep the background. */
+    r[12] = address; r[13] = (uint)texW; r[14] = (uint)texH; r[15] = (uint)texW * 2u;
+    r[17] = (uint)(sx + left - x);
+    r[18] = (uint)(sy + top - y);
+}
+
+/* ---- Icons ------------------------------------------------------------- */
+
+#define FM_ICON_BASE 0x2f0000u
+#define FM_ICON_BIG_BASE 0x2f4000u
+int fmIconsResident = 0;
+uint fmIconScratch[512];
+
+uint fmIconTexel(int icon, int x, int y)
+{
+    uint word = fmIconPixels[icon * 32 + y * 2 + (x >> 3)];
+    return fmIconPalette[(word >> (uint)(28 - (x & 7) * 4)) & 15u];
+}
+
+int fmUploadIcons()
+{
+    for (int icon = 0; icon < FM_ICON_COUNT; ++icon) {
+        for (int y = 0; y < 16; ++y)
+            for (int x = 0; x < 16; x += 2)
+                fmIconScratch[y * 8 + (x >> 1)] = fmIconTexel(icon, x, y) | (fmIconTexel(icon, x + 1, y) << 16);
+        if (!gd_upload(FM_ICON_BASE + (uint)icon * 512u, fmIconScratch, 512)) return 0;
+        for (int y = 0; y < 32; ++y)
+            for (int x = 0; x < 32; x += 2) {
+                uint c = fmIconTexel(icon, x >> 1, y >> 1);
+                fmIconScratch[y * 16 + (x >> 1)] = c | (c << 16);
+            }
+        if (!gd_upload(FM_ICON_BIG_BASE + (uint)icon * 2048u, fmIconScratch, 2048)) return 0;
+    }
+    fmIconsResident = 1;
+    return 1;
+}
+
+void fmIcon(int icon, int x, int y)
+{
+    if (!fmIconsResident && !fmUploadIcons()) return;
+    fmBlit(FM_ICON_BASE + (uint)icon * 512u, 16, 16, 0, 0, x, y, 16, 16);
+}
+
+void fmIconBig(int icon, int x, int y)
+{
+    if (!fmIconsResident && !fmUploadIcons()) return;
+    fmBlit(FM_ICON_BIG_BASE + (uint)icon * 2048u, 32, 32, 0, 0, x, y, 32, 32);
+}
+
+/* ---- Text labels -------------------------------------------------------- */
+
+#define FM_LABEL_SMALL 128
+#define FM_LABEL_TOTAL 224
+#define FM_LABEL_CHARS 64
+#define FM_LABEL_BASE 0x3f0000u
+#define FM_LABEL_BIG_BASE 0x470000u
+uint fmLabelHash[FM_LABEL_TOTAL];
+uint fmLabelColor[FM_LABEL_TOTAL];
+int fmLabelLen[FM_LABEL_TOTAL];
+int fmLabelMono[FM_LABEL_TOTAL];
+uint fmLabelStamp[FM_LABEL_TOTAL];
+char fmLabelText[FM_LABEL_TOTAL * FM_LABEL_CHARS];
+uint fmLabelPixels[4096];
+uint fmFrameStamp = 1;
+/* Profiling counters (not used by the UI). */
+uint fmStatLabelUploads = 0;
+char fmTextScratch[FM_LABEL_CHARS + 4];
 char fmNumber[16];
 
-/* Use an application-specific name: fillRect2D is a compiler builtin for the
- * separate 320x240 RGB332 surface, not a normal overridable C function. */
-void fmFillRect(int x0, int y0, int x1, int y1, uint color)
+void fmInvalidateLabels()
 {
-    if (x1 < 0 || y1 < 0 || x0 >= SCREEN_W || y0 >= SCREEN_H) return;
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 >= SCREEN_W) x1 = SCREEN_W - 1;
-    if (y1 >= SCREEN_H) y1 = SCREEN_H - 1;
-    if (x1 < x0 || y1 < y0) return;
-    narm_fill_rect(x0, y0, x1, y1, color & (uint)15);
+    for (int i = 0; i < FM_LABEL_TOTAL; ++i) fmLabelLen[i] = -1;
+    fmIconsResident = 0;
 }
 
-void drawBox(int x0, int y0, int x1, int y1, uint border, uint inside)
+int fmCharAdvance(int ch, int mono)
 {
-    fmFillRect(x0, y0, x1, y1, inside);
-    narm_line(x0, y0, x1, y0, border);
-    narm_line(x0, y1, x1, y1, border);
-    narm_line(x0, y0, x0, y1, border);
-    narm_line(x1, y0, x1, y1, border);
+    if (mono) return mono;
+    ch = ch & 255;
+    if (ch < 32 || ch > 126) ch = 63;
+    return fmGlyphAdvance[ch - 32];
 }
 
-void drawScreenBorder()
+int fmTextWidthMono(char t[], int len, int mono)
 {
-    narm_line(0, 0, 639, 0, (uint)10);
+    int w = 0;
+    for (int i = 0; i < len && t[i]; ++i) w += fmCharAdvance((int)t[i], mono);
+    return w;
 }
 
-int fastGlyphRow(int ch, int row)
+int fmTextWidth(char t[], int len) { return fmTextWidthMono(t, len, 0); }
+
+int fmStrLen(char t[])
 {
-    int idx;
-    if (ch >= 97 && ch <= 122) ch = ch - 32;
-    if (row < 0 || row > 6) return 0;
-    /* The original 5x7 table predates several punctuation marks used by the
-     * refreshed UI. Keep those marks legible instead of a question mark. */
-    if (ch == 124) { if (row < 7) return 4; return 0; }
-    if (ch == 43) { if (row == 3) return 31; if (row > 0 && row < 6) return 4; return 0; }
-    if (ch == 61) { if (row == 2 || row == 4) return 31; return 0; }
-    if (ch == 33) { if (row < 4 || row == 6) return 4; return 0; }
-    if (ch == 37) { if (row == 0 || row == 1) return 25; if (row == 2) return 2; if (row == 3) return 4; if (row == 4) return 8; return 19; }
-    if (ch < 32 || ch > 95) ch = 63;
-    idx = ch - 32;
-    if (row < 4) return (int)((fontLo[idx] >> (uint)((3 - row) * 5)) & (uint)31);
-    return (int)((fontHi[idx] >> (uint)((6 - row) * 5)) & (uint)31);
+    int n = 0;
+    while (n < 256 && t[n]) ++n;
+    return n;
 }
 
-/* width/height are the visible glyph dimensions; advance includes spacing. */
-void fmTextRaster(char text[], int len, int maxChars, int x, int y,
-                  int glyphW, int glyphH, int advance, uint color)
+void fmComposeLabel(char t[], int len, uint c565, int mono, int pitch)
 {
-    int count;
-    int width;
-    int words;
-    int i;
-    int py;
-    int px;
-    int row;
-    int pattern;
-    uint bit;
-    count = 0;
-    while (count < len && count < maxChars && count < FM_TEXT_MAX)
-    {
-        if (text[count] == 0) break;
-        count = count + 1;
-    }
-    if (count == 0) return;
-    width = (count - 1) * advance + glyphW;
-    words = (width * glyphH + 31) / 32;
-    if (words > 384) return;
-    i = 0;
-    while (i < words) { fmTextBits[i] = 0; i = i + 1; }
-    i = 0;
-    while (i < count)
-    {
-        py = 0;
-        while (py < glyphH)
-        {
-            row = py * 7 / glyphH;
-            pattern = fastGlyphRow((int)text[i], row);
-            px = 0;
-            while (px < glyphW)
-            {
-                if ((pattern & (16 >> (px * 5 / glyphW))) != 0)
-                {
-                    bit = (uint)(py * width + i * advance + px);
-                    fmTextBits[bit >> (uint)5] = fmTextBits[bit >> (uint)5] |
-                        ((uint)1 << ((uint)31 - (bit & (uint)31)));
-                }
-                px = px + 1;
+    memset(fmLabelPixels, 0, (uint)pitch * 32u);
+    int x = 0;
+    for (int i = 0; i < len; ++i) {
+        int ch = (int)t[i] & 255;
+        if (ch < 32 || ch > 126) ch = 63;
+        int g = ch - 32;
+        int advance = fmGlyphAdvance[g];
+        int ox = x;
+        if (mono) { ox = x + (mono - advance) / 2; if (ox < 0) ox = 0; advance = mono; }
+        for (int row = 0; row < 16; ++row) {
+            uint bits = fmGlyphRows[g * 16 + row];
+            int p = row * pitch + ox;
+            while (bits) {
+                if (bits & 0x8000u) fmLabelPixels[p >> 1] |= c565 << ((uint)(p & 1) * 16u);
+                bits = (bits << 1) & 0xffffu;
+                ++p;
             }
-            py = py + 1;
         }
-        i = i + 1;
+        x += advance;
     }
-    narm_vga4_glyph(x, y, width, glyphH, fmTextBits, color & (uint)15);
 }
 
-void drawGlyph(int x, int y, int s, int ch, uint color)
+/* Returns the label slot holding exactly this text, uploading it if needed. */
+int fmLabelSlot(char t[], int len, uint rgb, int mono, int width)
 {
-    char letter[2];
-    letter[0] = (char)ch;
-    letter[1] = 0;
-    fmTextRaster(letter, 1, 1, x, y, 5 * s, 7 * s, 6 * s, color);
+    uint c565 = gpu_rgb565(rgb);
+    if (!c565) c565 = 0x20u;
+    uint hash = 2166136261u ^ c565 ^ ((uint)mono << 20) ^ (uint)len;
+    for (int i = 0; i < len; ++i) hash = (hash ^ ((uint)t[i] & 255u)) * 16777619u;
+    int big = width > 128;
+    int count = big ? FM_LABEL_TOTAL - FM_LABEL_SMALL : FM_LABEL_SMALL;
+    int first = big ? FM_LABEL_SMALL : 0;
+    int start = (int)(hash % (uint)count);
+    int victim = -1;
+    uint victimAge = 0;
+    for (int k = 0; k < 8; ++k) {
+        int s = first + (start + k) % count;
+        if (fmLabelLen[s] == len && fmLabelHash[s] == hash && fmLabelColor[s] == c565 &&
+            fmLabelMono[s] == mono) {
+            int j = 0;
+            char *stored = &fmLabelText[s * FM_LABEL_CHARS];
+            while (j < len && stored[j] == t[j]) ++j;
+            if (j == len) { fmLabelStamp[s] = fmFrameStamp; return s; }
+        }
+        uint age = fmLabelLen[s] < 0 ? 0xffffffffu : fmFrameStamp - fmLabelStamp[s];
+        if (victim < 0 || age > victimAge) { victim = s; victimAge = age; }
+    }
+    /* A record of this frame may still sample the victim: submit it first.
+       The GPU executes the pass before the later upload. */
+    if (fmLabelLen[victim] >= 0 && fmLabelStamp[victim] == fmFrameStamp) {
+        gpu_draw_flush();
+        if (gdFault) return -1;
+    }
+    int pitch = big ? 512 : 128;
+    fmComposeLabel(t, len, c565, mono, pitch);
+    uint address = big ? FM_LABEL_BIG_BASE + (uint)(victim - FM_LABEL_SMALL) * 16384u
+                       : FM_LABEL_BASE + (uint)victim * 4096u;
+    if (big) {
+        uint bytes = (uint)((width + 1) / 2) * 4u;
+        for (int row = 0; row < 16; ++row)
+            if (!gd_upload(address + (uint)row * 1024u, &fmLabelPixels[row * 256], bytes)) return -1;
+    } else if (!gd_upload(address, fmLabelPixels, 4096)) return -1;
+    ++fmStatLabelUploads;
+    fmLabelLen[victim] = len;
+    fmLabelHash[victim] = hash;
+    fmLabelColor[victim] = c565;
+    fmLabelMono[victim] = mono;
+    fmLabelStamp[victim] = fmFrameStamp;
+    for (int j = 0; j < len; ++j) fmLabelText[victim * FM_LABEL_CHARS + j] = t[j];
+    return victim;
 }
 
-void drawText(char text[], int len, int x, int y, int s, uint color)
+/* Draws text with its glyph cells' top at y (16 rows tall). Returns width. */
+int fmTextMono(char t[], int len, int x, int y, uint rgb, int mono)
 {
-    fmTextRaster(text, len, FM_TEXT_MAX, x, y, 5 * s, 7 * s, 6 * s, color);
+    int n = 0;
+    while (n < len && n < FM_LABEL_CHARS && t[n]) ++n;
+    if (n == 0) return 0;
+    int width = fmTextWidthMono(t, n, mono);
+    if (width > 512) {
+        while (n > 0 && width > 512) { --n; width -= fmCharAdvance((int)t[n], mono); }
+    }
+    int slot = fmLabelSlot(t, n, rgb, mono, width);
+    if (slot < 0) return width;
+    if (slot >= FM_LABEL_SMALL)
+        fmBlit(FM_LABEL_BIG_BASE + (uint)(slot - FM_LABEL_SMALL) * 16384u, 512, 16, 0, 0, x, y, width, 16);
+    else
+        fmBlit(FM_LABEL_BASE + (uint)slot * 4096u, 128, 16, 0, 0, x, y, width, 16);
+    return width;
 }
 
-void drawTextMax(char text[], int len, int maxChars, int x, int y, int s, uint color)
+int fmText(char t[], int len, int x, int y, uint rgb) { return fmTextMono(t, len, x, y, rgb, 0); }
+
+int fmLabel(char t[], int x, int y, uint rgb) { return fmText(t, fmStrLen(t), x, y, rgb); }
+
+/* Length of the prefix that fits maxWidth, leaving room for "..." if cut. */
+int fmFitLength(char t[], int len, int maxWidth, int *cut)
 {
-    fmTextRaster(text, len, maxChars, x, y, 5 * s, 7 * s, 6 * s, color);
+    int n = 0;
+    while (n < len && t[n]) ++n;
+    *cut = 0;
+    if (fmTextWidth(t, n) <= maxWidth) return n;
+    int budget = maxWidth - fmTextWidth("...", 3);
+    int w = 0;
+    int i = 0;
+    while (i < n) {
+        int a = fmCharAdvance((int)t[i], 0);
+        if (w + a > budget) break;
+        w += a;
+        ++i;
+    }
+    *cut = 1;
+    return i;
 }
 
-void uiTextN(char text[], int len, int maxChars, int x, int y, uint color)
+/* Draws text shortened with "..." to fit maxWidth. Returns drawn width. */
+int fmTextFit(char t[], int len, int x, int y, int maxWidth, uint rgb)
 {
-    fmTextRaster(text, len, maxChars, x, y, 7, 10, 8, color);
+    int cut;
+    int n = fmFitLength(t, len, maxWidth, &cut);
+    if (!cut) return fmText(t, n, x, y, rgb);
+    if (n > FM_LABEL_CHARS - 3) n = FM_LABEL_CHARS - 3;
+    for (int i = 0; i < n; ++i) fmTextScratch[i] = t[i];
+    fmTextScratch[n] = '.'; fmTextScratch[n + 1] = '.'; fmTextScratch[n + 2] = '.';
+    return fmText(fmTextScratch, n + 3, x, y, rgb);
 }
 
-void uiText(char text[], int x, int y, uint color)
+void fmTextRight(char t[], int len, int right, int y, uint rgb)
 {
-    uiTextN(text, FM_TEXT_MAX, FM_TEXT_MAX, x, y, color);
+    int n = 0;
+    while (n < len && t[n]) ++n;
+    fmText(t, n, right - fmTextWidth(t, n), y, rgb);
+}
+
+void fmTextCenter(char t[], int len, int x, int w, int y, uint rgb)
+{
+    int n = 0;
+    while (n < len && t[n]) ++n;
+    fmText(t, n, x + (w - fmTextWidth(t, n)) / 2, y, rgb);
 }
 
 int fmFormatUInt(uint value)
 {
-    uint divisor;
-    uint digit;
-    int started;
-    int count;
-    divisor = (uint)1000000000;
-    started = 0;
-    count = 0;
-    while (divisor > 0)
-    {
-        digit = value / divisor;
-        if (digit != 0 || started != 0 || divisor == 1)
-        {
-            fmNumber[count] = (char)(48 + (int)digit);
-            count = count + 1;
-            started = 1;
-        }
-        value = value % divisor;
-        divisor = divisor / (uint)10;
-    }
+    char digits[12];
+    int count = 0;
+    do { digits[count++] = (char)(48 + (int)(value % 10u)); value = value / 10u; } while (value != 0u);
+    for (int i = 0; i < count; ++i) fmNumber[i] = digits[count - 1 - i];
     fmNumber[count] = 0;
     return count;
 }
 
-void drawUInt(uint value, int x, int y, int s, uint color)
+/* "1,234,567" */
+int fmFormatGrouped(uint value)
 {
-    int count;
-    count = fmFormatUInt(value);
-    drawText(fmNumber, count, x, y, s, color);
+    int count = fmFormatUInt(value);
+    char digits[12];
+    for (int i = 0; i < count; ++i) digits[i] = fmNumber[i];
+    int out = 0;
+    for (int i = 0; i < count; ++i) {
+        if (i > 0 && (count - i) % 3 == 0) fmNumber[out++] = ',';
+        fmNumber[out++] = digits[i];
+    }
+    fmNumber[out] = 0;
+    return out;
 }
 
-void uiUInt(uint value, int x, int y, uint color)
+/* Human-readable size into fmNumber: "512 B", "1.4 KB", "23 MB". */
+int fmFormatSize(uint bytes)
 {
-    int count;
-    count = fmFormatUInt(value);
-    uiTextN(fmNumber, count, count, x, y, color);
+    char unit = 'K';
+    uint whole;
+    uint tenth;
+    if (bytes < 1024u) {
+        int n = fmFormatUInt(bytes);
+        fmNumber[n] = ' '; fmNumber[n + 1] = 'B'; fmNumber[n + 2] = 0;
+        return n + 2;
+    }
+    if (bytes < 1048576u) { whole = bytes / 1024u; tenth = (bytes % 1024u) * 10u / 1024u; }
+    else { unit = 'M'; whole = bytes / 1048576u; tenth = (bytes % 1048576u) / 104858u; if (tenth > 9u) tenth = 9u; }
+    int n = fmFormatUInt(whole);
+    if (whole < 100u) { fmNumber[n++] = '.'; fmNumber[n++] = (char)(48 + (int)tenth); }
+    fmNumber[n++] = ' '; fmNumber[n++] = unit; fmNumber[n++] = 'B'; fmNumber[n] = 0;
+    return n;
 }
-

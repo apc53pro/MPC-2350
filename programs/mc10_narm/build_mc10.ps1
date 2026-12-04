@@ -17,10 +17,12 @@ param(
     [switch]$PreparationProfile,
     [switch]$CullProfile,
     [switch]$Interactive,
-    [switch]$KeyboardOnly
+    [switch]$KeyboardOnly,
+    [switch]$NanoGpu
 )
 
 $ErrorActionPreference = 'Stop'
+if ($NanoGpu) { $Interactive = $true }
 if ($Interactive) {
     if ($AutoProfile -or $StartupDiagnostic -or $SamplerProfile -or $StageProfile -or $GeometryProfile -or $PreparationProfile -or $CullProfile) {
         throw 'Interactive is a normal-menu gameplay build, separate from automated profiler builds.'
@@ -29,7 +31,7 @@ if ($Interactive) {
     $TileProfile = $true
     $LegacyFont = $true
     if (-not $PSBoundParameters.ContainsKey('BuildName')) {
-        $BuildName = if ($KeyboardOnly) { 'mc10_narm_build31_keyboard' } else { 'mc10_narm_build31_mouse' }
+        $BuildName = if ($NanoGpu) { 'mc10_narm_build41_rgb565' } elseif ($KeyboardOnly) { 'mc10_narm_build31_keyboard' } else { 'mc10_narm_build31_mouse' }
     }
 }
 if ($CullProfile) { $PreparationProfile = $true }
@@ -70,11 +72,15 @@ $source = Join-Path $PSScriptRoot 'mc10_narm.tc'
 $assetTool = Join-Path $PSScriptRoot 'tools\mc10_asset_pack.py'
 $assetOutput = Join-Path $PSScriptRoot 'MC10\assets.mc10'
 $assetManifest = Join-Path $PSScriptRoot 'MC10\assets_manifest.json'
+$gpuAssetOutput = Join-Path $PSScriptRoot 'MC10\assets565.mc10'
+$gpuAssetManifest = Join-Path $PSScriptRoot 'MC10\assets565_manifest.json'
+$gpuTintOutput = Join-Path $PSScriptRoot 'MC10\blocktint565.dat'
 $sourceVerifier = Join-Path $PSScriptRoot 'tools\mc10_verify_source.py'
 $sourceManifest = Join-Path $PSScriptRoot 'MC10\source_manifest.json'
 $mathTool = Join-Path $PSScriptRoot 'tools\mc10_math_pack.py'
 $mathOutput = Join-Path $PSScriptRoot 'MC10\math10.dat'
 $worldAssets = @('sky10.dat','blocks10.dat','blocktint10.dat','biomecolor10.dat')
+if ($NanoGpu) { $worldAssets = @('sky10.dat','blocks10.dat','blocktint565.dat','biomecolor10.dat') }
 $outputDirectory = Split-Path -Parent $Output
 $tests = @(
     (Join-Path $PSScriptRoot 'tests\test_java_random.py'),
@@ -166,6 +172,21 @@ if (-not $SkipAssets) {
     if ($LASTEXITCODE -ne 0) { throw 'MC10 asset-package validation failed' }
 }
 
+if ($NanoGpu) {
+    if (-not $SkipAssets -or -not (Test-Path -LiteralPath $gpuAssetOutput)) {
+        & $Python $assetTool pack --rgb565 --jar $MinecraftJar --resources $ResourceRoot `
+            --output $gpuAssetOutput --manifest $gpuAssetManifest
+        if ($LASTEXITCODE -ne 0) { throw 'MC10 RGB565 asset conversion failed' }
+    }
+    & $Python $assetTool inspect $gpuAssetOutput
+    if ($LASTEXITCODE -ne 0) { throw 'MC10 RGB565 asset-package validation failed' }
+    if (-not $SkipAssets -or -not (Test-Path -LiteralPath $gpuTintOutput)) {
+        & $Python $assetTool tints565 --jar $MinecraftJar --resources $ResourceRoot `
+            --audit (Join-Path $PSScriptRoot 'MC10\blocktint10.json') --output $gpuTintOutput
+        if ($LASTEXITCODE -ne 0) { throw 'MC10 RGB565 block tint conversion failed' }
+    }
+}
+
 $profileCompilerFlags = @()
 if ($Interactive) {
     $profileCompilerFlags += @('-DMC10_INTERACTIVE=1', '-DMC10_PLAYER_FOUNDATION=1', '-DMC10_WORLD_SYSTEMS=1')
@@ -175,13 +196,14 @@ if ($AutoProfile) { $profileCompilerFlags = @('-DMC10_AUTOPROFILE=1') }
 if ($StartupDiagnostic) {
     $profileCompilerFlags = @('-DMC10_AUTOPROFILE=1', '-DMC10_STARTUP_DIAGNOSTIC=1')
 }
-if ($LegacyFont) { $profileCompilerFlags += '-DMC10_LEGACY_FONT=1' }
+if ($LegacyFont -and -not $NanoGpu) { $profileCompilerFlags += '-DMC10_LEGACY_FONT=1' }
 if ($SamplerProfile) { $profileCompilerFlags += '-DMC10_SAMPLER_PROFILE=1' }
 if ($TileProfile) { $profileCompilerFlags += '-DMC10_TILE_PROFILE=1' }
 if ($StageProfile) { $profileCompilerFlags += '-DMC10_STAGE_PROFILE=1' }
 if ($GeometryProfile) { $profileCompilerFlags += '-DMC10_GEOMETRY_PROFILE=1' }
 if ($PreparationProfile) { $profileCompilerFlags += '-DMC10_PREPARATION_PROFILE=1' }
 if ($CullProfile) { $profileCompilerFlags += '-DMC10_CULL_PROFILE=1' }
+if ($NanoGpu) { $profileCompilerFlags += '-DMC10_NANO_GPU=1' }
 & $Compiler $source -I $PSScriptRoot -O3 --legacy-float-literals @profileCompilerFlags `
     --default-mode foreground `
     --name 'Minecraft 1.0 NARM' `
@@ -196,7 +218,8 @@ $deployDirectory = Join-Path $buildDirectory 'MC10'
 New-Item -ItemType Directory -Path $deployDirectory | Out-Null
 Copy-Item -LiteralPath $Output -Destination (Join-Path $deployDirectory 'mc10_narm.narm')
 Copy-Item -LiteralPath $Output -Destination (Join-Path $buildDirectory ($BuildName + '.narm'))
-foreach ($deployAsset in @($mathOutput, $assetOutput)) {
+$deployAssets = if ($NanoGpu) { @($mathOutput, $gpuAssetOutput) } else { @($mathOutput, $assetOutput) }
+foreach ($deployAsset in $deployAssets) {
     if (Test-Path -LiteralPath $deployAsset) {
         Copy-Item -LiteralPath $deployAsset -Destination $deployDirectory
     }

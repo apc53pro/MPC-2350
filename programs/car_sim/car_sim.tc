@@ -1,0 +1,1204 @@
+// car_sim.tc - DRIVE LAB: a 3D car physics sandbox for NARM and the Nano GPU.
+//
+// A rigid-body car with raycast suspension, a combined-slip tyre model,
+// engine, manual gearbox and limited-slip differential (cs_physics.tch)
+// drives on a flat baseplate with test features (cs_terrain.tch): speed
+// bumps, a jump, a hill, moguls, an articulation road, a banked ring, a curb
+// platform and a side slope. Physics runs at a fixed 240 or 120 Hz; the picture is
+// drawn with GPU-setup flat triangles only (cs_render.tch). Sound comes from
+// a generated bank, car_sim.snd beside car_sim.narm (cs_audio.tch). README.md
+// explains the model, the rendering choices, the sound and the measurements.
+//
+// Controls:
+//   W             throttle (in the R gear: drives backwards)
+//   S             brake
+//   A D           steer
+//   Space         handbrake
+//   Right mouse   held: the mouse moves the gear stick (cs_stick.tch)
+//   E             hold: ignition on and starter; a press while the engine
+//                 runs switches it off
+//   Arrows, mouse turn the camera (mouse wheel zooms); V recentres it
+//   T             drivetrain: RWD, FWD, AWD
+//   C             camera: chase, far chase, bonnet, wheel, trackside
+//   1-8           teleport: start, jump, hill, moguls, twist road, banked
+//                 ring, curb, side slope
+//   R             reset here, upright, idling in neutral
+//   F3            profiler: CPU logic, CPU polygon work, bus, GPU, polygons
+//   L             lock the frame rate to 30 FPS (every frame shown for two
+//                 60 Hz refreshes)
+//   F1            key help
+//   Esc           settings menu (mouse): VEHICLES (each car's setup and
+//                 paint), PHYSICS (wheel contact, step rate), GRAPHICS
+//                 (map and car detail, draw distance, shadows), AUDIO
+//                 (volumes); QUIT exits
+//
+// Build from the firmware checkout (programs/build_car_sim.ps1 does this):
+//   narmcc programs/car_sim/car_sim.tc -O3 -I sdk -I ../Compiler_For_NARM
+//          -o programs/car_sim.narm
+// Keep floating literals suffixed with f: software double is slow.
+//
+// Test builds (programs/car_sim/check_car_sim.py): -DCS_FRAMES=n draws n
+// frames at a fixed 1/30 s with scripted input and exits; CS_SCENE picks the
+// teleport, CS_SCRIPT the input, CS_WARMUP the simulated frames before
+// drawing starts, CS_CAMERA the view.
+
+#include "narm.tch"
+
+#if defined(__NARM__) && !defined(CS_NO_SRAM)
+#define GD_HOT __prefer_sram
+#define CS_HOT __prefer_sram
+#else
+#define GD_HOT
+#define CS_HOT
+#endif
+// One pass per frame: room for the scene, the HUD and plenty of spare, so a
+// busy view never splits into two passes (the second pass's uploads would
+// stall behind the GPU drawing the first). The GPU's record area holds 256 KB
+// per pass: 4096 of the 64-byte triangles that make up nearly all of a frame
+// (a pass that would overrun it is split by the SDK). A record costs 6 bytes
+// of SRAM: 24 KB.
+#define GD_MAX_RECORDS 4096u
+#define GD_MAX_REFS 24576u
+// In SRAM: the records and tile references of a normal frame, also with both
+// cars on HIGH (72 KB and 24 KB). In PSRAM they cost most of the frame's CPU
+// time (tests/check_psram.py). A busier frame's rest goes to PSRAM.
+#define GD_HOT_RECORD_WORDS 18432u
+#define GD_HOT_REFS 4096u
+// Glyph masks are cached per glyph, colour and scale: the HUD sticks to a
+// few colours so all of them stay resident (no upload after the first use).
+#define GD_MASK_CACHE_ENTRIES 160u
+#ifndef CS_FRAMES
+#include "narm_gpu.tch"
+int cs_gpu_submit(uint command, const uint *args, uint words);
+#define narm_gpu_submit cs_gpu_submit
+#endif
+#include "narm_gpu_draw.tch"
+#ifndef CS_FRAMES
+#undef narm_gpu_submit
+#endif
+
+#include "cs_terrain.tch"
+#include "cs_physics.tch"
+#include "cs_collide.tch"
+#include "cs_stick.tch"
+#include "cs_controls.tch"
+#include "cs_car_mesh.tch"
+#include "cs_render.tch"
+#include "cs_hud_art.tch"
+#include "cs_hud.tch"
+
+#define CS_CAMERAS 5
+#define CS_MAX_STEP_TIME 0.0584f // physics time per frame at most (s): 14 steps at 240 Hz, 7 at 120
+
+// ---- Font: 5x7 glyphs packed MSB-first (the SDK demos' font) ---------------------
+
+uint csLetters[54] = {
+    0x7463F8C6, 0x20000000, 0xF463E8C7, 0xC0000000,
+    0x74610845, 0xC0000000, 0xF46318C7, 0xC0000000,
+    0xFC21E843, 0xE0000000, 0xFC21E842, 0x00000000,
+    0x746178C5, 0xE0000000, 0x8C63F8C6, 0x20000000,
+    0x71084211, 0xC0000000, 0x38842949, 0x80000000,
+    0x8CA98A4A, 0x20000000, 0x84210843, 0xE0000000,
+    0x8EEB58C6, 0x20000000, 0x8E6B38C6, 0x20000000,
+    0x746318C5, 0xC0000000, 0xF463E842, 0x00000000,
+    0x74631AC9, 0xA0000000, 0xF463EA4A, 0x20000000,
+    0x7C20E087, 0xC0000000, 0xF9084210, 0x80000000,
+    0x8C6318C5, 0xC0000000, 0x8C6318A8, 0x80000000,
+    0x8C635AD5, 0x40000000, 0x8C544546, 0x20000000,
+    0x8C544210, 0x80000000, 0xF8444443, 0xE0000000,
+    0x08444442, 0x00000000
+};
+uint csDigits[20] = {
+    0x74675CC5, 0xC0000000, 0x23084211, 0xC0000000,
+    0x74422223, 0xE0000000, 0xF042E087, 0xC0000000,
+    0x11952F88, 0x40000000, 0xFC21E087, 0xC0000000,
+    0x3221E8C5, 0xC0000000, 0xF8444421, 0x00000000,
+    0x7462E8C5, 0xC0000000, 0x7462F089, 0x80000000
+};
+// '-', '.', ':', '%', '+'
+uint csSymbols[10] = { 0x0001F000, 0x00000000, 0x00000031, 0x80000000, 0x03180630, 0x00000000,
+                       0xCE84442E, 0x60000000, 0x0109F210, 0x00000000 };
+
+CS_HOT const uint *cs_glyph(int ch) {
+    if (ch >= 65 && ch <= 90) return &csLetters[(ch - 65) * 2];
+    if (ch == 47) return &csLetters[52];
+    if (ch >= 48 && ch <= 57) return &csDigits[(ch - 48) * 2];
+    if (ch == 45) return &csSymbols[0];
+    if (ch == 46) return &csSymbols[2];
+    if (ch == 58) return &csSymbols[4];
+    if (ch == 37) return &csSymbols[6];
+    if (ch == 43) return &csSymbols[8];
+    return 0;
+}
+
+// Text at scale 2 (12 px advance) or other scales; masks are cached in VRAM
+// per glyph and colour, so a HUD frame uploads nothing.
+CS_HOT int cs_text(const char *text, int x, int y, int scale, uint rgb) {
+    for (int i = 0; text[i]; ++i) {
+        const uint *g = cs_glyph((int)text[i]);
+        if (g) gpu_draw_mask(x, y, 5, 7, g, scale, rgb);
+        x += 6 * scale;
+    }
+    return x;
+}
+
+char csNum[16];
+
+// Decimal text of value / 10^decimals, into csNum.
+CS_HOT const char *cs_number(int value, int decimals) {
+    char tmp[16];
+    int n = 0, o = 0;
+    if (value < 0) { csNum[o++] = '-'; value = -value; }
+    uint v = (uint)value;
+    if (decimals) {
+        for (int d = 0; d < decimals; ++d) { tmp[n++] = (char)(48 + v % 10u); v /= 10u; }
+        tmp[n++] = '.';
+    }
+    do { tmp[n++] = (char)(48 + v % 10u); v /= 10u; } while (v);
+    while (n) csNum[o++] = tmp[--n];
+    csNum[o] = 0;
+    return csNum;
+}
+
+// ---- Game state ---------------------------------------------------------------------
+
+int csCamera;
+float csChaseDir[2];
+// Camera turning: arrows and the mouse (relative mode) add to these; V and a
+// camera change reset them. Chase cameras orbit the car, the bonnet camera
+// looks around, the wheel camera swings around its wheel.
+float csOrbitYaw, csOrbitPitch, csOrbitZoom = 1.0f;
+float csInLookX, csInLookY;     // arrow keys, -1..1
+float csMouseDx, csMouseDy;     // mouse counts since the last camera update
+int csMouseWheel;
+int csStickHeld;                // the right mouse button moves the gear stick
+float csTv[3];
+int csTvValid;
+int csShowHelp = 1;
+// 30 FPS lock: each frame's PRESENT goes out at least CS_LOCK_GAP_US after
+// the previous swap, i.e. after the next vertical blank, so it swaps on the
+// blank after that: exactly two 60 Hz refreshes per frame. The GPU still
+// draws the next frame while the CPU waits.
+#define CS_LOCK_GAP_US 18000u
+int csLock30;
+uint csLastSwap;
+uint csHelpUntil;
+uint csFps, csFpsFrames, csFpsLast;   // always on: one millis() per frame
+int csSteps;
+
+// F3 profiler. While it is open, each frame runs serially so that every
+// part is timed alone (see cs_frame_profiled); while it is closed nothing
+// is timed and the CPU builds the next frame while the GPU draws this one.
+// Averages are exponential over about 16 frames, in microseconds * 16.
+int csProfile;
+#define CS_PROF_LOGIC 0   // input, physics steps, camera
+#define CS_PROF_BUILD 1   // 3D culling, transforms, clipping, records; HUD
+#define CS_PROF_BIN 2     // binning into tiles (gpu_draw_prepare_frame)
+#define CS_PROF_BUS 3     // PRESENT, uploads and pass submit over the GPU bus
+#define CS_PROF_VSYNC 4   // waiting for the swap at vertical blank
+#define CS_PROF_GPU 5     // the GPU rendering the pass
+#define CS_PROF_POLYS 6   // 3D triangles sent
+#define CS_PROF_RECORDS 7 // all records sent (3D, HUD)
+#define CS_PROF_REFS 8    // tile references the GPU visits
+#define CS_PROF_COUNT 9
+uint csProf[CS_PROF_COUNT];
+int csProfFrames;
+
+// The first profiled frame seeds the averages.
+void cs_prof_add(int i, uint value) {
+    csProf[i] = csProfFrames ? csProf[i] - (csProf[i] >> 4) + value : value << 4;
+}
+uint cs_prof(int i) { return csProf[i] >> 4; }
+
+// Impact readout: the largest speed change from a hit, shown for 3 s.
+float csStepImpact, csImpactShown;
+uint csImpactUntil;
+
+float csTeleport[36] = {
+    // x, z, heading x, heading z
+    0.0f, 0.0f, 0.0f, 1.0f,       // 1 start, towards the speed bumps
+    0.0f, 66.0f, 0.0f, 1.0f,      // 2 jump run-up
+    60.0f, -12.0f, 0.0f, 1.0f,    // 3 hill
+    -60.0f, 4.0f, 0.0f, 1.0f,     // 4 moguls
+    24.0f, -4.0f, 0.0f, 1.0f,     // 5 twist road
+    0.0f, -80.0f, 1.0f, 0.0f,     // 6 banked ring (inside)
+    -25.0f, 40.0f, 0.0f, 1.0f,    // 7 curb platform
+    38.0f, 42.0f, 0.0f, 1.0f,     // 8 side slope, lengthwise
+    -110.0f, -40.0f, 0.0f, 1.0f   // 9 crash area: 100 m run-up to the head-on wall
+};
+// HID usage of the digit 1 (2..9 follow it).
+#define CS_KEY_1 0x1e
+
+// ---- Sound --------------------------------------------------------------------------
+
+#include "narm_audio.tch"
+#include "cs_audio_rules.tch"
+#include "cs_audio.tch"
+uint csSaveNoticeUntil;    // "SETTINGS NOT SAVED" until then (ms), 0: no notice
+uint csAudioNoticeUntil;   // "SOUND OFF" shown until then (ms) when there is no sound
+
+// X: drive the other car; the one you leave stays as you left it.
+void cs_switch_car() {
+    cs_park(&csCars[csActive]);
+    csActive = (csActive + 1) % CS_CARS;
+    csC = &csCars[csActive];
+    csC->sleeping = 0;
+    float fx = csRot[2], fz = csRot[8], l = sqrtf(fx * fx + fz * fz);
+    if (l > 0.01f) { csChaseDir[0] = fx / l; csChaseDir[1] = fz / l; }
+    csTvValid = 0;
+    cs_audio_reset();
+}
+
+// P: put the other car 12 m ahead of yours, across your path, at rest.
+void cs_place_other() {
+    float fx = csRot[2], fz = csRot[8], l = sqrtf(fx * fx + fz * fz);
+    if (l < 0.01f) return;
+    fx /= l; fz /= l;
+    float x = csPos[0] + fx * 12.0f, z = csPos[2] + fz * 12.0f;
+    csC = &csCars[(csActive + 1) % CS_CARS];
+    cs_car_move(x, z, fz, -fx);
+    csC = &csCars[csActive];
+    cs_audio_reset();
+}
+
+void cs_teleport(int i) {
+    cs_car_move(csTeleport[i * 4], csTeleport[i * 4 + 1], csTeleport[i * 4 + 2], csTeleport[i * 4 + 3]);
+    csChaseDir[0] = csTeleport[i * 4 + 2];
+    csChaseDir[1] = csTeleport[i * 4 + 3];
+    csTvValid = 0;
+    cs_audio_reset();
+}
+
+// R: reset where the car is, upright, facing its current heading, idling in neutral.
+void cs_reset_here() {
+    float dx = csRot[2], dz = csRot[8];
+    float l = sqrtf(dx * dx + dz * dz);
+    if (l < 0.01f) { dx = 0.0f; dz = 1.0f; } else { dx /= l; dz /= l; }
+    cs_car_reset(csPos[0], csPos[2], dx, dz);
+    cs_stick_neutral(&csSticks[csActive]);
+    csTvValid = 0;
+    cs_audio_reset();
+}
+
+// ---- Camera -------------------------------------------------------------------------
+
+void cs_camera_recentre() {
+    csOrbitYaw = 0.0f; csOrbitPitch = 0.0f; csOrbitZoom = 1.0f;
+}
+
+CS_HOT void cs_update_camera(float dt) {
+    float target[3], eye[3], local[3], w[3], n[3];
+    // Turning input: 1.8 rad/s on the arrows, 0.005 rad per mouse count;
+    // each mouse wheel notch zooms 10%.
+    csOrbitYaw += csInLookX * 1.8f * dt + csMouseDx * 0.005f;
+    csOrbitPitch += csInLookY * 1.2f * dt + csMouseDy * 0.004f;
+    for (; csMouseWheel > 0; --csMouseWheel) csOrbitZoom *= 0.9f;
+    for (; csMouseWheel < 0; ++csMouseWheel) csOrbitZoom *= 1.1111111f;
+    csMouseDx = 0.0f; csMouseDy = 0.0f;
+    csOrbitZoom = cs_clampf(csOrbitZoom, 0.45f, 2.5f);
+    if (csOrbitYaw > 3.1415927f) csOrbitYaw -= 6.2831853f;
+    if (csOrbitYaw < -3.1415927f) csOrbitYaw += 6.2831853f;
+    float cy = cos(csOrbitYaw), sy = sin(csOrbitYaw);
+    if (csCamera == 2) {
+        // Bonnet: fixed to the body, so pitch and roll show directly; the
+        // orbit turns the driver's head.
+        if (csOrbitYaw > 2.6f) csOrbitYaw = 2.6f;
+        if (csOrbitYaw < -2.6f) csOrbitYaw = -2.6f;
+        csOrbitPitch = cs_clampf(csOrbitPitch, -0.7f, 0.7f);
+        float cp = cos(csOrbitPitch), sp = sin(csOrbitPitch);
+        local[0] = 0.0f; local[1] = 0.62f; local[2] = 0.55f;
+        cs_to_world(w, local);
+        eye[0] = csPos[0] + w[0]; eye[1] = csPos[1] + w[1]; eye[2] = csPos[2] + w[2];
+        // Columns of the car rotation turned by yaw about up, then pitch
+        // about the new right axis (positive pitch looks down).
+        float r[9];
+        for (int i = 0; i < 3; ++i) {
+            float rx = csRot[i * 3], ux = csRot[i * 3 + 1], fx = csRot[i * 3 + 2];
+            float f1 = fx * cy + rx * sy, r1 = rx * cy - fx * sy;
+            r[i * 3] = r1;
+            r[i * 3 + 1] = ux * cp + f1 * sp;
+            r[i * 3 + 2] = f1 * cp - ux * sp;
+        }
+        cs_camera_basis(eye, r);
+        return;
+    }
+    if (csCamera == 3) {
+        // Wheel: beside the front right wheel looking back along the car;
+        // the orbit swings it around the wheel and up.
+        csOrbitPitch = cs_clampf(csOrbitPitch, -0.1f, 1.2f);
+        float tx = 0.7f, ty = -0.25f, tz = 0.3f;
+        float ox = (2.3f - tx) * csOrbitZoom, oz = (2.4f - tz) * csOrbitZoom;
+        local[0] = tx + ox * cy + oz * sy;
+        local[1] = 0.05f + csOrbitPitch * 2.5f * csOrbitZoom;
+        local[2] = tz + oz * cy - ox * sy;
+        cs_to_world(w, local);
+        eye[0] = csPos[0] + w[0]; eye[1] = csPos[1] + w[1]; eye[2] = csPos[2] + w[2];
+        local[0] = tx; local[1] = ty; local[2] = tz;
+        cs_to_world(w, local);
+        target[0] = csPos[0] + w[0]; target[1] = csPos[1] + w[1]; target[2] = csPos[2] + w[2];
+        float g = cs_ground(eye[0], eye[2], n) + 0.25f;
+        if (eye[1] < g) eye[1] = g;
+        cs_camera_look(eye, target);
+        return;
+    }
+    if (csCamera == 4) {
+        // Trackside: a fixed camera that moves ahead when the car gets far.
+        float dx = csPos[0] - csTv[0], dz = csPos[2] - csTv[2];
+        if (!csTvValid || dx * dx + dz * dz > 50.0f * 50.0f) {
+            float vx = csVel[0], vz = csVel[2];
+            float l = sqrtf(vx * vx + vz * vz);
+            if (l < 1.0f) { vx = csRot[2]; vz = csRot[8]; l = sqrtf(vx * vx + vz * vz); }
+            vx /= l; vz /= l;
+            csTv[0] = csPos[0] + vx * 28.0f + vz * 9.0f;
+            csTv[2] = csPos[2] + vz * 28.0f - vx * 9.0f;
+            csTv[1] = cs_ground(csTv[0], csTv[2], n) + 2.6f;
+            csTvValid = 1;
+        }
+        target[0] = csPos[0]; target[1] = csPos[1] + 0.2f; target[2] = csPos[2];
+        cs_camera_look(csTv, target);
+        return;
+    }
+    // Chase cameras follow the heading with a lag, so slides show, and
+    // orbit it by the turning input: yaw around the car, pitch as elevation.
+    float fx = csRot[2], fz = csRot[8];
+    float l = sqrtf(fx * fx + fz * fz);
+    if (l > 0.1f) { fx /= l; fz /= l; } else { fx = csChaseDir[0]; fz = csChaseDir[1]; }
+    float k = cs_minf(1.0f, dt * 3.0f);
+    float hx = csChaseDir[0] + (fx - csChaseDir[0]) * k;
+    float hz = csChaseDir[1] + (fz - csChaseDir[1]) * k;
+    l = sqrtf(hx * hx + hz * hz);
+    if (l > 0.01f) { csChaseDir[0] = hx / l; csChaseDir[1] = hz / l; }
+    // View direction: the heading turned right by the yaw.
+    float dx = csChaseDir[0] * cy + csChaseDir[1] * sy;
+    float dz = csChaseDir[1] * cy - csChaseDir[0] * sy;
+    float dist = (csCamera == 0 ? 6.35f : 11.5f) * csOrbitZoom;
+    float base = csCamera == 0 ? 0.22f : 0.31f;   // elevation of the default view
+    csOrbitPitch = cs_clampf(csOrbitPitch, 0.02f - base, 1.35f - base);
+    float e = base + csOrbitPitch;
+    float ce = cos(e), se = sin(e);
+    float desired[3];
+    desired[0] = csPos[0] - dx * dist * ce;
+    desired[1] = csPos[1] + 0.7f + dist * se;
+    desired[2] = csPos[2] - dz * dist * ce;
+    float follow = cs_minf(1.0f, dt * 7.0f);
+    for (int i = 0; i < 3; ++i) csCamPos[i] += (desired[i] - csCamPos[i]) * follow;
+    float g = cs_ground(csCamPos[0], csCamPos[2], n) + 0.6f;
+    if (csCamPos[1] < g) csCamPos[1] = g;
+    eye[0] = csCamPos[0]; eye[1] = csCamPos[1]; eye[2] = csCamPos[2];
+    target[0] = csPos[0] + dx * 1.5f;
+    target[1] = csPos[1] + 0.7f;
+    target[2] = csPos[2] + dz * 1.5f;
+    cs_camera_look(eye, target);
+}
+
+// ---- HUD ------------------------------------------------------------------------------
+
+// One profiler row: label, time in ms with one decimal, a bar (1 px per
+// 0.1 ms, up to 33.3 ms = one 30 FPS frame).
+CS_HOT void cs_prof_row(const char *label, int y, uint us, uint rgb) {
+    cs_text(label, 16, y, 2, 0xffffffu);
+    int x = cs_text(cs_number((int)((us + 50u) / 100u), 1), 172, y, 2, 0xffffffu);
+    cs_text("MS", x + 6, y, 2, 0xffffffu);
+    int bar = (int)(us / 100u);
+    if (bar > 333) bar = 333;
+    if (bar > 0) gpu_draw_rect(280, y + 2, 280 + bar, y + 11, rgb);
+}
+
+CS_HOT void cs_draw_profiler() {
+    int y = 110;
+    cs_text("F3 PROFILER  SERIAL FRAMES  AVERAGES", 16, y, 2, 0x80ffffu);
+    y += 20;
+    uint logic = cs_prof(CS_PROF_LOGIC), build = cs_prof(CS_PROF_BUILD), bin = cs_prof(CS_PROF_BIN);
+    uint bus = cs_prof(CS_PROF_BUS), vsync = cs_prof(CS_PROF_VSYNC), gpu = cs_prof(CS_PROF_GPU);
+    cs_prof_row("CPU LOGIC", y, logic, 0x60e060u);
+    y += 18;
+    cs_prof_row("CPU POLYGONS", y, build + bin, 0x40c0ffu);
+    y += 18;
+    cs_prof_row(" BUILD", y, build, 0x80d8ffu);
+    y += 18;
+    cs_prof_row(" BIN", y, bin, 0x80d8ffu);
+    y += 18;
+    cs_prof_row("BUS", y, bus, 0xff80c0u);
+    y += 18;
+    cs_prof_row("GPU", y, gpu, 0x4040ffu);
+    y += 18;
+    cs_prof_row("VSYNC WAIT", y, vsync, 0x909090u);
+    y += 22;
+    int x = cs_text("POLYGONS ", 16, y, 2, 0xffffffu);
+    x = cs_text(cs_number((int)cs_prof(CS_PROF_POLYS), 0), x, y, 2, 0xffffffu);
+    x = cs_text("  RECORDS ", x, y, 2, 0xffffffu);
+    cs_text(cs_number((int)cs_prof(CS_PROF_RECORDS), 0), x, y, 2, 0xffffffu);
+    y += 18;
+    x = cs_text("TILE REFS ", 16, y, 2, 0xffffffu);
+    x = cs_text(cs_number((int)cs_prof(CS_PROF_REFS), 0), x, y, 2, 0xffffffu);
+    x = cs_text("  PHYSICS STEPS ", x, y, 2, 0xffffffu);
+    cs_text(cs_number(csSteps, 0), x, y, 2, 0xffffffu);
+    y += 18;
+    // With F3 closed the CPU work overlaps the GPU: about the larger of the two.
+    uint cpu = logic + build + bin + bus;
+    uint pipelined = cpu > gpu ? cpu : gpu;
+    x = cs_text("PIPELINED FRAME ABOUT ", 16, y, 2, 0xffffffu);
+    x = cs_text(cs_number((int)((pipelined + 50u) / 100u), 1), x, y, 2, 0xffffffu);
+    cs_text(" MS + VSYNC", x, y, 2, 0xffffffu);
+    y += 18;
+    // Wheel contact work in this frame's physics steps (all cars).
+    x = cs_text(csWheelShape ? "WHEEL CONTACT SHAPE  TRIS " : "WHEEL CONTACT RAY", 16, y, 2, 0xffffffu);
+    if (csWheelShape) {
+        x = cs_text(cs_number(csTyreTriangles, 0), x, y, 2, 0xffffffu);
+        x = cs_text("  GJK ", x, y, 2, 0xffffffu);
+        cs_text(cs_number(csGjkCasts, 0), x, y, 2, 0xffffffu);
+    }
+    y += 18;
+    // Cars drawn at each detail level and their triangles sent this frame.
+    x = cs_text("CARS L ", 16, y, 2, 0xffffffu);
+    x = cs_text(cs_number(csCarsAt[0], 0), x, y, 2, 0xffffffu);
+    x = cs_text(" M ", x, y, 2, 0xffffffu);
+    x = cs_text(cs_number(csCarsAt[1], 0), x, y, 2, 0xffffffu);
+    x = cs_text(" H ", x, y, 2, 0xffffffu);
+    x = cs_text(cs_number(csCarsAt[2], 0), x, y, 2, 0xffffffu);
+    x = cs_text("  TRIS ", x, y, 2, 0xffffffu);
+    cs_text(cs_number(csCarTris, 0), x, y, 2, 0xffffffu);
+    y += 18;
+    // Sound: voices playing in the mixer, the bank, missed output blocks.
+    if (csAudioState == CS_AUDIO_ON) {
+        x = cs_text("AUDIO VOICES ", 16, y, 2, 0xffffffu);
+        x = cs_text(cs_number(cs_audio_playing(), 0), x, y, 2, 0xffffffu);
+        x = cs_text("  BANK KB ", x, y, 2, 0xffffffu);
+        x = cs_text(cs_number((int)((csAudioBankBytes + 512u) / 1024u), 0), x, y, 2, 0xffffffu);
+        x = cs_text("  UNDERRUNS ", x, y, 2, 0xffffffu);
+        cs_text(cs_number((int)narm_audio_underruns(), 0), x, y, 2, 0xffffffu);
+    } else {
+        x = cs_text("AUDIO OFF: ", 16, y, 2, 0xffffffu);
+        cs_text(cs_audio_off_reason(), x, y, 2, 0xffffffu);
+    }
+}
+
+// ---- Dashboard ----------------------------------------------------------------------------
+
+// csHudArt: uploaded on its first use and after the GPU memory was lost,
+// drawn from GPU memory from then on.
+struct GpuDrawImage csHudImage;
+
+// Draws a piece (CS_ART_...) with its corner at (x, y).
+CS_HOT void cs_hud_piece(int piece, int x, int y, uint key) {
+    const unsigned char *p = &csArt[piece * 4];
+    gpu_draw_sprite_part(&csHudImage, p[0], p[1], p[2], p[3], x, y, key);
+}
+
+// The decimal digits of value from a table of places, right aligned at x1.
+CS_HOT void cs_hud_digits(const unsigned char *places, int w, int h, int value, int x1, int y) {
+    do {
+        int d = value % 10;
+        x1 -= w;
+        gpu_draw_sprite_part(&csHudImage, places[d * 2], places[d * 2 + 1], w, h, x1, y, GPU_DRAW_NO_KEY);
+        value /= 10;
+    } while (value);
+}
+
+int cs_hud_text(const char *t, int x, int y) {
+    for (int i = 0; t[i]; ++i) {
+        int g = cs_hud_glyph(t[i]);
+        if (g < 0) { x += CS_HUD_SPACE; continue; }
+        int w = csArtGlyphs[g + 2];
+        gpu_draw_sprite_part(&csHudImage, csArtGlyphs[g], csArtGlyphs[g + 1], w, CS_LAY_GLYPH_H, x, y, GPU_DRAW_NO_KEY);
+        x += w;
+    }
+    return x;
+}
+
+// A chip around csHudLine.
+void cs_hud_chip(int x, int y) {
+    int x1 = x + cs_hud_width(&csHudLine[0]) + 16;
+    cs_hud_piece(CS_ART_CAP_L, x, y, CS_ART_KEY);
+    cs_hud_piece(CS_ART_CAP_R, x1 - CS_ART_CAP_R_W, y, CS_ART_KEY);
+    gpu_draw_rect(x + CS_ART_CAP_L_W, y, x1 - CS_ART_CAP_R_W - 1, y + CS_ART_CAP_L_H - 1, CS_ART_LINE);
+    gpu_draw_rect(x + CS_ART_CAP_L_W, y + 1, x1 - CS_ART_CAP_R_W - 1, y + CS_ART_CAP_L_H - 2, CS_ART_PANEL);
+    cs_hud_text(&csHudLine[0], x + 8, y + 4);
+}
+
+// Bottom left: the ignition and the gear stick.
+void cs_hud_left() {
+    struct CsStick *s = &csSticks[csActive];
+    int x0 = CS_HUD_LEFT_X, y0 = CS_HUD_Y;
+    cs_hud_piece(CS_ART_PANEL_L, x0, y0, CS_ART_KEY);
+    int key = cs_hud_key(csC);
+    cs_hud_piece(key == 0 ? CS_ART_KEY_OFF : key == 1 ? CS_ART_KEY_ON : CS_ART_KEY_START,
+                 x0 + CS_LAY_KEY_X, y0 + CS_LAY_KEY_Y, GPU_DRAW_NO_KEY);
+    int state = cs_stick_state(s);
+    if (state == CS_STICK_ENGAGED) {
+        // The gear's own letter, lit.
+        int gear = cs_stick_gear(s);
+        int g = cs_hud_gear(gear) * 2;
+        gpu_draw_sprite_part(&csHudImage, csArtGear[g], csArtGear[g + 1], CS_ART_GEAR_R_W, CS_ART_GEAR_R_H,
+                             x0 + CS_LAY_GATE_X + s->column * CS_LAY_GATE_DX - CS_ART_GEAR_R_W / 2,
+                             y0 + (s->y > 0.0f ? CS_LAY_GEAR_UP_Y : CS_LAY_GEAR_DOWN_Y), GPU_DRAW_NO_KEY);
+    }
+    int kx = x0 + CS_LAY_GATE_X + (int)((s->x + 1.0f) * (float)CS_LAY_GATE_DX + 0.5f) - CS_LAY_GATE_DX;
+    int ky = y0 + CS_LAY_GATE_Y - (int)((s->y + 2.0f) * (float)CS_LAY_GATE_TRAVEL + 0.5f) + 2 * CS_LAY_GATE_TRAVEL;
+    if (csStickHeld) cs_hud_piece(CS_ART_KNOB_HELD, kx - CS_ART_KNOB_HELD_W / 2, ky - CS_ART_KNOB_HELD_H / 2, CS_ART_KEY);
+    kx -= CS_ART_KNOB_N_W / 2;
+    ky -= CS_ART_KNOB_N_H / 2;
+    cs_hud_piece(state == CS_STICK_ENGAGED ? CS_ART_KNOB_IN : state == CS_STICK_LOOSE ? CS_ART_KNOB_LOOSE : CS_ART_KNOB_N,
+                 kx, ky, CS_ART_KEY);
+}
+
+// Segments [from, to) of the rpm bar in one colour.
+void cs_hud_bar(int from, int to, uint rgb) {
+    int x = CS_HUD_RIGHT_X + CS_LAY_BAR_X, y = CS_HUD_Y + CS_LAY_BAR_Y;
+    if (from < to)
+        gpu_draw_rect(x + from * CS_LAY_SEGMENT_W, y, x + to * CS_LAY_SEGMENT_W - 1, y + CS_ART_GAPS_H - 1, rgb);
+}
+
+// Bottom right: gear, speed, engine speed and tyres.
+CS_HOT void cs_hud_right() {
+    int x0 = CS_HUD_RIGHT_X, y0 = CS_HUD_Y;
+    cs_hud_piece(CS_ART_PANEL_R, x0, y0, CS_ART_KEY);
+    int g = cs_hud_gear(csGear) * 2;
+    gpu_draw_sprite_part(&csHudImage, csArtBig[g], csArtBig[g + 1], CS_ART_BIG_N_W, CS_ART_BIG_N_H,
+                         x0 + CS_LAY_BIG_X, y0 + CS_LAY_BIG_Y, GPU_DRAW_NO_KEY);
+    cs_hud_digits(&csArtSpeed[0], CS_ART_SPEED_0_W, CS_ART_SPEED_0_H, cs_hud_kmh(csSpeed),
+                  x0 + CS_LAY_SPEED_X1, y0 + CS_LAY_SPEED_Y);
+    cs_hud_digits(&csArtRpm[0], CS_ART_RPM_0_W, CS_ART_RPM_0_H, cs_hud_rpm(csEngineRpm),
+                  x0 + CS_LAY_RPM_X1, y0 + CS_LAY_RPM_Y);
+    // The bar: lit segments, the red part of the rest, the gaps over them.
+    int lit = cs_hud_segments(csEngineRpm, csRedline);
+    int red = cs_hud_segments(csRedline, csRedline), yellow = cs_hud_segments(csRedline - 1200.0f, csRedline);
+    cs_hud_bar(0, lit < yellow ? lit : yellow, CS_HUD_BLUE);
+    cs_hud_bar(yellow, lit < red ? lit : red, CS_HUD_YELLOW);
+    cs_hud_bar(red, lit, CS_HUD_RED);
+    cs_hud_bar(lit > red ? lit : red, CS_LAY_SEGMENTS, CS_HUD_DARK_RED);
+    cs_hud_piece(CS_ART_GAPS, x0 + CS_LAY_BAR_X, y0 + CS_LAY_BAR_Y, CS_ART_KEY);
+    // Tyres, front ones on top: colour for slip, height for load.
+    for (int w = 0; w < 4; ++w) {
+        float sx = csSlipRatio[w] / CS_TYRE_KAPPA, sy = csSlipTan[w] / CS_TYRE_ALPHA;
+        int fill = csContact[w] ? cs_hud_tyre_fill(csLoad[w]) : CS_LAY_TYRE_H;
+        int x = x0 + CS_LAY_TYRES_X + (w & 1) * CS_LAY_TYRE_DX;
+        int y1 = y0 + CS_LAY_TYRES_Y + (w >> 1) * CS_LAY_TYRE_DY + CS_LAY_TYRE_H - 1;
+        if (fill > 0)
+            gpu_draw_rect(x, y1 - fill + 1, x + CS_LAY_TYRE_W - 1, y1,
+                          cs_hud_tyre_colour(csContact[w], sqrtf(sx * sx + sy * sy)));
+    }
+    cs_hud_piece(CS_ART_TYRES, x0 + CS_LAY_TYRES_X, y0 + CS_LAY_TYRES_Y, CS_ART_KEY);
+}
+
+// The top row: the car you drive (its paint shows through), drivetrain and
+// camera on the left, FPS and the 30 FPS lock on the right.
+void cs_hud_top() {
+    int x = 12, y = 10;
+    gpu_draw_rect(x + 7, y + 5, x + 15, y + 14, csC->paint);
+    cs_hud_piece(csActive == 0 ? CS_ART_CHIP_CAR1 : CS_ART_CHIP_CAR2, x, y, CS_ART_KEY);
+    x += CS_ART_CHIP_CAR1_W + 6;
+    if (csDrive == CS_DRIVE_FWD) { cs_hud_piece(CS_ART_CHIP_FWD, x, y, CS_ART_KEY); x += CS_ART_CHIP_FWD_W + 6; }
+    else if (csDrive == CS_DRIVE_AWD) { cs_hud_piece(CS_ART_CHIP_AWD, x, y, CS_ART_KEY); x += CS_ART_CHIP_AWD_W + 6; }
+    else { cs_hud_piece(CS_ART_CHIP_RWD, x, y, CS_ART_KEY); x += CS_ART_CHIP_RWD_W + 6; }
+    cs_hud_piece(CS_ART_CHIP_CAM0 + csCamera, x, y, CS_ART_KEY);    // (CAM0 to CAM4 follow each other)
+    x = 628 - CS_ART_CHIP_FPS_W;
+    cs_hud_piece(CS_ART_CHIP_FPS, x, y, CS_ART_KEY);
+    cs_hud_digits(&csArtRpm[0], CS_ART_RPM_0_W, CS_ART_RPM_0_H, csFps > 999u ? 999 : (int)csFps, x + 27, y + 5);
+    if (csLock30) cs_hud_piece(CS_ART_CHIP_LOCK, x - 6 - CS_ART_CHIP_LOCK_W, y, CS_ART_KEY);
+}
+
+// Messages, below the top row.
+void cs_hud_notices() {
+    int y = 36;
+    if (csC->ignition && !csC->firing && !csC->inStarter) {
+        cs_hud_begin();
+        cs_hud_add("STALLED - HOLD ");
+        cs_hud_add(cs_bind_name(csBind[CS_ACT_IGNITION]));
+        cs_hud_add(" TO START");
+        cs_hud_chip(12, y);
+        y += 24;
+    }
+    if (csImpactUntil) {
+        cs_hud_begin();
+        cs_hud_add("IMPACT ");
+        cs_hud_add_number((int)(csImpactShown + 0.5f));
+        cs_hud_add(" KM/H");
+        cs_hud_chip(12, y);
+        y += 24;
+    }
+    if (csAudioNoticeUntil) {
+        if ((int)(narm_millis() - csAudioNoticeUntil) > 0) csAudioNoticeUntil = 0;
+        else if (!csProfile) {    // F3's AUDIO line says it there
+            cs_hud_begin();
+            cs_hud_add("SOUND OFF: ");
+            cs_hud_add(cs_audio_off_reason());
+            cs_hud_chip(12, y);
+            y += 24;
+        }
+    }
+    if (csSaveNoticeUntil) {
+        if ((int)(narm_millis() - csSaveNoticeUntil) > 0) csSaveNoticeUntil = 0;
+        else {
+            cs_hud_begin();
+            cs_hud_add("SETTINGS NOT SAVED");
+            cs_hud_chip(12, y);
+        }
+    }
+}
+
+// The help's lines, with the keys as they are bound.
+#define CS_HELP_LINES 7
+void cs_hud_bound(int action, const char *text) {
+    cs_hud_add(cs_bind_name(csBind[action]));
+    cs_hud_add(text);
+}
+
+void cs_hud_help_line(int line) {
+    cs_hud_begin();
+    switch (line) {
+    case 0:
+        cs_hud_bound(CS_ACT_THROTTLE, " GAS     ");
+        cs_hud_bound(CS_ACT_BRAKE, " BRAKE     ");
+        cs_hud_bound(CS_ACT_LEFT, " / ");
+        cs_hud_bound(CS_ACT_RIGHT, " STEER     ");
+        cs_hud_bound(CS_ACT_HANDBRAKE, " HANDBRAKE");
+        break;
+    case 1:
+        cs_hud_add("HOLD ");
+        cs_hud_bound(CS_ACT_STICK, " AND MOVE THE MOUSE: GEAR STICK");
+        break;
+    case 2:
+        cs_hud_bound(CS_ACT_IGNITION, ": TAP FOR IGNITION ON / OFF, THEN HOLD TO START");
+        break;
+    case 3:
+        cs_hud_add("MOUSE: LOOK     WHEEL: ZOOM     ");
+        cs_hud_bound(CS_ACT_RECENTRE, " CENTRE     ");
+        cs_hud_bound(CS_ACT_CAMERA, " CAMERA");
+        break;
+    case 4:
+        cs_hud_bound(CS_ACT_DRIVETRAIN, " DRIVETRAIN     ");
+        cs_hud_bound(CS_ACT_RESET, " RESET     ");
+        cs_hud_bound(CS_ACT_SWITCH, " SWITCH CAR     ");
+        cs_hud_bound(CS_ACT_PLACE, " PLACE IT AHEAD");
+        break;
+    case 5:
+        cs_hud_add("1-9 TELEPORT     ");
+        cs_hud_bound(CS_ACT_LOCK30, " 30 FPS LOCK     F3 PROFILER");
+        break;
+    default:
+        cs_hud_add("ESC MENU AND CONTROLS     F1 HELP");
+        break;
+    }
+}
+
+// A panel in the dashboard's style.
+void cs_hud_panel(int x0, int y0, int x1, int y1) {
+    int right = CS_ART_PANEL_L_X + CS_ART_PANEL_L_W - 9, bottom = CS_ART_PANEL_L_Y + CS_ART_PANEL_L_H - 9;
+    gpu_draw_rect(x0 + 9, y0, x1 - 9, y1, CS_ART_LINE);
+    gpu_draw_rect(x0, y0 + 9, x1, y1 - 9, CS_ART_LINE);
+    gpu_draw_rect(x0 + 9, y0 + 1, x1 - 9, y1 - 1, CS_ART_PANEL);
+    gpu_draw_rect(x0 + 1, y0 + 9, x1 - 1, y1 - 9, CS_ART_PANEL);
+    gpu_draw_sprite_part(&csHudImage, CS_ART_PANEL_L_X, CS_ART_PANEL_L_Y, 9, 9, x0, y0, CS_ART_KEY);
+    gpu_draw_sprite_part(&csHudImage, right, CS_ART_PANEL_L_Y, 9, 9, x1 - 8, y0, CS_ART_KEY);
+    gpu_draw_sprite_part(&csHudImage, CS_ART_PANEL_L_X, bottom, 9, 9, x0, y1 - 8, CS_ART_KEY);
+    gpu_draw_sprite_part(&csHudImage, right, bottom, 9, 9, x1 - 8, y1 - 8, CS_ART_KEY);
+}
+
+void cs_hud_help() {
+    int w = 0, y = 264;
+    for (int i = 0; i < CS_HELP_LINES; ++i) {
+        cs_hud_help_line(i);
+        int lw = cs_hud_width(&csHudLine[0]);
+        if (lw > w) w = lw;
+    }
+    int x0 = 320 - w / 2 - 14;
+    if (x0 < 4) x0 = 4;
+    cs_hud_panel(x0, y, 639 - x0, y + CS_HELP_LINES * 17 + 13);
+    for (int i = 0; i < CS_HELP_LINES; ++i) {
+        cs_hud_help_line(i);
+        cs_hud_text(&csHudLine[0], x0 + 14, y + 9 + i * 17);
+    }
+}
+
+void cs_draw_hud() {
+    cs_hud_left();
+    cs_hud_right();
+    cs_hud_top();
+    cs_hud_notices();
+    if (csProfile) cs_draw_profiler();
+    if (csShowHelp) cs_hud_help();
+}
+
+// ---- Frame ------------------------------------------------------------------------------
+
+CS_HOT void cs_render() {
+    csStatTris = 0;
+    gpu_draw_clear(CS_SKY_COLOUR);
+#ifndef CS_LAYERS
+#define CS_LAYERS 31   // test builds: 1 ground, 2 terrain, 4 shadow, 8 car, 16 HUD
+#endif
+    if (CS_LAYERS & 1) cs_draw_ground();
+    if (CS_LAYERS & 2) cs_draw_terrain();
+    if (CS_LAYERS & 2) cs_draw_walls();
+    if (CS_LAYERS & 8) cs_draw_cars(csCamera == 2);
+    if (CS_LAYERS & 16) cs_draw_hud();
+}
+
+// The keys that cannot be rebound: 0 Esc, 1 F1, 2 F3, 3.. the digits 1-9.
+int csKeyWas[12];
+int csActWas[CS_ACTIONS];
+
+// 1 on the frame a key goes down.
+int cs_pressed(int slot, int key) {
+    int down = narm_key_down(key);
+    int edge = down && !csKeyWas[slot];
+    csKeyWas[slot] = down;
+    return edge;
+}
+
+// Whether the key or mouse button bound to an action is held, and 1 on the
+// frame it goes down.
+int cs_act_down(int action) {
+    int code = csBind[action];
+    if (code & CS_BIND_MOUSE) return cs_bind_button_down(code);
+    return narm_key_down(code) != 0;
+}
+
+int cs_act_pressed(int action) {
+    int down = cs_act_down(action);
+    int edge = down && !csActWas[action];
+    csActWas[action] = down;
+    return edge;
+}
+
+// The menu closed: a key still held is not a press.
+void cs_input_resume() {
+    struct NarmMouseState mouse;
+    csBindButtons = narm_mouse_get_state(&mouse) == 0 ? mouse.buttons : 0u;
+    for (int a = 0; a < CS_ACTIONS; ++a) csActWas[a] = cs_act_down(a);
+    csKeyWas[0] = narm_key_down(NARM_KEY_ESCAPE);
+}
+
+// 1, 0 or -1 from two opposite actions.
+float cs_act_axis(int plus, int minus) {
+    return (cs_act_down(plus) ? 1.0f : 0.0f) - (cs_act_down(minus) ? 1.0f : 0.0f);
+}
+
+// dt: this frame's time (s).
+void cs_read_input(float dt) {
+    // Key events are for the menu: drop those typed while driving.
+    uint key, action, mods, ch;
+    while (narm_next_key_event(&key, &action, &mods, &ch) == 1) {}
+    struct NarmMouseState mouse;
+    csBindButtons = narm_mouse_get_state(&mouse) == 0 ? mouse.buttons : 0u;
+    // Mouse: relative motion turns the camera, or moves the gear stick while
+    // its button is held; the wheel zooms.
+    csStickHeld = cs_act_down(CS_ACT_STICK);
+    struct NarmMouseMotion motion;
+    if (narm_mouse_read_motion(&motion) == 0) {
+        float camDx, camDy;
+        cs_stick_input(&csSticks[csActive], csStickHeld, (float)motion.dx, (float)motion.dy, &camDx, &camDy);
+        csMouseDx += camDx;
+        csMouseDy += camDy;
+        csMouseWheel += motion.wheel;
+    }
+    // The look keys turn the camera; up looks up (lowers a chase camera).
+    csInLookX = cs_act_axis(CS_ACT_LOOK_RIGHT, CS_ACT_LOOK_LEFT);
+    csInLookY = cs_act_axis(CS_ACT_LOOK_DOWN, CS_ACT_LOOK_UP);
+    csInThrottle = cs_act_down(CS_ACT_THROTTLE) ? 1.0f : 0.0f;
+    csInBrake = cs_act_down(CS_ACT_BRAKE) ? 1.0f : 0.0f;
+    csInSteer = cs_act_axis(CS_ACT_RIGHT, CS_ACT_LEFT);
+    csInHandbrake = cs_act_down(CS_ACT_HANDBRAKE);
+    if (cs_act_pressed(CS_ACT_DRIVETRAIN)) csDrive = (csDrive + 1) % 3;
+    if (cs_act_pressed(CS_ACT_CAMERA)) {
+        csCamera = (csCamera + 1) % CS_CAMERAS;
+        csTvValid = 0;
+        cs_camera_recentre();
+    }
+    if (cs_act_pressed(CS_ACT_RECENTRE)) cs_camera_recentre();
+    if (cs_act_pressed(CS_ACT_LOCK30)) csLock30 = !csLock30;
+    if (cs_act_pressed(CS_ACT_RESET)) cs_reset_here();
+    if (cs_pressed(2, NARM_KEY_F3)) {
+        csProfile = !csProfile;
+        csProfFrames = 0;
+    }
+    if (cs_pressed(1, NARM_KEY_F1)) csShowHelp = !csShowHelp;
+    for (int i = 0; i < 9; ++i)
+        if (cs_pressed(3 + i, CS_KEY_1 + i)) cs_teleport(i);
+    if (cs_act_pressed(CS_ACT_SWITCH)) cs_switch_car();
+    if (cs_act_pressed(CS_ACT_PLACE)) cs_place_other();
+    // After the reset and the car switch: they change the stick, and which
+    // car is driven.
+    cs_select_gear(csC, cs_stick_gear(&csSticks[csActive]));
+    int starter = cs_act_down(CS_ACT_IGNITION);
+    cs_engine_key(csC, starter, cs_act_pressed(CS_ACT_IGNITION), dt);
+}
+
+#ifdef CS_FRAMES
+#ifndef CS_SCENE
+#define CS_SCENE 0
+#endif
+#ifndef CS_SCRIPT
+#define CS_SCRIPT 1
+#endif
+#ifndef CS_WARMUP
+#define CS_WARMUP 0
+#endif
+#ifndef CS_CAMERA
+#define CS_CAMERA 0
+#endif
+// Scripted driver for test builds: 0 idle, 1 full throttle, 2 throttle and
+// right steer, 3 hold 50 km/h straight, 4 hold 50 km/h then steer right.
+// With the throttle held it pulls away in 1st and shifts up at 6,700 rpm.
+void cs_script(int frame) {
+    float t = (float)frame / 30.0f;
+    csInThrottle = 0.0f; csInBrake = 0.0f; csInSteer = 0.0f; csInHandbrake = 0;
+    if (CS_SCRIPT != 0) {
+        if (csGear == CS_GEAR_N) cs_select_gear(csC, 1);
+        else if (csGear >= 1 && csGear < 6 && csC->clutchLocked && csEngineRpm > 6700.0f) cs_select_gear(csC, csGear + 1);
+        cs_stick_set(&csSticks[csActive], csGear);
+    }
+    if (CS_SCRIPT == 1) csInThrottle = 1.0f;
+    if (CS_SCRIPT == 2) { csInThrottle = 1.0f; csInSteer = t > 1.0f ? 1.0f : 0.0f; }
+    if (CS_SCRIPT >= 3) {
+        csInThrottle = csSpeed < 50.0f / 3.6f ? 1.0f : 0.0f;
+        if (CS_SCRIPT == 4 && t > 2.0f) csInSteer = 1.0f;
+    }
+}
+#endif
+
+void cs_note_impact() {
+    float kmh = csStepImpact * 3.6f;
+    csStepImpact = 0.0f;
+    uint now = narm_millis();
+    if (csImpactUntil && (int)(now - csImpactUntil) > 0) csImpactUntil = 0;
+    if (kmh >= 3.0f && (!csImpactUntil || kmh > csImpactShown)) {
+        csImpactShown = kmh;
+        csImpactUntil = now + 3000u;
+    }
+}
+
+void cs_step_physics(float frameSeconds) {
+    static float accumulator;
+    accumulator += frameSeconds;
+    csSteps = 0;
+    csTyreTriangles = 0;    // the profiler shows this frame's counts
+    csGjkCasts = 0;
+    if (csStepReset) { accumulator = frameSeconds; csStepReset = 0; }
+    int maxSteps = (int)(CS_MAX_STEP_TIME * (float)csStepHz);
+    while (accumulator >= csStep && csSteps < maxSteps) {
+        cs_world_step(csStep);
+        accumulator -= csStep;
+        ++csSteps;
+        for (int i = 0; i < CS_CARS; ++i)
+            if (csCars[i].impact > csStepImpact) csStepImpact = csCars[i].impact;
+    }
+    if (csSteps == maxSteps) accumulator = 0.0f;   // too slow: slow motion, not a spiral
+    cs_note_impact();
+}
+
+#ifndef CS_FRAMES
+int csFocusChanged;
+int csCloseRequested;
+
+void cs_poll_events() {
+    int event;
+    while ((event = narm_poll_system_event()) != NARM_EVENT_NONE) {
+        if (event == NARM_EVENT_CLOSE_REQUESTED) csCloseRequested = 1;
+        if (event == NARM_EVENT_FOCUS_LOST || event == NARM_EVENT_FOCUS_GAINED)
+            csFocusChanged = 1;
+    }
+}
+
+int cs_frame_interrupted() {
+    cs_poll_events();
+    return csFocusChanged || csCloseRequested || !narm_has_focus();
+}
+
+int cs_gpu_submit(uint command, const uint *args, uint words) {
+    // A prepared pass can outlive the back buffer it was built for. Drop it
+    // before submitting or presenting on a different display owner session.
+    if ((command == NARM_GPU_BACK_TARGET || command == NARM_GPU_SUBMIT_PASS ||
+         command == NARM_GPU_COPY_RECT || command == NARM_GPU_PRESENT ||
+         command == NARM_GPU_PRESENT_BEGIN || command == NARM_GPU_PRESENT_END) &&
+        cs_frame_interrupted()) return -4; // NARM_SERVICE_ERR_BUSY
+    return narm_gpu_submit(command, args, words);
+}
+#endif
+
+// A frame with every part timed alone. The previous frame finished on the
+// GPU (fenced) before this one starts, so: CPU work, then the bus (PRESENT
+// of the previous frame, this frame's uploads and pass), then the wait for
+// the swap at vertical blank (the pass starts there), then the GPU drawing
+// the pass until the fence returns.
+// Waits until the next PRESENT can only swap one refresh after the next
+// vertical blank (30 FPS lock).
+void cs_lock_wait() {
+    for (;;) {
+        uint since = narm_micros() - csLastSwap;
+        if (since >= CS_LOCK_GAP_US || since > 100000u) return;
+        uint left = CS_LOCK_GAP_US - since;
+        if (left > 2500u) narm_sleep_ms((left - 1500u) / 1000u);
+        else narm_yield();
+    }
+}
+
+int cs_frame_profiled(float dt) {
+    uint records = gdStatRecords, refs = gdStatRefs;
+    uint t0 = narm_micros();
+    cs_step_physics(dt);
+    cs_update_camera(dt);
+    cs_audio_frame(dt);
+    uint t1 = narm_micros();
+    cs_render();
+    uint t2 = narm_micros();
+    if (!gpu_draw_prepare_frame()) return 0;
+    uint t3 = narm_micros();
+    if (csLock30) { cs_lock_wait(); t3 = narm_micros(); }
+#ifndef CS_FRAMES
+    if (cs_frame_interrupted()) return 0;
+#endif
+    if (!gpu_draw_submit_frame()) return 0;
+    uint t4 = narm_micros();
+    if (!gpu_draw_present_end()) return 0;
+    uint t5 = narm_micros();
+    csLastSwap = t5;
+    gd_fence();
+    if (gdFault) return 0;
+    uint t6 = narm_micros();
+    cs_prof_add(CS_PROF_LOGIC, t1 - t0);
+    cs_prof_add(CS_PROF_BUILD, t2 - t1);
+    cs_prof_add(CS_PROF_BIN, t3 - t2);
+    cs_prof_add(CS_PROF_BUS, t4 - t3);
+    cs_prof_add(CS_PROF_VSYNC, t5 - t4);
+    cs_prof_add(CS_PROF_GPU, t6 - t5);
+    cs_prof_add(CS_PROF_POLYS, (uint)csStatTris);
+    cs_prof_add(CS_PROF_RECORDS, gdStatRecords - records);
+    cs_prof_add(CS_PROF_REFS, gdStatRefs - refs);
+    ++csProfFrames;
+    return 1;
+}
+
+int cs_frame(float dt) {
+    // Build this frame while the GPU draws the last one.
+    cs_step_physics(dt);
+    cs_update_camera(dt);
+    cs_audio_frame(dt);
+    cs_render();
+    if (!gpu_draw_prepare_frame()) return 0;
+#ifndef CS_FRAMES
+    if (csLock30) cs_lock_wait();
+    if (cs_frame_interrupted()) return 0;
+#endif
+    if (!gpu_draw_submit_frame()) return 0;
+#ifndef CS_FRAMES
+    if (csLock30) {
+        // Read the swap now: its time paces the next frame.
+        if (!gpu_draw_present_end()) return 0;
+        csLastSwap = narm_micros();
+    }
+#endif
+    return 1;
+}
+
+#include "cs_menu.tch"
+
+#ifdef CS_PLAY
+// Test builds: what tests/play_car_sim.py looks at, found by its first words.
+int csPlay[4 + 20] = { 0x434c4159, 0x50524f42, 0x45544142, 0x4c455f31 };
+void cs_play_probe() {
+    int *p = &csPlay[4];
+    p[0] = (int)(csSpeed * 36.0f);
+    p[1] = csGear;
+    p[2] = csC->ignition;
+    p[3] = csC->inStarter;
+    p[4] = csC->firing;
+    p[5] = csMenuOpen;
+    p[6] = (int)csMass;
+    p[7] = csBind[CS_ACT_THROTTLE];
+    p[8] = (int)csStickSens;
+    p[9] = csActive;
+    p[10] = cs_stick_state(&csSticks[csActive]);
+    p[11] = (int)csEngineRpm;
+    p[12] = csMenuTab;
+    p[13] = csCars[(csActive + 1) % CS_CARS].ignition;
+    p[14] = csLock30;
+    p[15] = (int)(csThrottle * 100.0f);
+    p[16] = (int)(csStickHeld != 0);
+    p[17] = csMenuBindRow;
+    p[18] = csSaveNoticeUntil != 0;
+}
+#else
+#define cs_play_probe()
+#endif
+
+int main() {
+    cs_terrain_init();
+    cs_cars_init();
+    cs_walls_init();
+    cs_detail_init();
+    // The blue car waits across the crash area's run-up, engine off.
+    csC = &csCars[1];
+    cs_car_reset(-110.0f, 20.0f, 1.0f, 0.0f);
+    cs_engine_off(csC);
+    csC->inHandbrake = 1;
+    csC = &csCars[0];
+    gpu_draw_image_create(&csHudImage, &csHudArt[0], CS_ART_W, CS_ART_H);
+    cs_menu_defaults_all();
+#ifndef CS_FRAMES
+    cs_config_load();
+#endif
+#ifdef CS_BIND_TEST
+    cs_bind_set(CS_ACT_THROTTLE, CS_BIND_MOUSE | 4);    // test builds: rebound controls
+    cs_bind_set(CS_ACT_STICK, NARM_KEY_F);
+#endif
+    cs_car_reset(0.0f, 0.0f, 0.0f, 1.0f);
+    for (int i = 0; i < CS_CARS; ++i) cs_stick_neutral(&csSticks[i]);
+    cs_teleport(0);
+    csCamPos[0] = 0.0f; csCamPos[1] = 2.6f; csCamPos[2] = -6.0f;
+    uint previous = narm_micros();
+    csFpsLast = narm_millis();
+    csHelpUntil = csFpsLast + 12000u;
+    if (!cs_audio_init()) csAudioNoticeUntil = csFpsLast + 8000u;
+#ifdef CS_FRAMES
+    csCamera = CS_CAMERA;
+    csShowHelp = 0;
+#ifdef CS_STATS_ON
+    csProfile = 1;
+#endif
+#ifdef CS_WHEEL_RAY
+    csWheelShape = 0;   // test builds: the ray wheel contact
+#endif
+#ifdef CS_STEP_HZ
+    cs_set_step_rate(CS_STEP_HZ);         // test builds: the physics step rate
+#endif
+#ifdef CS_CAR_CAP_PLAYER
+    csGfxCapPlayer = CS_CAR_CAP_PLAYER;   // test builds: car detail caps
+#endif
+#ifdef CS_CAR_CAP_OTHER
+    csGfxCapOther = CS_CAR_CAP_OTHER;
+#endif
+    cs_teleport(CS_SCENE);
+#ifdef CS_START_DX
+    // Test builds: an exact start (x, z, heading) instead of a teleport.
+    cs_car_reset(CS_START_X, CS_START_Z, CS_START_DX, CS_START_DZ);
+    csChaseDir[0] = CS_START_DX; csChaseDir[1] = CS_START_DZ;
+#endif
+    // Test builds: start with the camera where it settles.
+    csCamPos[0] = csPos[0] - csChaseDir[0] * 6.2f;
+    csCamPos[1] = csPos[1] + 2.1f;
+    csCamPos[2] = csPos[2] - csChaseDir[1] * 6.2f;
+#ifdef CS_ORBIT_YAW
+    csOrbitYaw = CS_ORBIT_YAW;
+#endif
+#ifdef CS_ORBIT_PITCH
+    csOrbitPitch = CS_ORBIT_PITCH;
+#endif
+#ifdef CS_ORBIT_ZOOM
+    csOrbitZoom = CS_ORBIT_ZOOM;
+#endif
+    for (int i = 0; i < CS_WARMUP; ++i) {
+        cs_script(i);
+        cs_step_physics(1.0f / 30.0f);
+        cs_update_camera(1.0f / 30.0f);
+    }
+#ifdef CS_MENU
+    // Test builds: one game frame, then the menu over it.
+    int menuFrame = 1;
+#ifdef CS_MENU_HOVER
+    csMenuMouseX = CS_MENU_HOVER_X; csMenuMouseY = CS_MENU_HOVER_Y;
+#endif
+#ifdef CS_MENU_EDIT
+    int menuEdit = CS_MENU_EDIT;
+#else
+    int menuEdit = -1;
+#endif
+#endif
+    for (int frame = 0; frame < CS_FRAMES; ++frame) {
+#ifdef CS_MENU
+        if (frame == menuFrame) {
+            cs_menu_open();
+            csAbs = 1;
+#ifdef CS_MENU_TAB
+            csMenuTab = CS_MENU_TAB;
+#endif
+#ifdef CS_MENU_CAR
+            csMenuCar = CS_MENU_CAR;
+#endif
+#ifdef CS_MENU_CLICK_X
+            cs_menu_press(CS_MENU_CLICK_X, CS_MENU_CLICK_Y);   // test builds: a click
+#endif
+            if (menuEdit >= 0) {
+#ifdef CS_MENU_EDIT_PART
+                cs_menu_begin_edit(menuEdit, CS_MENU_EDIT_PART);
+#else
+                cs_menu_begin_edit(menuEdit, 0);
+#endif
+                csMenuText[0] = '4'; csMenuText[1] = '2'; csMenuText[2] = 0; csMenuTextLen = 2;
+            }
+        }
+        if (csMenuOpen) {
+            if (cs_menu_frame() != 1) return 2;
+            continue;
+        }
+#endif
+        cs_script(CS_WARMUP + frame);
+        float dt = 1.0f / 30.0f;
+#else
+    // Relative mouse: hidden cursor, raw motion turns the camera. Focus loss
+    // restores the normal cursor; focus gain turns it on again.
+    narm_mouse_set_relative_mode(1);
+    while (1) {
+        cs_poll_events();
+        if (csCloseRequested) { cs_config_save(); return 0; }
+        int focused = narm_has_focus();
+        if (csFocusChanged) {
+            csFocusChanged = 0;
+            cs_engine_key_cancel(csC);
+            csMenuBindRow = -1;
+            cs_audio_mute(!focused || csMenuOpen);
+            // Another program may have used the GPU memory: the glyph masks
+            // upload again on their next use.
+            gpu_draw_invalidate_assets();
+            if (focused) {
+                narm_mouse_set_relative_mode(csMenuOpen ? 0 : 1);
+                cs_input_resume();      // a key pressed in another program is not a press here
+            }
+            csMenuSceneNeeded = 1;
+            csMenuDirty = 1;
+            previous = csLastSwap = narm_micros();
+        }
+        if (!focused) { narm_sleep_ms(20); continue; }
+        cs_play_probe();
+        if (csMenuOpen) {
+            int r = cs_menu_frame();
+            if (r == 0) break;
+            if (r == 2 && !cs_frame_interrupted()) return 2;
+            if (!csMenuOpen) {
+                // Resumed: time restarts now.
+                cs_input_resume();
+                previous = narm_micros();
+            }
+            continue;
+        }
+        if (cs_pressed(0, NARM_KEY_ESCAPE)) { cs_menu_open(); continue; }
+        uint nowUs = narm_micros();
+        float dt = (float)(nowUs - previous) * 0.000001f;
+        previous = nowUs;
+        if (dt > 0.1f) dt = 0.1f;
+        cs_read_input(dt);
+#endif
+        if (!(csProfile ? cs_frame_profiled(dt) : cs_frame(dt))) {
+#ifndef CS_FRAMES
+            if (cs_frame_interrupted()) continue;
+#endif
+            return 2;
+        }
+        uint now = narm_millis();
+        if (csShowHelp && now > csHelpUntil) { csShowHelp = 0; csHelpUntil = 0xffffffffu; }
+        ++csFpsFrames;
+        if (now - csFpsLast >= 1000u) {
+            csFps = (csFpsFrames * 1000u + (now - csFpsLast) / 2u) / (now - csFpsLast);
+            csFpsFrames = 0;
+            csFpsLast = now;
+        }
+    }
+#ifndef CS_FRAMES
+    cs_config_save();       // QUIT
+    narm_mouse_set_relative_mode(0);
+    if (cs_frame_interrupted()) return 0;
+#endif
+    // Show the last submitted frame before returning to the terminal.
+    return gpu_draw_present_submitted() ? 0 : 3;
+}

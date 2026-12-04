@@ -1,0 +1,205 @@
+#ifndef CS_CONTROLS_TCH
+#define CS_CONTROLS_TCH
+
+// cs_controls.tch - DRIVE LAB's key bindings: what every action is called and
+// which key or mouse button does it. Pure functions; car_sim.tc reads the
+// keyboard and the mouse, the CONTROLS tab (cs_menu.tch) changes bindings.
+//
+// A binding is a key's HID usage (narm.tch's NARM_KEY_*), or CS_BIND_MOUSE
+// plus a mouse button's bit. No two actions share one. Esc, F1, F3, 1-9, Alt,
+// the Windows keys and the left mouse button cannot be bound.
+
+#define CS_ACT_THROTTLE 0
+#define CS_ACT_BRAKE 1
+#define CS_ACT_LEFT 2
+#define CS_ACT_RIGHT 3
+#define CS_ACT_HANDBRAKE 4
+#define CS_ACT_IGNITION 5
+#define CS_ACT_STICK 6
+#define CS_ACT_LOOK_LEFT 7
+#define CS_ACT_LOOK_RIGHT 8
+#define CS_ACT_LOOK_UP 9
+#define CS_ACT_LOOK_DOWN 10
+#define CS_ACT_RECENTRE 11
+#define CS_ACT_CAMERA 12
+#define CS_ACT_DRIVETRAIN 13
+#define CS_ACT_SWITCH 14
+#define CS_ACT_PLACE 15
+#define CS_ACT_RESET 16
+#define CS_ACT_LOCK30 17
+#define CS_ACTIONS 18
+
+#define CS_BIND_MOUSE 0x100     // + the button's bit: 2 right, 4 middle, 8 and 16 side buttons
+
+int csBind[CS_ACTIONS];
+uint csBindButtons;             // the mouse buttons held this frame
+
+int cs_bind_default(int action) {
+    switch (action) {
+    case CS_ACT_THROTTLE: return 0x1a;      // W
+    case CS_ACT_BRAKE: return 0x16;         // S
+    case CS_ACT_LEFT: return 0x04;          // A
+    case CS_ACT_RIGHT: return 0x07;         // D
+    case CS_ACT_HANDBRAKE: return 0x2c;     // Space
+    case CS_ACT_IGNITION: return 0x08;      // E
+    case CS_ACT_STICK: return CS_BIND_MOUSE | 2;
+    case CS_ACT_LOOK_LEFT: return 0x50;     // arrows
+    case CS_ACT_LOOK_RIGHT: return 0x4f;
+    case CS_ACT_LOOK_UP: return 0x52;
+    case CS_ACT_LOOK_DOWN: return 0x51;
+    case CS_ACT_RECENTRE: return 0x19;      // V
+    case CS_ACT_CAMERA: return 0x06;        // C
+    case CS_ACT_DRIVETRAIN: return 0x17;    // T
+    case CS_ACT_SWITCH: return 0x1b;        // X
+    case CS_ACT_PLACE: return 0x13;         // P
+    case CS_ACT_RESET: return 0x15;         // R
+    }
+    return 0x0f;                            // L: the 30 FPS lock
+}
+
+void cs_bind_defaults() {
+    for (int a = 0; a < CS_ACTIONS; ++a) csBind[a] = cs_bind_default(a);
+}
+
+char csBindText[8];
+
+// A key's or button's name, at most 9 characters, "" when it cannot be named.
+// (Some names are built in csBindText: use one before asking for the next.)
+const char *cs_bind_name(int code) {
+    char *t = &csBindText[0];
+    t[0] = 0;
+    if (code >= 0x04 && code <= 0x1d) { t[0] = (char)('A' + code - 0x04); t[1] = 0; return t; }
+    if (code >= 0x1e && code <= 0x26) { t[0] = (char)('1' + code - 0x1e); t[1] = 0; return t; }
+    if (code >= 0x3a && code <= 0x45) {
+        int n = code - 0x39, o = 0;
+        t[o++] = 'F';
+        if (n >= 10) t[o++] = '1';
+        t[o++] = (char)('0' + n % 10);
+        t[o] = 0;
+        return t;
+    }
+    if (code >= 0x59 && code <= 0x62) {
+        t[0] = 'K'; t[1] = 'P'; t[2] = ' ';
+        t[3] = code == 0x62 ? '0' : (char)('1' + code - 0x59);
+        t[4] = 0;
+        return t;
+    }
+    switch (code) {
+    case 0x27: return "0";
+    case 0x28: return "ENTER";
+    case 0x29: return "ESC";
+    case 0x2a: return "BACKSPACE";
+    case 0x2b: return "TAB";
+    case 0x2c: return "SPACE";
+    case 0x2d: return "MINUS";
+    case 0x2e: return "EQUALS";
+    case 0x2f: return "L BRACKET";
+    case 0x30: return "R BRACKET";
+    case 0x31: return "BACKSLASH";
+    case 0x33: return "SEMICOLON";
+    case 0x34: return "QUOTE";
+    case 0x35: return "GRAVE";
+    case 0x36: return "COMMA";
+    case 0x37: return "PERIOD";
+    case 0x38: return "SLASH";
+    case 0x39: return "CAPS LOCK";
+    case 0x46: return "PRINT";
+    case 0x47: return "SCROLL";
+    case 0x49: return "INSERT";
+    case 0x4a: return "HOME";
+    case 0x4b: return "PAGE UP";
+    case 0x4c: return "DELETE";
+    case 0x4d: return "END";
+    case 0x4e: return "PAGE DOWN";
+    case 0x4f: return "RIGHT";
+    case 0x50: return "LEFT";
+    case 0x51: return "DOWN";
+    case 0x52: return "UP";
+    case 0x53: return "NUM LOCK";
+    case 0x54: return "KP SLASH";
+    case 0x55: return "KP TIMES";
+    case 0x56: return "KP MINUS";
+    case 0x57: return "KP PLUS";
+    case 0x58: return "KP ENTER";
+    case 0x63: return "KP PERIOD";
+    case 0x65: return "MENU";
+    case 0xe0: return "L CTRL";
+    case 0xe1: return "L SHIFT";
+    case 0xe4: return "R CTRL";
+    case 0xe5: return "R SHIFT";
+    case CS_BIND_MOUSE | 2: return "R MOUSE";
+    case CS_BIND_MOUSE | 4: return "M MOUSE";
+    case CS_BIND_MOUSE | 8: return "MOUSE 4";
+    case CS_BIND_MOUSE | 16: return "MOUSE 5";
+    }
+    return "";
+}
+
+int cs_bind_allowed(int code) {
+    if (code >= 0x1e && code <= 0x26) return 0;                     // 1-9: teleports
+    if (code == 0x29 || code == 0x3a || code == 0x3c) return 0;     // Esc, F1, F3
+    return cs_bind_name(code)[0] != 0;
+}
+
+// Binds action to code and returns 1; an action that had it gets the old one.
+// Returns 0 and changes nothing when code cannot be bound.
+int cs_bind_set(int action, int code) {
+    if (action < 0 || action >= CS_ACTIONS || !cs_bind_allowed(code)) return 0;
+    for (int a = 0; a < CS_ACTIONS; ++a) if (csBind[a] == code) csBind[a] = csBind[action];
+    csBind[action] = code;
+    return 1;
+}
+
+// Whether code is a mouse button that is held.
+int cs_bind_button_down(int code) {
+    return (code & CS_BIND_MOUSE) != 0 && (csBindButtons & (uint)(code & 0xff)) != 0;
+}
+
+const char *cs_act_label(int action) {
+    switch (action) {
+    case CS_ACT_THROTTLE: return "THROTTLE";
+    case CS_ACT_BRAKE: return "BRAKE";
+    case CS_ACT_LEFT: return "STEER LEFT";
+    case CS_ACT_RIGHT: return "STEER RIGHT";
+    case CS_ACT_HANDBRAKE: return "HANDBRAKE";
+    case CS_ACT_IGNITION: return "IGNITION / STARTER";
+    case CS_ACT_STICK: return "GEAR STICK - HOLD";
+    case CS_ACT_LOOK_LEFT: return "LOOK LEFT";
+    case CS_ACT_LOOK_RIGHT: return "LOOK RIGHT";
+    case CS_ACT_LOOK_UP: return "LOOK UP";
+    case CS_ACT_LOOK_DOWN: return "LOOK DOWN";
+    case CS_ACT_RECENTRE: return "RECENTRE CAMERA";
+    case CS_ACT_CAMERA: return "CHANGE CAMERA";
+    case CS_ACT_DRIVETRAIN: return "DRIVETRAIN";
+    case CS_ACT_SWITCH: return "SWITCH CAR";
+    case CS_ACT_PLACE: return "PLACE OTHER CAR";
+    case CS_ACT_RESET: return "RESET CAR";
+    }
+    return "30 FPS LOCK";
+}
+
+// The action's name in car_sim.cfg.
+const char *cs_act_key(int action) {
+    switch (action) {
+    case CS_ACT_THROTTLE: return "throttle";
+    case CS_ACT_BRAKE: return "brake";
+    case CS_ACT_LEFT: return "left";
+    case CS_ACT_RIGHT: return "right";
+    case CS_ACT_HANDBRAKE: return "handbrake";
+    case CS_ACT_IGNITION: return "ignition";
+    case CS_ACT_STICK: return "stick";
+    case CS_ACT_LOOK_LEFT: return "look_left";
+    case CS_ACT_LOOK_RIGHT: return "look_right";
+    case CS_ACT_LOOK_UP: return "look_up";
+    case CS_ACT_LOOK_DOWN: return "look_down";
+    case CS_ACT_RECENTRE: return "recentre";
+    case CS_ACT_CAMERA: return "camera";
+    case CS_ACT_DRIVETRAIN: return "drivetrain";
+    case CS_ACT_SWITCH: return "switch";
+    case CS_ACT_PLACE: return "place";
+    case CS_ACT_RESET: return "reset";
+    }
+    return "lock30";
+}
+
+#endif

@@ -1,0 +1,413 @@
+// cs_audio_rules.tch - DRIVE LAB's sound decisions as plain functions: the
+// sound bank's layout, which engine loops play and how loud, position
+// (distance, pan, Doppler) and each car's sound state (engine throttle share
+// and level, starter, squeal, scrape, road, wind, impacts). No audio or GPU calls:
+// cs_audio.tch turns these into voice fields, and the host tests
+// (tests/audio_test.c) and the drive preview (tests/audio_preview.c) run the
+// same code.
+//
+// Include after cs_physics.tch.
+
+#ifndef CS_AUDIO_RULES_TCH
+#define CS_AUDIO_RULES_TCH
+
+// ---- The sound bank (car_sim.snd, written by tools/make_car_sounds.py) -------------------
+//
+// Little-endian. Header, 32 bytes: "CSND", u32 version 1, u32 rate 20000,
+// u32 sound count, u32 table offset, u32 PCM offset, 8 reserved bytes.
+// Table, 32 bytes per sound: u32 id, u32 kind, f32 rpm, u32 first frame (from
+// the PCM start), u32 frames, u32 loop start, u32 loop end (0: one-shot),
+// u32 reserved. Then 16-bit mono PCM. The bank must be loaded at a 4-byte
+// aligned address.
+
+#define CS_SND_RATE 20000
+#define CS_SND_KIND_ENGINE_ON 0
+#define CS_SND_KIND_ENGINE_OFF 1
+#define CS_SND_KIND_LOOP 2
+#define CS_SND_KIND_ONESHOT 3
+#define CS_SND_SQUEAL 1
+#define CS_SND_SCRAPE 2
+#define CS_SND_ROAD 3
+#define CS_SND_WIND 4
+#define CS_SND_SHIFT 5
+#define CS_SND_IMPACT_LIGHT 6
+#define CS_SND_IMPACT_MEDIUM 7
+#define CS_SND_IMPACT_HEAVY 8
+#define CS_SND_STARTER 9
+#define CS_SND_ENGINE_MAX 16
+
+// Volumes 0..1: the Esc menu's AUDIO tab (cs_menu_rows.tch).
+#define CS_VOL_MASTER 0.8f
+#define CS_VOL_ENGINE 1.0f
+#define CS_VOL_EFFECTS 1.0f
+float csVolMaster = CS_VOL_MASTER;
+float csVolEngine = CS_VOL_ENGINE;
+float csVolEffects = CS_VOL_EFFECTS;
+
+struct CsBank {
+    unsigned count;
+    const unsigned char *table;
+    const short *pcm;
+    unsigned pcm_frames;
+    int engine_on[16];      // table index of each rpm point's loops
+    int engine_off[16];
+    float engine_rpm[16];   // ascending
+    int engine_points;
+    int effect[10];         // table index by effect id, -1 if absent
+};
+
+// Checks the bank (bytes long at data) and fills *b; returns 1 if valid.
+int cs_bank_parse(const unsigned char *data, unsigned bytes, struct CsBank *b) {
+    b->count = 0;
+    b->engine_points = 0;
+    for (int i = 0; i < 10; ++i) b->effect[i] = -1;
+    if (bytes < 32) return 0;
+    if (data[0] != 'C' || data[1] != 'S' || data[2] != 'N' || data[3] != 'D') return 0;
+    const unsigned *h = (const unsigned *)data;
+    if (h[1] != 1u || h[2] != (unsigned)CS_SND_RATE) return 0;
+    unsigned count = h[3], table = h[4], pcm = h[5];
+    if (count == 0u || count > 256u) return 0;
+    if ((table & 3u) != 0u || table < 32u || table > bytes || count * 32u > bytes - table) return 0;
+    if ((pcm & 1u) != 0u || pcm < table + count * 32u || pcm > bytes) return 0;
+    unsigned total = (bytes - pcm) / 2u;
+    int on = 0, off = 0;
+    float offRpm[16];
+    for (unsigned i = 0; i < count; ++i) {
+        const unsigned *e = (const unsigned *)(data + table + 32u * i);
+        unsigned id = e[0], kind = e[1], first = e[3], frames = e[4], ls = e[5], le = e[6];
+        if (frames == 0u || first > total || frames > total - first) return 0;
+        if (le != 0u && (ls >= le || le > frames)) return 0;
+        if (kind == CS_SND_KIND_ENGINE_ON || kind == CS_SND_KIND_ENGINE_OFF) {
+            float rpm = *(const float *)(e + 2);
+            if (!(rpm > 0.0f && rpm < 20000.0f) || le == 0u) return 0;
+            if (kind == CS_SND_KIND_ENGINE_ON) {
+                if (on >= CS_SND_ENGINE_MAX) return 0;
+                if (on > 0 && !(rpm > b->engine_rpm[on - 1])) return 0;
+                b->engine_on[on] = (int)i;
+                b->engine_rpm[on] = rpm;
+                ++on;
+            } else {
+                if (off >= CS_SND_ENGINE_MAX) return 0;
+                b->engine_off[off] = (int)i;
+                offRpm[off] = rpm;
+                ++off;
+            }
+        } else if (kind == CS_SND_KIND_LOOP || kind == CS_SND_KIND_ONESHOT) {
+            if (id >= 1u && id <= 9u) {
+                if (b->effect[id] >= 0) return 0;
+                if ((id <= (unsigned)CS_SND_WIND || id == (unsigned)CS_SND_STARTER) && le == 0u)
+                    return 0;   // played as loops
+                b->effect[id] = (int)i;
+            }
+        }
+        // Other kinds and ids: sounds for later versions of the game, ignored.
+    }
+    if (on < 2 || on != off) return 0;
+    for (int k = 0; k < on; ++k) {
+        float d = offRpm[k] - b->engine_rpm[k];
+        if (d > 0.5f || d < -0.5f) return 0;
+    }
+    for (int id = 1; id <= 9; ++id)
+        if (b->effect[id] < 0) return 0;
+    b->count = count;
+    b->table = data + table;
+    b->pcm = (const short *)(data + pcm);
+    b->pcm_frames = total;
+    b->engine_points = on;
+    return 1;
+}
+
+// Sound `index` of the table: its first frame (from b->pcm), length and loop.
+void cs_sound_entry(const struct CsBank *b, int index, unsigned *first, unsigned *frames,
+                    unsigned *loop_start, unsigned *loop_end) {
+    const unsigned *e = (const unsigned *)(b->table + 32 * index);
+    *first = e[3];
+    *frames = e[4];
+    *loop_start = e[5];
+    *loop_end = e[6];
+}
+
+// ---- Pure rules -------------------------------------------------------------------------
+
+// sin(x) for x in [0, pi/2] (clamped): a Taylor series, error below 1e-7.
+CS_HOT float cs_sin_quarter(float x) {
+    if (!(x > 0.0f)) return 0.0f;
+    if (x > 1.5707963f) x = 1.5707963f;
+    float x2 = x * x;
+    return x * (1.0f - x2 / 6.0f * (1.0f - x2 / 20.0f * (1.0f - x2 / 42.0f *
+           (1.0f - x2 / 72.0f * (1.0f - x2 / 110.0f)))));
+}
+
+// The two rpm points either side of rpm (indices into engine_rpm) and t in
+// 0..1 between them; beyond the ends, the end pair at t 0 or 1.
+CS_HOT void cs_engine_pick(const struct CsBank *b, float rpm, int *lo, int *hi, float *t) {
+    int n = b->engine_points;
+    if (!(rpm > b->engine_rpm[0])) { *lo = 0; *hi = 1; *t = 0.0f; return; }
+    if (rpm >= b->engine_rpm[n - 1]) { *lo = n - 2; *hi = n - 1; *t = 1.0f; return; }
+    int i = 0;
+    while (i < n - 2 && rpm >= b->engine_rpm[i + 1]) ++i;
+    *lo = i;
+    *hi = i + 1;
+    *t = (rpm - b->engine_rpm[i]) / (b->engine_rpm[i + 1] - b->engine_rpm[i]);
+}
+
+// Equal-power crossfade: a = cos(t pi/2), b = sin(t pi/2), so a^2 + b^2 = 1.
+CS_HOT void cs_equal_power(float t, float *a, float *b) {
+    if (!(t > 0.0f)) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    *a = cs_sin_quarter((1.0f - t) * 1.5707963f);
+    *b = cs_sin_quarter(t * 1.5707963f);
+}
+
+// An engine voice's gain: its slot's linear weight w (the two slots' weights
+// sum to 1) and the on-throttle share, both as equal-power fades; the four
+// voices together keep constant power.
+CS_HOT float cs_engine_voice_gain(float w, float share, int on) {
+    float a, b, ta, tb;
+    cs_equal_power(w, &a, &b);
+    cs_equal_power(share, &ta, &tb);
+    return b * (on ? tb : ta);
+}
+
+// A voice's rate for a bank sound played at pitch (1 = as recorded).
+CS_HOT float cs_voice_rate(float pitch) {
+    float r = pitch * ((float)CS_SND_RATE / 48000.0f);
+    if (!(r > 0.0f)) return 0.0f;
+    return r > 8.0f ? 8.0f : r;
+}
+
+// A sound at pos moving at vel (relative to the listener), heard from cam
+// with right as its unit right axis: left and right gains (distance fade
+// 1 / (1 + (d / 8 m)^2), equal-power pan) and the Doppler pitch factor
+// 343 / (343 + v_away), within 0.7..1.3. Within 0.5 m it is centred, at
+// gain 1 and Doppler 1.
+CS_HOT void cs_spatial(const float *cam, const float *right, const float *pos, const float *vel,
+                       float *left, float *right_gain, float *doppler) {
+    float d[3];
+    d[0] = pos[0] - cam[0]; d[1] = pos[1] - cam[1]; d[2] = pos[2] - cam[2];
+    float dist = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    if (!(dist >= 0.5f) || !(dist < 1e9f)) {
+        *left = 0.70710678f; *right_gain = 0.70710678f; *doppler = 1.0f;
+        return;
+    }
+    float g = dist * (1.0f / 8.0f);
+    g = 1.0f / (1.0f + g * g);
+    float x = (d[0] * right[0] + d[1] * right[1] + d[2] * right[2]) / dist;
+    float a, b;
+    cs_equal_power((x + 1.0f) * 0.5f, &a, &b);
+    *left = g * a;
+    *right_gain = g * b;
+    float away = (vel[0] * d[0] + vel[1] * d[1] + vel[2] * d[2]) / dist;
+    if (!(away > -1e6f && away < 1e6f)) away = 0.0f;
+    float den = 343.0f + away;
+    float dop = den < 343.0f / 1.3f ? 1.3f : 343.0f / den;
+    *doppler = dop < 0.7f ? 0.7f : dop;
+}
+
+// ---- Engine voice slots -----------------------------------------------------------------
+//
+// Two slots per car, each holding one rpm point (its on- and off-throttle
+// loops). A slot changes its point only when its weight is at most 0.01, so
+// nothing audible restarts. Weights move towards their targets by at most
+// full scale per 30 ms. A needed point with no slot yet gives its share to
+// the held one; a slot no longer needed fades out and is then reused.
+
+struct CsEngineVoices {
+    int point[2];       // rpm point index, -1 if free
+    float weight[2];    // linear crossfade weight 0..1
+};
+
+void cs_engine_voices_reset(struct CsEngineVoices *v) {
+    v->point[0] = -1; v->point[1] = -1;
+    v->weight[0] = 0.0f; v->weight[1] = 0.0f;
+}
+
+// Points lo and hi at crossfade t, dt seconds after the last call. starts[k]
+// is set to 1 when slot k took a new point (its voices must restart).
+CS_HOT void cs_engine_assign(struct CsEngineVoices *v, int lo, int hi, float t, float dt, int *starts) {
+    starts[0] = 0; starts[1] = 0;
+    if (!(t > 0.0f)) t = 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    float step = dt * (1.0f / 0.03f);
+    if (!(step > 0.0f)) step = 0.0f;
+    if (step > 1.0f) step = 1.0f;
+    for (int n = 0; n < 2; ++n) {
+        int p = n ? hi : lo;
+        if (v->point[0] == p || v->point[1] == p) continue;
+        for (int k = 0; k < 2; ++k) {
+            if (v->point[k] == lo || v->point[k] == hi) continue;
+            if (v->point[k] < 0 || v->weight[k] <= 0.01f) {
+                v->point[k] = p;
+                v->weight[k] = 0.0f;
+                starts[k] = 1;
+                break;
+            }
+        }
+    }
+    float target[2], held = 0.0f;
+    for (int k = 0; k < 2; ++k) {
+        target[k] = 0.0f;
+        if (v->point[k] == lo) target[k] = 1.0f - t;
+        else if (v->point[k] == hi) target[k] = t;
+        held += target[k];
+    }
+    if (held < 0.999f) {
+        if (held > 1e-6f) {
+            target[0] = target[0] / held;
+            target[1] = target[1] / held;
+        } else {
+            // Neither needed point is held (a jump across points): the louder
+            // slot carries on alone, pitched to the rpm, until the other fades.
+            int k = v->weight[1] > v->weight[0] ? 1 : 0;
+            target[k] = 1.0f;
+            target[1 - k] = 0.0f;
+        }
+    }
+    for (int k = 0; k < 2; ++k) {
+        float d = target[k] - v->weight[k];
+        if (d > step) d = step;
+        if (d < -step) d = -step;
+        v->weight[k] += d;
+    }
+}
+
+// ---- Each car's sound state ----------------------------------------------------------
+
+struct CsCarSound {
+    float throttle;      // smoothed on-throttle share 0..1 (0 off throttle)
+    float squeal;        // levels 0..1, smoothed
+    float scrape;
+    float road;
+    float wind;
+    float starter;       // the starter motor turns
+    float squealPitch;   // pitch factors (1 = as recorded)
+    float scrapePitch;
+    float roadPitch;
+    float windPitch;
+    float lastImpact;    // time of the last impact sound (s)
+    int gear;
+    int shift;           // 1 on the frame a gear change began
+    struct CsEngineVoices engine;
+};
+
+// The engine loops' level for car c's engine: full while it fires, a quieter
+// mechanical turnover while something else spins it, silent at 0 rpm.
+CS_HOT float cs_engine_level(const struct CsCar *c) {
+    if (c->firing) return 1.0f;
+    float l = c->engineRpm * (1.0f / CS_IDLE_RPM);
+    if (!(l > 0.0f)) return 0.0f;
+    return l > 1.0f ? 0.6f : l * 0.6f;
+}
+
+// The on-throttle share car c asks for: its throttle, 0 unless it fires.
+CS_HOT float cs_throttle_share(const struct CsCar *c) {
+    float t = c->throttle;
+    if (!c->firing || !(t > 0.0f)) return 0.0f;
+    return t > 1.0f ? 1.0f : t;
+}
+
+// The levels car c's state asks for now: squeal from the largest combined
+// slip above 0.12 times the tyre's load, scrape from contact sliding speed
+// (soundScrape), road from speed on the ground, wind from speed squared.
+CS_HOT void cs_car_sound_targets(const struct CsCar *c, float *squeal, float *scrape, float *road,
+                                 float *wind) {
+    float v = sqrtf(c->vel[0] * c->vel[0] + c->vel[1] * c->vel[1] + c->vel[2] * c->vel[2]);
+    if (!(v < 1000.0f)) v = 0.0f;
+    float best = 0.0f, nominal = c->mass * CS_G * 0.25f;
+    int onGround = 0;
+    for (int w = 0; w < 4; ++w) {
+        if (!c->contact[w]) continue;
+        onGround = 1;
+        float s = sqrtf(c->slipRatio[w] * c->slipRatio[w] + c->slipTan[w] * c->slipTan[w]);
+        float excess = s - 0.12f;
+        if (!(excess > 0.0f)) continue;
+        float load = c->load[w] / nominal;
+        if (!(load > 0.0f)) continue;
+        if (load > 2.0f) load = 2.0f;
+        float level = excess * 2.5f * load;
+        if (level > best) best = level;
+    }
+    *squeal = best > 1.0f ? 1.0f : best;
+    float sc = c->soundScrape * (1.0f / 6.0f);
+    *scrape = !(sc > 0.0f) ? 0.0f : sc > 1.0f ? 1.0f : sc;
+    float r = v * (1.0f / 25.0f);
+    *road = onGround ? (r > 1.0f ? 1.0f : r) : 0.0f;
+    float w2 = v * (1.0f / 60.0f);
+    w2 = w2 * w2;
+    *wind = w2 > 1.0f ? 1.0f : w2;
+}
+
+CS_HOT float cs_sound_follow(float level, float target, float dt, float attack, float release) {
+    float tau = target > level ? attack : release;
+    return level + (target - level) * (dt / (tau + dt));
+}
+
+CS_HOT void cs_car_sound_pitches(struct CsCarSound *s, const struct CsCar *c, float scrapeSpeed) {
+    float v = sqrtf(c->vel[0] * c->vel[0] + c->vel[1] * c->vel[1] + c->vel[2] * c->vel[2]);
+    if (!(v < 1000.0f)) v = 0.0f;
+    s->squealPitch = 0.9f + 0.3f * s->squeal;
+    float sc = scrapeSpeed * 0.1f;
+    s->scrapePitch = 0.8f + 0.4f * (!(sc > 0.0f) ? 0.0f : sc > 1.0f ? 1.0f : sc);
+    float r = v * (1.0f / 40.0f);
+    s->roadPitch = 0.7f + 0.6f * (r > 1.0f ? 1.0f : r);
+    float w = v * (1.0f / 60.0f);
+    s->windPitch = 0.8f + 0.4f * (w > 1.0f ? 1.0f : w);
+}
+
+// One frame (dt seconds, at time now) of car c's sound. Takes the car's
+// soundImpact and soundScrape. *impact_variant is 6, 7 or 8 with *impact_gain
+// when an impact of at least 1.5 m/s should sound (at most one per 0.15 s),
+// otherwise -1.
+CS_HOT void cs_car_sound_step(struct CsCarSound *s, struct CsCar *c, float dt, float now,
+                              int *impact_variant, float *impact_gain) {
+    *impact_variant = -1;
+    *impact_gain = 0.0f;
+    if (!(dt > 0.0f)) dt = 0.0f;
+    if (dt > 0.25f) dt = 0.25f;
+    float sq, sc, rd, wd;
+    cs_car_sound_targets(c, &sq, &sc, &rd, &wd);
+    float scrapeSpeed = c->soundScrape, hit = c->soundImpact;
+    c->soundScrape = 0.0f;
+    c->soundImpact = 0.0f;
+    float target = cs_throttle_share(c);
+    s->throttle += (target - s->throttle) * (dt / (0.05f + dt));
+    s->squeal = cs_sound_follow(s->squeal, sq, dt, 0.02f, 0.08f);
+    s->scrape = cs_sound_follow(s->scrape, sc, dt, 0.02f, 0.08f);
+    s->road = cs_sound_follow(s->road, rd, dt, 0.1f, 0.1f);
+    s->wind = cs_sound_follow(s->wind, wd, dt, 0.1f, 0.1f);
+    s->starter = cs_sound_follow(s->starter, c->inStarter ? 1.0f : 0.0f, dt, 0.005f, 0.005f);
+    cs_car_sound_pitches(s, c, scrapeSpeed);
+    s->shift = c->gear != s->gear;
+    s->gear = c->gear;
+    if (hit >= 1.5f && (now - s->lastImpact >= 0.15f || now < s->lastImpact)) {
+        *impact_variant = hit < 5.0f ? CS_SND_IMPACT_LIGHT : hit < 15.0f ? CS_SND_IMPACT_MEDIUM
+                                                                        : CS_SND_IMPACT_HEAVY;
+        float g = 0.25f + 0.75f * (hit - 1.5f) * (1.0f / 20.0f);
+        *impact_gain = g > 1.0f ? 1.0f : g;
+        s->lastImpact = now;
+    }
+}
+
+// Starts car c's sound state afresh from its current state (teleport, reset,
+// car swap): no smoothing from the old state, no pending impact or scrape.
+// The engine slots carry on: restarting an audible voice would click, and
+// their ramped weights follow the new rpm. At start-up, call
+// cs_engine_voices_reset(&s->engine) first.
+void cs_car_sound_reset(struct CsCarSound *s, struct CsCar *c) {
+    c->soundImpact = 0.0f;
+    c->soundScrape = 0.0f;
+    float sq, sc, rd, wd;
+    cs_car_sound_targets(c, &sq, &sc, &rd, &wd);
+    s->throttle = cs_throttle_share(c);
+    s->starter = c->inStarter ? 1.0f : 0.0f;
+    s->squeal = sq;
+    s->scrape = 0.0f;
+    s->road = rd;
+    s->wind = wd;
+    cs_car_sound_pitches(s, c, 0.0f);
+    s->lastImpact = -1000.0f;
+    s->gear = c->gear;
+    s->shift = 0;
+}
+
+#endif

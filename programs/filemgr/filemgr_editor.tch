@@ -1,0 +1,694 @@
+/* FILEMGR editor: one document, two views.
+ *
+ * Files up to FM_ED_MAX bytes are read whole into fmEdBuf and can be edited
+ * as text or as hex; both views edit the same bytes. Larger files open in
+ * the hex view read-only, reading only the 128 bytes on screen.
+ *
+ * Saving writes "<name>~" first, then replaces the original with it, so a
+ * failed write never truncates the original file.
+ */
+#define FM_ED_MAX 262144
+#define ED_X 8
+#define ED_Y 44
+#define ED_W 624
+#define ED_H 354
+#define ED_TEXT_X 62
+#define ED_TEXT_RIGHT 610
+#define ED_ROW0 50
+#define ED_ROW_H 18
+#define ED_ROWS 19
+#define HEX_ROW0 78
+#define HEX_ROW_H 19
+#define HEX_ROWS 16
+#define HEX_X 120
+#define HEX_CELL 13
+#define HEX_TEXT_X 452
+
+char fmEdBuf[FM_ED_MAX];
+int fmEdLen = 0;          /* bytes in fmEdBuf */
+int fmEdWhole = 1;        /* 1 whole file in memory; 0 read-only window */
+uint fmEdFileSize = 0;
+int fmEdWindow = -1;      /* read-only mode: file offset of fmEdBuf[0] */
+int fmEdModified = 0;
+int fmEdHex = 0;          /* 0 text view, 1 hex view */
+int fmEdCrlf = 0;         /* the file ends lines with CR LF */
+int fmEdUsesRel = 0;
+char fmEdPath[128];
+char fmEdRelPath[128];
+/* Text view */
+int fmEdCursor = 0;
+int fmEdCursorLine = 0;
+int fmEdTop = 0;          /* offset of the first visible line */
+int fmEdTopLine = 0;
+int fmEdLines = 1;
+int fmEdLeft = 0;         /* horizontal scroll in pixels */
+int fmEdGoalX = -1;
+/* Hex view */
+int fmHexPos = 0;
+int fmHexLow = 0;         /* editing the low nibble next */
+int fmHexText = 0;        /* typing goes to the text column */
+int fmHexTopRow = 0;
+char fmEdLine[72];
+
+void fmEdMarkModified()
+{
+    if (!fmEdModified) { fmEdModified = 1; fmInvalidate(REG_TOOLBAR); }
+}
+
+int fmEdSize() { return fmEdWhole ? fmEdLen : (int)fmEdFileSize; }
+
+/* ---- Loading and saving ------------------------------------------------- */
+
+int fmEdReadWindow(int offset)
+{
+    if (offset == fmEdWindow) return 1;
+    char *path = fmEdUsesRel ? fmEdRelPath : fmEdPath;
+    int got = (int)compatRead(path, fmEdBuf, (uint)offset, 128u, activeStorage);
+    fmEdLen = got;
+    fmEdWindow = offset;
+    return got > 0;
+}
+
+/* Opens the selected file (paths already built by getSelectedCachedEntry). */
+void fmOpenEditor(int forceHex)
+{
+    copyBuffer(fmEdPath, selectedPath, 128);
+    copyBuffer(fmEdRelPath, selectedRelPath, 128);
+    copyBuffer(fileViewName, entryName, 48);
+    fmEdUsesRel = 0;
+    uint size = fileSize(fmEdPath, activeStorage);
+    if (size == (uint)0) {
+        size = fileSize(fmEdRelPath, activeStorage);
+        if (size != (uint)0) fmEdUsesRel = 1;
+    }
+    fmEdFileSize = size;
+    fmEdModified = 0;
+    fmEdCursor = 0; fmEdCursorLine = 0; fmEdTop = 0; fmEdTopLine = 0; fmEdLeft = 0; fmEdGoalX = -1;
+    fmHexPos = 0; fmHexLow = 0; fmHexText = 0; fmHexTopRow = 0;
+    fmEdWindow = -1;
+    fmEdLen = 0;
+    if (size > (uint)FM_ED_MAX) {
+        fmEdWhole = 0;
+        fmEdHex = 1;
+        fmEdReadWindow(0);
+        statusCode = 54;
+    } else {
+        fmEdWhole = 1;
+        char *path = fmEdUsesRel ? fmEdRelPath : fmEdPath;
+        int done = 0;
+        int failed = 0;
+        while (done < (int)size) {
+            int chunk = (int)size - done;
+            if (chunk > 16384) chunk = 16384;
+            int got = (int)compatRead(path, &fmEdBuf[done], (uint)done, (uint)chunk, activeStorage);
+            if (got <= 0) { failed = 1; break; }
+            done = done + got;
+        }
+        fmEdLen = done;
+        fmEdLines = 1;
+        int binary = 0;
+        fmEdCrlf = 0;
+        int sawNewline = 0;
+        for (int i = 0; i < fmEdLen; ++i) {
+            int c = (int)fmEdBuf[i] & 255;
+            if (c == 10) {
+                fmEdLines = fmEdLines + 1;
+                if (!sawNewline) { sawNewline = 1; fmEdCrlf = i > 0 && fmEdBuf[i - 1] == 13; }
+            } else if (i < 4096 && (c == 0 || (c < 32 && c != 9 && c != 13 && c != 12))) binary = 1;
+        }
+        fmEdHex = forceHex || binary;
+        statusCode = failed ? 53 : 0;
+        if (failed) statusCode = 57;
+    }
+    mode = 1;
+    dirty = 1;
+}
+
+/* Saves the whole buffer: write "<path>~", then replace the original. */
+int fmEdSave()
+{
+    if (!fmEdWhole || !fmEdModified) return 1;
+    char *path = fmEdUsesRel ? fmEdRelPath : fmEdPath;
+    int len = strLenLimit(path, 128);
+    if (len >= 126) { statusCode = 53; return 0; }
+    copyBuffer(scratchPath, path, 128);
+    scratchPath[len] = '~';
+    scratchPath[len + 1] = 0;
+    fileDelete(scratchPath, activeStorage);
+    if (fileMake(scratchPath, activeStorage) == 0) { statusCode = 53; return 0; }
+    int done = 0;
+    while (done < fmEdLen) {
+        int chunk = fmEdLen - done;
+        if (chunk > 16384) chunk = 16384;
+        if ((int)compatWrite(scratchPath, &fmEdBuf[done], (uint)done, (uint)chunk, activeStorage) != chunk) {
+            fileDelete(scratchPath, activeStorage);
+            statusCode = 53;
+            return 0;
+        }
+        done = done + chunk;
+    }
+    fileDelete(path, activeStorage);
+    if (narm_file_rename(scratchPath, path, activeStorage) <= 0) { statusCode = 58; return 0; }
+    fmEdModified = 0;
+    fmEdFileSize = (uint)fmEdLen;
+    statusCode = 52;
+    /* The listing's size for this file is stale now. */
+    if (selectedEntry >= 0) {
+        fmEntrySize[selectedEntry] = (uint)fmEdLen;
+        fmEntryInfo[selectedEntry] = fmEntryInfo[selectedEntry] | FM_INFO_SIZE;
+    }
+    fmInvalidate(REG_TOOLBAR | REG_STATUS);
+    return 1;
+}
+
+/* ---- Text view geometry --------------------------------------------------- */
+
+int fmEdAdvance(int c)
+{
+    c = c & 255;
+    if (c == 9) return 20;
+    if (c == 13) return 0;
+    if (c < 32 || c > 126) c = 63;
+    return fmGlyphAdvance[c - 32];
+}
+
+int fmEdLineStart(int o)
+{
+    while (o > 0 && fmEdBuf[o - 1] != 10) o = o - 1;
+    return o;
+}
+
+int fmEdLineEnd(int o)
+{
+    while (o < fmEdLen && fmEdBuf[o] != 10) o = o + 1;
+    return o;
+}
+
+/* End of the visible text of a line: before a trailing CR. */
+int fmEdTextEnd(int o)
+{
+    int e = fmEdLineEnd(o);
+    if (e > o && fmEdBuf[e - 1] == 13) e = e - 1;
+    return e;
+}
+
+int fmEdXOf(int start, int o)
+{
+    int x = 0;
+    for (int i = start; i < o; ++i) x = x + fmEdAdvance((int)fmEdBuf[i]);
+    return x;
+}
+
+int fmEdOffsetAtX(int start, int x)
+{
+    int end = fmEdTextEnd(start);
+    int o = start;
+    int at = 0;
+    while (o < end) {
+        int a = fmEdAdvance((int)fmEdBuf[o]);
+        if (at + a / 2 >= x) break;
+        at = at + a;
+        o = o + 1;
+    }
+    return o;
+}
+
+/* Keeps the cursor's line `rows` lines below the top of the view. */
+void fmEdAnchor(int rows)
+{
+    if (rows < 0) rows = 0;
+    if (rows > ED_ROWS - 1) rows = ED_ROWS - 1;
+    int s = fmEdLineStart(fmEdCursor);
+    int line = fmEdCursorLine;
+    while (rows > 0 && s > 0) { s = fmEdLineStart(s - 1); line = line - 1; rows = rows - 1; }
+    fmEdTop = s;
+    fmEdTopLine = line;
+    int x = fmEdXOf(fmEdLineStart(fmEdCursor), fmEdCursor);
+    if (x < fmEdLeft) fmEdLeft = x > 120 ? x - 120 : 0;
+    if (x > fmEdLeft + (ED_TEXT_RIGHT - ED_TEXT_X) - 12) fmEdLeft = x - (ED_TEXT_RIGHT - ED_TEXT_X) + 160;
+}
+
+void fmEdKeepVisible() { fmEdAnchor(fmEdCursorLine - fmEdTopLine); fmInvalidate(REG_CONTENT | REG_STATUS); }
+
+void fmEdScrollLines(int delta)
+{
+    while (delta > 0 && fmEdTopLine < fmEdLines - 1) {
+        int e = fmEdLineEnd(fmEdTop);
+        if (e >= fmEdLen) break;
+        fmEdTop = e + 1; fmEdTopLine = fmEdTopLine + 1; delta = delta - 1;
+    }
+    while (delta < 0 && fmEdTop > 0) {
+        fmEdTop = fmEdLineStart(fmEdTop - 1); fmEdTopLine = fmEdTopLine - 1; delta = delta + 1;
+    }
+    fmInvalidate(REG_CONTENT);
+}
+
+/* ---- Text editing ---------------------------------------------------------- */
+
+void fmEdMoveTo(int o, int line)
+{
+    fmEdCursor = o;
+    fmEdCursorLine = line;
+    fmEdKeepVisible();
+}
+
+void fmEdLeftRight(int delta)
+{
+    int o = fmEdCursor;
+    int line = fmEdCursorLine;
+    if (delta < 0 && o > 0) {
+        o = o - 1;
+        if (fmEdBuf[o] == 10) { line = line - 1; if (o > 0 && fmEdBuf[o - 1] == 13) o = o - 1; }
+    } else if (delta > 0 && o < fmEdLen) {
+        if (fmEdBuf[o] == 13 && o + 1 < fmEdLen && fmEdBuf[o + 1] == 10) o = o + 1;
+        if (fmEdBuf[o] == 10) line = line + 1;
+        o = o + 1;
+    }
+    fmEdGoalX = -1;
+    fmEdMoveTo(o, line);
+}
+
+void fmEdUpDown(int lines)
+{
+    int start = fmEdLineStart(fmEdCursor);
+    if (fmEdGoalX < 0) fmEdGoalX = fmEdXOf(start, fmEdCursor);
+    int line = fmEdCursorLine;
+    while (lines < 0 && start > 0) { start = fmEdLineStart(start - 1); line = line - 1; lines = lines + 1; }
+    while (lines > 0) {
+        int e = fmEdLineEnd(start);
+        if (e >= fmEdLen) break;
+        start = e + 1; line = line + 1; lines = lines - 1;
+    }
+    int goal = fmEdGoalX;
+    fmEdMoveTo(fmEdOffsetAtX(start, goal), line);
+    fmEdGoalX = goal;
+}
+
+int fmEdInsert(char bytes[], int n)
+{
+    if (!fmEdWhole) { statusCode = 56; fmInvalidate(REG_STATUS); return 0; }
+    if (fmEdLen + n > FM_ED_MAX) { statusCode = 55; fmInvalidate(REG_STATUS); return 0; }
+    int at = fmEdCursor;
+    if (at < fmEdLen) memmove(&fmEdBuf[at + n], &fmEdBuf[at], (uint)(fmEdLen - at));
+    int newlines = 0;
+    for (int i = 0; i < n; ++i) { fmEdBuf[at + i] = bytes[i]; if (bytes[i] == 10) newlines = newlines + 1; }
+    fmEdLen = fmEdLen + n;
+    fmEdLines = fmEdLines + newlines;
+    int rows = fmEdCursorLine - fmEdTopLine;
+    fmEdCursor = at + n;
+    fmEdCursorLine = fmEdCursorLine + newlines;
+    fmEdGoalX = -1;
+    fmEdMarkModified();
+    fmEdAnchor(rows + newlines);
+    fmInvalidate(REG_CONTENT | REG_STATUS);
+    return 1;
+}
+
+void fmEdDeleteRange(int from, int to)
+{
+    if (!fmEdWhole) { statusCode = 56; fmInvalidate(REG_STATUS); return; }
+    if (from < 0) from = 0;
+    if (to > fmEdLen) to = fmEdLen;
+    if (to <= from) return;
+    int newlines = 0;
+    for (int i = from; i < to; ++i) if (fmEdBuf[i] == 10) newlines = newlines + 1;
+    int rows = fmEdCursorLine - fmEdTopLine;
+    if (fmEdCursor > from) {
+        int before = 0;
+        for (int i = from; i < fmEdCursor && i < to; ++i) if (fmEdBuf[i] == 10) before = before + 1;
+        fmEdCursorLine = fmEdCursorLine - before;
+        rows = rows - before;
+        fmEdCursor = from;
+    }
+    memmove(&fmEdBuf[from], &fmEdBuf[to], (uint)(fmEdLen - to));
+    fmEdLen = fmEdLen - (to - from);
+    fmEdLines = fmEdLines - newlines;
+    fmEdGoalX = -1;
+    fmEdMarkModified();
+    fmEdAnchor(rows);
+    fmInvalidate(REG_CONTENT | REG_STATUS);
+}
+
+void fmEdBackspace()
+{
+    int o = fmEdCursor;
+    if (o <= 0) return;
+    int from = o - 1;
+    if (fmEdBuf[from] == 10 && from > 0 && fmEdBuf[from - 1] == 13) from = from - 1;
+    fmEdDeleteRange(from, o);
+}
+
+void fmEdDeleteForward()
+{
+    int o = fmEdCursor;
+    if (o >= fmEdLen) return;
+    int to = o + 1;
+    if (fmEdBuf[o] == 13 && to < fmEdLen && fmEdBuf[to] == 10) to = to + 1;
+    fmEdDeleteRange(o, to);
+}
+
+/* Enter keeps the indentation of the current line. */
+void fmEdNewline()
+{
+    char text[40];
+    int n = 0;
+    if (fmEdCrlf) text[n++] = 13;
+    text[n++] = 10;
+    int s = fmEdLineStart(fmEdCursor);
+    while (s < fmEdCursor && n < 38 && (fmEdBuf[s] == 32 || fmEdBuf[s] == 9)) text[n++] = fmEdBuf[s++];
+    fmEdInsert(text, n);
+}
+
+/* ---- Hex editing -------------------------------------------------------------- */
+
+int fmHexByte(int o)
+{
+    if (fmEdWhole) return o < fmEdLen ? (int)fmEdBuf[o] & 255 : -1;
+    int i = o - fmEdWindow;
+    return i >= 0 && i < fmEdLen ? (int)fmEdBuf[i] & 255 : -1;
+}
+
+void fmHexKeepVisible()
+{
+    int row = fmHexPos / 8;
+    if (row < fmHexTopRow) fmHexTopRow = row;
+    if (row >= fmHexTopRow + HEX_ROWS) fmHexTopRow = row - HEX_ROWS + 1;
+    if (!fmEdWhole) {
+        fmHexTopRow = fmHexTopRow - fmHexTopRow % HEX_ROWS;
+        fmEdReadWindow(fmHexTopRow * 8);
+    }
+    fmInvalidate(REG_CONTENT | REG_STATUS);
+}
+
+void fmHexMove(int delta)
+{
+    int size = fmEdSize();
+    int pos = fmHexPos + delta;
+    if (pos < 0) pos = 0;
+    if (pos > size - 1) pos = size - 1;
+    if (pos < 0) pos = 0;
+    fmHexPos = pos;
+    fmHexLow = 0;
+    fmHexKeepVisible();
+}
+
+void fmHexScroll(int rows)
+{
+    int last = (fmEdSize() + 7) / 8 - HEX_ROWS;
+    if (last < 0) last = 0;
+    if (!fmEdWhole) rows = rows > 0 ? HEX_ROWS : (rows < 0 ? -HEX_ROWS : 0);
+    int top = fmHexTopRow + rows;
+    if (top > last) top = fmEdWhole ? last : fmHexTopRow;
+    if (top < 0) top = 0;
+    if (top == fmHexTopRow) return;
+    fmHexTopRow = top;
+    if (!fmEdWhole) { fmEdReadWindow(top * 8); fmHexPos = top * 8; }
+    fmInvalidate(REG_CONTENT | REG_STATUS);
+}
+
+int fmHexDigit(int c)
+{
+    if (c >= 48 && c <= 57) return c - 48;
+    if (c >= 97 && c <= 102) return c - 87;
+    if (c >= 65 && c <= 70) return c - 55;
+    return -1;
+}
+
+void fmHexType(int c)
+{
+    if (!fmEdWhole) { statusCode = 56; fmInvalidate(REG_STATUS); return; }
+    if (fmHexPos >= fmEdLen) return;
+    int value = (int)fmEdBuf[fmHexPos] & 255;
+    if (fmHexText) {
+        if (c < 32 || c > 126) return;
+        fmEdBuf[fmHexPos] = (char)c;
+        fmEdMarkModified();
+        fmHexMove(1);
+        return;
+    }
+    int d = fmHexDigit(c);
+    if (d < 0) return;
+    if (fmHexLow) value = (value & 0xf0) | d;
+    else value = (value & 0x0f) | (d << 4);
+    fmEdBuf[fmHexPos] = (char)value;
+    fmEdMarkModified();
+    if (fmHexLow) fmHexMove(1);
+    else { fmHexLow = 1; fmInvalidate(REG_CONTENT); }
+}
+
+/* Switches views, keeping the cursor on the same byte. */
+void fmEdSetHex(int hex)
+{
+    if (!fmEdWhole) hex = 1;
+    if (hex == fmEdHex) return;
+    if (hex) {
+        fmHexPos = fmEdCursor < fmEdLen ? fmEdCursor : (fmEdLen > 0 ? fmEdLen - 1 : 0);
+        fmHexLow = 0;
+        fmHexTopRow = fmHexPos / 8 - HEX_ROWS / 2;
+        if (fmHexTopRow < 0) fmHexTopRow = 0;
+    } else {
+        int line = 0;
+        int target = fmHexPos;
+        if (target > 0 && fmEdBuf[target - 1] == 13 && target < fmEdLen && fmEdBuf[target] == 10) target = target - 1;
+        for (int i = 0; i < target; ++i) if (fmEdBuf[i] == 10) line = line + 1;
+        fmEdCursor = target;
+        fmEdCursorLine = line;
+        fmEdAnchor(ED_ROWS / 2);
+    }
+    fmEdHex = hex;
+    fmInvalidate(REG_TOOLBAR | REG_CONTENT | REG_STATUS);
+}
+
+/* ---- Drawing ------------------------------------------------------------------- */
+
+int hexChar(uint value)
+{
+    if (value < (uint)10) return 48 + (int)value;
+    return 55 + (int)value;
+}
+
+void fmEdDrawScrollbar(int position, int visible, int total)
+{
+    if (total <= visible) return;
+    int travel = ED_H - 16;
+    int thumb = visible * travel / total;
+    if (thumb < 20) thumb = 20;
+    int top = ED_Y + 8 + (travel - thumb) * position / (total - visible > 0 ? total - visible : 1);
+    fmRound(ED_X + ED_W - 14, ED_Y + 8, 8, travel, C_HEADER);
+    fmRound(ED_X + ED_W - 14, top, 8, thumb, C_SHADOW);
+}
+
+void fmEdDrawText()
+{
+    int o = fmEdTop;
+    char number[12];
+    int curLineStart = fmEdLineStart(fmEdCursor);
+    for (int row = 0; row < ED_ROWS; ++row) {
+        int y = ED_ROW0 + row * ED_ROW_H;
+        int lineNo = fmEdTopLine + row + 1;
+        if (lineNo > fmEdLines) break;
+        if (o == curLineStart) fmRect(ED_X + 1, y, ED_W - 18, ED_ROW_H, C_HOVER);
+        int n = fmFormatUInt((uint)lineNo);
+        for (int k = 0; k < n; ++k) number[k] = fmNumber[k];
+        fmTextRight(number, n, ED_TEXT_X - 10, y + 1, C_SHADOW);
+        int end = fmEdTextEnd(o);
+        /* Skip what is scrolled off to the left, then draw labels of
+           up to 60 characters until the right edge. */
+        int x = 0;
+        int i = o;
+        while (i < end && x + fmEdAdvance((int)fmEdBuf[i]) <= fmEdLeft) { x = x + fmEdAdvance((int)fmEdBuf[i]); i = i + 1; }
+        int screenX = ED_TEXT_X + x - fmEdLeft;
+        while (i < end && screenX < ED_TEXT_RIGHT) {
+            int len = 0;
+            int width = 0;
+            while (i < end && len < 60) {
+                int c = (int)fmEdBuf[i] & 255;
+                int a = fmEdAdvance(c);
+                if (screenX + width + a > ED_TEXT_RIGHT) break;
+                if (c == 9) { for (int k = 0; k < 4; ++k) fmEdLine[len++] = ' '; }
+                else if (c != 13) fmEdLine[len++] = (char)(c < 32 || c > 126 ? 63 : c);
+                width = width + a;
+                i = i + 1;
+            }
+            if (len > 0) fmText(fmEdLine, len, screenX, y + 1, C_TEXT);
+            if (width == 0) break;
+            screenX = screenX + width;
+        }
+        if (o == curLineStart && mode == 1) {
+            int cx = ED_TEXT_X + fmEdXOf(o, fmEdCursor) - fmEdLeft;
+            if (cx >= ED_TEXT_X - 1 && cx < ED_TEXT_RIGHT) fmRect(cx, y + 1, 2, 16, C_ACCENT);
+        }
+        int e = fmEdLineEnd(o);
+        if (e >= fmEdLen) break;
+        o = e + 1;
+    }
+    fmEdDrawScrollbar(fmEdTopLine, ED_ROWS, fmEdLines);
+}
+
+void fmEdDrawHex()
+{
+    fmRect(ED_X + 1, ED_Y + 1, ED_W - 2, 26, C_HEADER);
+    fmRect(ED_X + 1, ED_Y + 27, ED_W - 2, 1, C_BORDER);
+    fmLabel("Offset", 20, 50, C_MUTED);
+    fmLabel("Bytes", HEX_X, 50, C_MUTED);
+    fmLabel("Text", HEX_TEXT_X, 50, C_MUTED);
+    int size = fmEdSize();
+    if (size == 0) { fmTextCenter("This file is empty", 18, ED_X, ED_W, 200, C_MUTED); return; }
+    char line[32];
+    for (int row = 0; row < HEX_ROWS; ++row) {
+        int base = (fmHexTopRow + row) * 8;
+        if (base >= size) break;
+        int y = HEX_ROW0 + row * HEX_ROW_H;
+        uint offset = (uint)base;
+        for (int k = 0; k < 6; ++k) line[k] = (char)hexChar((offset >> (uint)((5 - k) * 4)) & 15u);
+        fmTextMono(line, 6, 20, y, C_MUTED, 11);
+        if (fmHexPos >= base && fmHexPos < base + 8) {
+            int col = fmHexPos - base;
+            fmRect(HEX_X + col * 3 * HEX_CELL - 2, y, 2 * HEX_CELL + 4, 18, fmHexText ? C_HOVER : C_SELECT);
+            fmRect(HEX_TEXT_X + col * HEX_CELL - 1, y, HEX_CELL + 2, 18, fmHexText ? C_SELECT : C_HOVER);
+            if (!fmHexText) fmRect(HEX_X + col * 3 * HEX_CELL + fmHexLow * HEX_CELL, y + 16, HEX_CELL - 1, 2, C_ACCENT);
+            else fmRect(HEX_TEXT_X + col * HEX_CELL, y + 16, HEX_CELL - 1, 2, C_ACCENT);
+        }
+        int n = 0;
+        int count = 0;
+        for (int col = 0; col < 8 && base + col < size; ++col) {
+            int v = fmHexByte(base + col);
+            if (v < 0) break;
+            line[n++] = (char)hexChar((uint)v >> 4u);
+            line[n++] = (char)hexChar((uint)v & 15u);
+            line[n++] = ' ';
+            count = count + 1;
+        }
+        fmTextMono(line, n, HEX_X, y, C_TEXT, HEX_CELL);
+        for (int col = 0; col < count; ++col) {
+            int ch = fmHexByte(base + col);
+            if (ch < 32 || ch > 126) ch = 46;
+            line[col] = (char)ch;
+        }
+        fmTextMono(line, count, HEX_TEXT_X, y, C_TEXT, HEX_CELL);
+    }
+    fmEdDrawScrollbar(fmHexTopRow, HEX_ROWS, (size + 7) / 8);
+}
+
+void fmEdDraw()
+{
+    fmBox(ED_X, ED_Y, ED_W, ED_H, C_PANEL, C_BORDER);
+    if (fmEdHex) { fmEdDrawHex(); return; }
+    fmRect(ED_X + 1, ED_Y + 1, 46, ED_H - 2, C_HEADER);
+    fmEdDrawText();
+}
+
+/* Status line text for the editor: "Line 12, column 5 of 340 lines". */
+int fmEdPosition(char out[])
+{
+    int n = 0;
+    char *a;
+    if (fmEdHex) {
+        a = "Offset ";
+        for (int k = 0; a[k]; ++k) out[n++] = a[k];
+        int m = fmFormatGrouped((uint)fmHexPos);
+        for (int k = 0; k < m; ++k) out[n++] = fmNumber[k];
+        a = " of ";
+        for (int k = 0; a[k]; ++k) out[n++] = a[k];
+        m = fmFormatGrouped((uint)fmEdSize());
+        for (int k = 0; k < m; ++k) out[n++] = fmNumber[k];
+        a = fmHexText ? "   Typing: text" : "   Typing: hex";
+        for (int k = 0; a[k]; ++k) out[n++] = a[k];
+        return n;
+    }
+    a = "Line ";
+    for (int k = 0; a[k]; ++k) out[n++] = a[k];
+    int m = fmFormatGrouped((uint)(fmEdCursorLine + 1));
+    for (int k = 0; k < m; ++k) out[n++] = fmNumber[k];
+    a = ", column ";
+    for (int k = 0; a[k]; ++k) out[n++] = a[k];
+    m = fmFormatUInt((uint)(fmEdCursor - fmEdLineStart(fmEdCursor) + 1));
+    for (int k = 0; k < m; ++k) out[n++] = fmNumber[k];
+    a = " of ";
+    for (int k = 0; a[k]; ++k) out[n++] = a[k];
+    m = fmFormatGrouped((uint)fmEdLines);
+    for (int k = 0; k < m; ++k) out[n++] = fmNumber[k];
+    a = fmEdLines == 1 ? " line" : " lines";
+    for (int k = 0; a[k]; ++k) out[n++] = a[k];
+    return n;
+}
+
+/* ---- Mouse --------------------------------------------------------------------- */
+
+void fmEdClick(int x, int y)
+{
+    if (!fmInside(x, y, ED_X, ED_Y, ED_W - 16, ED_H)) return;
+    if (fmEdHex) {
+        int row = (y - HEX_ROW0) / HEX_ROW_H;
+        if (y < HEX_ROW0 || row >= HEX_ROWS) return;
+        int col = -1;
+        int text = 0;
+        if (x >= HEX_X - 4 && x < HEX_X + 8 * 3 * HEX_CELL) {
+            col = (x - HEX_X + 4) / (3 * HEX_CELL);
+            fmHexLow = (x - HEX_X - col * 3 * HEX_CELL) >= HEX_CELL ? 1 : 0;
+        } else if (x >= HEX_TEXT_X - 2 && x < HEX_TEXT_X + 8 * HEX_CELL) {
+            col = (x - HEX_TEXT_X + 2) / HEX_CELL;
+            text = 1;
+        }
+        if (col < 0 || col > 7) return;
+        int pos = (fmHexTopRow + row) * 8 + col;
+        if (pos >= fmEdSize()) return;
+        int low = text ? 0 : fmHexLow;
+        fmHexPos = pos;
+        fmHexText = text;
+        fmHexLow = low;
+        fmInvalidate(REG_CONTENT | REG_STATUS);
+        return;
+    }
+    int row = (y - ED_ROW0) / ED_ROW_H;
+    if (row < 0) row = 0;
+    int o = fmEdTop;
+    int line = fmEdTopLine;
+    while (row > 0) {
+        int e = fmEdLineEnd(o);
+        if (e >= fmEdLen) break;
+        o = e + 1; line = line + 1; row = row - 1;
+    }
+    fmEdGoalX = -1;
+    fmEdCursor = fmEdOffsetAtX(o, x - ED_TEXT_X + fmEdLeft);
+    fmEdCursorLine = line;
+    fmEdKeepVisible();
+}
+
+void fmEdWheel(int wheel)
+{
+    if (fmEdHex) fmHexScroll(-wheel * 3);
+    else fmEdScrollLines(-wheel * 3);
+}
+
+/* ---- Keyboard ------------------------------------------------------------------ */
+
+void fmEdKeys()
+{
+    if (fmEdHex) {
+        if (hitUp) fmHexMove(-8);
+        if (hitDown) fmHexMove(8);
+        if (hitLeft || hitBack) fmHexMove(-1);
+        if (hitRight) fmHexMove(1);
+        if (hitPageUp) { fmHexScroll(-HEX_ROWS); fmHexMove(-HEX_ROWS * 8); }
+        if (hitPageDown) { fmHexScroll(HEX_ROWS); fmHexMove(HEX_ROWS * 8); }
+        if (hitAudioHome) fmHexMove(-(fmHexPos % 8));
+        if (hitAudioEnd) fmHexMove(7 - fmHexPos % 8);
+        if (hitStorage) { fmHexText = !fmHexText; fmHexLow = 0; fmInvalidate(REG_CONTENT | REG_STATUS); }
+        if (typedChar) fmHexType(typedChar);
+        return;
+    }
+    if (hitUp) fmEdUpDown(-1);
+    if (hitDown) fmEdUpDown(1);
+    if (hitLeft) fmEdLeftRight(-1);
+    if (hitRight) fmEdLeftRight(1);
+    if (hitPageUp) fmEdUpDown(-(ED_ROWS - 1));
+    if (hitPageDown) fmEdUpDown(ED_ROWS - 1);
+    if (hitAudioHome) { fmEdGoalX = -1; fmEdMoveTo(fmEdLineStart(fmEdCursor), fmEdCursorLine); }
+    if (hitAudioEnd) { fmEdGoalX = -1; fmEdMoveTo(fmEdTextEnd(fmEdCursor), fmEdCursorLine); }
+    if (hitBack) fmEdBackspace();
+    if (hitDelete) fmEdDeleteForward();
+    if (hitOpen) fmEdNewline();
+    if (hitStorage) { char tab[1]; tab[0] = 9; fmEdInsert(tab, 1); }
+    if (typedChar) { char c[1]; c[0] = (char)typedChar; fmEdInsert(c, 1); }
+}

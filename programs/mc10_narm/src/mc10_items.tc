@@ -83,6 +83,11 @@ uint mc_item_icon_color(int id,int damage)
     if(id==111)return 2129968;
     return 0xffffff;
 }
+/* Cache key for a stack's icon. A damageable item's damage is its
+ * durability, which never changes the icon (Item.getIconFromDamage), so
+ * every durability shares one cached sprite. */
+int mc_item_icon_key(int id,int damage)
+{return mc_item_max_damage(id)>0&&!mc_item_subtypes(id)?0:damage;}
 int mc_item_icon(int id,int damage)
 {
     /* Only source flat block types use terrain sprites. 3D block items require
@@ -94,6 +99,23 @@ int mc_item_icon(int id,int damage)
     if(id==351){if(damage<0)damage=0;if(damage>15)damage=15;return 78+(damage%8)*16+damage/8;}
     return (int)mc_item_icons[id-256];
 }
+/* ItemFood (and ItemSoup / ItemAppleGold) constructor values, read from the
+ * 1.0 classes by tests/test_survival.py: id, healAmount, saturationModifier
+ * and potionEffectProbability as binary32 bits, alwaysEdible, potion id. */
+#define MC_FOOD_COUNT 16
+int mc_food_table[MC_FOOD_COUNT*6]={
+    260,4,1050253722,0,0,0, 282,8,1058642330,0,0,0, 297,5,1058642330,0,0,0,
+    319,3,1050253722,0,0,0, 320,8,1061997773,0,0,0, 322,10,1067030938,1,10,1065353216,
+    349,2,1050253722,0,0,0, 350,5,1058642330,0,0,0, 357,1,1036831949,0,0,0,
+    360,2,1050253722,0,0,0, 363,3,1050253722,0,0,0, 364,8,1061997773,0,0,0,
+    365,2,1050253722,0,17,1050253722, 366,6,1058642330,0,0,0,
+    367,4,1036831949,0,17,1061997773, 375,2,1061997773,0,19,1065353216};
+int mc_item_food(int id)
+{int i;for(i=0;i<MC_FOOD_COUNT;i=i+1)if(mc_food_table[i*6]==id)return i;return -1;}
+/* Item.getItemUseAction: 1 eat (ItemFood), 2 drink (milk, potion), 0 none.
+ * Bows and swords have actions too; they are not ported. */
+int mc_item_use_action(int id)
+{if(mc_item_food(id)>=0)return 1;if(id==335||id==373)return 2;return 0;}
 int mc_item_stackable(struct MCItemStack *stack)
 {return stack->count>0&&mc_item_limit(stack->id)>1&&!(mc_item_max_damage(stack->id)>0&&stack->damage>0);}
 #endif

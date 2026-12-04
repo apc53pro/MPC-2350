@@ -1,0 +1,931 @@
+// neon_drive.tc - NEON DRIVE: a synthwave tour of every Nano GPU drawing feature.
+//
+// One scene, built with the draw SDK (sdk/narm_gpu_draw.tch):
+//   sky and haze      Gouraud triangles (gpu_draw_triangle_ex)
+//   twinkling stars   1:1 sprite-sheet cells with a color key (gpu_draw_sprite_part)
+//   sun               a Gouraud fan drawn once per band of a clip rectangle,
+//                     so its stripes scroll (gpu_draw_set_clip)
+//   mountains         flat triangles: GPU-setup vertex triangles where they fit,
+//                     screen-clipped records where they leave the screen; neon
+//                     ridge lines (gpu_draw_line)
+//   floor             one perspective-textured quad with a repeating neon grid,
+//                     reaching far off screen (the SDK clips it), scrolling
+//   plasma cube       a 64x64 image recomputed 16 rows per frame; only those
+//                     rows upload (gpu_draw_image_changed). Texture x Gouraud
+//                     lighting, depth test, back faces culled (GPU_DRAW_CULL)
+//   crystal           an 80-face geodesic sphere of GPU-setup flat triangles
+//                     with culling; sparkling faces drawn again on top with
+//                     the LEQUAL depth function
+//   orbiting stars    rotated, scaled, tinted, color-keyed sprites
+//                     (gpu_draw_sprite_ex) with a 2D depth each, so they pass
+//                     behind and in front of the cube
+//   ships             an animated sprite sheet, 1:1 one way and mirrored by a
+//                     negative scale the other way (gpu_draw_sprite_transform)
+//   logo              an image copied raw from VRAM (gpu_draw_blit)
+//   scope             a panel copied from the previous frame two pixels to the
+//                     left every frame (gpu_draw_copy_screen), plus a new trace
+//   HUD               rectangles, lines, cached glyph masks (gpu_draw_mask),
+//                     a 1:1 icon (gpu_draw_sprite) and zooming captions
+// Every image is created once and stays resident in VRAM: after the first
+// frame only the plasma's changed rows upload.
+//
+// Controls: Space pauses the animation; Esc exits.
+//
+// Build from the firmware checkout:
+//   narmcc programs/neon_drive/neon_drive.tc -O3 -I sdk -I ../Compiler_For_NARM
+//          -o programs/neon_drive.narm
+// Keep floating literals suffixed with f: software double is too slow.
+
+#include "narm.tch"
+
+#if defined(__NARM__) && !defined(ND_NO_SRAM)
+#define GD_HOT __prefer_sram
+#define ND_HOT __prefer_sram
+#else
+#define GD_HOT
+#define ND_HOT
+#endif
+#define GD_MAX_RECORDS 640u
+#define GD_MAX_REFS 16384u
+#define GD_MASK_CACHE_ENTRIES 64u
+#include "narm_gpu_draw.tch"
+
+#define ND_KEY 0xf81fu            // RGB565 magenta: transparent in sprites
+#define ND_FOCAL 240.0f           // Projection: 90 degree horizontal view
+#define ND_TAU 6.2831853f
+
+// ---- Font: 5x7 glyphs packed MSB-first (demo_3d_engine9's) -----------------
+
+uint ndLetters[54] = {
+    0x7463F8C6, 0x20000000, 0xF463E8C7, 0xC0000000,
+    0x74610845, 0xC0000000, 0xF46318C7, 0xC0000000,
+    0xFC21E843, 0xE0000000, 0xFC21E842, 0x00000000,
+    0x746178C5, 0xE0000000, 0x8C63F8C6, 0x20000000,
+    0x71084211, 0xC0000000, 0x38842949, 0x80000000,
+    0x8CA98A4A, 0x20000000, 0x84210843, 0xE0000000,
+    0x8EEB58C6, 0x20000000, 0x8E6B38C6, 0x20000000,
+    0x746318C5, 0xC0000000, 0xF463E842, 0x00000000,
+    0x74631AC9, 0xA0000000, 0xF463EA4A, 0x20000000,
+    0x7C20E087, 0xC0000000, 0xF9084210, 0x80000000,
+    0x8C6318C5, 0xC0000000, 0x8C6318A8, 0x80000000,
+    0x8C635AD5, 0x40000000, 0x8C544546, 0x20000000,
+    0x8C544210, 0x80000000, 0xF8444443, 0xE0000000,
+    0x08444442, 0x00000000
+};
+uint ndDigits[20] = {
+    0x74675CC5, 0xC0000000, 0x23084211, 0xC0000000,
+    0x74422223, 0xE0000000, 0xF042E087, 0xC0000000,
+    0x11952F88, 0x40000000, 0xFC21E087, 0xC0000000,
+    0x3221E8C5, 0xC0000000, 0xF8444421, 0x00000000,
+    0x7462E8C5, 0xC0000000, 0x7462F089, 0x80000000
+};
+// '-', '.', ':'
+uint ndSymbols[6] = { 0x0001F000, 0x00000000, 0x00000031, 0x80000000, 0x03180630, 0x00000000 };
+
+const uint *nd_glyph(int ch) {
+    if (ch >= 65 && ch <= 90) return &ndLetters[(ch - 65) * 2];
+    if (ch == 47) return &ndLetters[52];
+    if (ch >= 48 && ch <= 57) return &ndDigits[(ch - 48) * 2];
+    if (ch == 45) return &ndSymbols[0];
+    if (ch == 46) return &ndSymbols[2];
+    if (ch == 58) return &ndSymbols[4];
+    return 0;
+}
+
+int nd_glyph_bit(const uint *glyph, int x, int y) {
+    int i = y * 5 + x;
+    return (glyph[i / 32] & (0x80000000u >> (i % 32))) != 0;
+}
+
+uint nd_strlen(const char *text) {
+    uint n = 0;
+    while (text[n]) ++n;
+    return n;
+}
+
+// ---- Color helpers -----------------------------------------------------------
+
+unsigned short nd_565(int r, int g, int b) {
+    if (r < 0) r = 0;
+    if (r > 255) r = 255;
+    if (g < 0) g = 0;
+    if (g > 255) g = 255;
+    if (b < 0) b = 0;
+    if (b > 255) b = 255;
+    return (unsigned short)(((uint)(r >> 3) << 11) | ((uint)(g >> 2) << 5) | (uint)(b >> 3));
+}
+
+// Never the key value: magenta images keep a low green bit.
+unsigned short nd_565k(int r, int g, int b) {
+    unsigned short v = nd_565(r, g, b);
+    return v == ND_KEY ? (unsigned short)(v ^ 0x20u) : v;
+}
+
+uint nd_bgr(int r, int g, int b) {
+    if (r < 0) r = 0;
+    if (r > 255) r = 255;
+    if (g < 0) g = 0;
+    if (g > 255) g = 255;
+    if (b < 0) b = 0;
+    if (b > 255) b = 255;
+    return (uint)r | ((uint)g << 8) | ((uint)b << 16);
+}
+
+// A saturated neon hue, h in turns.
+ND_HOT uint nd_hue(float h) {
+    h = (h - gd_floorf(h)) * 6.0f;
+    float r = gd_absf(h - 3.0f) - 1.0f, g = 2.0f - gd_absf(h - 2.0f), b = 2.0f - gd_absf(h - 4.0f);
+    if (r < 0.0f) r = 0.0f;
+    if (r > 1.0f) r = 1.0f;
+    if (g < 0.0f) g = 0.0f;
+    if (g > 1.0f) g = 1.0f;
+    if (b < 0.0f) b = 0.0f;
+    if (b > 1.0f) b = 1.0f;
+    return nd_bgr(60 + (int)(r * 195.0f), 60 + (int)(g * 195.0f), 60 + (int)(b * 195.0f));
+}
+
+ND_HOT uint nd_scale_bgr(uint c, float k) {
+    return nd_bgr((int)((float)(c & 255u) * k), (int)((float)((c >> 8) & 255u) * k),
+                  (int)((float)((c >> 16) & 255u) * k));
+}
+
+ND_HOT float nd_wrap(float value, float period) {
+    return value - gd_floorf(value / period) * period;
+}
+
+// ---- Images ----------------------------------------------------------------
+
+#define ND_CAPTIONS 8
+#define ND_CAPTION_MAX 40
+#define ND_CAPTION_W (ND_CAPTION_MAX * 6 - 1)
+
+unsigned short gridPix[32 * 32];
+unsigned short plasmaPix[64 * 64];
+unsigned short starPix[32 * 32];
+unsigned short twinklePix[32 * 8];
+unsigned short shipPix[96 * 16];
+unsigned short logoPix[208 * 36];
+unsigned short iconPix[16 * 16];
+unsigned short captionPix[ND_CAPTIONS * ND_CAPTION_W * 7];
+
+struct GpuDrawImage imgGrid, imgPlasma, imgStar, imgTwinkle, imgShip, imgLogo, imgIcon;
+struct GpuDrawImage imgCaption[ND_CAPTIONS];
+int captionWidth[ND_CAPTIONS];
+
+const char *nd_caption(int c) {
+    if (c == 0) return "PERSPECTIVE FLOOR - REPEATING TEXTURE";
+    if (c == 1) return "PLASMA CUBE - ONLY CHANGED ROWS UPLOAD";
+    if (c == 2) return "CRYSTAL - GPU SETUP / CULLING / LEQUAL";
+    if (c == 3) return "STARS - ROTATED SCALED TINTED SPRITES";
+    if (c == 4) return "SUN - GOURAUD FAN CUT BY CLIP RECTS";
+    if (c == 5) return "SCOPE - COPY OF THE PREVIOUS FRAME";
+    if (c == 6) return "SHIPS - SPRITE SHEET / KEY / MIRROR";
+    return "LOGO - VRAM BLIT   TEXT - GLYPH MASKS";
+}
+
+int sinTab[256];        // 127 * sin(i * tau / 256)
+unsigned short plasmaPalette[256];
+int plasmaRow;          // Next plasma row to recompute
+
+void nd_make_grid() {
+    for (int y = 0; y < 32; ++y)
+        for (int x = 0; x < 32; ++x) {
+            // Distance to the cell edge, through the wrap.
+            int dx = x < 16 ? x : 31 - x, dy = y < 16 ? y : 31 - y;
+            int d = dx < dy ? dx : dy;
+            unsigned short c = nd_565(22, 4, 46);
+            if (d == 0) c = nd_565(255, 140, 250);
+            else if (d == 1) c = nd_565(240, 40, 210);
+            else if (d == 2) c = nd_565(110, 16, 120);
+            else if (d == 3) c = nd_565(54, 8, 76);
+            gridPix[y * 32 + x] = c;
+        }
+}
+
+void nd_make_plasma_palette() {
+    for (int i = 0; i < 256; ++i) {
+        int r = 128 + sinTab[i & 255];
+        int g = 128 + sinTab[(i * 2 + 85) & 255];
+        int b = 128 + sinTab[(i + 170) & 255];
+        plasmaPalette[i] = nd_565(r / 2 + 100, g / 3 + 20, b / 2 + 110);
+    }
+}
+
+// Recomputes `rows` plasma rows from plasmaRow on, and marks them changed:
+// only those rows upload with the next draw that uses the image.
+ND_HOT void nd_update_plasma(uint phase, int rows) {
+    int y0 = plasmaRow;
+    for (int n = 0; n < rows; ++n) {
+        int y = plasmaRow;
+        unsigned short *row = &plasmaPix[y * 64];
+        int sy = sinTab[(y * 5 + phase * 3) & 255];
+        int sy2 = sinTab[(y * 3 - phase * 2) & 255];
+        for (int x = 0; x < 64; ++x) {
+            int v = sinTab[(x * 4 + phase * 2) & 255] + sy +
+                    sinTab[((x + y) * 3 + phase) & 255] + sinTab[(x * 2 + sy2 / 4) & 255];
+            row[x] = plasmaPalette[((v + 512) / 3 + (int)phase * 2) & 255];
+        }
+        plasmaRow = (plasmaRow + 1) & 63;
+    }
+    if (y0 + rows <= 64) {
+        gpu_draw_image_changed(&imgPlasma, y0, rows);
+    } else {
+        gpu_draw_image_changed(&imgPlasma, y0, 64 - y0);
+        gpu_draw_image_changed(&imgPlasma, 0, y0 + rows - 64);
+    }
+}
+
+void nd_make_star() {
+    for (int y = 0; y < 32; ++y)
+        for (int x = 0; x < 32; ++x) {
+            float dx = (float)x - 15.5f, dy = (float)y - 15.5f;
+            float ax = dx < 0.0f ? -dx : dx, ay = dy < 0.0f ? -dy : dy;
+            float r = narm_sqrtf(dx * dx + dy * dy);
+            float glow = 1.0f - r / 13.0f;
+            glow = glow > 0.0f ? glow * glow * 0.7f : 0.0f;
+            float armH = (1.0f - ay / 1.6f) * (1.0f - ax / 15.5f);
+            float armV = (1.0f - ax / 1.6f) * (1.0f - ay / 15.5f);
+            float b = glow;
+            if (armH > 0.0f) b += armH;
+            if (armV > 0.0f) b += armV;
+            if (b > 1.0f) b = 1.0f;
+            // Dim texels would tint to a dark fringe: drop them.
+            starPix[y * 32 + x] = b < 0.22f ? (unsigned short)ND_KEY
+                                           : nd_565k((int)(b * 255.0f), (int)(b * 255.0f), (int)(b * 255.0f));
+        }
+}
+
+void nd_make_twinkle() {
+    // Four 8x8 cells: a growing four-point star.
+    for (int i = 0; i < 32 * 8; ++i) twinklePix[i] = (unsigned short)ND_KEY;
+    for (int f = 0; f < 4; ++f) {
+        int arm = f == 3 ? 1 : f + 1;
+        for (int k = -arm; k <= arm; ++k) {
+            int bright = k == 0 ? 255 : 255 - (k < 0 ? -k : k) * 60;
+            twinklePix[(3 + k) * 32 + f * 8 + 3] = nd_565k(bright, bright, 255);
+            twinklePix[3 * 32 + f * 8 + 3 + k] = nd_565k(bright, bright, 255);
+        }
+    }
+}
+
+// 16 rows of 24 cells.
+const char *nd_ship_art() {
+    return
+        "........................"
+        "........................"
+        "..........mm............"
+        ".........mccm..........."
+        "........mcwwcm.........."
+        "......mmmcccccmmm......."
+        "....mmbbbbbbbbbbbmmm...."
+        "...mcccccccccccccccwwm.."
+        "...mcccccccccccccccwwm.."
+        "....mmbbbbbbbbbbbmmm...."
+        "......mmmcccccmmm......."
+        "........mcwwcm.........."
+        ".........mccm..........."
+        "..........mm............"
+        "........................"
+        "........................"
+        ;
+}
+
+void nd_make_ship() {
+    const char *art = nd_ship_art();
+    for (int f = 0; f < 4; ++f)
+        for (int y = 0; y < 16; ++y)
+            for (int x = 0; x < 24; ++x) {
+                int ch = art[y * 24 + x];
+                unsigned short c = (unsigned short)ND_KEY;
+                if (ch == 109) c = nd_565k(255, 40, 200);      // m
+                else if (ch == 99) c = nd_565k(40, 230, 255);  // c
+                else if (ch == 119) c = nd_565k(255, 255, 255); // w
+                else if (ch == 98) c = nd_565k(40, 30, 130);   // b
+                // Engine flame: four lengths.
+                int flame = f == 0 ? 3 : f == 1 ? 2 : f == 2 ? 3 : 1;
+                if ((y == 7 || y == 8) && x < 3 && x >= 3 - flame)
+                    c = x == 2 ? nd_565k(255, 240, 120) : nd_565k(255, 120, 30);
+                if ((y == 6 || y == 9) && x == 2 && flame == 3) c = nd_565k(255, 80, 20);
+                shipPix[y * 96 + f * 24 + x] = c;
+            }
+}
+
+// Text into an RGB565 buffer; color(row) is a vertical gradient.
+void nd_text_pixels(unsigned short *dst, int pitch, int x0, int y0, const char *text,
+                    int scale, int gradient) {
+    for (uint i = 0; text[i]; ++i) {
+        const uint *glyph = nd_glyph((int)text[i]);
+        if (!glyph) continue;
+        for (int gy = 0; gy < 7 * scale; ++gy)
+            for (int gx = 0; gx < 5 * scale; ++gx) {
+                if (!nd_glyph_bit(glyph, gx / scale, gy / scale)) continue;
+                unsigned short c = nd_565k(255, 255, 255);
+                if (gradient) {
+                    float t = (float)gy / (float)(7 * scale - 1);
+                    c = nd_565k(40 + (int)(215.0f * t), 230 - (int)(190.0f * t), 255 - (int)(40.0f * t));
+                }
+                dst[(y0 + gy) * pitch + x0 + (int)i * 6 * scale + gx] = c;
+            }
+    }
+}
+
+void nd_make_logo() {
+    for (int y = 0; y < 36; ++y)
+        for (int x = 0; x < 208; ++x) {
+            unsigned short c = nd_565(10, 8, 40);
+            if (x == 0 || y == 0 || x == 207 || y == 35) c = nd_565(255, 40, 200);
+            else if (x == 2 || y == 2 || x == 205 || y == 33) c = nd_565(40, 200, 255);
+            logoPix[y * 208 + x] = c;
+        }
+    nd_text_pixels(logoPix, 208, 10, 4, "NANO GPU", 4, 1);
+}
+
+void nd_make_icon() {
+    // A small chip: body, pins and a lit core.
+    for (int y = 0; y < 16; ++y)
+        for (int x = 0; x < 16; ++x) {
+            unsigned short c = (unsigned short)ND_KEY;
+            int pin = (x >= 3 && x <= 12 && (x & 1)) || (y >= 3 && y <= 12 && (y & 1));
+            if (x >= 3 && x <= 12 && y >= 3 && y <= 12) c = nd_565k(40, 30, 90);
+            else if (pin && (x <= 1 || x >= 14 || y <= 1 || y >= 14)) c = (unsigned short)ND_KEY;
+            else if (pin) c = nd_565k(200, 200, 220);
+            if (x >= 6 && x <= 9 && y >= 6 && y <= 9) c = nd_565k(40, 240, 255);
+            iconPix[y * 16 + x] = c;
+        }
+}
+
+int nd_create_images() {
+    for (int i = 0; i < 256; ++i) sinTab[i] = (int)(127.0f * narm_sin((float)i * (ND_TAU / 256.0f)));
+    nd_make_grid();
+    nd_make_plasma_palette();
+    nd_make_star();
+    nd_make_twinkle();
+    nd_make_ship();
+    nd_make_logo();
+    nd_make_icon();
+    for (int c = 0; c < ND_CAPTIONS; ++c) {
+        unsigned short *pix = &captionPix[c * ND_CAPTION_W * 7];
+        for (int i = 0; i < ND_CAPTION_W * 7; ++i) pix[i] = (unsigned short)ND_KEY;
+        int width = (int)nd_strlen(nd_caption(c)) * 6 - 1;
+        captionWidth[c] = width;
+        nd_text_pixels(pix, width, 0, 0, nd_caption(c), 1, 0);
+        if (!gpu_draw_image_create(&imgCaption[c], pix, width, 7)) return 0;
+    }
+    for (int i = 0; i < 64; ++i) nd_update_plasma(0, 1);
+    return gpu_draw_image_create(&imgGrid, gridPix, 32, 32) &&
+           gpu_draw_image_create(&imgPlasma, plasmaPix, 64, 64) &&
+           gpu_draw_image_create(&imgStar, starPix, 32, 32) &&
+           gpu_draw_image_create(&imgTwinkle, twinklePix, 32, 8) &&
+           gpu_draw_image_create(&imgShip, shipPix, 96, 16) &&
+           gpu_draw_image_create(&imgLogo, logoPix, 208, 36) &&
+           gpu_draw_image_create(&imgIcon, iconPix, 16, 16);
+}
+
+// ---- 3D helpers ------------------------------------------------------------
+
+// Camera at the origin 1 unit above the floor (y = 0), looking along +z;
+// x right, y up. Screen y grows downward; the horizon is row 240.
+float ndSx, ndSy, ndIz;
+
+ND_HOT void nd_project(float x, float y, float z) {
+    ndIz = 1.0f / z;
+    ndSx = 320.0f + ND_FOCAL * x * ndIz;
+    ndSy = 240.0f - ND_FOCAL * (y - 1.0f) * ndIz;
+}
+
+// D24 depth code: 0 at z = 1, the clear value near z = 50.
+ND_HOT uint nd_depth(float z) {
+    float code = (1.0f - 1.0f / z) * (16777000.0f / 0.98f);
+    if (code < 0.0f) return 0;
+    if (code > 16777000.0f) return 16777000u;
+    return (uint)code;
+}
+
+ND_HOT int nd_q4(float pixels) { return gd_round_even(pixels * 16.0f); }
+
+struct GpuDrawVertex ndV[4];
+
+ND_HOT void nd_vertex(struct GpuDrawVertex *v, float sx, float sy, uint depth, uint rgb,
+                      float u, float w, float q) {
+    v->x = nd_q4(sx); v->y = nd_q4(sy); v->z = depth << 8; v->rgb = rgb;
+    v->u = u; v->v = w; v->q = q;
+}
+
+// Rotation about y by a, then about x by b.
+float ndRot[9];
+
+ND_HOT void nd_rotation(float a, float b) {
+    float ca = narm_cos(a), sa = narm_sin(a), cb = narm_cos(b), sb = narm_sin(b);
+    ndRot[0] = ca;       ndRot[1] = 0.0f; ndRot[2] = sa;
+    ndRot[3] = sa * sb;  ndRot[4] = cb;   ndRot[5] = -ca * sb;
+    ndRot[6] = -sa * cb; ndRot[7] = sb;   ndRot[8] = ca * cb;
+}
+
+float ndOut[3];
+
+ND_HOT void nd_rotate(float x, float y, float z) {
+    ndOut[0] = ndRot[0] * x + ndRot[1] * y + ndRot[2] * z;
+    ndOut[1] = ndRot[3] * x + ndRot[4] * y + ndRot[5] * z;
+    ndOut[2] = ndRot[6] * x + ndRot[7] * y + ndRot[8] * z;
+}
+
+// Light direction (toward the light), normalized.
+#define ND_LX -0.45f
+#define ND_LY 0.62f
+#define ND_LZ -0.64f
+
+// ---- Background --------------------------------------------------------------
+
+#define ND_SKY_TOP 0x3a0818u      // 0xBBGGRR
+#define ND_SKY_HORIZON 0x7a28ffu
+#define ND_FLOOR_DARK 0x2e0416u
+
+ND_HOT void nd_sky() {
+    nd_vertex(&ndV[0], 0.0f, 0.0f, 0, ND_SKY_TOP, 0.0f, 0.0f, 1.0f);
+    nd_vertex(&ndV[1], 640.0f, 0.0f, 0, ND_SKY_TOP, 0.0f, 0.0f, 1.0f);
+    nd_vertex(&ndV[2], 640.0f, 262.0f, 0, ND_SKY_HORIZON, 0.0f, 0.0f, 1.0f);
+    nd_vertex(&ndV[3], 0.0f, 262.0f, 0, ND_SKY_HORIZON, 0.0f, 0.0f, 1.0f);
+    gpu_draw_triangle_ex(&ndV[0], &ndV[1], &ndV[2], NARM_GPU_COLOR_WRITE, NARM_GPU_SHADE_GOURAUD, 0, 0, 0, 0);
+    gpu_draw_triangle_ex(&ndV[0], &ndV[2], &ndV[3], NARM_GPU_COLOR_WRITE, NARM_GPU_SHADE_GOURAUD, 0, 0, 0, 0);
+}
+
+#define ND_STARS 28
+int ndStarX[ND_STARS];
+int ndStarY[ND_STARS];
+
+ND_HOT void nd_twinkles(float t) {
+    for (int i = 0; i < ND_STARS; ++i) {
+        // Each star cycles through the four cells at its own rate.
+        int cell = ((int)(t * (3.0f + (float)(i % 5))) + i) & 7;
+        if (cell > 3) cell = 7 - cell;
+        gpu_draw_sprite_part(&imgTwinkle, cell * 8, 0, 7, 7, ndStarX[i], ndStarY[i], ND_KEY);
+    }
+}
+
+#define ND_SUN_X 320.0f
+#define ND_SUN_Y 168.0f
+#define ND_SUN_R 92.0f
+#define ND_SUN_SEGMENTS 16
+float ndSunCos[ND_SUN_SEGMENTS + 1];
+float ndSunSin[ND_SUN_SEGMENTS + 1];
+
+ND_HOT void nd_sun_fan() {
+    for (int i = 0; i < ND_SUN_SEGMENTS; ++i) {
+        nd_vertex(&ndV[0], ND_SUN_X, ND_SUN_Y, 0, 0x40f0ffu, 0.0f, 0.0f, 1.0f);
+        nd_vertex(&ndV[1], ND_SUN_X + ND_SUN_R * ndSunCos[i], ND_SUN_Y + ND_SUN_R * ndSunSin[i],
+                  0, 0x9020ffu, 0.0f, 0.0f, 1.0f);
+        nd_vertex(&ndV[2], ND_SUN_X + ND_SUN_R * ndSunCos[i + 1], ND_SUN_Y + ND_SUN_R * ndSunSin[i + 1],
+                  0, 0x9020ffu, 0.0f, 0.0f, 1.0f);
+        gpu_draw_triangle_ex(&ndV[0], &ndV[1], &ndV[2], NARM_GPU_COLOR_WRITE,
+                             NARM_GPU_SHADE_GOURAUD, 0, 0, 0, 0);
+    }
+}
+
+// The sun is one fan drawn through bands of the clip rectangle; the gaps
+// between the bands widen downward and scroll.
+ND_HOT void nd_sun(float t) {
+    float scroll = nd_wrap(t * 10.0f, 12.0f);
+    int top = 0;
+    for (int k = 0; k < 9 && top < 262; ++k) {
+        int gapTop = (int)(ND_SUN_Y + scroll) + k * 12;
+        if (gapTop > 262) gapTop = 262;
+        if (gapTop > top) {
+            gpu_draw_set_clip(0, top, 640, gapTop - top);
+            nd_sun_fan();
+        }
+        top = gapTop + 1 + (gapTop - (int)ND_SUN_Y) / 8;
+    }
+    gpu_draw_reset_clip();
+}
+
+#define ND_BACK_PEAKS 13
+#define ND_FRONT_PEAKS 10
+int ndBackHeight[ND_BACK_PEAKS];
+int ndFrontHeight[ND_FRONT_PEAKS];
+
+ND_HOT void nd_mountain_layer(const int *height, int count, float spacing, float offset,
+                              float base, uint fill, uint ridge) {
+    float width = spacing * (float)count;
+    for (int i = 0; i < count; ++i) {
+        float x = nd_wrap((float)i * spacing - offset, width) - spacing;
+        float peak = base - (float)height[i];
+        nd_vertex(&ndV[0], x - spacing * 0.9f, base, 0, 0, 0.0f, 0.0f, 1.0f);
+        nd_vertex(&ndV[1], x, peak, 0, 0, 0.0f, 0.0f, 1.0f);
+        nd_vertex(&ndV[2], x + spacing * 0.9f, base, 0, 0, 0.0f, 0.0f, 1.0f);
+        // Flat: a GPU-setup vertex triangle on screen, a clipped record off it.
+        gpu_draw_triangle_ex(&ndV[0], &ndV[1], &ndV[2], NARM_GPU_COLOR_WRITE,
+                             NARM_GPU_SHADE_FLAT, fill, 0, 0, 0);
+        int px = (int)x, py = (int)peak;
+        int lx = (int)(x - spacing * 0.9f), rx = (int)(x + spacing * 0.9f);
+        int ly = (int)(base - 1.0f);
+        if (px >= 0 && px < 640) {
+            if (lx >= 0) gpu_draw_line(lx, ly, px, py, ridge);
+            if (rx < 640) gpu_draw_line(px, py, rx, ly, ridge);
+        }
+    }
+}
+
+ND_HOT void nd_floor(float t) {
+    // One quad from z = 1 (row 480) to z = 14, 20 units to each side: far
+    // off the screen's left and right; gpu_draw_triangle_ex clips it. Its
+    // texture repeats every unit; v scrolls toward the viewer.
+    float scroll = nd_wrap(t * 3.0f, 1.0f) * 32.0f;
+    float zs[2];
+    zs[0] = 1.0f; zs[1] = 14.0f;
+    for (int i = 0; i < 4; ++i) {
+        float x = (i == 0 || i == 3) ? -20.0f : 20.0f;
+        float z = i < 2 ? zs[0] : zs[1];
+        nd_project(x, 0.0f, z);
+        nd_vertex(&ndV[i], ndSx, ndSy, 0, 0, x * 32.0f, z * 32.0f - scroll, ndIz);
+    }
+    gpu_draw_triangle_ex(&ndV[0], &ndV[1], &ndV[2], NARM_GPU_COLOR_WRITE, NARM_GPU_SHADE_TEXTURE_REPLACE,
+                         0, &imgGrid, NARM_GPU_U_REPEAT | NARM_GPU_V_REPEAT, 0);
+    gpu_draw_triangle_ex(&ndV[0], &ndV[2], &ndV[3], NARM_GPU_COLOR_WRITE, NARM_GPU_SHADE_TEXTURE_REPLACE,
+                         0, &imgGrid, NARM_GPU_U_REPEAT | NARM_GPU_V_REPEAT, 0);
+}
+
+ND_HOT void nd_haze() {
+    // The floor's far rows fade into the horizon glow.
+    nd_vertex(&ndV[0], 0.0f, 250.0f, 0, ND_SKY_HORIZON, 0.0f, 0.0f, 1.0f);
+    nd_vertex(&ndV[1], 640.0f, 250.0f, 0, ND_SKY_HORIZON, 0.0f, 0.0f, 1.0f);
+    nd_vertex(&ndV[2], 640.0f, 266.0f, 0, ND_FLOOR_DARK, 0.0f, 0.0f, 1.0f);
+    nd_vertex(&ndV[3], 0.0f, 266.0f, 0, ND_FLOOR_DARK, 0.0f, 0.0f, 1.0f);
+    gpu_draw_triangle_ex(&ndV[0], &ndV[1], &ndV[2], NARM_GPU_COLOR_WRITE, NARM_GPU_SHADE_GOURAUD, 0, 0, 0, 0);
+    gpu_draw_triangle_ex(&ndV[0], &ndV[2], &ndV[3], NARM_GPU_COLOR_WRITE, NARM_GPU_SHADE_GOURAUD, 0, 0, 0, 0);
+}
+
+// ---- Plasma cube -------------------------------------------------------------
+
+#define ND_CUBE_X -2.3f
+#define ND_CUBE_Y 1.45f
+#define ND_CUBE_Z 6.2f
+#define ND_CUBE_S 0.85f
+
+// Each face: outward normal n and tangents u, v, with u . (v x n) = -1, so
+// its corners -u+v, u+v, u-v, -u-v appear clockwise on screen when it faces
+// the camera; GPU_DRAW_CULL drops the others.
+float ndFace[6 * 9] = {
+     0.0f,  0.0f, -1.0f,   1.0f, 0.0f,  0.0f,   0.0f, 1.0f,  0.0f,
+     0.0f,  0.0f,  1.0f,  -1.0f, 0.0f,  0.0f,   0.0f, 1.0f,  0.0f,
+     1.0f,  0.0f,  0.0f,   0.0f, 0.0f,  1.0f,   0.0f, 1.0f,  0.0f,
+    -1.0f,  0.0f,  0.0f,   0.0f, 0.0f, -1.0f,   0.0f, 1.0f,  0.0f,
+     0.0f,  1.0f,  0.0f,   1.0f, 0.0f,  0.0f,   0.0f, 0.0f,  1.0f,
+     0.0f, -1.0f,  0.0f,   1.0f, 0.0f,  0.0f,   0.0f, 0.0f, -1.0f
+};
+float ndCornerU[4] = { -1.0f, 1.0f, 1.0f, -1.0f };
+float ndCornerV[4] = { 1.0f, 1.0f, -1.0f, -1.0f };
+uint ndCornerTint[4] = { 0xffffffu, 0xffd0b0u, 0xb0ffffu, 0xffb0ffu };
+
+ND_HOT void nd_cube(float t) {
+    nd_rotation(t * 0.9f, t * 0.55f);
+    for (int f = 0; f < 6; ++f) {
+        const float *F = &ndFace[f * 9];
+        nd_rotate(F[0], F[1], F[2]);
+        float light = ndOut[0] * ND_LX + ndOut[1] * ND_LY + ndOut[2] * ND_LZ;
+        float k = 0.3f + 0.7f * (light > 0.0f ? light : 0.0f);
+        for (int c = 0; c < 4; ++c) {
+            float lx = (F[0] + F[3] * ndCornerU[c] + F[6] * ndCornerV[c]) * ND_CUBE_S;
+            float ly = (F[1] + F[4] * ndCornerU[c] + F[7] * ndCornerV[c]) * ND_CUBE_S;
+            float lz = (F[2] + F[5] * ndCornerU[c] + F[8] * ndCornerV[c]) * ND_CUBE_S;
+            nd_rotate(lx, ly, lz);
+            float z = ndOut[2] + ND_CUBE_Z;
+            nd_project(ndOut[0] + ND_CUBE_X, ndOut[1] + ND_CUBE_Y, z);
+            nd_vertex(&ndV[c], ndSx, ndSy, nd_depth(z), nd_scale_bgr(ndCornerTint[c], k),
+                      (c == 1 || c == 2) ? 64.0f : 0.0f, c >= 2 ? 64.0f : 0.0f, ndIz);
+        }
+        uint flags = NARM_GPU_COLOR_WRITE | NARM_GPU_DEPTH_TEST | NARM_GPU_DEPTH_WRITE | GPU_DRAW_CULL;
+        gpu_draw_triangle_ex(&ndV[0], &ndV[1], &ndV[2], flags, NARM_GPU_SHADE_TEXTURE_GOURAUD_MODULATE,
+                             0, &imgPlasma, 0, 0);
+        gpu_draw_triangle_ex(&ndV[0], &ndV[2], &ndV[3], flags, NARM_GPU_SHADE_TEXTURE_GOURAUD_MODULATE,
+                             0, &imgPlasma, 0, 0);
+    }
+}
+
+// ---- Crystal: a once-subdivided icosahedron ----------------------------------
+
+#define ND_CRYSTAL_X 2.45f
+#define ND_CRYSTAL_Y 1.5f
+#define ND_CRYSTAL_Z 6.6f
+#define ND_CRYSTAL_R 1.05f
+
+float icoV[42 * 3];
+int icoVCount;
+int icoF[80 * 3];
+int icoFCount;
+float icoN[80 * 3];
+int icoEdgeA[30];
+int icoEdgeB[30];
+int icoEdgeM[30];
+int icoEdges;
+int icoBase[60] = {
+    0, 11, 5, 0, 5, 1, 0, 1, 7, 0, 7, 10, 0, 10, 11,
+    1, 5, 9, 5, 11, 4, 11, 10, 2, 10, 7, 6, 7, 1, 8,
+    3, 9, 4, 3, 4, 2, 3, 2, 6, 3, 6, 8, 3, 8, 9,
+    4, 9, 5, 2, 4, 11, 6, 2, 10, 8, 6, 7, 9, 8, 1
+};
+
+int nd_ico_add(float x, float y, float z) {
+    float k = 1.0f / narm_sqrtf(x * x + y * y + z * z);
+    // Mirrored z: this view's axes are left-handed.
+    icoV[icoVCount * 3] = x * k;
+    icoV[icoVCount * 3 + 1] = y * k;
+    icoV[icoVCount * 3 + 2] = -z * k;
+    return icoVCount++;
+}
+
+int nd_ico_mid(int a, int b) {
+    for (int i = 0; i < icoEdges; ++i)
+        if ((icoEdgeA[i] == a && icoEdgeB[i] == b) || (icoEdgeA[i] == b && icoEdgeB[i] == a))
+            return icoEdgeM[i];
+    int m = nd_ico_add(icoV[a * 3] + icoV[b * 3], icoV[a * 3 + 1] + icoV[b * 3 + 1],
+                       -(icoV[a * 3 + 2] + icoV[b * 3 + 2]));
+    icoEdgeA[icoEdges] = a; icoEdgeB[icoEdges] = b; icoEdgeM[icoEdges] = m;
+    ++icoEdges;
+    return m;
+}
+
+void nd_ico_face(int a, int b, int c) {
+    icoF[icoFCount * 3] = a; icoF[icoFCount * 3 + 1] = b; icoF[icoFCount * 3 + 2] = c;
+    float x = icoV[a * 3] + icoV[b * 3] + icoV[c * 3];
+    float y = icoV[a * 3 + 1] + icoV[b * 3 + 1] + icoV[c * 3 + 1];
+    float z = icoV[a * 3 + 2] + icoV[b * 3 + 2] + icoV[c * 3 + 2];
+    float k = 1.0f / narm_sqrtf(x * x + y * y + z * z);
+    icoN[icoFCount * 3] = x * k; icoN[icoFCount * 3 + 1] = y * k; icoN[icoFCount * 3 + 2] = z * k;
+    ++icoFCount;
+}
+
+void nd_make_crystal() {
+    float g = 1.618034f;
+    nd_ico_add(-1.0f, g, 0.0f); nd_ico_add(1.0f, g, 0.0f); nd_ico_add(-1.0f, -g, 0.0f); nd_ico_add(1.0f, -g, 0.0f);
+    nd_ico_add(0.0f, -1.0f, g); nd_ico_add(0.0f, 1.0f, g); nd_ico_add(0.0f, -1.0f, -g); nd_ico_add(0.0f, 1.0f, -g);
+    nd_ico_add(g, 0.0f, -1.0f); nd_ico_add(g, 0.0f, 1.0f); nd_ico_add(-g, 0.0f, -1.0f); nd_ico_add(-g, 0.0f, 1.0f);
+    for (int f = 0; f < 20; ++f) {
+        int a = icoBase[f * 3], b = icoBase[f * 3 + 1], c = icoBase[f * 3 + 2];
+        int ab = nd_ico_mid(a, b), bc = nd_ico_mid(b, c), ca = nd_ico_mid(c, a);
+        // Reversed: after mirroring z, front faces appear clockwise.
+        nd_ico_face(a, ca, ab);
+        nd_ico_face(b, ab, bc);
+        nd_ico_face(c, bc, ca);
+        nd_ico_face(ab, ca, bc);
+    }
+}
+
+int icoSx[42];
+int icoSy[42];
+uint icoDepth[42];
+
+ND_HOT void nd_crystal(float t) {
+    nd_rotation(-t * 0.7f, 0.35f + 0.25f * narm_sin(t * 0.8f));
+    float bob = 0.12f * narm_sin(t * 1.7f);
+    for (int i = 0; i < icoVCount; ++i) {
+        // Gentle star shape: every other vertex reaches further out.
+        float r = ND_CRYSTAL_R * (i >= 12 ? 0.86f : 1.12f);
+        nd_rotate(icoV[i * 3] * r, icoV[i * 3 + 1] * r, icoV[i * 3 + 2] * r);
+        float z = ndOut[2] + ND_CRYSTAL_Z;
+        nd_project(ndOut[0] + ND_CRYSTAL_X, ndOut[1] + ND_CRYSTAL_Y + bob, z);
+        icoSx[i] = nd_q4(ndSx);
+        icoSy[i] = nd_q4(ndSy);
+        icoDepth[i] = nd_depth(z) << 8;
+    }
+    uint flags = NARM_GPU_COLOR_WRITE | NARM_GPU_DEPTH_TEST | NARM_GPU_DEPTH_WRITE;
+    for (int f = 0; f < icoFCount; ++f) {
+        nd_rotate(icoN[f * 3], icoN[f * 3 + 1], icoN[f * 3 + 2]);
+        float light = ndOut[0] * ND_LX + ndOut[1] * ND_LY + ndOut[2] * ND_LZ;
+        float k = 0.25f + 0.75f * (light > 0.0f ? light : 0.0f);
+        // Cyan on top, magenta below, with a highlight.
+        float m = 0.5f + 0.5f * ndOut[1];
+        int r = (int)((255.0f - 215.0f * m) * k), g = (int)((40.0f + 180.0f * m) * k);
+        int b = (int)(235.0f * k);
+        if (light > 0.85f) { r += 60; g += 60; b += 30; }
+        int a = icoF[f * 3], bb = icoF[f * 3 + 1], c = icoF[f * 3 + 2];
+        gpu_draw_vertex_triangle(icoSx[a], icoSy[a], icoDepth[a], icoSx[bb], icoSy[bb], icoDepth[bb],
+                                 icoSx[c], icoSy[c], icoDepth[c], flags, nd_bgr(r, g, b), 1);
+    }
+    // Sparkles: some faces drawn again, white, at exactly the same depth.
+    // LEQUAL passes them; LESS would hide them behind their own first draw.
+    gpu_draw_set_depth_function(NARM_GPU_DEPTH_LEQUAL);
+    uint seed = (uint)(t * 9.0f) * 2654435761u;
+    for (int f = 0; f < icoFCount; ++f) {
+        if (((seed ^ ((uint)f * 2246822519u)) >> 28) != 0u) continue;
+        int a = icoF[f * 3], bb = icoF[f * 3 + 1], c = icoF[f * 3 + 2];
+        gpu_draw_vertex_triangle(icoSx[a], icoSy[a], icoDepth[a], icoSx[bb], icoSy[bb], icoDepth[bb],
+                                 icoSx[c], icoSy[c], icoDepth[c], NARM_GPU_COLOR_WRITE | NARM_GPU_DEPTH_TEST,
+                                 0xfff8ffu, 1);
+    }
+    gpu_draw_set_depth_function(NARM_GPU_DEPTH_LESS);
+}
+
+// ---- Orbiting stars ----------------------------------------------------------
+
+#define ND_ORBITERS 12
+
+ND_HOT void nd_orbiters(float t) {
+    for (int i = 0; i < ND_ORBITERS; ++i) {
+        float a = t * 0.8f + (float)i * (ND_TAU / (float)ND_ORBITERS);
+        float ca = narm_cos(a), sa = narm_sin(a);
+        float x = ND_CUBE_X + 1.75f * ca;
+        float y = ND_CUBE_Y + 0.45f * sa + 0.15f * narm_sin(t * 2.0f + (float)i);
+        float z = ND_CUBE_Z + 1.75f * sa;
+        nd_project(x, y, z);
+        float pulse = 0.8f + 0.25f * narm_sin(t * 4.0f + (float)i * 1.3f);
+        float scale = 0.6f * ND_FOCAL * ndIz / 32.0f * pulse;
+        // Each star's own depth: the cube hides the ones behind it.
+        gpu_draw_set_2d_depth(NARM_GPU_DEPTH_TEST, nd_depth(z));
+        gpu_draw_sprite_ex(&imgStar, ndSx, ndSy, t * 2.5f + (float)i, scale, scale, ND_KEY,
+                           nd_hue((float)i / (float)ND_ORBITERS + t * 0.1f));
+    }
+    gpu_draw_set_2d_depth(0, 0);
+}
+
+// ---- Ships -------------------------------------------------------------------
+
+ND_HOT void nd_ships(float t) {
+    int frame = (int)(t * 12.0f) & 3;
+    for (int i = 0; i < 3; ++i) {
+        // Left to right at 1:1.
+        float speed = 60.0f + 25.0f * (float)i;
+        int x = (int)nd_wrap(t * speed + (float)i * 230.0f, 760.0f) - 60;
+        int y = 392 + i * 18 + (int)(3.0f * narm_sin(t * 3.0f + (float)i));
+        gpu_draw_sprite_part(&imgShip, frame * 24, 0, 24, 16, x, y, ND_KEY);
+    }
+    for (int i = 0; i < 2; ++i) {
+        // Right to left: the same cells mirrored by a negative scale.
+        float speed = 80.0f + 30.0f * (float)i;
+        float x = 700.0f - nd_wrap(t * speed + (float)i * 300.0f, 780.0f);
+        float y = 374.0f + (float)i * 52.0f;
+        gpu_draw_sprite_transform(&imgShip, ((frame + 2) & 3) * 24, 0, 24, 16, x, y, 0.0f,
+                                  -1.0f, 1.0f, ND_KEY, 0xffffffu);
+    }
+}
+
+// ---- Scope: a panel copied from the previous frame -----------------------------
+
+#define ND_SCOPE_X 470
+#define ND_SCOPE_Y 14
+#define ND_SCOPE_W 156
+#define ND_SCOPE_H 68
+int ndScopeFrames;      // Frames since the panel was last known
+int ndScopeLast;
+
+ND_HOT void nd_scope(float t) {
+    int x0 = ND_SCOPE_X, y0 = ND_SCOPE_Y, right = ND_SCOPE_X + ND_SCOPE_W;
+    float wave = narm_sin(t * 6.0f) * narm_sin(t * 1.3f) * 22.0f + narm_sin(t * 23.0f) * 6.0f;
+    int level = y0 + ND_SCOPE_H / 2 + (int)wave;
+    if (ndScopeFrames >= 2) {
+        // The previous frame's trace, two pixels to the left.
+        gpu_draw_copy_screen(x0 + 2, y0, ND_SCOPE_W - 2, ND_SCOPE_H, x0, y0);
+        gpu_draw_rect(right - 2, y0, right - 1, y0 + ND_SCOPE_H - 1, 0x100804u);
+    } else {
+        gpu_draw_rect(x0, y0, right - 1, y0 + ND_SCOPE_H - 1, 0x100804u);
+        ndScopeLast = level;
+    }
+    gpu_draw_set_clip(x0, y0, ND_SCOPE_W, ND_SCOPE_H);
+    if (((int)(t * 4.0f) & 1) == 0) gpu_draw_rect(right - 2, y0 + ND_SCOPE_H / 2, right - 1,
+                                                  y0 + ND_SCOPE_H / 2, 0x403020u);
+    gpu_draw_line(right - 4, ndScopeLast, right - 1, level, 0x60ff60u);
+    gpu_draw_reset_clip();
+    ndScopeLast = level;
+    ++ndScopeFrames;
+    // Frame.
+    gpu_draw_line(x0 - 2, y0 - 2, right + 1, y0 - 2, 0xffe040u);
+    gpu_draw_line(x0 - 2, y0 + ND_SCOPE_H + 1, right + 1, y0 + ND_SCOPE_H + 1, 0xffe040u);
+    gpu_draw_line(x0 - 2, y0 - 2, x0 - 2, y0 + ND_SCOPE_H + 1, 0xffe040u);
+    gpu_draw_line(right + 1, y0 - 2, right + 1, y0 + ND_SCOPE_H + 1, 0xffe040u);
+}
+
+// ---- HUD ---------------------------------------------------------------------
+
+uint fpsValue, fpsFrames, fpsLastMs;
+
+ND_HOT void nd_text(const char *text, int x, int y, uint rgb) {
+    for (uint i = 0; text[i]; ++i) {
+        const uint *glyph = nd_glyph((int)text[i]);
+        if (glyph) gpu_draw_mask(x + (int)i * 12, y, 5, 7, glyph, 2, rgb);
+    }
+}
+
+ND_HOT void nd_number(uint value, int x, int y, uint rgb) {
+    char digits[6];
+    int n = 0;
+    do { digits[n++] = (char)(48 + value % 10u); value /= 10u; } while (value && n < 5);
+    for (int i = 0; i < n; ++i)
+        gpu_draw_mask(x + i * 12, y, 5, 7, nd_glyph((int)digits[n - 1 - i]), 2, rgb);
+}
+
+ND_HOT void nd_hud(float t) {
+    gpu_draw_rect(0, 452, 639, 479, 0x200610u);
+    gpu_draw_line(0, 451, 639, 451, 0xd040ffu);
+    gpu_draw_sprite(&imgIcon, 8, 458, ND_KEY);
+    nd_text("FPS", 30, 459, 0xffe060u);
+    nd_number(fpsValue, 72, 459, 0xffffffu);
+    nd_text("NEON DRIVE", 260, 50, 0xfff060u);
+    // A caption per feature; each zooms in with a little spin.
+    float cycle = t / 3.5f;
+    int c = (int)cycle % ND_CAPTIONS;
+    float age = (cycle - gd_floorf(cycle)) * 3.5f;
+    float grow = age < 0.35f ? age / 0.35f : 1.0f;
+    float spin = age < 0.35f ? (0.35f - age) * 1.5f : 0.0f;
+    gpu_draw_sprite_ex(&imgCaption[c], 360.0f, 466.0f, spin, 2.0f * grow, 2.0f * grow,
+                       ND_KEY, nd_hue((float)c * 0.13f + 0.5f));
+}
+
+// ---- Main ----------------------------------------------------------------------
+
+void nd_init_scene() {
+    uint seed = 12345u;
+    for (int i = 0; i < ND_STARS; ++i) {
+        seed = seed * 1103515245u + 12345u;
+        ndStarX[i] = (int)((seed >> 8) % 632u);
+        seed = seed * 1103515245u + 12345u;
+        ndStarY[i] = (int)((seed >> 8) % 150u);
+    }
+    for (int i = 0; i < ND_BACK_PEAKS; ++i) {
+        seed = seed * 1103515245u + 12345u;
+        ndBackHeight[i] = 28 + (int)((seed >> 8) % 46u);
+    }
+    for (int i = 0; i < ND_FRONT_PEAKS; ++i) {
+        seed = seed * 1103515245u + 12345u;
+        ndFrontHeight[i] = 18 + (int)((seed >> 8) % 34u);
+    }
+    for (int i = 0; i <= ND_SUN_SEGMENTS; ++i) {
+        float a = (float)i * (ND_TAU / (float)ND_SUN_SEGMENTS);
+        ndSunCos[i] = narm_cos(a);
+        ndSunSin[i] = narm_sin(a);
+    }
+    nd_make_crystal();
+}
+
+ND_HOT void nd_render(float t) {
+    gpu_draw_clear(0x180410u);
+    // Plasma: 16 of its 64 rows per frame.
+    nd_update_plasma((uint)(t * 40.0f), 16);
+    nd_sky();
+    nd_twinkles(t);
+    nd_sun(t);
+    nd_floor(t);
+    nd_haze();
+    nd_mountain_layer(ndBackHeight, ND_BACK_PEAKS, 64.0f, t * 6.0f, 262.0f, 0x501440u, 0xa040ffu);
+    nd_mountain_layer(ndFrontHeight, ND_FRONT_PEAKS, 96.0f, t * 14.0f, 264.0f, 0x2a0a20u, 0xffd040u);
+    nd_cube(t);
+    nd_crystal(t);
+    nd_orbiters(t);
+    nd_ships(t);
+    // Copies: the logo and the scope submit the draws above first.
+    gpu_draw_blit(&imgLogo, 0, 0, 208, 36, 216, 8);
+    nd_scope(t);
+    nd_hud(t);
+}
+
+int main() {
+    nd_init_scene();
+    if (!nd_create_images()) return 1;
+    uint previous = narm_millis();
+    fpsLastMs = previous;
+    float t = 0.0f;
+#ifdef ND_T0
+    t = ND_T0;   // Test builds: start later in the animation.
+#endif
+    int paused = 0, spaceWasDown = 0;
+#ifdef ND_FRAMES
+    for (int frame = 0; frame < ND_FRAMES; ++frame) {
+#else
+    while (1) {
+#endif
+        int event = narm_poll_system_event();
+        if (event == NARM_EVENT_CLOSE_REQUESTED) return 0;
+        if (event == NARM_EVENT_FOCUS_GAINED) {
+            // Another program may have used the GPU memory: every image
+            // uploads again on its next use, and the scope starts over.
+            gpu_draw_invalidate_assets();
+            ndScopeFrames = 0;
+            previous = narm_millis();
+        }
+        if (!narm_has_focus()) { narm_sleep_ms(20); continue; }
+        if (narm_key_down(NARM_KEY_ESCAPE)) return 0;
+        int spaceDown = narm_key_down(NARM_KEY_SPACE);
+        if (spaceDown && !spaceWasDown) paused = !paused;
+        spaceWasDown = spaceDown;
+
+        uint now = narm_millis();
+        uint elapsed = now - previous;
+        previous = now;
+        if (elapsed > 100u) elapsed = 100u;
+        if (!paused) t += (float)elapsed * 0.001f;
+
+        nd_render(t);
+        // Pipelined frames: this one was built while the GPU rendered the
+        // previous one (the copies above present that one first).
+        if (!gpu_draw_prepare_frame() || !gpu_draw_submit_frame()) return 2;
+
+        ++fpsFrames;
+        if (now - fpsLastMs >= 1000u) {
+            fpsValue = (fpsFrames * 1000u + (now - fpsLastMs) / 2u) / (now - fpsLastMs);
+            fpsFrames = 0;
+            fpsLastMs = now;
+        }
+    }
+#ifdef ND_FRAMES
+    // Test builds stop after ND_FRAMES frames: present the last one too.
+    return gpu_draw_present_submitted() ? 0 : 3;
+#endif
+}

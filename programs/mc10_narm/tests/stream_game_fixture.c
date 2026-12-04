@@ -24,7 +24,7 @@ int fixture_world_presents,fixture_begin_calls,fixture_render_pumps,fixture_fram
 int fixture_script_stage,fixture_error_waits,fixture_failed_load_calls,fixture_error_present_count,fixture_scenario;
 int fixture_micros_calls,fixture_stats_calls,fixture_loop_calls;
 uint fixture_stats_flags,clock_now;
-extern int mc_game_frame_active,mc_game_paused,mc_game_inventory_pending;
+extern int mc_game_frame_active,mc_game_paused,mc_game_inventory_pending,mc_game_screen;
 extern uint mc_game_accumulator,mc_game_last_time;
 void fixture_drive(void);
 uint narm_millis(void){return clock_now;}
@@ -47,12 +47,23 @@ void mc_menu_draw_button(struct MCMenuButton *b){}
 void mc_menu_draw_pointer(void){}
 int mc_menu_button_hovered(struct MCMenuButton *b){return hover==b->id;}
 int mc_menu_update_pointer_held(uint now){return 0;}
+int mc_options_world,mc_options_world_fresh;
+void mc_options_draw_contents(void){}
 void mc_options_run(void)
 {assert(!mc_render_list_count);fixture_options_calls++;clock_now+=5000;mc_options.occlusion_culling=1;}
 void mc_inventory_select(int slot){fixture_selected=slot;}
 void mc_viewmodel_swing(void){fixture_swing_calls++;}
-int mc_inventory_run(void)
-{assert(!mc_game_frame_active&&!mc_render_list_count&&mc_stream_ready());fixture_inventory_calls++;clock_now+=2000;return 0;}
+/* The inventory is a screen of the running game (Build 62): opening it
+ * returns at once; Escape closes it through the game's key routing. */
+#define MC_CONTAINER_PLAYER 0
+#define MC_CONTAINER_WORKBENCH 1
+int mc_container_workbench_pending,fixture_screen_draws,fixture_screen_closes,fixture_screen_ticks;
+int mc_inventory_open(int kind)
+{assert(!mc_game_frame_active&&!mc_render_list_count&&mc_stream_ready()&&kind==MC_CONTAINER_PLAYER);fixture_inventory_calls++;return 1;}
+void mc_inventory_update_keys(void){}
+int mc_inventory_key(uint key){if(key==NARM_KEY_ESCAPE){fixture_screen_closes++;return 2;}return 0;}
+void mc_inventory_abandon(void){}
+void mc_inventory_draw(int backdrop){assert(backdrop&&!mc_game_frame_active&&!mc_render_list_count);fixture_screen_draws++;}
 void mc_viewmodel_begin_tick(void){assert(mc_stream_ready());}
 void mc_viewmodel_tick(void){assert(mc_stream_ready());}
 void mc_player_ui_tick(void){assert(mc_stream_ready());}
@@ -162,8 +173,16 @@ void fixture_drive(void)
  }
  else if(fixture_script_stage==5&&mc_stream_generation>=2&&mc_stream_ready()&&fixture_world_presents>fixture_error_present_count)
  {assert(mc_player_status==0);fixture_event(NARM_KEY_E);fixture_script_stage=6;}
- else if(fixture_script_stage==6&&fixture_inventory_calls==1)
- {fixture_event(0x20);fixture_script_stage=7;}
+ else if(fixture_script_stage==6&&fixture_inventory_calls==1&&fixture_screen_draws>0)
+ {assert(mc_game_screen&&!mc_game_paused);fixture_screen_ticks=fixture_tick_calls;fixture_script_stage=59;}
+ else if(fixture_script_stage==59&&fixture_tick_calls>fixture_screen_ticks+2)
+ {
+  /* The world kept ticking under the open screen; Escape closes it. */
+  assert(mc_game_screen&&!mc_game_paused);
+  fixture_event(NARM_KEY_ESCAPE);fixture_script_stage=60;
+ }
+ else if(fixture_script_stage==60&&!mc_game_screen)
+ {assert(fixture_screen_closes==1&&!mc_game_paused);fixture_event(0x20);fixture_script_stage=7;}
  else if(fixture_script_stage==7&&fixture_selected==2)
  {fixture_event(NARM_KEY_ENTER);fixture_script_stage=8;}
  else if(fixture_script_stage==8&&fixture_swing_calls==1)
@@ -207,6 +226,6 @@ int main(void)
  fixture_init(0,0);fixture_scenario=3;fixture_script_stage=0;fixture_exit_requested=0;
  fixture_world_presents=0;fixture_begin_calls=0;next_key=0;fixture_block_error=1;
  mc_game_run(&fixture_world);assert(fixture_script_stage==2&&!fixture_load_calls);
- puts("Stream/game integration: PASS frame/native-boundary gates, frozen physics/camera/clocks, decoder/block errors before access/first frame, no busy retry, pause/options/Retry, status recovery, inventory/hotbar/Enter/F3, no synchronous cache compiler.");
+ puts("Stream/game integration: PASS frame/native-boundary gates, frozen physics/camera/clocks, decoder/block errors before access/first frame, no busy retry, pause/options/Retry, status recovery, inventory screen ticking the world then Escape, hotbar/Enter/F3, no synchronous cache compiler.");
  return 0;
 }

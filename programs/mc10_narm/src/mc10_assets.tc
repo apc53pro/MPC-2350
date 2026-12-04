@@ -5,13 +5,19 @@
 #define MC_ASSET_DIRECTORY_PAGE_RECORDS 160
 #define MC_ASSET_KIND_IMAGE 1
 #define MC_ASSET_FLAG_MASK 1
+#ifdef MC10_RGB565_ASSETS
+#define MC_ASSET_MAX_PIXEL_BYTES 153600
+#define MC_ASSET_VERSION 2
+#else
 #define MC_ASSET_MAX_PIXEL_BYTES 76800
+#define MC_ASSET_VERSION 1
+#endif
 #define MC_ASSET_MAX_MASK_BYTES 9600
 
 char mc_asset_header[MC_ASSET_HEADER_BYTES];
 char mc_asset_record[MC_ASSET_RECORD_BYTES];
 uint mc_asset_directory_page[MC_ASSET_DIRECTORY_PAGE_RECORDS * (MC_ASSET_RECORD_BYTES / 4)];
-uint mc_asset_pixels[19200];
+uint mc_asset_pixels[MC_ASSET_MAX_PIXEL_BYTES / 4];
 uint mc_asset_mask[2400];
 uint mc_asset_record_count = 0;
 uint mc_asset_directory_offset = 0;
@@ -60,7 +66,7 @@ int mc_asset_open(void)
     if (count != MC_ASSET_HEADER_BYTES) return 0;
     if (mc_asset_header[0] != 'M' || mc_asset_header[1] != 'C' ||
         mc_asset_header[2] != 'A' || mc_asset_header[3] != '1') return 0;
-    if (mc_asset_read_u32(&mc_asset_header[0], 4) != 1) return 0;
+    if (mc_asset_read_u32(&mc_asset_header[0], 4) != MC_ASSET_VERSION) return 0;
     mc_asset_record_count = mc_asset_read_u32(&mc_asset_header[0], 8);
     if (mc_asset_record_count == 0 || mc_asset_record_count > 4096) return 0;
     if (mc_asset_read_u32(&mc_asset_header[0], 12) != MC_ASSET_RECORD_BYTES) return 0;
@@ -141,8 +147,11 @@ int mc_asset_load_image(char *name)
     data_bytes = mc_asset_read_u32(&mc_asset_record[0], 24);
     mask_offset = mc_asset_read_u32(&mc_asset_record[0], 28);
     mask_bytes = mc_asset_read_u32(&mc_asset_record[0], 32);
-    if (mc_asset_loaded_width == 0 || mc_asset_loaded_height == 0) return 0;
-    if (data_bytes > MC_ASSET_MAX_PIXEL_BYTES) return 0;
+    if (mc_asset_loaded_width == 0 || mc_asset_loaded_width > 1024 ||
+        mc_asset_loaded_height == 0 || mc_asset_loaded_height > 1024) return 0;
+    uint pitch = ((mc_asset_loaded_width+3u)&~3u)*MC_PIXEL_BYTES;
+    if (data_bytes != pitch*mc_asset_loaded_height ||
+        data_bytes > MC_ASSET_MAX_PIXEL_BYTES) return 0;
     if (mask_bytes > MC_ASSET_MAX_MASK_BYTES) return 0;
     count = narm_file_read(&mc_asset_path[0], &mc_asset_pixels[0], data_offset,
                            data_bytes, mc_game_storage);

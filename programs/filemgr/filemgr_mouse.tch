@@ -1,55 +1,48 @@
-/* FILEMGR mouse interaction. Uses the public NARM mouse v1.0 interface only.
- * The firmware owns/composites the cursor. Menu overlays redraw only on hover
- * changes, and closing them requests a complete repaint of the obscured area.
+/* FILEMGR mouse interaction through the public NARM mouse v1.0 interface.
+ *
+ * Hover highlights widgets and list rows and shows a hint in the status
+ * bar. Buttons act on release over the same button. A double click opens.
+ * Right click opens a context menu; a click outside it only closes it.
+ * Focus loss, disconnect and RESYNC cancel every gesture.
  */
-struct NarmMouseState fmMouseState;
-struct NarmMouseEvent fmMouseEvent;
-int fmMenuOpen = 0;
-int fmMenuDirty = 0;
-int fmMenuX = 0;
-int fmMenuY = 0;
-int fmMenuWidth = 184;
-int fmMenuHeight = 0;
-int fmMenuCount = 0;
-int fmMenuHover = -1;
-int fmMenuArmed = -1;
-int fmMenuActions[9];
-int fmMenuTarget = -1;
-int fmMenuTargetKind = 0;
-uint fmMenuStorage = 0;
-char fmMenuDirectory[96];
-char fmMenuName[48];
-int fmMouseGesture = 0; /* 1 item click, 2 scrollbar, 3 image pan, 4 menu */
-int fmMouseDownRow = -1;
-int fmMouseDownX = 0;
-int fmMouseDownY = 0;
-int fmMouseCenterX = 0;
-int fmMouseCenterY = 0;
-int fmMouseLastRow = -1;
-int fmMouseLastX = 0;
-int fmMouseLastY = 0;
-uint fmMouseLastTime = 0;
 int fmMouseNeedsInit = 1;
 uint fmMouseSuppressed = 0;
+int fmClickPos = -1;
+uint fmClickTime = 0;
+int fmClickX = 0;
+int fmClickY = 0;
+int fmImageDragging = 0;
+int fmDragX = 0;
+int fmDragY = 0;
+int fmDragCenterX = 0;
+int fmDragCenterY = 0;
+int fmScrollGrab = 0;
 
-int fmInside(int x, int y, int left, int top, int right, int bottom)
+void fmActivate(int action);
+
+void fmInvalidateWidget(int i)
 {
-    return x >= left && x <= right && y >= top && y <= bottom;
+    if (i < 0 || i >= wCount) return;
+    fmInvalidate(wRegion[i]);
+    if (wRegion[i] == REG_TOOLBAR || wRegion[i] == REG_PATH) fmInvalidate(REG_STATUS);
+    if (fmHint(wAction[i])[0]) fmInvalidate(REG_STATUS);
 }
 
-void fmDismissMenu()
+void fmCloseOverlay()
 {
-    if (fmMenuOpen != 0)
-    {
-        fmMenuOpen = 0; fmMenuDirty = 0; fmMenuArmed = -1;
-        quickMoveDirty = 0; nameEditQuickDirty = 0; dirty = 1;
-    }
+    if (fmOverlay != 0) { fmOverlay = 0; fmInvalidateAll(); }
+    fmPressed = -1;
 }
 
 void fmCancelMouse()
 {
-    fmMouseGesture = 0; fmMouseDownRow = -1; fmMouseLastRow = -1;
-    fmDismissMenu();
+    if (fmPressed >= 0) fmInvalidateWidget(fmPressed);
+    fmPressed = -1;
+    if (fmScrollDragging) { fmScrollDragging = 0; fmInvalidate(REG_LIST); }
+    if (fmSeekDragging) { fmSeekDragging = 0; fmInvalidate(REG_PLAYER); }
+    fmImageDragging = 0;
+    fmClickPos = -1;
+    if (fmOverlay == 1) fmCloseOverlay();
 }
 
 void fmResetMouse()
@@ -59,393 +52,287 @@ void fmResetMouse()
     fmMouseSuppressed = 0;
 }
 
-int fmSameText(char first[], char second[], int limit)
+int fmListPosAt(int x, int y)
 {
-    int i;
-    for (i = 0; i < limit; i = i + 1)
-    {
-        if (first[i] != second[i]) return 0;
-        if (first[i] == 0) return 1;
+    if (mode != 0 || fmOverlayOpen()) return -1;
+    if (!fmInside(x, y, LIST_X + 2, ROW_Y0, SB_X - LIST_X - 2, VISIBLE_ROWS * ROW_H)) return -1;
+    int pos = scrollTop + (y - ROW_Y0) / ROW_H;
+    return pos < fmEntryCount ? pos : -1;
+}
+
+int fmOnScrollbar(int x, int y)
+{
+    return mode == 0 && !fmOverlayOpen() && fmEntryCount > VISIBLE_ROWS &&
+           fmInside(x, y, SB_X, SB_Y, SB_W + 6, SB_H);
+}
+
+int fmOnSeekBar(int x, int y)
+{
+    return (mode == 0 || mode == 1) && !fmOverlayOpen() && audioLoaded != 0 && audioTotalFrames > 0u &&
+           fmInside(x, y, SEEK_X - 6, PLAYER_Y + 24, SEEK_W + 12, 20);
+}
+
+uint fmSeekFrameAt(int x)
+{
+    int offset = x - SEEK_X;
+    if (offset < 0) offset = 0;
+    if (offset > SEEK_W) offset = SEEK_W;
+    return (audioTotalFrames / (uint)SEEK_W) * (uint)offset +
+           ((audioTotalFrames % (uint)SEEK_W) * (uint)offset) / (uint)SEEK_W;
+}
+
+/* Hover tracking: repaint only what changes. */
+void fmUpdateHover(int x, int y)
+{
+    int widget = fmWidgetAt(x, y);
+    if (fmOverlay == 1 && widget >= 0 && wRegion[widget] != REG_OVERLAY) widget = -1;
+    int row = widget < 0 ? fmListPosAt(x, y) : -1;
+    int special = 0;
+    if (widget < 0 && row < 0) {
+        if (fmOnScrollbar(x, y)) special = 1;
+        else if (fmOnSeekBar(x, y)) special = 2;
     }
-    return 0;
-}
-
-int fmRowAt(int x, int y)
-{
-    int row;
-    if (fmInside(x, y, 17, LIST_Y - 1, 422, LIST_Y + VISIBLE_ROWS * ROW_H - 2) == 0) return -1;
-    if (cacheStart != scrollIndex) return -1;
-    row = (y - LIST_Y + 1) / ROW_H;
-    if (row < 0 || row >= VISIBLE_ROWS || cacheStatuses[row] == 0) return -1;
-    /* Truncated names cannot safely identify an entry for file operations. */
-    if (cacheStatuses[row] != 1) return -1;
-    return cacheStart + row;
-}
-
-void fmSelectMouseRow(int index)
-{
-    int old;
-    int allowQuick;
-    if (index < 0 || index == selectedIndex) return;
-    old = selectedIndex;
-    allowQuick = dirty == 0 && fmMenuOpen == 0;
-    selectedIndex = index; confirmDelete = 0;
-    if (statusCode == 3) statusCode = 0;
-    selectedInfoDirty = 1;
-    loadSelectedInfo();
-    quickMoveDirty = 0;
-    if (allowQuick != 0 && selectedInfoDirty == 0)
-    {
-        quickOldSlot = old - scrollIndex; quickNewSlot = index - scrollIndex;
-        quickMoveDirty = 1;
+    if (widget != fmHot) {
+        int old = fmHot;
+        fmHot = widget;
+        fmInvalidateWidget(old);
+        fmInvalidateWidget(widget);
     }
-    dirty = 1;
+    if (row != fmHotRow) {
+        fmInvalidateRowPos(fmHotRow);
+        fmInvalidateRowPos(row);
+        fmHotRow = row;
+    }
+    if (special != fmHotSpecial) {
+        if (special == 1 || fmHotSpecial == 1) fmRowMask = fmRowMask | 1u; /* repaints the scrollbar */
+        if (special == 2 || fmHotSpecial == 2) fmInvalidate(REG_PLAYER);
+        fmHotSpecial = special;
+    }
 }
 
-int fmMenuTargetValid()
+void fmScrollTo(int top)
 {
-    if (mode != 0 || activeStorage != fmMenuStorage ||
-        fmSameText(cwd, fmMenuDirectory, 96) == 0) return 0;
-    if (fmMenuTarget < 0) return 1;
-    if (selectedIndex != fmMenuTarget || getSelectedCachedEntry() == 0 || entryStatus != 1) return 0;
-    return entryType == fmMenuTargetKind && fmSameText(entryName, fmMenuName, 48) != 0;
+    int maximum = fmEntryCount - VISIBLE_ROWS;
+    if (maximum < 0) maximum = 0;
+    if (top > maximum) top = maximum;
+    if (top < 0) top = 0;
+    if (top == scrollTop) return;
+    scrollTop = top;
+    fmHotRow = -1;
+    fmInvalidate(REG_LIST);
 }
 
-void fmPlaceMenu(int x, int y)
+void fmScrollbarDrag(int y)
 {
-    fmMenuHeight = 25 + fmMenuCount * 15;
-    fmMenuX = x; fmMenuY = y;
-    if (fmMenuX + fmMenuWidth + 3 > SCREEN_W) fmMenuX = SCREEN_W - fmMenuWidth - 3;
-    if (fmMenuY + fmMenuHeight + 3 > SCREEN_H) fmMenuY = SCREEN_H - fmMenuHeight - 3;
-    if (fmMenuX < 2) fmMenuX = 2;
-    if (fmMenuY < 2) fmMenuY = 2;
-    fmMenuHover = -1; fmMenuArmed = -1;
-    fmMenuOpen = 1; fmMenuDirty = 1;
-    quickMoveDirty = 0; dirty = 1;
+    int range = fmEntryCount - VISIBLE_ROWS;
+    if (range <= 0) return;
+    int thumb = VISIBLE_ROWS * SB_H / fmEntryCount;
+    if (thumb < 24) thumb = 24;
+    int travel = SB_H - thumb;
+    int top = y - fmScrollGrab - SB_Y;
+    if (top < 0) top = 0;
+    if (top > travel) top = travel;
+    fmScrollTo(travel > 0 ? (top * range + travel / 2) / travel : 0);
 }
 
 void fmOpenContextMenu(int x, int y)
 {
-    int row;
-    if (mode != 0) return;
-    fmDismissMenu();
-    confirmDelete = 0;
-    if (statusCode == 3) statusCode = 0;
-    fmMouseLastRow = -1; fmMouseGesture = 0;
-    row = fmRowAt(x, y);
-    if (row >= 0) fmSelectMouseRow(row);
-    fmMenuTarget = row;
-    fmMenuStorage = activeStorage;
-    copyBuffer(fmMenuDirectory, cwd, 96);
-    clearChars(fmMenuName, 48);
+    if (mode != 0 || fmOverlayOpen()) return;
+    int pos = fmListPosAt(x, y);
     fmMenuCount = 0;
-    if (row >= 0 && getSelectedCachedEntry() != 0)
-    {
-        fmMenuTargetKind = entryType;
-        copyBuffer(fmMenuName, entryName, 48);
-        fmMenuActions[fmMenuCount] = 1; fmMenuCount = fmMenuCount + 1;
-        if (entryType != 1) { fmMenuActions[fmMenuCount] = 2; fmMenuCount = fmMenuCount + 1; }
-        fmMenuActions[fmMenuCount] = 3; fmMenuCount = fmMenuCount + 1;
-        fmMenuActions[fmMenuCount] = 4; fmMenuCount = fmMenuCount + 1;
+    if (pos >= 0) {
+        fmSelectPos(pos, 0);
+        fmMenuTarget = fmOrder[pos];
+        fmMenuActions[fmMenuCount++] = A_OPEN;
+        if (!(fmEntryInfo[fmMenuTarget] & FM_INFO_DIR)) fmMenuActions[fmMenuCount++] = A_EDIT;
+        fmMenuActions[fmMenuCount++] = A_CUT;
+        fmMenuActions[fmMenuCount++] = A_COPY;
+        if (fmClipValid) fmMenuActions[fmMenuCount++] = A_PASTE;
+        fmMenuActions[fmMenuCount++] = A_RENAME;
+        fmMenuActions[fmMenuCount++] = A_DELETE;
+    } else {
+        fmMenuTarget = -1;
+        if (fmClipValid) fmMenuActions[fmMenuCount++] = A_PASTE;
     }
-    fmMenuActions[fmMenuCount] = 5; fmMenuCount = fmMenuCount + 1;
-    fmMenuActions[fmMenuCount] = 6; fmMenuCount = fmMenuCount + 1;
-    fmMenuActions[fmMenuCount] = 7; fmMenuCount = fmMenuCount + 1;
-    fmMenuActions[fmMenuCount] = 8; fmMenuCount = fmMenuCount + 1;
-    fmMenuActions[fmMenuCount] = 9; fmMenuCount = fmMenuCount + 1;
-    fmPlaceMenu(x, y);
-}
-
-int fmMenuRowAt(int x, int y)
-{
-    int row;
-    if (fmInside(x, y, fmMenuX + 3, fmMenuY + 20,
-        fmMenuX + fmMenuWidth - 4, fmMenuY + 19 + fmMenuCount * 15) == 0) return -1;
-    row = (y - fmMenuY - 20) / 15;
-    if (row >= fmMenuCount) return -1;
-    return row;
-}
-
-void fmActivateMenu(int row)
-{
-    int action;
-    int x;
-    int y;
-    if (row < 0 || row >= fmMenuCount) return;
-    if (fmMenuTargetValid() == 0) { fmDismissMenu(); return; }
-    action = fmMenuActions[row]; x = fmMenuX; y = fmMenuY;
-    fmDismissMenu(); fmMouseGesture = 0; fmMouseLastRow = -1;
-    /* Mouse deletion always gets a separate target-bound confirmation menu. */
-    if (action == 4)
-    {
-        fmMenuActions[0] = 10; fmMenuActions[1] = 11; fmMenuCount = 2;
-        fmPlaceMenu(x, y); fmMenuHover = 1;
-        return;
+    fmMenuActions[fmMenuCount++] = A_NEW_FOLDER;
+    fmMenuActions[fmMenuCount++] = A_NEW_FILE;
+    fmMenuActions[fmMenuCount++] = A_REFRESH;
+    if (pos < 0) {
+        if (strLenLimit(cwd, 96) > 1) fmMenuActions[fmMenuCount++] = A_UP;
+        fmMenuActions[fmMenuCount++] = activeStorage == (uint)0 ? A_SD : A_FLASH;
     }
-    if (action == 1) openSelected();
-    else if (action == 2)
-    {
-        buildPathFromName(selectedPath, entryName, entryLen);
-        buildRelPathFromName(selectedRelPath, entryName, entryLen);
-        copyBuffer(fileViewName, entryName, 48);
-        viewOffset = 0; mode = 1; statusCode = 0; startFilePageLoad();
-    }
-    else if (action == 3) startRenameEdit();
-    else if (action == 5) startNameEdit(1);
-    else if (action == 6) startNameEdit(2);
-    else if (action == 7) { mountActiveStorage(); confirmDelete = 0; statusCode = 10; startRefresh(); }
-    else if (action == 8) { goParent(); startRefresh(); }
-    else if (action == 9) toggleStorage();
-    else if (action == 10) { confirmDelete = 1; deleteSelected(); }
-}
-
-int fmApplyMenuKeyboard()
-{
-    if (fmMenuOpen == 0) return 0;
-    if (fmMenuTargetValid() == 0) { fmDismissMenu(); clearHits(); return 1; }
-    if (hitBack != 0 || hitCancel != 0) fmDismissMenu();
-    else if (hitUp != 0 || hitDown != 0)
-    {
-        if (hitDown != 0) fmMenuHover = (fmMenuHover + 1) % fmMenuCount;
-        else if (fmMenuHover <= 0) fmMenuHover = fmMenuCount - 1;
-        else fmMenuHover = fmMenuHover - 1;
-        fmMenuDirty = 1;
-    }
-    else if (hitOpen != 0) fmActivateMenu(fmMenuHover);
-    else if (hitRefresh != 0 || hitStorage != 0 || hitDelete != 0 || hitRename != 0 || hitFile != 0 || hitDir != 0 || hitPageDown != 0 || hitPageUp != 0)
-        fmDismissMenu();
-    clearHits();
-    return 1;
-}
-
-void fmScrollBrowser(int delta)
-{
-    int old;
-    int slot;
-    int maximum;
-    if (entryCount <= VISIBLE_ROWS) return;
-    old = scrollIndex; slot = selectedIndex - old;
-    maximum = entryCount - VISIBLE_ROWS;
-    scrollIndex = scrollIndex + delta;
-    if (scrollIndex < 0) scrollIndex = 0;
-    if (scrollIndex > maximum) scrollIndex = maximum;
-    if (scrollIndex == old) return;
-    selectedIndex = scrollIndex + slot;
-    if (selectedIndex < scrollIndex) selectedIndex = scrollIndex;
-    if (selectedIndex >= scrollIndex + VISIBLE_ROWS) selectedIndex = scrollIndex + VISIBLE_ROWS - 1;
-    selectedInfoDirty = 1; confirmDelete = 0;
-    if (statusCode == 3) statusCode = 0;
-    quickMoveDirty = 0; dirty = 1;
-    requestVisibleCache();
-    fmMouseLastRow = -1;
-}
-
-void fmScrollbarTo(int y)
-{
-    int position;
-    int target;
-    int maximum;
-    if (entryCount <= VISIBLE_ROWS) return;
-    maximum = entryCount - VISIBLE_ROWS;
-    position = y - 99;
-    if (position < 0) position = 0;
-    if (position > 256) position = 256;
-    target = (maximum / 256) * position + ((maximum % 256) * position) / 256;
-    fmScrollBrowser(target - scrollIndex);
-}
-
-void fmMouseWheel(int wheel)
-{
-    int steps;
-    if (wheel > 8) wheel = 8;
-    if (wheel < -8) wheel = -8;
-    if (fmMenuOpen != 0)
-    {
-        if (fmMenuHover < 0) fmMenuHover = 0;
-        fmMenuHover = fmMenuHover - wheel;
-        if (fmMenuHover < 0) fmMenuHover = 0;
-        if (fmMenuHover >= fmMenuCount) fmMenuHover = fmMenuCount - 1;
-        fmMenuDirty = 1; return;
-    }
-    if (mode == 0) fmScrollBrowser(-wheel * 3);
-    else if (mode == 1)
-    {
-        if (wheel > 0) { hitUp = 1; steps = wheel; } else { hitDown = 1; steps = -wheel; }
-        while (steps > 0) { applyFileViewInput(); steps = steps - 1; }
-        clearHits();
-    }
-    else if (mode == 4 && imageCacheReady != 0)
-    {
-        if (wheel > 0) { hitZoomIn = 1; steps = wheel; } else { hitZoomOut = 1; steps = -wheel; }
-        while (steps > 0) { applyImageViewInput(); steps = steps - 1; }
-        clearHits();
-    }
-}
-
-void fmMouseImageDrag(int x, int y)
-{
-    int cx;
-    int cy;
-    if (imageScale < 1) return;
-    cx = imageCenterX; cy = imageCenterY;
-    imageCenterX = fmMouseCenterX - (x - fmMouseDownX) * 256 / imageScale;
-    imageCenterY = fmMouseCenterY - (y - fmMouseDownY) * 256 / imageScale;
-    clampImageView();
-    if (imageCenterX != cx || imageCenterY != cy)
-    {
-        imageLookupValid = 0; invalidateImageRowCaches(); dirty = 1;
-    }
+    int h = fmMenuCount * 24 + 8;
+    fmMenuX = x;
+    fmMenuY = y;
+    if (fmMenuX + 227 > 640) fmMenuX = 640 - 227;
+    if (fmMenuY + h + 3 > 480) fmMenuY = 480 - h - 3;
+    fmOverlay = 1;
+    fmHot = -1;
+    fmPressed = -1;
+    fmInvalidate(REG_OVERLAY);
 }
 
 void fmMouseBack()
 {
     fmCancelMouse();
     if (mode == 2) cancelNameEdit();
-    else if (mode == 0 || mode == 1 || mode == 4)
-    {
-        hitBack = 1;
-        if (mode == 0) applyBrowserInput();
-        else if (mode == 1) applyFileViewInput();
-        else applyImageViewInput();
-        clearHits();
-    }
+    else if (fmOverlay != 0) fmCloseOverlay();
+    else if (mode == 1 || mode == 4) fmActivate(A_BACK);
+    else if (mode == 0) fmActivate(A_UP);
 }
 
-void fmMouseLeftPress(int x, int y)
+void fmMouseLeftPress(int x, int y, uint timestamp)
 {
-    int row;
-    uint frame;
-    if (fmMenuOpen != 0)
-    {
-        row = fmMenuRowAt(x, y);
-        if (row < 0) fmDismissMenu();
-        else { fmMenuArmed = row; fmMouseGesture = 4; }
-        return; /* Dismissal never clicks through to the file underneath. */
-    }
-    fmMouseDownX = x; fmMouseDownY = y;
-    if (mode == 2)
-    {
-        if (fmInside(x, y, 82, 261, 187, 278) != 0) finishNameEdit();
-        else if (fmInside(x, y, 202, 261, 307, 278) != 0) cancelNameEdit();
+    int widget = fmWidgetAt(x, y);
+    if (fmOverlay == 1) {
+        if (widget >= 0 && wRegion[widget] == REG_OVERLAY) { fmPressed = widget; fmInvalidate(REG_OVERLAY); }
+        else fmCloseOverlay(); /* Dismissal never clicks through. */
         return;
     }
-    if (mode == 3) return;
-    if (fmInside(x, y, 20, 386, 47, 413) != 0) { toggleAudioPause(); return; }
-    if (audioLoaded != 0 && fmInside(x, y, 58, 400, 499, 415) != 0)
-    {
-        frame = (audioTotalFrames / (uint)440) * (uint)(x - 58) +
-            ((audioTotalFrames % (uint)440) * (uint)(x - 58)) / (uint)440;
-        audioSeekTo(frame); return;
+    if (widget >= 0) {
+        fmPressed = widget;
+        fmHot = widget;
+        fmInvalidateWidget(widget);
+        return;
     }
-    if (fmInside(x, y, 552, 10, 626, 27) != 0 && mode == 0) { fmMouseLastRow = -1; toggleStorage(); return; }
-    if (fmInside(x, y, 12, 46, 65, 68) != 0 && (mode == 0 || mode == 1)) { fmMouseBack(); return; }
-    if (mode == 0)
-    {
-        if (fmInside(x, y, 423, 98, 432, 356) != 0)
-        { fmMouseGesture = 2; fmScrollbarTo(y); return; }
-        row = fmRowAt(x, y);
-        if (row >= 0)
-        {
-            fmSelectMouseRow(row); fmMouseDownRow = row; fmMouseGesture = 1;
+    if (fmOverlayOpen()) return;
+    int pos = fmListPosAt(x, y);
+    if (pos >= 0) {
+        int dx = x - fmClickX;
+        int dy = y - fmClickY;
+        if (pos == fmClickPos && timestamp - fmClickTime <= 400000u && dx >= -4 && dx <= 4 && dy >= -4 && dy <= 4) {
+            fmClickPos = -1;
+            fmSelectPos(pos, 0);
+            fmActivate(A_OPEN);
+        } else {
+            fmClickPos = pos; fmClickTime = timestamp; fmClickX = x; fmClickY = y;
+            fmSelectPos(pos, 0);
         }
-        else fmMouseLastRow = -1;
+        return;
     }
-    else if (mode == 4 && imageCacheReady != 0 && fmInside(x, y, 0, IMAGE_TOP, 639, IMAGE_TOP + IMAGE_HEIGHT - 1) != 0)
-    {
-        fmMouseGesture = 3; fmMouseCenterX = imageCenterX; fmMouseCenterY = imageCenterY;
+    fmClickPos = -1;
+    if (fmOnScrollbar(x, y)) {
+        int range = fmEntryCount - VISIBLE_ROWS;
+        int thumb = VISIBLE_ROWS * SB_H / fmEntryCount;
+        if (thumb < 24) thumb = 24;
+        int top = SB_Y + (SB_H - thumb) * scrollTop / range;
+        if (y < top) fmScrollTo(scrollTop - VISIBLE_ROWS);
+        else if (y >= top + thumb) fmScrollTo(scrollTop + VISIBLE_ROWS);
+        else { fmScrollDragging = 1; fmScrollGrab = y - top; fmRowMask = fmRowMask | 1u; }
+        return;
+    }
+    if (fmOnSeekBar(x, y)) {
+        fmSeekDragging = 1;
+        fmSeekPreview = fmSeekFrameAt(x);
+        fmInvalidate(REG_PLAYER);
+        return;
+    }
+    if (mode == 1) { fmEdClick(x, y); return; }
+    if (mode == 4 && imageCacheReady != 0 && y >= IMAGE_TOP && y < IMAGE_TOP + IMAGE_HEIGHT) {
+        fmImageDragging = 1;
+        fmDragX = x; fmDragY = y;
+        fmDragCenterX = imageCenterX; fmDragCenterY = imageCenterY;
     }
 }
 
-void fmMouseLeftRelease(int x, int y, uint timestamp)
+void fmMouseDrag(int x, int y)
 {
-    int row;
-    int dx;
-    int dy;
-    if (fmMouseGesture == 3) fmMouseImageDrag(x, y);
-    if (fmMouseGesture == 2) fmScrollbarTo(y);
-    if (fmMouseGesture == 4)
-    {
-        row = fmMenuRowAt(x, y);
-        if (row >= 0 && row == fmMenuArmed) fmActivateMenu(row);
-        fmMenuArmed = -1;
+    if (fmScrollDragging) fmScrollbarDrag(y);
+    else if (fmSeekDragging) {
+        uint frame = fmSeekFrameAt(x);
+        if (fmSeekX(frame) != fmSeekX(fmSeekPreview)) fmInvalidate(REG_PLAYER);
+        fmSeekPreview = frame;
+    } else if (fmImageDragging && imageScale > 0) {
+        int cx = imageCenterX;
+        int cy = imageCenterY;
+        imageCenterX = fmDragCenterX - (x - fmDragX) * 256 / imageScale;
+        imageCenterY = fmDragCenterY - (y - fmDragY) * 256 / imageScale;
+        clampImageView();
+        if (imageCenterX != cx || imageCenterY != cy) dirty = 1;
     }
-    else if (fmMouseGesture == 1 && mode == 0)
-    {
-        row = fmRowAt(x, y);
-        dx = x - fmMouseDownX; dy = y - fmMouseDownY;
-        if (row == fmMouseDownRow && row >= 0 && dx >= -4 && dx <= 4 && dy >= -4 && dy <= 4)
-        {
-            dx = x - fmMouseLastX; dy = y - fmMouseLastY;
-            if (fmMouseLastRow == row && timestamp - fmMouseLastTime <= (uint)400000 && dx >= -4 && dx <= 4 && dy >= -4 && dy <= 4)
-            {
-                fmMouseLastRow = -1; openSelected();
-            }
-            else
-            {
-                fmMouseLastRow = row; fmMouseLastX = x; fmMouseLastY = y; fmMouseLastTime = timestamp;
-            }
-        }
-        else fmMouseLastRow = -1;
+}
+
+void fmMouseLeftRelease(int x, int y)
+{
+    fmMouseDrag(x, y);
+    if (fmScrollDragging) { fmScrollDragging = 0; fmRowMask = fmRowMask | 1u; }
+    if (fmSeekDragging) {
+        fmSeekDragging = 0;
+        audioSeekTo(fmSeekPreview);
+        fmInvalidate(REG_PLAYER);
     }
-    fmMouseGesture = 0;
+    fmImageDragging = 0;
+    if (fmPressed >= 0) {
+        int pressed = fmPressed;
+        fmPressed = -1;
+        fmInvalidateWidget(pressed);
+        if (fmWidgetAt(x, y) == pressed) fmActivate(wAction[pressed]);
+    }
+}
+
+void fmMouseWheel(int wheel)
+{
+    if (wheel > 8) wheel = 8;
+    if (wheel < -8) wheel = -8;
+    if (fmOverlayOpen()) return;
+    if (mode == 0) fmScrollTo(scrollTop - wheel * 3);
+    else if (mode == 1) fmEdWheel(wheel);
+    else if (mode == 4 && imageCacheReady != 0) {
+        int steps = wheel > 0 ? wheel : -wheel;
+        while (steps > 0) { fmActivate(wheel > 0 ? A_ZOOM_IN : A_ZOOM_OUT); steps = steps - 1; }
+    }
 }
 
 void fmUpdateMouse()
 {
-    int count;
-    int row;
-    uint presses;
-    uint releases;
-    if (fmMenuOpen != 0 && fmMenuTargetValid() == 0) fmDismissMenu();
-    if (fmMouseNeedsInit != 0)
-    {
+    if (fmMouseNeedsInit != 0) {
         narm_mouse_set_relative_mode(0);
         narm_mouse_set_cursor_visible(1);
         fmMouseNeedsInit = 0;
     }
     if (narm_mouse_get_state(&fmMouseState) < 0 ||
-        (fmMouseState.flags & (NARM_MOUSE_CONNECTED | NARM_MOUSE_FOCUSED)) != (NARM_MOUSE_CONNECTED | NARM_MOUSE_FOCUSED))
-    { fmCancelMouse(); return; }
-    count = 0;
-    while (count < 32 && narm_mouse_poll_event(&fmMouseEvent) == 1)
-    {
+        (fmMouseState.flags & (NARM_MOUSE_CONNECTED | NARM_MOUSE_FOCUSED)) != (NARM_MOUSE_CONNECTED | NARM_MOUSE_FOCUSED)) {
+        fmCancelMouse();
+        return;
+    }
+    int count = 0;
+    int moved = 0;
+    while (count < 32 && narm_mouse_poll_event(&fmMouseEvent) == 1) {
         count = count + 1;
-        if ((fmMouseEvent.type & (NARM_MOUSE_EVENT_RESYNC | NARM_MOUSE_EVENT_DISCONNECT | NARM_MOUSE_EVENT_CONNECT)) != 0)
-        { fmCancelMouse(); fmMouseSuppressed = fmMouseEvent.buttons; continue; }
-        if (fmMouseEvent.x < 0 || fmMouseEvent.x >= SCREEN_W || fmMouseEvent.y < 0 || fmMouseEvent.y >= SCREEN_H) { fmCancelMouse(); continue; }
+        uint type = fmMouseEvent.type;
+        int x = fmMouseEvent.x;
+        int y = fmMouseEvent.y;
+        if ((type & (NARM_MOUSE_EVENT_RESYNC | NARM_MOUSE_EVENT_DISCONNECT | NARM_MOUSE_EVENT_CONNECT)) != 0) {
+            fmCancelMouse();
+            fmMouseSuppressed = fmMouseEvent.buttons;
+            continue;
+        }
+        if (x < 0 || x >= SCREEN_W || y < 0 || y >= SCREEN_H) { fmCancelMouse(); continue; }
         fmMouseSuppressed = fmMouseSuppressed & fmMouseEvent.buttons;
-        presses = fmMouseEvent.changed_buttons & fmMouseEvent.buttons & ~fmMouseSuppressed;
-        releases = fmMouseEvent.changed_buttons & ~fmMouseEvent.buttons;
-        if ((fmMouseEvent.type & NARM_MOUSE_EVENT_PRESS) != 0 && (presses & NARM_MOUSE_BUTTON_BACK) != 0)
-        { fmMouseBack(); continue; }
-        if ((fmMouseEvent.type & NARM_MOUSE_EVENT_PRESS) != 0 && (presses & NARM_MOUSE_BUTTON_RIGHT) != 0)
-        { fmOpenContextMenu(fmMouseEvent.x, fmMouseEvent.y); continue; }
-        if (fmMenuOpen != 0 && (fmMouseEvent.type & NARM_MOUSE_EVENT_MOVE) != 0)
-        {
-            row = fmMenuRowAt(fmMouseEvent.x, fmMouseEvent.y);
-            if (row != fmMenuHover) { fmMenuHover = row; fmMenuDirty = 1; }
+        uint presses = fmMouseEvent.changed_buttons & fmMouseEvent.buttons & ~fmMouseSuppressed;
+        uint releases = fmMouseEvent.changed_buttons & ~fmMouseEvent.buttons;
+        if ((type & NARM_MOUSE_EVENT_PRESS) && (presses & NARM_MOUSE_BUTTON_BACK)) { fmMouseBack(); continue; }
+        if ((type & NARM_MOUSE_EVENT_PRESS) && (presses & NARM_MOUSE_BUTTON_RIGHT)) {
+            if (fmOverlay == 1) fmCloseOverlay();
+            else fmOpenContextMenu(x, y);
+            continue;
         }
-        if ((fmMouseEvent.type & NARM_MOUSE_EVENT_PRESS) != 0 && (presses & NARM_MOUSE_BUTTON_LEFT) != 0)
-            fmMouseLeftPress(fmMouseEvent.x, fmMouseEvent.y);
-        if ((fmMouseEvent.type & NARM_MOUSE_EVENT_MOVE) != 0 && (fmMouseEvent.buttons & NARM_MOUSE_BUTTON_LEFT) != 0)
-        {
-            if (fmMouseGesture == 1 &&
-                (fmMouseEvent.x < fmMouseDownX - 4 || fmMouseEvent.x > fmMouseDownX + 4 ||
-                 fmMouseEvent.y < fmMouseDownY - 4 || fmMouseEvent.y > fmMouseDownY + 4))
-            { fmMouseDownRow = -1; fmMouseLastRow = -1; }
-            if (fmMouseGesture == 2) fmScrollbarTo(fmMouseEvent.y);
-            else if (fmMouseGesture == 3) fmMouseImageDrag(fmMouseEvent.x, fmMouseEvent.y);
+        if (type & NARM_MOUSE_EVENT_MOVE) {
+            moved = 1;
+            if (fmMouseEvent.buttons & NARM_MOUSE_BUTTON_LEFT) fmMouseDrag(x, y);
         }
-        if ((fmMouseEvent.type & NARM_MOUSE_EVENT_RELEASE) != 0 && (releases & NARM_MOUSE_BUTTON_LEFT) != 0)
-            fmMouseLeftRelease(fmMouseEvent.x, fmMouseEvent.y, fmMouseEvent.timestamp_us);
-        if ((fmMouseEvent.type & NARM_MOUSE_EVENT_WHEEL) != 0)
-        {
-            if (fmMouseGesture != 0) fmMouseGesture = 0;
-            fmMouseWheel(fmMouseEvent.wheel);
-        }
+        if ((type & NARM_MOUSE_EVENT_PRESS) && (presses & NARM_MOUSE_BUTTON_LEFT))
+            fmMouseLeftPress(x, y, fmMouseEvent.timestamp_us);
+        if ((type & NARM_MOUSE_EVENT_RELEASE) && (releases & NARM_MOUSE_BUTTON_LEFT))
+            fmMouseLeftRelease(x, y);
+        if (type & NARM_MOUSE_EVENT_WHEEL) fmMouseWheel(fmMouseEvent.wheel);
         if (narm_has_focus() == 0) { fmResetMouse(); return; }
     }
-    /* A RESYNC may omit a release; never leave a phantom drag or menu press. */
-    if (fmMouseGesture != 0 && (fmMouseState.buttons & NARM_MOUSE_BUTTON_LEFT) == 0 && count == 0)
-    { fmMouseGesture = 0; fmMenuArmed = -1; }
+    /* Hover follows the pointer even when no event moved it (e.g. after a
+       scroll changed what is under it). */
+    if (count > 0 || moved) fmUpdateHover(fmMouseState.x, fmMouseState.y);
+    /* A RESYNC may omit a release; never leave a phantom drag or press. */
+    if ((fmMouseState.buttons & NARM_MOUSE_BUTTON_LEFT) == 0 && count == 0 &&
+        (fmPressed >= 0 || fmScrollDragging || fmSeekDragging || fmImageDragging))
+        fmCancelMouse();
 }

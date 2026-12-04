@@ -1,0 +1,226 @@
+#ifndef CS_CONFIG_TCH
+#define CS_CONFIG_TCH
+
+// cs_config.tch - DRIVE LAB's saved settings as text: one name=value per
+// line, # starts a comment. Pure functions; car_sim.tc reads and writes the
+// file (car_sim.cfg beside the program).
+//
+// The settings are the menu's rows plus the 30 FPS lock:
+//   car1.mass=1250        a number, as the menu shows it
+//   car1.abs=0            a switch: 0 or 1
+//   car1.drive=2          a choice: its place, counted from 0
+//   car1.paint=CC1A12     red, green, blue in hex
+//   controls.throttle=26  a key or button (cs_controls.tch), in decimal
+// A line that is not understood is ignored and leaves its setting alone; a
+// number out of range is brought into it.
+
+#define CS_CONFIG_CAP 4096
+
+// ---- Names ------------------------------------------------------------------------------
+
+#define CS_CFG_PAINT CS_VROW_PAINT      // VEHICLES: the last saved row
+
+const char *cs_cfg_section(int tab, int car) {
+    if (tab == CS_TAB_VEHICLES) return car == 0 ? "car1." : "car2.";
+    if (tab == CS_TAB_PHYSICS) return "physics.";
+    if (tab == CS_TAB_GRAPHICS) return "graphics.";
+    return tab == CS_TAB_AUDIO ? "audio." : "controls.";
+}
+
+const char *cs_cfg_name(int tab, int row) {
+    if (tab == CS_TAB_VEHICLES) {
+        switch (row) {
+        case 0: return "ride_height";
+        case 1: return "spring_front";
+        case 2: return "spring_rear";
+        case 3: return "damping";
+        case 4: return "anti_roll_front";
+        case 5: return "anti_roll_rear";
+        case 6: return "torque";
+        case 7: return "redline";
+        case 8: return "final_drive";
+        case 9: return "brakes";
+        case 10: return "brake_bias";
+        case 11: return "grip";
+        case 12: return "mass";
+        case 13: return "steering_lock";
+        case 14: return "abs";
+        case 15: return "traction_control";
+        case 16: return "lsd";
+        case 17: return "drive";
+        }
+        return "paint";
+    }
+    if (tab == CS_TAB_PHYSICS) return row == 0 ? "wheel_contact" : "step";
+    if (tab == CS_TAB_AUDIO) return row == 0 ? "master" : row == 1 ? "engine" : "effects";
+    if (tab == CS_TAB_CONTROLS) return row < CS_ACTIONS ? cs_act_key(row) : "sensitivity";
+    switch (row) {
+    case 0: return "map_detail";
+    case 1: return "draw_distance";
+    case 2: return "your_car";
+    case 3: return "other_cars";
+    case 4: return "car_detail";
+    case 5: return "shadows";
+    }
+    return "checker";
+}
+
+int cs_cfg_rows(int tab) {
+    return tab == CS_TAB_VEHICLES ? CS_CFG_PAINT + 1 : cs_tab_rows(tab);
+}
+
+// ---- Writing -----------------------------------------------------------------------------
+
+char *csCfgOut;
+int csCfgLength;
+
+void cs_cfg_char(int c) {
+    if (csCfgLength < CS_CONFIG_CAP) csCfgOut[csCfgLength++] = (char)c;
+}
+
+void cs_cfg_text(const char *t) {
+    for (int i = 0; t[i]; ++i) cs_cfg_char(t[i]);
+}
+
+// value / 10^decimals.
+void cs_cfg_number(int value, int decimals) {
+    char digits[16];
+    int n = 0;
+    if (value < 0) { cs_cfg_char('-'); value = -value; }
+    do { digits[n++] = (char)('0' + value % 10); value /= 10; } while (value || n <= decimals);
+    while (n) {
+        if (n == decimals) cs_cfg_char('.');
+        cs_cfg_char(digits[--n]);
+    }
+}
+
+void cs_cfg_hex(uint byte) {
+    for (int i = 0; i < 2; ++i) {
+        uint d = i == 0 ? (byte >> 4) & 15u : byte & 15u;
+        cs_cfg_char((int)(d < 10u ? '0' + d : 'A' + d - 10u));
+    }
+}
+
+// All settings, into out (CS_CONFIG_CAP bytes). Returns the length.
+int cs_config_write(char *out) {
+    csCfgOut = out;
+    csCfgLength = 0;
+    cs_cfg_text("# DRIVE LAB settings. Delete a line to get its default back.\n");
+    for (int tab = 0; tab < CS_TABS; ++tab) {
+        for (int car = 0; car < (tab == CS_TAB_VEHICLES ? CS_CARS : 1); ++car) {
+            for (int row = 0; row < cs_cfg_rows(tab); ++row) {
+                cs_cfg_text(cs_cfg_section(tab, car));
+                cs_cfg_text(cs_cfg_name(tab, row));
+                cs_cfg_char('=');
+                if (tab == CS_TAB_VEHICLES && row == CS_CFG_PAINT) {
+                    uint paint = csCars[car].paint;
+                    cs_cfg_hex(paint);
+                    cs_cfg_hex(paint >> 8);
+                    cs_cfg_hex(paint >> 16);
+                } else {
+                    int decimals = cs_row_decimals(tab, row);
+                    cs_cfg_number(cs_round(cs_row_get(tab, row, car, 0) * (decimals == 2 ? 100.0f : 1.0f)), decimals);
+                }
+                cs_cfg_char('\n');
+            }
+        }
+    }
+    cs_cfg_text("drive.lock30=");
+    cs_cfg_number(csLock30 != 0, 0);
+    cs_cfg_char('\n');
+    return csCfgLength;
+}
+
+// ---- Reading -----------------------------------------------------------------------------
+
+// Whether text (n characters) is a followed by b.
+int cs_cfg_is(const char *text, int n, const char *a, const char *b) {
+    int i = 0, k = 0;
+    while (a[k]) { if (i >= n || text[i] != a[k]) return 0; ++i; ++k; }
+    k = 0;
+    while (b[k]) { if (i >= n || text[i] != b[k]) return 0; ++i; ++k; }
+    return i == n;
+}
+
+// A decimal number of at most 9 digits. Returns 0 when it is not one.
+int cs_cfg_parse(const char *t, int n, float *out) {
+    int i = 0, digits = 0, point = 0;
+    float v = 0.0f, scale = 1.0f;
+    if (n > 0 && t[0] == '-') i = 1;
+    for (; i < n; ++i) {
+        if (t[i] == '.' && !point) { point = 1; continue; }
+        if (t[i] < '0' || t[i] > '9' || ++digits > 9) return 0;
+        v = v * 10.0f + (float)(t[i] - '0');
+        if (point) scale *= 10.0f;
+    }
+    if (!digits) return 0;
+    *out = (t[0] == '-' ? -v : v) / scale;
+    return 1;
+}
+
+int cs_cfg_hex_digit(int c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+// RRGGBB in hex. Returns 0 when it is not that.
+int cs_cfg_paint(const char *t, int n, uint *out) {
+    uint v = 0;
+    if (n != 6) return 0;
+    for (int i = 0; i < 6; ++i) {
+        int d = cs_cfg_hex_digit(t[i]);
+        if (d < 0) return 0;
+        v = v << 4 | (uint)d;
+    }
+    *out = (v >> 16 & 255u) | (v & 0xff00u) | (v & 255u) << 16;
+    return 1;
+}
+
+// Applies one setting: its name (n characters) and its value (m characters).
+void cs_cfg_apply(const char *name, int n, const char *value, int m) {
+    float v;
+    int number = cs_cfg_parse(value, m, &v);
+    if (cs_cfg_is(name, n, "drive.lock30", "")) {
+        if (number) csLock30 = v != 0.0f;
+        return;
+    }
+    for (int tab = 0; tab < CS_TABS; ++tab) {
+        for (int car = 0; car < (tab == CS_TAB_VEHICLES ? CS_CARS : 1); ++car) {
+            for (int row = 0; row < cs_cfg_rows(tab); ++row) {
+                if (!cs_cfg_is(name, n, cs_cfg_section(tab, car), cs_cfg_name(tab, row))) continue;
+                uint paint;
+                if (tab == CS_TAB_VEHICLES && row == CS_CFG_PAINT) {
+                    if (cs_cfg_paint(value, m, &paint)) csCars[car].paint = paint;
+                } else if (number) {
+                    cs_row_set(tab, row, car, 0, v);
+                }
+                return;
+            }
+        }
+    }
+}
+
+int cs_cfg_blank(int c) { return c == ' ' || c == '\t' || c == '\r'; }
+
+// Applies every line of text (length bytes) that is understood.
+void cs_config_read(const char *text, int length) {
+    int at = 0;
+    while (at < length) {
+        int end = at;
+        while (end < length && text[end] != '\n') ++end;
+        int a = at, b = end, eq;
+        at = end + 1;
+        while (a < b && cs_cfg_blank(text[a])) ++a;
+        while (b > a && cs_cfg_blank(text[b - 1])) --b;
+        for (eq = a; eq < b && text[eq] != '='; ++eq) {}
+        if (eq == b || text[a] == '#') continue;
+        int n = eq, v = eq + 1;
+        while (n > a && cs_cfg_blank(text[n - 1])) --n;
+        while (v < b && cs_cfg_blank(text[v])) ++v;
+        cs_cfg_apply(&text[a], n - a, &text[v], b - v);
+    }
+}
+
+#endif
