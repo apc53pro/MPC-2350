@@ -9,7 +9,6 @@ static NativeContextV1 context = {};
 static MouseInputState input;
 alignas(4) static uint8_t output[128];
 static bool valid_native_context(NativeContextV1 *ctx) { return ctx == &context; }
-static void abort_if_stop_requested(NativeContextV1 *) {}
 static bool has_capability(NativeContextV1 *ctx, uint64_t cap)
 { return (ctx->granted_capabilities_low & cap) != 0; }
 static bool native_pointer_valid(NativeContextV1 *ctx, const void *ptr, uint32_t bytes)

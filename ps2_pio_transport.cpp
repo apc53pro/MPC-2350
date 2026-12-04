@@ -42,7 +42,7 @@ inline void release_line(uint8_t pin) {
   gpio_set_dir(pin, GPIO_IN);
 }
 
-void reset_receiver(Port &port) {
+void __not_in_flash_func(reset_receiver)(Port &port) {
   pio_sm_set_enabled(kPio, port.sm, false);
   pio_sm_clear_fifos(kPio, port.sm);
   pio_sm_restart(kPio, port.sm);
@@ -50,11 +50,11 @@ void reset_receiver(Port &port) {
   kPio->fdebug = rx_stall_mask(port);
 }
 
-void receive_error(Port &port) {
+void __not_in_flash_func(receive_error)(Port &port) {
   if (port.receive) port.receive(0, false, false);
 }
 
-void start_recovery(Port &port) {
+void __not_in_flash_func(start_recovery)(Port &port) {
   // Do not spin in the IRQ: hold clock low now and release it from the poll
   // after a complete host-inhibit interval. This also aborts a partial byte.
   drive_low(port.clock);
@@ -64,7 +64,8 @@ void start_recovery(Port &port) {
   receive_error(port);
 }
 
-void drain_port(Port &port) {
+// Called by receive_irq and every ps2_pio_poll(): kept in SRAM with them.
+void __not_in_flash_func(drain_port)(Port &port) {
   if (port.transmitting || port.recovering) return;
   if (kPio->fdebug & rx_stall_mask(port)) {
     // PUSH stalled with a full FIFO. The device may have transmitted while
@@ -128,10 +129,22 @@ bool ps2_pio_begin(uint8_t keyboard_clock, uint8_t keyboard_data,
   if (get_core_num() != 1u) return false;
   if (ready) return true;
   const uint8_t pins[] = {keyboard_clock, keyboard_data, mouse_clock, mouse_data};
+  uint8_t lowest = pins[0], highest = pins[0];
   for (uint i = 0; i < 4; ++i) {
-    if (pins[i] >= 32u) return false;
     for (uint j = 0; j < i; ++j) if (pins[i] == pins[j]) return false;
+    if (pins[i] < lowest) lowest = pins[i];
+    if (pins[i] > highest) highest = pins[i];
   }
+  // Both ports share PIO1, which sees one 32-GPIO window: 0..31 or (RP2350B)
+  // 16..47. All four PS/2 pins must fit in the same window.
+#if PICO_PIO_USE_GPIO_BASE
+  if (highest >= NUM_BANK0_GPIOS) return false;
+  const uint gpio_base = highest < 32u ? 0u : 16u;
+  if (lowest < gpio_base || pio_set_gpio_base(kPio, gpio_base) != 0) return false;
+#else
+  (void)lowest;
+  if (highest >= 32u) return false;
+#endif
   if (!pio_can_add_program(kPio, &ps2_rx_program)) return false;
   const int keyboard_sm = pio_claim_unused_sm(kPio, false);
   if (keyboard_sm < 0) return false;
@@ -156,7 +169,7 @@ bool ps2_pio_begin(uint8_t keyboard_clock, uint8_t keyboard_data,
   return true;
 }
 
-void ps2_pio_poll() {
+void __not_in_flash_func(ps2_pio_poll)() {
   if (!ready || flash_paused || get_core_num() != 1u) return;
   const uint32_t irq_state = save_and_disable_interrupts();
   for (Port &port : ports) {

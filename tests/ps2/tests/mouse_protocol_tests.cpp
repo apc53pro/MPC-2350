@@ -37,19 +37,21 @@ int main()
   assert(packet(decoder, state, 0x18, 1, 0));
   assert(state.x == 0 && state.y == 479);
 
-  // Overflow preserves direction at the signed limit. The other axis
-  // continues to report its full movement and button changes are retained.
+  // Overflow flags must not manufacture large jumps from small deltas.
+  // The other axis and button changes are still reported.
   state.x = 20; state.y = 30;
-  assert(packet(decoder, state, 0x4d, 100, 5));
-  assert(state.x == 275 && state.y == 25 && state.buttons == 5);
-  assert(packet(decoder, state, 0xa8, 5, 100));
-  assert(state.x == 280 && state.y == 281 && state.buttons == 0);
+  assert(packet(decoder, state, 0x4d, 1, 5));
+  assert(state.x == 21 && state.y == 25 && state.buttons == 5);
+  assert(packet(decoder, state, 0xa8, 5, 255));
+  assert(state.x == 26 && state.y == 26 && state.buttons == 0);
+  assert(packet(decoder, state, 0xf8, 0, 0));
+  assert(state.x == 26 && state.y == 26);
 
   // A missing Y byte used to make the next header produce a 248-pixel jump.
   assert(!decoder.feed(0x38, true, state));
   assert(!decoder.feed(0xff, false, state));
   assert(packet(decoder, state, 0x08, 1, 2));
-  assert(state.x == 281 && state.y == 279);
+  assert(state.x == 27 && state.y == 24);
 
   // Four-byte formats follow the negotiated device ID.
   decoder.set_device_id(3);

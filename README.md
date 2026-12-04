@@ -5,27 +5,35 @@ graphics commands from focused NARM applications. It outputs HDMI at
 640×480/60, with the FPGA image's
 50.4 MHz core/SDRAM clock and 25.2 MHz pixel clock. On 2026-11-07 the user
 reported the terminal running on HDMI.
-PS/2 terminal input, command history and scrolling remain. The terminal mouse
+PS/2 terminal input and scrolling remain. The terminal mouse
 pointer uses GPU copies of opaque spans from a small RGB565 arrow asset.
 Moving or hiding it redraws the glyphs under its old footprint.
 
 VGA scanout, its three PIO programs and DMA channels, both RP pixel buffers,
 half-resolution/depth/stamp buffers, CPU 2D/3D rasterizers and pixel cursor/overlay
-compositors have been removed. The small terminal character grid is retained;
-the general terminal allocation arena is 64 KiB and contains no graphics partitions.
+compositors have been removed. The small terminal character grid is retained.
+The old terminal partition allocator (MALLOC, SYS_MEM) has been removed as well.
 
 `gpu_display.cpp` uses one PIO2 state machine with GPIO base 16 for byte
 transfers in both directions. PIO clocks HCLK, drives the bus strobes and
 data direction, and samples WREADY before a write edge and RVALID with the
 read byte. Read and write retries take 12 state-machine cycles per HCLK
-period. Set `kHostClockHz` in `gpu_display.cpp` to the desired burst rate
-in Hz. It defaults to **250 kHz**. The driver computes the PIO divider
-from the RP system clock and rounds to a rate at or below the target.
+period. The boot setting is **21.5 MHz requested**. The driver computes the PIO
+divider from the RP system clock and rounds to a rate at or below the target.
+After the terminal is ready, enter `GPU_CLOCK 20000000` over USB serial to test
+the lower rate. The command reinitializes the GPU at the requested rate and
+checks the first terminal swap. On failure it restores the previous setting
+and reinitializes the display. The trial lasts until the next RP2350 restart.
 HCLK pauses between byte transactions. Core 0 encodes packets and
 exchanges commands and completion words through the PIO FIFOs with a 250 ms
-byte deadline. PS/2 remains on PIO1.
+byte deadline. Packet bytes (headers and payloads, including `WRITE_HEAP`)
+are pipelined: up to eight data-register writes are in flight, and PIO still
+samples WREADY before every write edge. The deadline then runs from the last
+completed byte. Address-select writes and all reads stay one transaction per
+CPU round trip. The pipelined path has not yet been run on the board.
+PS/2 remains on PIO1.
 `nano_gpu.cpp` checks
-the N20K-SYS-0.2 capabilities and replies, uploads the font once as a 64 KiB
+the N20K-SYS-0.3 capabilities and replies, uploads the font once as a 64 KiB
 RGB565 heap texture, and uses GPU `COPY_RECT`, `FENCE` and `PRESENT` commands.
 Startup keeps GPU_RESET_N LOW and data released for **1000 ms** before clocking
 the reset/release sequence, allowing for flash configuration. It then reads the
@@ -41,7 +49,10 @@ already holds, or it first copies the front buffer, shifted up by whole text
 rows for a scroll, and then draws the rest. It then fences and waits for the
 vertical-blank presentation reply. With the pointer hidden, a one-line
 scroll typically needs one copy plus the new line of glyphs. An unchanged
-terminal emits no packets.
+terminal emits no packets. The top-right FPS badge samples confirmed
+presentations over intervals of at least one second. It excludes swaps made
+solely to update the badge. The badge occupies the last six cells of the top row.
+`GPU_STATUS` reports the same FPS metric over USB serial during NARM rendering.
 
 ## NARM graphics
 
@@ -59,6 +70,168 @@ per iteration and queue a completed frame with `narm_gpu_try_present()`.
 Application allocations start at `0x280000`. The firmware reserves the
 lower heap area for terminal assets. Programs share the application heap
 and must manage allocation and content across focus changes.
+
+### Built-in GPU apps
+
+`data/` contains updated NARM images for `CALC`, `FILEMGR`, `MMBASIC` and
+the mouse test. Copy those images to the RP2350 flash filesystem to use them.
+`programs/demo_3d_engine6.narm` is the rotating Gouraud-shaded icosahedron.
+Select it from SD and run it. Use W/S, A/D and Q/E to spin it, Space to stop,
+R to reset and Esc to exit.
+
+Build the suite with the [GPU-enabled NARMCC](NARM_GPU.md):
+
+```powershell
+./programs/build_gpu_suite.ps1 -Compiler <path-to-gpu-enabled-narmcc.exe>
+```
+
+The apps batch GPU rectangles, lines, triangles and keyed text sprites.
+Glyphs and cursor sprites stay in VRAM across redraws. File Manager's pan and
+zoom use resident RGB565 tiles and upload missing tiles as needed.
+The icosahedron uses CPU transforms and GPU depth testing and Gouraud shading.
+
+### Program isolation (MPU)
+
+NARM programs run **unprivileged** (CONTROL.nPRIV) on Core 0, confined by the
+Cortex-M33 MPU (`native_mpu.cpp`). Only the running program's regions are
+loaded: its text and fast text (read + execute), data, fast data and stack
+(read/write, never execute), a read-only context page (`NativeContextV1` plus
+its API tables) and the shared gate page. Firmware RAM and flash, other
+programs, the bootrom, every peripheral, SIO and DMA are outside those regions
+and fault. The private peripheral bus (SCB, MPU, NVIC) is privileged-only in
+hardware, and `cpsid`/`msr` are ignored at unprivileged level. The GPIO (CP0),
+double (CP4) and redundancy (CP7) coprocessors are restricted to privileged
+code, since CP0 can drive pins without using the bus.
+
+API function pointers handed to a program point at `svc` stubs in the gate
+page. The SVC switches back to the scheduler, which runs the service on the
+firmware stack and resumes the program. An SVC from anywhere but the gate
+terminates the program. The whole round trip runs from SRAM: the gate page,
+the SVC/PendSV/HardFault handlers (`.time_critical.narm_trampoline`),
+`run_slice` and `dispatch_service`. It runs twice per API call, and a
+program's PSRAM code would otherwise keep evicting it from the XIP cache. Before reading or writing a program buffer, a service
+checks the range with the `TTT` instruction. It only touches memory the MPU
+would let the program touch itself.
+
+A fault taken from unprivileged code returns to the scheduler. It prints
+`NARM FAULT PID=... CAUSE=... PC=... CFSR=...` on USB serial and a
+`CRASHED:` line on the terminal, then ends only that program with
+`NARM_EXIT_FAULT` (-258). PendSV can preempt any program instruction, so a hung
+loop cannot stall the OS. Faults in firmware code still reach the original
+HardFault handler (or the `NARM CAPTURE TEST` capture vector when tracing).
+If the MPU cannot be enabled, startup prints `NARM ISOLATION UNAVAILABLE` and
+no program is loaded.
+
+Existing NARMCC images need no rebuild. Programs written by hand that execute
+from data, use `svc` or coprocessors, or touch peripherals directly now
+terminate. The GPU's VRAM is outside the RP2350 MPU; programs still share the
+GPU application heap.
+
+### Firmware overlay and program volume
+
+The firmware draws a one-line banner across the top of the focused program's
+screen for 2 seconds:
+
+- **Focus switch (Alt+F2):** the program name and its mode, `FOREGROUND ONLY`
+  or `RUNS IN BACKGROUND`. Spawned programs show it as they take focus.
+- **Mode toggle (Alt+F3):** the name and the new mode.
+- **Program volume:** Alt+F5 lowers and Alt+F6 raises the focused program's
+  volume in 1 % steps, 0-100 %, and the banner shows
+  `VOL [#######---]  70%`. Holding either key repeats. A program that has not
+  registered a voice table yet shows `NO AUDIO`; the setting still applies
+  once it does.
+
+Only the firmware controls a program's volume. It scales the program's whole
+voice table; programs set each voice's own gains. The setting lasts until the
+program exits. `AUDIO_VOLUME <pid> [0..100]` shows or sets it from the
+terminal, and `AUDIO_VOICES` lists the programs with audio.
+
+`NanoGpu` renders the banner into firmware VRAM (below the application heap)
+only when its text changes, then adds one `COPY_RECT` to each program frame
+just before `PRESENT`, `PRESENT_BEGIN` or `TRY_PRESENT` sends it. Programs
+cannot reach the GPU any other way, so they cannot hide it. The terminal's
+own frames never carry the banner. When the banner goes away, the focused
+program receives `NARM_EVENT_REDRAW_REQUESTED` (5). Programs that redraw only
+changed areas should repaint everything then, or the banner's pixels remain.
+A program that stops presenting frames does not show the banner.
+
+### Audio: program-owned voice tables
+
+Audio interface 2.0 (API 1.20); `AUDIO_VOICE_TABLE_DESIGN.md` has the full
+design.
+
+- **Voice tables.** A NARM program keeps an array of voice descriptors in its
+  own memory and registers it with `narm_audio_voices()`.
+- **The mixer.** On Core 1, `audio_runtime.cpp` with its core in
+  `audio_mixer.h` mixes every registered table in 128-frame blocks (2.67 ms
+  at 48 kHz). Per voice it does linear interpolation at the voice's rate,
+  gain ramps across each block, and looping or one-shot playback.
+- **No firmware buffers.** The firmware reserves no voices or sample memory
+  and no longer streams WAV files. Programs stream them with the SDK's
+  `sdk/narm_audio.tch` helper.
+- **Checks.** Every block, each voice's sample range is checked against its
+  program's text, data and fast data. A bad descriptor is rejected and plays
+  nothing.
+- **Lifetime.** A program's table is unregistered, and Core 1 has left any
+  block reading it, before the program's memory is released.
+
+**Precision.** Samples stay signed 16-bit. Interpolation, gains and the mix
+sum use 32-bit float. Only the final sum is rounded and clamped, to the
+PCM5102's 32-bit I2S words (64 BCLK per frame). A voice at 10 % therefore
+still reaches the DAC with about 21 bits, not 12.7.
+
+**Output ring and latency.** Two DMA channels play a static 16 KiB ring of
+2048 stereo frames (42.7 ms) into the I2S PIO program forever, with no CPU
+interrupt: the data channel chains to a control channel that rewrites its
+read address and restarts it (`audio_ring.h`). The I2S library supplies only
+its PIO program. The mixer writes blocks ahead of the DMA's read position and
+keeps 1024 frames (21 ms) queued, so a parameter a program writes is heard
+about 21–24 ms later. It zeroes every frame the DMA has played. The whole
+per-block path (`audio_core1_poll`, with the mixer inlined, about 2.1 KiB) and
+all of its data run from internal SRAM and call nothing in flash, so the
+NARM program's PSRAM traffic through the shared XIP cache cannot slow it.
+
+- **Core 1 stalls up to the lead** (21 ms): no effect, and interrupt timing
+  never matters.
+- **Longer stalls:** the lead plays out, then silence. The stall is counted
+  as an underrun.
+- **Stalls longer than the whole ring** (42.7 ms): the last ring of audio
+  repeats once per lap until Core 1 returns, for example during a long
+  internal-flash erase.
+
+These figures come from the code and `tests/audio/audio_ring_test.cpp`; they
+are not measured on the board.
+
+**Limits.** At most 64 voices per table, and 48 mixed per block across all
+programs. Further playing voices wait in place and are counted as dropped.
+An internal-flash write can stall Core 1 for longer than the lead; missed
+blocks count as underruns.
+
+**Terminal.**
+
+- `AUDIO_VOICES` lists the programs with a registered table: PID, name,
+  voices, voices playing and volume, plus the underrun and dropped-voice
+  counters.
+- `AUDIO_VOLUME <pid> [percent]` shows or sets a program's volume (0-100 %).
+
+### Core 1 runs from SRAM
+
+Core 1 polls continuously. Everything it runs on every pass is placed in
+internal SRAM with `__not_in_flash_func` (about 7 KiB):
+
+- `loop1()`, which loops forever itself so the core's `main1()` loop in flash
+  is never re-entered;
+- the flash-park check, `ps2_keyboard_poll`, `ps2_pio_poll`, `mouse_runtime_poll`;
+- the PS/2 receive interrupt and the `drain_port` it calls;
+- the audio poll and mixer.
+
+Otherwise that loop would keep its code resident in the 16 KiB XIP cache,
+which flash shares with the NARM program's PSRAM code and data, and would hit
+that cache all the time. Rare work stays in flash: key events, mouse commands
+and retries, audio startup and the flash park hooks. When adding a call to
+Core 1's every-pass path, place it in SRAM as well, and check the built
+firmware with `arm-none-eabi-objdump -d --disassemble='loop1'` for calls to
+0x10xxxxxx addresses (or their veneers).
 
 ### Stack limit: keep large buffers off the stack
 
@@ -80,7 +253,9 @@ either core.
 Use Arduino-Pico 5.6.1, **Generic RP2350 / RP2350B**, **16 MB flash (4 MB sketch,
 12 MB filesystem)**, **8 MB PSRAM**, **PSRAM CS GPIO47**, PSRAM maximum 104 MHz,
 CPU menu 300 MHz, and Optimize3. The sketch retains its existing startup clock
-override (`RP2350_TEST_CPU_MHZ`, currently 375). The PIO divider is derived
+override (`RP2350_TEST_CPU_MHZ`, currently 375). The runtime QMI divider
+keeps PSRAM at 93.75 MHz with that profile, within the selected 104 MHz
+maximum. The PIO divider is derived
 from the applied system clock.
 The existing project-specific FatFS/FatFSUSB libraries are still required.
 Firmware compilation and flashing are left to the user for this milestone.
@@ -158,11 +333,11 @@ always reports as zero:
 | Wiring hypothesis | Expected HEX bytes |
 | --- | --- |
 | Correct D5/D6 order | `1 0 0` |
-| Pure D5/D6 interchange in both address and return data | `1 2 40` |
+| Pure D5/D6 interchange in both address and return data | `1 3 40` |
 
 For the interchange, `02` is unchanged, `21` reaches capability register `41`
-(`02`), and `23` reaches `43` (`20`), returned with bits 5/6 exchanged as `40`.
-`1 2 40` strongly supports this hypothesis under those assumptions but is not
+(`03`), and `23` reaches `43` (`20`), returned with bits 5/6 exchanged as `40`.
+`1 3 40` strongly supports this hypothesis under those assumptions but is not
 a unique fault diagnosis; `1 0 0` does not verify all bus lines. Under an
 interchange the raw flags also arrive with bits 5/6 exchanged.
 
@@ -209,8 +384,8 @@ address path without an FPGA change:
   GPU_RESET_N LOW, release, 64 idle edges) without the 1000 ms configuration
   wait or client startup. It then reads capability registers **`41 42 43 41`**,
   never `40` first, and prints
-  `GPU LATCHTEST: <4 HEX bytes>; edges=<4 decimal>; expected=2 8 20 2`.
-  `2 8 20 2` means these address writes reached the GPU. `2 2 2 2` means only
+  `GPU LATCHTEST: <4 HEX bytes>; edges=<4 decimal>; expected=3 8 20 3`.
+  `3 8 20 3` means these address writes reached the GPU. `3 3 3 3` means only
   the first address after reset was latched. `0 0 0 0` means the FPGA saw
   addresses other than those sent. These are host-model signatures, not unique
   diagnoses. A timeout names the register and releases the bus.
@@ -263,7 +438,7 @@ has not been confirmed. The diagnostic continues even if this idle check fails.
 The single idle rising edge sends no packet.
 
 It then freshly selects
-register `0x41`, whose expected byte is **`0x02`**, and holds **HCLK HIGH / RD_N
+register `0x41`, whose expected byte is **`0x03`**, and holds **HCLK HIGH / RD_N
 LOW**, with WR_N/ALE_N HIGH, reset HIGH and all RP data pins as inputs. The
 read remains held even if the byte is wrong or RVALID times out after 250 ms;
 an address-write/WREADY timeout releases the bus. `GPU HOLD` reports the result,
@@ -298,7 +473,9 @@ with WR_N/RD_N/ALE_N HIGH and
 GPU_RESET_N **HIGH**. Keeping reset released lets video timing continue while
 the failed host session stays offline. The previous failure path asserted reset
 LOW, which also stopped HDMI video; that behavior was removed.
-No partial packet is retried. Correct the connection/image and use `GPU_RESET`
+No partial packet is retried. When control returns to the terminal after a
+latched GPU fault, the firmware logs the live registers and attempts one GPU
+abort to restore terminal rendering and preserve the scanout image. Correct the connection/image and use `GPU_RESET`
 to hard-reset and retry. `GPU BOOT` reports the last captured startup flags and
 core/link fault codes; it is a saved snapshot, not a new live status read.
 If the capability check fails first, the snapshot is still zero-initialized
@@ -312,8 +489,11 @@ An entirely `FF` startup snapshot is reported as `all-ones startup readback`,
 not a decoded GPU fault. Use `GPU_PROBE` and check the data wiring before
 interpreting fault fields from that invalid snapshot.
 The earlier GPIO firmware was confirmed on hardware. The 25 MHz setting
-failed on the user's wired setup. `GPU_STATUS` prints the requested
-setting as `hclk_target_hz=`.
+failed on the user's wired setup. `GPU_STATUS` prints the requested setting as
+`hclk_target_hz=` and the calculated burst rate as `hclk_burst_hz=`. With
+`clk_sys` at 375 MHz, the 21.5 MHz request gives approximately 20.83 MHz and
+the 20 MHz request gives approximately 19.70 MHz. The actual electrical
+timing is measured at the pins.
 
 ## Host checks
 

@@ -9,7 +9,7 @@
 static const uint32_t NARM_MAGIC = 0x4d52414eu;
 static const uint16_t NARM_HEADER_BYTES_V1 = 0x00a0u;
 static const uint8_t NARM_FORMAT_MAJOR = 1;
-static const uint8_t NARM_FORMAT_MINOR = 0;
+static const uint8_t NARM_FORMAT_MINOR = 1;
 static const uint32_t NARM_MACHINE_ARMV8M_MAIN_THUMB2 = 0x00080001u;
 static const uint32_t NARM_RELOCATION_BYTES = 12u;
 static const uint32_t NARM_IMPORT_BYTES = 8u;
@@ -23,7 +23,8 @@ enum NarmImageFlag : uint32_t
   NARM_FLAG_HAS_CRC32 = 1u << 3,
   NARM_FLAG_TRUSTED_PRIVILEGED = 1u << 4,
   NARM_FLAG_BACKGROUND_DEFAULT = 1u << 5,
-  NARM_FLAG_V1_MASK = 0x3fu
+  NARM_FLAG_FAST_SECTIONS = 1u << 6,
+  NARM_FLAG_V1_MASK = 0x7fu
 };
 
 enum NarmRelocationType : uint16_t
@@ -32,8 +33,12 @@ enum NarmRelocationType : uint16_t
   NARM_RELOC_DATA_PTR32 = 1,
   NARM_RELOC_TEXT_PTR32 = 2,
   NARM_RELOC_THUMB_FUNC32 = 3,
-  NARM_RELOC_CONTEXT_PTR32 = 4
+  NARM_RELOC_CONTEXT_PTR32 = 4,
+  NARM_RELOC_FAST_DATA_PTR32 = 5,
+  NARM_RELOC_FAST_THUMB_FUNC32 = 6
 };
+
+static const uint16_t NARM_RELOC_PATCH_FAST_DATA = 1u;
 
 enum NarmStatus : int32_t
 {
@@ -141,6 +146,11 @@ struct NarmImageHeader
   uint8_t build_id[16];
   uint32_t name_file_offset;
   uint32_t name_bytes;
+  uint32_t fast_text_file_offset;
+  uint32_t fast_text_bytes;
+  uint32_t fast_data_file_offset;
+  uint32_t fast_data_bytes;
+  uint32_t fast_bss_bytes;
 };
 
 struct NarmMemoryLayout
@@ -150,6 +160,7 @@ struct NarmMemoryLayout
   uint32_t bss_runtime_offset;
   uint32_t heap_runtime_offset;
   uint32_t data_arena_bytes;
+  uint32_t fast_data_arena_bytes;
   uint32_t total_allocation_bytes;
 };
 
@@ -158,6 +169,7 @@ struct NarmRelocation
   uint32_t patch_data_offset;
   uint32_t target_addend;
   uint16_t type;
+  uint16_t flags;
 };
 
 struct NarmImport

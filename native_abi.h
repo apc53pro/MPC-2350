@@ -8,8 +8,10 @@
 static const uint16_t NARM_ABI_MAJOR = 1;
 static const uint16_t NARM_ABI_MINOR = 0;
 static const uint16_t NARM_API_MAJOR = 1;
-static const uint16_t NARM_API_MINOR = 19;
-static const uint16_t NARM_AUDIO_ALLOCATION_API_MINOR = 15;
+static const uint16_t NARM_API_MINOR = 20;
+// Audio interface 2.0 (API 1.20): program-owned voice tables. Interface 1.x
+// (firmware voices, SD streaming) was removed; images importing it no longer load.
+static const uint16_t NARM_AUDIO_INTERFACE_MAJOR = 2;
 
 enum NativeControlFlag : uint32_t
 {
@@ -20,7 +22,10 @@ enum NativeControlFlag : uint32_t
 enum NativeExitStatus : int32_t
 {
   NARM_EXIT_USER_TERMINATED = -256,
-  NARM_EXIT_CHAIN_EXEC = -257
+  NARM_EXIT_CHAIN_EXEC = -257,
+  // The process faulted (MPU violation, bad instruction, illegal SVC, ...)
+  // and the firmware terminated it.
+  NARM_EXIT_FAULT = -258
 };
 
 enum NativeRunMode : uint32_t
@@ -36,7 +41,10 @@ enum NativeSystemEvent : uint32_t
   NARM_EVENT_FOCUS_GAINED = 1,
   NARM_EVENT_FOCUS_LOST = 2,
   NARM_EVENT_CLOSE_REQUESTED = 3,
-  NARM_EVENT_MODE_CHANGED = 4
+  NARM_EVENT_MODE_CHANGED = 4,
+  // A firmware overlay banner drawn over the program's frames has gone.
+  // Programs that redraw only changed areas should repaint the whole frame.
+  NARM_EVENT_REDRAW_REQUESTED = 5
 };
 
 enum NativeCapability : uint64_t
@@ -94,34 +102,53 @@ enum NativeInterfaceId : uint32_t
   NARM_INTERFACE_GPU = 0x0500
 };
 
-enum NativeAudioStatusV1 : uint32_t
+enum NativeAudioStatus : uint32_t
 {
   NARM_AUDIO_RUNTIME_READY = 1u << 0,
   NARM_AUDIO_OUTPUT_READY = 1u << 1
 };
 
-enum NativeAudioCommandV1 : uint32_t
+// Mixer limits: voices per registered table, and voices mixed per block over
+// all programs (further playing voices wait and count as dropped).
+static const uint32_t NARM_AUDIO_MAX_VOICES = 64u;
+static const uint32_t NARM_AUDIO_MAX_MIXED_VOICES = 48u;
+static const uint32_t NARM_AUDIO_RATE_HZ = 48000u;
+
+enum NativeAudioVoiceState : uint32_t
 {
-  NARM_AUDIO_PLAY_WAV = 0x0000,
-  NARM_AUDIO_PLAY_PCM = 0x0001,
-  NARM_AUDIO_STOP_VOICE = 0x0002,
-  NARM_AUDIO_STOP_ALL = 0x0003,
-  NARM_AUDIO_PLAY_WAV_FROM = 0x0004,
-  NARM_AUDIO_PLAY_PCM_FROM = 0x0005,
-  NARM_AUDIO_POSITION = 0x0006,
-  NARM_AUDIO_PAUSE = 0x0007,
-  NARM_AUDIO_ALLOCATE_VOICE = 0x0008,
-  NARM_AUDIO_DEALLOCATE_VOICE = 0x0009,
-  NARM_AUDIO_PLAY_OWNED_WAV = 0x000a,
-  NARM_AUDIO_PLAY_OWNED_PCM = 0x000b,
-  NARM_AUDIO_PLAY_OWNED_WAV_FROM = 0x000c,
-  NARM_AUDIO_PLAY_OWNED_PCM_FROM = 0x000d
+  NARM_AUDIO_VOICE_IDLE = 0,
+  NARM_AUDIO_VOICE_PLAYING = 1,
+  NARM_AUDIO_VOICE_ENDED = 2,
+  NARM_AUDIO_VOICE_REJECTED = 3
 };
 
-enum NativeAudioPositionFlag : uint32_t
+// One voice of a program's table, in the program's memory. The program sets
+// the first eleven words; the Core-1 mixer reads them at every 128-frame
+// block (2.67 ms) and owns the rest. Every word is 32-bit, so single writes
+// are never torn. Incrementing `start` (re)starts the sound at start_frame;
+// incrementing `stop` stops it. Samples are signed 16-bit PCM, interleaved
+// when stereo, and must lie in the program's text, data or fast data.
+struct NativeAudioVoiceV2
 {
-  NARM_AUDIO_POSITION_ACTIVE = 1u << 0,
-  NARM_AUDIO_POSITION_PAUSED = 1u << 1
+  uint32_t samples;        // address of the PCM
+  uint32_t frames;         // frames in it, 1..2^24
+  uint32_t channels;       // 1 or 2
+  uint32_t loop_start;     // loop region [loop_start, loop_end) in frames;
+  uint32_t loop_end;       //   0 = no loop: play once to `frames`
+  float rate;              // source frames per output frame (pitch), 0..8
+  float gain_left;         // 0..4, ramped across each block
+  float gain_right;
+  uint32_t start;          // increment to start at start_frame
+  uint32_t start_frame;
+  uint32_t stop;           // increment to stop (fades over one block)
+  // Written by the mixer.
+  uint32_t state;          // NativeAudioVoiceState
+  uint32_t position;       // current frame
+  uint32_t fraction;       // sub-frame position, Q32
+  uint32_t seen_start;     // last `start` applied
+  uint32_t seen_stop;      // last `stop` applied
+  float applied_left;      // gains applied at the end of the last block
+  float applied_right;
 };
 
 enum NativeFileCommandV1 : uint32_t
@@ -149,7 +176,7 @@ enum NativeServiceResult : int32_t
   NARM_SERVICE_ERR_DEVICE = -5
 };
 
-// Commands 1 through 8 follow N20K-SYS-0.2. Arguments use native words;
+// Commands 1 through 8 follow N20K-SYS-0.3. Arguments use native words;
 // the driver builds wire packets and owns sequence numbers and replies.
 enum NativeGpuCommandV1 : uint32_t
 {
@@ -169,7 +196,13 @@ enum NativeGpuCommandV1 : uint32_t
   NARM_GPU_ABORT = 0x0105,
   NARM_GPU_RESET = 0x0106,
   NARM_GPU_FRAME_READY = 0x0107,
-  NARM_GPU_TRY_PRESENT = 0x0108
+  NARM_GPU_TRY_PRESENT = 0x0108,
+  // Overlapped present (GPU images with overlapped PRESENT): BEGIN sends PRESENT
+  // without reading its reply; WRITE_HEAP and SUBMIT_PASS may follow and
+  // reach the GPU during the swap wait. END reads the reply (blocking); any
+  // other command ends the present first. END with none open does nothing.
+  NARM_GPU_PRESENT_BEGIN = 0x0109,
+  NARM_GPU_PRESENT_END = 0x010A
 };
 
 struct NativeContextV1;
@@ -313,26 +346,22 @@ static_assert(sizeof(NativeMouseMotionV1) == 12, "Mouse motion ABI drift");
 static_assert(sizeof(NativeMouseEventV1) == 36, "Mouse event ABI drift");
 
 typedef uint32_t (*NativeAudioStatusFn)(NativeContextV1 *ctx);
-typedef int32_t (*NativeAudioSubmitFn)(NativeContextV1 *ctx,
-                                       uint32_t command,
-                                       const uint32_t *args,
-                                       uint32_t arg_words);
-typedef int32_t (*NativeAudioVoiceActiveFn)(NativeContextV1 *ctx,
-                                            uint32_t voice_channel);
+typedef int32_t (*NativeAudioVoicesFn)(NativeContextV1 *ctx,
+                                       NativeAudioVoiceV2 *table,
+                                       uint32_t count);
 typedef uint32_t (*NativeAudioCounterFn)(NativeContextV1 *ctx);
 
-// Audio uses the firmware's existing eight-voice mixer. PCM pointers remain
-// owned by the NARM process and are stopped before its data arena is released.
-struct NativeAudioApiV1
+// Audio 2.0: the program registers a table of its own voices (count 0
+// unregisters); the Core-1 mixer plays them. The firmware reserves no sample
+// memory. A table is unregistered before the program's memory is released.
+struct NativeAudioApiV2
 {
   uint32_t struct_bytes;
   uint16_t interface_major;
   uint16_t interface_minor;
   NativeAudioStatusFn status;
-  NativeAudioSubmitFn submit;
-  NativeAudioVoiceActiveFn voice_active;
-  NativeAudioCounterFn output_underflows;
-  NativeAudioCounterFn stream_starvations;
+  NativeAudioVoicesFn voices;
+  NativeAudioCounterFn underruns;
 };
 
 typedef int32_t (*NativeFileSubmitFn)(NativeContextV1 *ctx,
@@ -381,12 +410,17 @@ struct NativeContextV1
   const NativeKeyboardApiV1 *keyboard_api;
   const NativeGpuApiV1 *gpu_api; // API 1.18, capability bit 6.
   // Added in API 1.6.
-  const NativeAudioApiV1 *audio_api;
+  const NativeAudioApiV2 *audio_api;  // interface 2.0 since API 1.20
   // Added in API 1.7.
   const NativeFileApiV1 *file_api;
 };
 
 #if defined(__cplusplus) && UINTPTR_MAX == 0xffffffffu
+static_assert(sizeof(NativeAudioVoiceV2) == 72, "NativeAudioVoiceV2 size drift");
+static_assert(offsetof(NativeAudioVoiceV2, rate) == 20, "NativeAudioVoiceV2 ABI drift");
+static_assert(offsetof(NativeAudioVoiceV2, start) == 32, "NativeAudioVoiceV2 ABI drift");
+static_assert(offsetof(NativeAudioVoiceV2, state) == 44, "NativeAudioVoiceV2 ABI drift");
+static_assert(offsetof(NativeAudioVoiceV2, applied_left) == 64, "NativeAudioVoiceV2 ABI drift");
 static_assert(offsetof(NativeApiV1, invoke) == 16, "NativeApiV1 ABI drift");
 static_assert(offsetof(NativeApiV1, yield_fn) == 20, "NativeApiV1 ABI drift");
 static_assert(offsetof(NativeApiV1, exit_fn) == 24, "NativeApiV1 ABI drift");
@@ -413,14 +447,10 @@ static_assert(offsetof(NativeMouseApiV1, set_relative_mode) == 24, "Mouse API AB
 static_assert(offsetof(NativeMouseApiV1, dropped_events) == 28, "Mouse API ABI drift");
 static_assert(sizeof(NativeMouseApiV1) == 32, "Mouse API size drift");
 
-static_assert(offsetof(NativeAudioApiV1, status) == 8,
-              "NativeAudioApiV1 ABI drift");
-static_assert(offsetof(NativeAudioApiV1, submit) == 12,
-              "NativeAudioApiV1 ABI drift");
-static_assert(offsetof(NativeAudioApiV1, voice_active) == 16,
-              "NativeAudioApiV1 ABI drift");
-static_assert(sizeof(NativeAudioApiV1) == 28,
-              "NativeAudioApiV1 size drift");
+static_assert(offsetof(NativeAudioApiV2, status) == 8, "NativeAudioApiV2 ABI drift");
+static_assert(offsetof(NativeAudioApiV2, voices) == 12, "NativeAudioApiV2 ABI drift");
+static_assert(offsetof(NativeAudioApiV2, underruns) == 16, "NativeAudioApiV2 ABI drift");
+static_assert(sizeof(NativeAudioApiV2) == 20, "NativeAudioApiV2 size drift");
 static_assert(offsetof(NativeFileApiV1, submit) == 8,
               "NativeFileApiV1 ABI drift");
 static_assert(sizeof(NativeFileApiV1) == 12,

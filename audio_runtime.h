@@ -1,103 +1,56 @@
 #ifndef AUDIO_RUNTIME_H
 #define AUDIO_RUNTIME_H
 
+// Audio output: a Core-1 mixer that plays the voice tables NARM programs
+// register (audio interface 2.0). Each program owns its voices and their
+// sample memory; the firmware keeps one small slot per program and no sample
+// buffers. See AUDIO_VOICE_TABLE_DESIGN.md and audio_mixer.h.
+
 #include <Arduino.h>
-#include <stddef.h>
+#include <pico/platform.h>
 #include <stdint.h>
 
-static constexpr uint8_t AUDIO_VOICE_CHANNELS = 32;
-static constexpr uint32_t AUDIO_OUTPUT_SAMPLE_RATE = 48000;
+// Every function of the per-block audio path (mixer, ring bookkeeping and
+// output conversion) runs from SRAM, so its speed never depends on the XIP
+// cache that flash shares with the NARM program's PSRAM code and data.
+#define AUDIO_HOT(name) __not_in_flash_func(name)
+
+#include "audio_mixer.h"
+
+static constexpr uint32_t AUDIO_OUTPUT_SAMPLE_RATE = NARM_AUDIO_RATE_HZ;
+// One table slot per NARM process slot (NARM_MAX_PROCESSES).
+static constexpr uint8_t AUDIO_TABLE_SLOTS = 4;
+// Memory a table's samples may come from: the program's text, data and fast data.
+static constexpr uint8_t AUDIO_TABLE_RANGES = 3;
+// A program's volume (Alt+F5/F6, AUDIO_VOLUME) scales its whole table.
+static constexpr float AUDIO_TABLE_VOLUME_UNITY = 1.0f;
 
 // Call on Core 0 after the terminal and GPU startup have completed.
 bool audio_runtime_init();
 bool audio_runtime_ready();
 bool audio_output_ready();
 
-// Core 1 exclusively owns the I2S object and mixer.
+// Core 1 exclusively owns the I2S output ring (audio_ring.h) and the mixer.
 bool audio_core1_begin();
 void audio_core1_poll();
 
-// Core 0 services fragmented-file fallback streams. Contiguous WAV files are
-// read by the Core-1 SPI-DMA engine; all filesystem access is bus-arbitrated.
-void audio_core0_poll();
-// Cheap cooperative hook for long-running Core-0 execution paths. It performs
-// a real refill at most once per service interval.
-void audio_core0_poll_if_due();
+// Core 0. Installs a table in a slot (count > 0) or clears the slot
+// (count 0). Returns once Core 1 can no longer read the previous table, so
+// the caller may then release that memory.
+void audio_set_table(uint8_t slot, NativeAudioVoiceV2 *table, uint32_t count,
+                     const AudioMemoryRange *ranges, uint32_t range_count);
+// The slot's volume, 0..1; changes ramp across one block.
+void audio_set_table_volume(uint8_t slot, float volume);
+// A paused slot is skipped: its voices keep their positions.
+void audio_set_table_paused(uint8_t slot, bool paused);
+uint32_t audio_table_voice_count(uint8_t slot);
+// Voices whose state is playing. Reads the table, so call it only while the
+// owning program's memory is valid.
+uint32_t audio_table_playing(uint8_t slot);
 
-// Public playback controls. Call these from Core 0 (the NARM/terminal core).
-// WAV support: uncompressed PCM, mono or stereo, 8/16/24/32 bits.
-bool play_sound_SD(uint8_t voice_channel, const String& fileName);
-// Starts at a zero-based decoded PCM frame within the WAV data chunk.
-// start_frame must be smaller than the WAV's total frame count.
-bool play_sound_SD_from_frame(uint8_t voice_channel, const String& fileName,
-                              uint32_t start_frame);
-bool stop_voice_channel(uint8_t voice_channel);
-void stop_all_voice_channels();
-
-// Arrays contain signed 16-bit interleaved PCM and remain owned by the caller.
-// They must stay valid until the voice finishes or is stopped.
-bool play_sound_array(uint8_t voice_channel,
-                      const int16_t* samples,
-                      uint32_t frame_count,
-                      uint32_t sample_rate,
-                      uint8_t channel_count = 1);
-// frame_count describes the complete array. Playback begins at start_frame
-// and continues through frame_count - 1 without copying the samples.
-bool play_sound_array_from_frame(uint8_t voice_channel,
-                                 const int16_t* samples,
-                                 uint32_t frame_count,
-                                 uint32_t start_frame,
-                                 uint32_t sample_rate,
-                                 uint8_t channel_count = 1);
-
-// Convenient overloads for real C/C++ arrays: their length is inferred safely.
-template <size_t N>
-bool play_sound_array(uint8_t voice_channel,
-                      const int16_t (&samples)[N],
-                      uint32_t sample_rate,
-                      uint8_t channel_count = 1)
-{
-  if(channel_count == 0 || (N % channel_count) != 0)
-  {
-    return false;
-  }
-
-  return play_sound_array(voice_channel,
-                          samples,
-                          (uint32_t)(N / channel_count),
-                          sample_rate,
-                          channel_count);
-}
-
-template <size_t N>
-bool play_sound_array(const int16_t (&samples)[N], uint32_t sample_rate)
-{
-  return play_sound_array(0, samples, (uint32_t)N, sample_rate, 1);
-}
-
-bool voice_channel_active(uint8_t voice_channel);
-// Pausing preserves the voice's decode/mix position. This is used when a
-// foreground-only NARM process loses focus.
-bool audio_set_voice_paused(uint8_t voice_channel, bool paused);
-
-struct AudioVoicePosition
-{
-  uint32_t current_frame;
-  uint32_t total_frames;
-  uint32_t sample_rate;
-  bool active;
-  bool paused;
-};
-
-// Coherent snapshot of the source frame mixed by Core 1, including the seek
-// offset. The I2S output queue introduces up to roughly 64 ms of audio latency.
-// An inactive voice retains the last completed track's position until reset.
-bool audio_get_voice_position(uint8_t voice_channel, AudioVoicePosition &position);
+// Output blocks the mixer missed while something was playing.
 uint32_t audio_output_underflow_count();
-uint32_t audio_stream_starvation_count();
-
-// True after Core 1 has applied every queued command for this voice and
-// published its new playback state.
-bool audio_voice_commands_idle(uint8_t voice_channel);
+// Playing voices skipped because more than NARM_AUDIO_MAX_MIXED_VOICES played.
+uint32_t audio_dropped_voice_count();
 
 #endif

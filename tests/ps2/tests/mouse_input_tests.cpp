@@ -105,9 +105,9 @@ static void raw_deltas_and_relative_position()
   assert(motion.wheel == -1 && state.buttons == (8 | 16));
   decoder.set_device_id(0);
   assert(!decoder.feed(0xc8, true, state, &motion));
-  assert(!decoder.feed(0, false, state, &motion));
-  assert(decoder.feed(0, false, state, &motion));
-  assert(motion.dx == 255 && motion.dy == -255);
+  assert(!decoder.feed(3, false, state, &motion));
+  assert(decoder.feed(4, false, state, &motion));
+  assert(state.x == 639 && state.y == 0 && motion.dx == 3 && motion.dy == -4);
 }
 
 int main()

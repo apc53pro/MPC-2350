@@ -1,20 +1,21 @@
 #ifndef NATIVE_GPU_API_IMPL_H
 #define NATIVE_GPU_API_IMPL_H
 
+#include "sram_hot.h"
+
 // This adapter is included after the native runtime's validation helpers.
-bool native_gpu_range(uint32_t address, uint32_t bytes, uint32_t base)
+SRAM_HOT(narm_gpu_range) bool native_gpu_range(uint32_t address, uint32_t bytes, uint32_t base)
 {
   constexpr uint32_t memory_bytes = 0x800000u;
   return bytes != 0u && address >= base && address < memory_bytes &&
          bytes <= memory_bytes - address;
 }
 
-int32_t native_gpu_submit(NativeContextV1 *context, uint32_t command,
+SRAM_HOT(narm_gpu_submit) int32_t native_gpu_submit(NativeContextV1 *context, uint32_t command,
                           const uint32_t *args, uint32_t arg_words)
 {
   if (!valid_service_arguments(context, args, arg_words))
     return NARM_SERVICE_ERR_ARGUMENTS;
-  abort_if_stop_requested(context);
   if (!has_capability(context, NARM_CAP_GPU))
     return NARM_SERVICE_ERR_CAPABILITY;
   if (!native_owns_gpu(context))
@@ -22,30 +23,30 @@ int32_t native_gpu_submit(NativeContextV1 *context, uint32_t command,
 
   native_fault_checkpoint(NARM_PHASE_VIDEO | command);
   NanoGpu &gpu = gpu_display_client();
+  if (command == NARM_GPU_ENCODE_PRIMITIVE) {
+    if (arg_words != 2u) return NARM_SERVICE_ERR_ARGUMENTS;
+    const auto *input = reinterpret_cast<const NativeGpuPrimitiveInput *>((uintptr_t)args[1]);
+    if (!native_pointer_valid(context, input, sizeof(*input), alignof(NativeGpuPrimitiveInput)))
+      return NARM_SERVICE_ERR_ARGUMENTS;
+    const uint32_t bytes = native_gpu_primitive_bytes(input->kind);
+    auto *out = reinterpret_cast<uint8_t *>((uintptr_t)args[0]);
+    if (!bytes || !native_pointer_valid(context, out, bytes, 1u)) return NARM_SERVICE_ERR_ARGUMENTS;
+    return native_gpu_encode_primitive(out, bytes, *input) ? NARM_SERVICE_OK : NARM_SERVICE_ERR_ARGUMENTS;
+  }
   if (command == NARM_GPU_ENCODE_PASS || command == NARM_GPU_ENCODE_TILE ||
-      command == NARM_GPU_ENCODE_PRIMITIVE || command == NARM_GPU_LINK_STATUS) {
+      command == NARM_GPU_LINK_STATUS) {
     const uint32_t words = command == NARM_GPU_ENCODE_PASS ? 6u :
-                           command == NARM_GPU_ENCODE_TILE ? 3u :
-                           command == NARM_GPU_ENCODE_PRIMITIVE ? 2u : 1u;
+                           command == NARM_GPU_ENCODE_TILE ? 3u : 1u;
     const uint32_t bytes = command == NARM_GPU_ENCODE_PASS ? 32u :
-                           command == NARM_GPU_ENCODE_TILE ? 8u :
-                           command == NARM_GPU_ENCODE_PRIMITIVE ? 320u : 64u;
+                           command == NARM_GPU_ENCODE_TILE ? 8u : 64u;
     if (arg_words != words) return NARM_SERVICE_ERR_ARGUMENTS;
     auto *out = reinterpret_cast<uint8_t *>((uintptr_t)args[0]);
     if (!native_pointer_valid(context, out, bytes, 1u)) return NARM_SERVICE_ERR_ARGUMENTS;
     if (command == NARM_GPU_LINK_STATUS)
       return gpu_display_link_status(out) ? NARM_SERVICE_OK : NARM_SERVICE_ERR_DEVICE;
-    bool encoded;
-    if (command == NARM_GPU_ENCODE_PASS) {
-      encoded = native_gpu_encode_pass(out, args[1], args[2], args[3], args[4], args[5]);
-    } else if (command == NARM_GPU_ENCODE_TILE) {
-      encoded = native_gpu_encode_tile(out, args[1], args[2]);
-    } else {
-      const auto *input = reinterpret_cast<const NativeGpuPrimitiveInput *>((uintptr_t)args[1]);
-      if (!native_pointer_valid(context, input, sizeof(*input), alignof(NativeGpuPrimitiveInput)))
-        return NARM_SERVICE_ERR_ARGUMENTS;
-      encoded = native_gpu_encode_primitive(out, *input);
-    }
+    const bool encoded = command == NARM_GPU_ENCODE_PASS
+      ? native_gpu_encode_pass(out, args[1], args[2], args[3], args[4], args[5])
+      : native_gpu_encode_tile(out, args[1], args[2]);
     return encoded ? NARM_SERVICE_OK : NARM_SERVICE_ERR_ARGUMENTS;
   }
   if (command == NARM_GPU_ABORT || command == NARM_GPU_RESET) {
@@ -63,8 +64,18 @@ int32_t native_gpu_submit(NativeContextV1 *context, uint32_t command,
     return frame;
   }
   if (!gpu.ready()) return NARM_SERVICE_ERR_DEVICE;
-  // An async present owns the reply stream until its completion is consumed.
-  if (gpu.present_pending()) {
+  if (command == NARM_GPU_PRESENT_END) {
+    if (arg_words != 0) return NARM_SERVICE_ERR_ARGUMENTS;
+    return gpu.present_finish() ? NARM_SERVICE_OK : NARM_SERVICE_ERR_DEVICE;
+  }
+  // An overlapped present lets uploads and pass submits through; any other
+  // command first reads its reply (blocking until the swap).
+  if (gpu.present_overlapped()) {
+    if (command != NARM_GPU_WRITE_HEAP && command != NARM_GPU_SUBMIT_PASS &&
+        !gpu.present_finish())
+      return NARM_SERVICE_ERR_DEVICE;
+  } else if (gpu.present_pending()) {
+    // An async present owns the reply stream until its completion is consumed.
     const auto frame = gpu.frame_ready();
     if (frame == NanoGpu::FrameDeviceError) return NARM_SERVICE_ERR_DEVICE;
     if (frame != NanoGpu::FrameReady) return NARM_SERVICE_ERR_BUSY;
@@ -111,6 +122,10 @@ int32_t native_gpu_submit(NativeContextV1 *context, uint32_t command,
       if (arg_words != 2u || args[0] != gpu.back_target())
         return NARM_SERVICE_ERR_ARGUMENTS;
       return result(gpu.present(args[0], args[1]));
+    case NARM_GPU_PRESENT_BEGIN:
+      if (arg_words != 2u || args[0] != gpu.back_target())
+        return NARM_SERVICE_ERR_ARGUMENTS;
+      return result(gpu.present_begin(args[0], args[1]));
     case NARM_GPU_READ_MEMORY:
     {
       if (arg_words != 3u || args[1] > 512u ||
@@ -123,6 +138,9 @@ int32_t native_gpu_submit(NativeContextV1 *context, uint32_t command,
     }
     case NARM_GPU_BACK_TARGET:
       if (arg_words != 0u) return NARM_SERVICE_ERR_ARGUMENTS;
+      // The program is starting a frame; the firmware must not present
+      // behind its back until it presents.
+      gpu.note_app_frame_open();
       return (int32_t)gpu.back_target();
     default:
       return NARM_SERVICE_ERR_UNKNOWN;

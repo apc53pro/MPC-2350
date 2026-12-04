@@ -19,8 +19,12 @@ struct MousePacketTrace {
   uint32_t timestamp_us, raw, device_id;
   int32_t dx, dy, wheel, x, y;
 };
+struct MouseMotionTrace {
+  uint32_t right, left, down, up, overflows, jumps, last_jump_raw, last_jump_id;
+};
 struct MouseTraceSnapshot {
   uint32_t received, invalid, reports, byte_count, packet_count;
+  MouseMotionTrace motion;
   MouseByteTrace bytes[MOUSE_TRACE_BYTES];
   MousePacketTrace packets[MOUSE_TRACE_PACKETS];
 };
@@ -35,6 +39,9 @@ public:
   {
     begin_write();
     put(received_, 0); put(invalid_, 0); put(reports_, 0);
+    put(motion_.right, 0); put(motion_.left, 0); put(motion_.down, 0); put(motion_.up, 0);
+    put(motion_.overflows, 0); put(motion_.jumps, 0);
+    put(motion_.last_jump_raw, 0); put(motion_.last_jump_id, 0);
     end_write();
   }
 
@@ -56,6 +63,22 @@ public:
     begin_write();
     const uint32_t head = get(reports_);
     for(uint32_t i = 0; i < 8; ++i) put(packets_[head % MOUSE_TRACE_PACKETS][i], words[i]);
+    // Sum decoded motion before screen clipping, so reversals and motion at
+    // the edge remain visible after the individual reports leave the trace.
+    const uint32_t dx = packet.dx < 0 ? 0u - (uint32_t)packet.dx : (uint32_t)packet.dx;
+    const uint32_t dy = packet.dy < 0 ? 0u - (uint32_t)packet.dy : (uint32_t)packet.dy;
+    uint32_t &x_total = packet.dx < 0 ? motion_.left : motion_.right;
+    uint32_t &y_total = packet.dy < 0 ? motion_.up : motion_.down;
+    put(x_total, get(x_total) + dx);
+    put(y_total, get(y_total) + dy);
+    if(packet.device_id == 0 && (packet.raw & 0xc0u))
+      put(motion_.overflows, get(motion_.overflows) + 1u);
+    if(dx >= 128 || dy >= 128)
+    {
+      put(motion_.jumps, get(motion_.jumps) + 1u);
+      put(motion_.last_jump_raw, packet.raw);
+      put(motion_.last_jump_id, packet.device_id);
+    }
     put(reports_, head + 1u);
     end_write();
   }
@@ -68,6 +91,8 @@ public:
       const uint32_t before = __atomic_load_n(&sequence_, __ATOMIC_ACQUIRE);
       if(before & 1u) continue;
       out.received = get(received_); out.invalid = get(invalid_); out.reports = get(reports_);
+      out.motion = {get(motion_.right), get(motion_.left), get(motion_.down), get(motion_.up),
+          get(motion_.overflows), get(motion_.jumps), get(motion_.last_jump_raw), get(motion_.last_jump_id)};
       out.byte_count = out.received < MOUSE_TRACE_BYTES ? out.received : MOUSE_TRACE_BYTES;
       out.packet_count = out.reports < MOUSE_TRACE_PACKETS ? out.reports : MOUSE_TRACE_PACKETS;
       for(uint32_t i = 0; i < out.byte_count; ++i)
@@ -94,6 +119,7 @@ private:
   void begin_write() { __atomic_fetch_add(&sequence_, 1u, __ATOMIC_ACQ_REL); }
   void end_write() { __atomic_fetch_add(&sequence_, 1u, __ATOMIC_RELEASE); }
   uint32_t sequence_ = 0, received_ = 0, invalid_ = 0, reports_ = 0;
+  MouseMotionTrace motion_ = {};
   uint32_t bytes_[MOUSE_TRACE_BYTES][3] = {};
   uint32_t packets_[MOUSE_TRACE_PACKETS][8] = {};
 };

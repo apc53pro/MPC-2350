@@ -18,11 +18,6 @@ void sdBusAcquire()
   recursive_mutex_enter_blocking(&g_sdBusMutex);
 }
 
-bool sdBusTryAcquire()
-{
-  return recursive_mutex_try_enter(&g_sdBusMutex, nullptr);
-}
-
 void sdBusRelease()
 {
   recursive_mutex_exit(&g_sdBusMutex);

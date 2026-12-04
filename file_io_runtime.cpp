@@ -171,7 +171,7 @@ int32_t file_io_read_at(uint32_t storage, const char *path,
     if (!file.seek(file_offset)) { file.close(); return FILE_IO_ERR_SEEK; }
     const int bytes = file.read((uint8_t *)destination, byte_count);
     file.close();
-    return bytes < 0 ? FILE_IO_ERR_IO : bytes;
+    return bytes < 0 ? (int32_t)FILE_IO_ERR_IO : (int32_t)bytes;
   }
   SdBusGuard guard;
   FirmwareFile file = SD.open(normalized, FIRMWARE_FILE_READ);
@@ -179,7 +179,7 @@ int32_t file_io_read_at(uint32_t storage, const char *path,
   if (!file.seekSet(file_offset)) { file.close(); return FILE_IO_ERR_SEEK; }
   const int bytes = file.read(destination, byte_count);
   file.close();
-  return bytes < 0 ? FILE_IO_ERR_IO : bytes;
+  return bytes < 0 ? (int32_t)FILE_IO_ERR_IO : (int32_t)bytes;
 }
 
 int32_t file_io_write_at(uint32_t storage, const char *path,

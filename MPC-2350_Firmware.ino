@@ -8,7 +8,6 @@
 #include "hardware/structs/xip_ctrl.h"
 #include "rp2350_qmi_timing.h"
 #include "globals.h"
-#include "mms.h"
 #include "ps2_keyboard_driver.h"
 #include "ps2_pio_transport.h"
 #include "mouse_runtime.h"
@@ -20,6 +19,7 @@
 #include "native_runtime.h"
 #include "native_fault_capture.h"
 #include "usb_storage_mode.h"
+#include "screenshot.h"
 #include <FatFSFlash.h>
 
 // ================= RP2350 clock / external bus configuration =================
@@ -31,9 +31,9 @@
 #define RP2350_FLASH_QMI_DIV 4u
 #define RP2350_PSRAM_QMI_DIV 8u
 #elif RP2350_TEST_CPU_MHZ == 375
-// Flash 93.75 MHz, PSRAM 125 MHz.
+// Flash and PSRAM 93.75 MHz, within the selected 104 MHz PSRAM limit.
 #define RP2350_FLASH_QMI_DIV 4u
-#define RP2350_PSRAM_QMI_DIV 3u
+#define RP2350_PSRAM_QMI_DIV 4u
 #elif RP2350_TEST_CPU_MHZ == 350
 // Flash 87.5 MHz, PSRAM 87.5 MHz.
 #define RP2350_FLASH_QMI_DIV 4u
@@ -52,6 +52,11 @@
 #define RP2350_PSRAM_SAFE_QMI_DIV 10u
 #define RP2350_PSRAM_RXDELAY 5u
 
+// The runtime PLL/QMI override must honor the same PSRAM maximum as the
+// Arduino board profile. NARM program code and GPU upload data live there.
+static_assert(RP2350_CPU_HZ <= 104000000u * RP2350_PSRAM_QMI_DIV,
+              "The runtime clock profile exceeds the configured PSRAM limit");
+
 // Direct serial mode is separate from the memory mapped QMI windows.
 // The direct serial clock is 15 MHz at 300 MHz and 20.4 MHz at 408 MHz.
 #define RP2350_QMI_DIRECT_DIV 20u
@@ -67,14 +72,37 @@
   #endif
 #endif
 
-SdFat SD;
+FirmwareSd SD;
 
-uint8_t PS2_CLOCK = 28;
-uint8_t PS2_DATA = 27;
+static constexpr uint8_t PS2_CLOCK = 28;
+static constexpr uint8_t PS2_DATA = 27;
 
-// PS/2 mouse uses GPIO1/26; GPU control and handshakes use GPIO35..40.
-static constexpr uint8_t PS2_MOUSE_CLOCK = 1;
-static constexpr uint8_t PS2_MOUSE_DATA = 26;
+// ---- PS/2 mouse pins: edit these two numbers to rewire the mouse. ----
+// If the mouse stays disconnected, swap the two values and rebuild.
+// Use RP2350B GPIO numbers (0..47), not header/connector pin numbers.
+// Rules, checked at compile time below:
+//  - not GPIO47: it is the PSRAM chip select (psramcs=GPIO47 in the build);
+//  - not a pin already used: GPIO0 indicator, 2..5 SD, 6..8 audio,
+//    16..25 GPU bus, 27/28 keyboard, 35..40 GPU control;
+//  - keyboard and mouse share PIO1, so all four PS/2 pins must lie in
+//    GPIO0..31, or all in GPIO16..47.
+static constexpr uint8_t PS2_MOUSE_CLOCK = 46;
+static constexpr uint8_t PS2_MOUSE_DATA = 45;
+
+static constexpr bool ps2_mouse_pin_free(uint8_t pin)
+{
+  return pin < 47u && pin != 0u && !(pin >= 2u && pin <= 8u) &&
+         !(pin >= 16u && pin <= 25u) && pin != 27u && pin != 28u &&
+         !(pin >= 35u && pin <= 40u);
+}
+static_assert(PS2_MOUSE_CLOCK != PS2_MOUSE_DATA, "PS/2 mouse clock and data must differ");
+static_assert(ps2_mouse_pin_free(PS2_MOUSE_CLOCK),
+              "PS2_MOUSE_CLOCK is reserved, used, or not an RP2350B GPIO (0..46)");
+static_assert(ps2_mouse_pin_free(PS2_MOUSE_DATA),
+              "PS2_MOUSE_DATA is reserved, used, or not an RP2350B GPIO (0..46)");
+static_assert((PS2_MOUSE_CLOCK < 32u && PS2_MOUSE_DATA < 32u) ||
+              (PS2_MOUSE_CLOCK >= 16u && PS2_MOUSE_DATA >= 16u),
+              "PS/2 keyboard (GPIO27/28) and mouse pins must share one PIO window");
 static uint32_t ps2_clock_ready = 0;
 static uint32_t core1_clock_parked = 0;
 static uint32_t system_clocks_ready = 0;
@@ -97,14 +125,6 @@ static bool rp2350_wait_for_core1_clock_park()
     if ((uint32_t)(time_us_32() - start) >= 100000u) return false;
   return true;
 }
-
-bool terminal_on = true;
-
-
-#ifndef QMI_M0_TIMING_RXDELAY_BITS
-  #define QMI_M0_TIMING_RXDELAY_LSB 8u
-  #define QMI_M0_TIMING_RXDELAY_BITS (0x7u << QMI_M0_TIMING_RXDELAY_LSB)
-#endif
 
 static inline void __not_in_flash_func(rp2350_clock_barrier)(void)
 {
@@ -231,7 +251,7 @@ static bool __not_in_flash_func(apply_clock_profile)(void)
   return true;
 }
 
-void setup() 
+void setup()
 {
   // Immediate sign that setup() was reached before the overclock attempt.
   pinMode(0, OUTPUT);
@@ -262,9 +282,7 @@ void setup()
   gpu_display_begin();
 
   // Startup terminal message.
-  echo_message("====== MPC-2350 / NANO-20K-GPU");
-  echo_message("====== SYSTEM MEMORY: " + String((float)(memory_size*4)/(float)1000) + "KB");
-  echo_message("====== NARM GPU RUNTIME");
+  echo_message("====== MPC-2350 ======");
   echo_message("");
 
   // Release Core 1 to initialize I2S only after Core 0 has finished all
@@ -293,10 +311,11 @@ void setup1()
 void loop()
 {
   usb_storage_poll();
-  audio_core0_poll();
   static String serial_line;
   unsigned serial_budget = 64;
-  while (Serial.available()) {
+  
+  while (Serial.available()) 
+  {
     const char c = (char)Serial.read();
     if (c == '\n' || c == '\r') {
       if (serial_line.length()) {
@@ -307,14 +326,22 @@ void loop()
     if (--serial_budget == 0) break;
   }
   native_scheduler_poll();
+  screenshot_poll();
   if (native_terminal_has_focus()) terminal(true, true, true);
-  audio_core0_poll();
 }
 
-void loop1()
+// Core 1's polling loop and everything it runs on every pass are in SRAM, so
+// Core 1 does not occupy or contend for the XIP cache the NARM program's PSRAM
+// code and data use. It never returns, so the core's main1() loop, in flash,
+// is not re-entered. Rare work (key events, mouse commands, audio startup)
+// stays in flash.
+void __not_in_flash_func(loop1)()
 {
-  fatfs_flash_core1_poll();
-  ps2_keyboard_poll();
-  if (audio_runtime_ready()) audio_core1_begin();
-  audio_core1_poll();
+  for (;;)
+  {
+    fatfs_flash_core1_poll();
+    ps2_keyboard_poll();
+    if (audio_output_ready()) audio_core1_poll();
+    else if (audio_runtime_ready()) audio_core1_begin();
+  }
 }

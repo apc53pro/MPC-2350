@@ -1,6 +1,8 @@
 #include "native_fault_capture.h"
+#include "sram_hot.h"
 #include "native_fault_record.h"
 #include "native_fault_details.h"
+#include "native_scheduler_arch.h"
 
 #include <Arduino.h>
 #include <hardware/exception.h>
@@ -68,6 +70,9 @@ inline __attribute__((always_inline)) void store_compact_fault(const NativeFault
 
 extern "C"
 {
+// HardFault handling for anything that is not a NARM process fault. The
+// process-aware narm_arch_hardfault_handler owns the vector and jumps here.
+void (*volatile narm_arch_chained_hardfault)() = nullptr;
 alignas(8) uint8_t narm_fault_emergency_stacks[1024];
 // This SRAM section is excluded from C startup clearing. Its integrity and
 // agreement with the watchdog record are checked before anything is reported.
@@ -187,6 +192,12 @@ void native_fault_begin()
   narm_fault_retained_details.magic = 0u;
   powman_hw->scratch[NARM_COMPACT_CHECKSUM] = 0u;
   watchdog_hw->scratch[0] = 0u;
+
+  // A fault in an unprivileged NARM process is recovered by terminating that
+  // process. Every other fault still reaches the original handler (or the
+  // capture vector below while tracing is on).
+  narm_arch_chained_hardfault = exception_get_vtable_handler(HARDFAULT_EXCEPTION);
+  exception_set_exclusive_handler(HARDFAULT_EXCEPTION, narm_arch_hardfault_handler);
 }
 
 void native_fault_trace_enable(bool enabled)
@@ -194,8 +205,8 @@ void native_fault_trace_enable(bool enabled)
   native_fault_begin();
   if (enabled && !watchdog_armed)
   {
-    previous_fault_handler = exception_set_exclusive_handler(HARDFAULT_EXCEPTION,
-                                                             narm_fault_vector);
+    previous_fault_handler = narm_arch_chained_hardfault;
+    narm_arch_chained_hardfault = narm_fault_vector;
     watchdog_hw->scratch[0] = 0u;
     watchdog_hw->scratch[1] = 0u;
     store_stall_context();
@@ -208,7 +219,7 @@ void native_fault_trace_enable(bool enabled)
   {
     watchdog_disable();
     watchdog_armed = false;
-    exception_restore_handler(HARDFAULT_EXCEPTION, previous_fault_handler);
+    narm_arch_chained_hardfault = previous_fault_handler;
     watchdog_hw->scratch[0] = 0u;
     Serial.println("NARM FAULT-R7: stall watchdog OFF");
   }
@@ -219,7 +230,7 @@ void native_fault_heartbeat()
   if (watchdog_armed) watchdog_update();
 }
 
-void native_fault_checkpoint(uint32_t phase)
+SRAM_HOT(narm_fault_checkpoint) void native_fault_checkpoint(uint32_t phase)
 {
   active_phase = phase;
   if (watchdog_armed) store_stall_context();

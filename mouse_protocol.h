@@ -16,11 +16,8 @@ static inline int32_t clamp_coordinate(int32_t value, int32_t limit)
   return value < 0 ? 0 : (value >= limit ? limit - 1 : value);
 }
 
-static inline int32_t decode_axis(uint8_t value, bool negative, bool overflow)
+static inline int32_t decode_axis(uint8_t value, bool negative)
 {
-  // On overflow the exact distance is lost, but the signed bound preserves
-  // movement in that direction instead of silently dropping the axis.
-  if(overflow) return negative ? -256 : 255;
   // Some mice retain an old sign bit on an axis with zero movement.
   if(!value) return 0;
   return (int32_t)value - (negative ? 256 : 0);
@@ -54,7 +51,7 @@ struct Decoder
   bool feed(uint8_t byte, bool after_idle, MouseState &state,
             NativeMouseMotionV1 *motion = nullptr, bool update_position = true)
   {
-    // At 100 Hz, a wire idle interval separates reports even if their bytes
+    // A wire idle interval separates reports even if their bytes
     // are delivered in a single FIFO drain. Never use a fresh header as data
     // for the previous report or look for headers inside a damaged report.
     if(after_idle) reset();
@@ -73,10 +70,10 @@ struct Decoder
     const uint8_t flags = bytes[0];
     // Sign is the ninth bit in the header, not bit 7 of the movement byte.
     // A positive movement of 200 is valid and must not become -56.
-    // IntelliMouse reserves the overflow bits. Only standard reports use them.
-    const bool standard = packet_length == 3;
-    const int32_t screen_dx = decode_axis(bytes[1], flags & 0x10u, standard && (flags & 0x40u));
-    const int32_t screen_dy = -decode_axis(bytes[2], flags & 0x20u, standard && (flags & 0x80u));
+    // Use the reported displacement even when a standard report flags
+    // overflow. The flag cannot recover lost counts.
+    const int32_t screen_dx = decode_axis(bytes[1], flags & 0x10u);
+    const int32_t screen_dy = -decode_axis(bytes[2], flags & 0x20u);
     if(motion) *motion = {screen_dx, screen_dy, 0};
     if(update_position)
     {

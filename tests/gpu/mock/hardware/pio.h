@@ -143,7 +143,7 @@ inline void pio_mock_step(PIO pio) {
       pio->isr = (pio->isr << count) | (pio->y & ((1u << count) - 1));
       break;
     }
-    case 3: { // OUT pins, X, NULL, or PINDIRS, shifting right.
+    case 3: { // OUT pins, X, Y, NULL, PINDIRS or PC, shifting right.
       const unsigned count = arg & 31;
       assert(count && c.out_right);
       const uint32_t bits = pio->osr & ((1u << count) - 1);
@@ -154,7 +154,12 @@ inline void pio_mock_step(PIO pio) {
                               (uint64_t)bits << c.out_base, (arg >> 5) == 4);
           break;
         case 1: pio->x = bits; break;
+        case 2: pio->y = bits; break;
         case 3: break;
+        case 5: // OUT PC: an absolute jump.
+          assert(bits >= pio->offset && bits < pio->offset + pio->length);
+          pc = bits;
+          break;
         default: assert(false);
       }
       break;
@@ -185,6 +190,11 @@ inline void pio_mock_step(PIO pio) {
       if (arg & 8) value = ~value;
       switch (arg >> 5) {
         case 2: pio->y = value; break;
+        case 3: // MOV PINDIRS (PIO version 1): the OUT pin mapping.
+          pio_mock_write_pins(((1ull << c.out_count) - 1) << c.out_base,
+                              ((uint64_t)value << c.out_base) & (((1ull << c.out_count) - 1) << c.out_base),
+                              true);
+          break;
         case 6: pio->isr = value; break;
         case 7: pio->osr = value; break;
         default: assert(false);
@@ -207,6 +217,13 @@ inline void pio_mock_step(PIO pio) {
 inline void pio_sm_put(PIO pio, unsigned sm, uint32_t word) {
   assert(sm == 0 && pio->enabled && !pio->pending);
   pio->tx = word; pio->pending = true;
+}
+// The mock's TX FIFO holds one word. Polling a full FIFO lets the state
+// machine run, as a real FIFO drains while the CPU waits for space.
+inline bool pio_sm_is_tx_fifo_full(PIO pio, unsigned sm) {
+  assert(sm == 0);
+  if (pio->pending && pio->enabled) pio_mock_step(pio);
+  return pio->pending;
 }
 inline bool pio_sm_is_rx_fifo_empty(PIO pio, unsigned sm) {
   assert(sm == 0);
