@@ -1,6 +1,6 @@
 // Graphics memory is used as a ring: new surfaces overwrite the oldest ones.
 // Nothing used in the current frame is overwritten, and new texels wait in
-// main memory until surf_flush, because the GPU takes no uploads while it draws.
+// main memory until surf_flush: the GPU is still drawing the frame before, and may read what they replace.
 #include "surfcache.h"
 #include "decals.h"
 #include "../core/arena.h"
@@ -13,19 +13,20 @@ enum { SLOTS = 4096, LARGEST = 128 * 1024, STAGING = 256 * 1024, FAST_STAGING = 
 enum { CLEAR_INDEX = 255 };         // palette entry that is transparent in masked textures
 
 // spots: a number for the moving lights in it, on rows low to high; touched rows have new decals. Rows are of light samples.
-typedef struct { int32_t owner; uint32_t base, frame, relit; uint16_t width, height, spots; uint8_t mip, light, low, high, touched_low, touched_high; } Slot;
+typedef struct { int32_t owner; uint32_t base, bytes, frame, relit; uint16_t width, height, spots; uint8_t mip, light, low, high, touched_low, touched_high; } Slot;
 
 SurfStats surf_stats;
 static const HlMap *map;
 static Slot slots[SLOTS];
 static uint32_t oldest, newest;     // slots oldest..newest-1 are in use, in ring order
 static uint32_t rover, frame, budget;
+static uint32_t in_use_until;       // below this address, new room may hold surfaces that the frame before shows
 static uint16_t *slot_of;           // by owner: faces, then textures, then small textures
 static uint8_t *glass;              // one bit per face
 static uint32_t owners;
 HL_FAST uint16_t surf_staging[FAST_STAGING / 2];
 static uint16_t staging[STAGING / 2];           // for what does not fit in the fast one
-static struct { uint32_t base, bytes; const uint16_t *from; } sends[512];
+static struct { uint32_t base, bytes; const uint16_t *from; int in_use; } sends[512];     // in_use: the frame before may show it
 static uint32_t send_count, staged, staged_fast;
 static uint8_t bright[256];
 static uint8_t style_level[256], style_now[256];        // 64 is normal
@@ -78,17 +79,18 @@ void surf_begin_frame(uint32_t upload_budget) {
     budget = upload_budget;
     waited = surf_stats.waiting;
     relit_bytes = 0;
-    send_count = staged = staged_fast = 0;
+    send_count = staged = staged_fast = in_use_until = 0;
     memset(&surf_stats, 0, sizeof surf_stats);
 }
 
 static void drop_oldest(void) {
     Slot *s = &slots[oldest++ % SLOTS];
     if (s->owner >= 0) slot_of[s->owner] = NONE;
+    if (s->frame + 1 >= frame && s->base + s->bytes > in_use_until) in_use_until = s->base + s->bytes;
 }
 
 // Room in main memory for texels on their way to graphics memory.
-static uint16_t *stage(uint32_t base, uint32_t bytes) {
+static uint16_t *stage(uint32_t base, uint32_t bytes, int in_use) {
     uint16_t *to;
     if (staged_fast + bytes <= FAST_STAGING) {
         to = &surf_staging[staged_fast / 2];
@@ -96,6 +98,7 @@ static uint16_t *stage(uint32_t base, uint32_t bytes) {
     } else to = &staging[staged / 2];
     sends[send_count].base = base;
     sends[send_count].from = to;
+    sends[send_count].in_use = in_use;
     sends[send_count++].bytes = bytes;
     staged += bytes;
     surf_stats.uploaded += bytes;
@@ -127,19 +130,23 @@ static Slot *reserve(int owner, uint32_t bytes, uint32_t limit, uint16_t **texel
     Slot *s = &slots[newest++ % SLOTS];
     s->owner = owner;
     s->base = start;
+    s->bytes = bytes;
     s->spots = 0;
     s->touched_low = 255;
     s->touched_high = 0;
     s->relit = 0;
     rover = start + bytes;
-    *texels = stage(start, bytes);
+    *texels = stage(start, bytes, start < in_use_until);
     ++surf_stats.made;
     return s;
 }
 
 int surf_flush(void) {
+    // An upload that waits for the GPU holds up all behind it, so those come last.
     for (uint32_t i = 0; i < send_count; ++i)
-        if (plat_upload(sends[i].base, sends[i].from, sends[i].bytes)) return -1;
+        if (!sends[i].in_use && plat_upload_during_pass(sends[i].base, sends[i].from, sends[i].bytes)) return -1;
+    for (uint32_t i = 0; i < send_count; ++i)
+        if (sends[i].in_use && plat_upload(sends[i].base, sends[i].from, sends[i].bytes)) return -1;
     send_count = staged = staged_fast = 0;
     return 0;
 }
@@ -417,7 +424,7 @@ HL_HOT int surf_get(int face, int mip, GpuTexture *out) {
             else {
                 if (bytes) {
                     uint32_t start = plat_micros();
-                    uint16_t *out_at = stage(s->base + (uint32_t)(from * pitch) * 2, bytes);
+                    uint16_t *out_at = stage(s->base + (uint32_t)(from * pitch) * 2, bytes, s->frame + 1 >= frame);
                     relit_bytes += bytes;
                     bake(f, t, texels, mip, width, height, see_through, out_at, pitch, from, to, decals_begin(face, mip));
                     surf_stats.bake_us += plat_micros() - start;
