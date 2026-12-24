@@ -26,6 +26,16 @@ Cost in the emulator (CPU only, estimated at 375 MHz): a turning flashlight adds
 
 Simpler than in the PC game: see-through things are patterns of dots; there are fewer particles; sparks and trails are straight lines; lights that move ignore the rotation of doors; the flash of a weapon lights models, not walls; shiny ("chrome") metal has one color instead of a moving reflection.
 
+## Uploads while the GPU draws (2026-12-24)
+
+GPU protocol 0.4 takes marked uploads during a pass. The program promises that the pass does not read that memory.
+
+- **Marked:** the frame's lists and records (two copies, used in turn), new walls and sprites, new model textures.
+- **Not marked, sent last:** walls changed in place (flashlight, new bullet marks), walls that overwrite one the frame before showed (`in_use_until` in `src/render/surfcache.c`), letters and pictures of the display. They wait for the GPU, and the CPU waits with them.
+- **Check:** `tools/narm_emu.py` stops at a marked upload that overwrites anything the pass being drawn reads, texture rows included.
+
+Emulator, walking and turning: waiting uploads fell from 4.6 to 0.0 ms a frame in c1a0 and from 7.0 to 0.1 ms in c2a5. With the flashlight on while turning (c1a2), 5.9 ms still wait. Estimated gain: 0 to 4 frames per second. Not timed on the board.
+
 ## Not done
 
 Moving textures, damage by body part, things attached to characters, room echo.

@@ -19,14 +19,14 @@ def leave(frame):
 
 @unittest.skipUnless(all(m.exists() for m in MAPS), "no converted maps in data/maps")
 class WalkTest(TempCase):
-    def start(self, maps=MAPS, **options):
+    def start(self, maps=MAPS, kind=Emu, **options):
         out = self.tmp / "hl1.narm"
         info = build_walk(out)
         (self.tmp / "hl/maps").mkdir(parents=True, exist_ok=True)
         if maps:
             copy_card_files(self.tmp / "hl", ["c1a0"])
         options = {"values": START, "frames": 200} | options
-        emu = Emu(out.read_bytes(), root=self.tmp, symbols=info.symbols, **options)
+        emu = kind(out.read_bytes(), root=self.tmp, symbols=info.symbols, **options)
         return emu, emu.run(4_000_000_000)
 
     def player(self, emu):
@@ -43,6 +43,19 @@ class WalkTest(TempCase):
         self.assertGreater(self.passes(moved), 30)
         a, b = self.player(still), self.player(moved)
         self.assertGreater(abs(a[0] - b[0]) + abs(a[1] - b[1]), 32)
+
+    def test_new_walls_overlap_drawing(self):
+        """The emulator refuses an upload that overwrites what the GPU reads; here, that most need not wait for it."""
+        sent = {0x10B: 0, 3: 0}
+
+        class Watch(Emu):
+            def _do_gpu(self, command, pointer, words):
+                if command in sent and self.frame > 6:
+                    address, _, size = self._args(pointer, words)
+                    sent[command] += size if address < 0x528000 else 0
+                return super()._do_gpu(command, pointer, words)
+        self.start(kind=Watch, frame_us=50000, frames=60, keys={W: [(8, 60)]}, mouse={f: (60, 0) for f in range(8, 60)})
+        self.assertGreater(sent[0x10B], 9 * sent[3])
 
     def test_overlay_text(self):
         """The overlay's first line, read back from its records and the uploaded font."""

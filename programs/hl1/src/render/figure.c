@@ -119,7 +119,8 @@ static void load_sheet(int file) {
 
 int figure_flush(void) {
     if (staged_sheet < 0) return 0;
-    int result = plat_upload(sheets[staged_sheet].base, staged, sheets[staged_sheet].bytes);
+    // The frame being drawn does not use it: find_room keeps the sheets of that one.
+    int result = plat_upload_during_pass(sheets[staged_sheet].base, staged, sheets[staged_sheet].bytes);
     if (!result) sheets[staged_sheet].ready = 1;
     staged_sheet = -1;
     return result;

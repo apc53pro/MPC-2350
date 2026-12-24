@@ -49,8 +49,9 @@ static inline int rec_letter_side(int width) { return width <= 8 ? 8 : width <= 
 void rec_box(int x, int y, int width, int height, uint32_t rgb);    // one color, 0xBBGGRR, on top
 int  rec_in_fast_memory(void);          // 0 if another program holds the on-chip memory
 void rec_prepare(void);                 // builds the tile lists; no GPU traffic
-// Both negative on failure. Upload anything else the frame needs between the two: the GPU takes these records while it
-// draws the frame before, but other uploads wait for that.
+// Both negative on failure. Upload anything else the frame needs between the two, first what the frame before does not
+// use (plat_upload_during_pass): the GPU takes that and these records while it still draws. An ordinary upload waits for
+// the end of that, and so does all that follows it.
 int  rec_upload(int target);
 int  rec_submit(void);                  // starts the pass
 const uint32_t *rec_records(uint32_t *words);       // for tests: this frame's records, one after the other

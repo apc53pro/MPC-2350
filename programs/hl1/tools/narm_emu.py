@@ -45,8 +45,8 @@ class Emu:
         self.text, self.data = text, data
         self.values = values or {}      # {symbol: whole number or bytes} set before the program starts
         self.frame, self.clock, self.back, self.status, self.sleeps = 0, 0, 1, None, 0
-        self.present_open = False
-        self.drawing = []           # memory of the last pass: (start, end)
+        self.shown = False          # that pass was presented, so once its swap is done it has ended
+        self.drawing = []           # memory the last pass reads: (start, end)
         self.commands = []              # (command, payload), uploads as address + bytes
         self.vram = bytearray(0x800000)
         self.instructions, self.per_frame, self.functions = 0, [], collections.Counter()
@@ -294,19 +294,50 @@ class Emu:
         return -1
 
     def _pass_memory(self, address):
-        """Where a pass keeps its descriptor, tile table, lists and records. Not its textures."""
+        """What a pass reads: its descriptor, tile table, lists and records, and the texture rows its records can reach."""
         table, tiles = struct.unpack_from("<2I", self.vram, address + 20)
-        used = [(address, address + 32), (table, table + tiles * 8)]
+        used, records = [(address, address + 32), (table, table + tiles * 8)], set()
         for at, count in struct.iter_unpack("<2I", self.vram[table:table + tiles * 8]):
             if count:
                 refs = struct.unpack_from(f"<{count}I", self.vram, at)
                 used.append((at, at + count * 4))
                 used.append((min(r & 0x7FFFFF for r in refs), max((r & 0x7FFFFF) + (r >> 24) * 4 for r in refs)))
+                records.update(refs)
+        used += {rows for r in records if (rows := self._texture_rows(struct.unpack_from(f"<{r >> 24}I", self.vram, r & 0x7FFFFF)))}
         return used
+
+    @staticmethod
+    def _texture_rows(words):
+        """The memory from the first to the last texture row that a record can show, or None."""
+        head = words[0]
+        if not head >> 27 & 1:
+            return None
+        rest = list(words[3 if head >> 29 & 1 else 1:])
+        texture = rest.pop(0)
+        base, wide, high = (texture & 0x1FFFFF) << 2, 1 << (texture >> 21 & 15), 1 << (texture >> 25 & 15)
+        pitch = (rest.pop(0) >> 16) * 4 if head >> 28 & 1 else wide * 2
+        point = lambda w: ((w & 0x3FFF) / 16, (w >> 16 & 0x3FFF) / 16)
+        first, last = 0, high - 1                               # a repeating texture: all of it
+        if head >> 24 & 3 == 3:
+            (_, v), (_, top), (_, bottom) = map(point, rest[:3])
+            first, last = int(v), int(v + bottom - top) - 1
+        elif not texture >> 30 & 1:
+            corners = [point(w) for w in rest[:4 if head >> 26 & 1 else 3]]
+            signed = lambda w: (w & ~15) - (w >> 31 << 32) << (w & 15)
+
+            def at(plane, x, y):
+                return signed(plane[0]) + signed(plane[1]) * (x - corners[2][0]) + signed(plane[2]) * (y - corners[2][1])
+            rows = [at(rest[-3:], *c) / at(rest[-9:-6], *c) * 1024 for c in corners]
+            first, last = math.floor(min(rows) + 0.25), math.floor(max(rows) - 0.25)     # corners of slivers are a little off
+        first, last = (min(max(row, 0), high - 1) for row in (first, last))
+        return base + first * pitch, base + (last + 1) * pitch
 
     def _do_gpu(self, command, pointer, words):
         args = self._args(pointer, words)
         payload = struct.pack(f"<{words}I", *args)
+        waits = command in (3, 5, 6) or (self.shown and command in (0x100, 0x109, 0x10A))
+        if waits:                       # for the end of the last pass, and so does all that follows
+            self.drawing, self.shown = [], False
         if command == 0x100:
             return self.back
         if command in (3, 0x10B):
@@ -320,12 +351,13 @@ class Emu:
             self.vram[address:address + size] = data
             payload = struct.pack("<I", address) + data
         elif command == 0x10A:
-            if self.present_open:
-                self.present_open = False
             return 0
         elif command in (7, 0x109):
             if args[0] != self.back:
                 raise EmulationError("presented the buffer already on screen")
+            if command == 7:
+                self.drawing = []
+            self.shown = command == 0x109
             command, self.back = 7, self.back ^ 1
             self.commands.append((command, payload))
             self.per_frame.append((self.instructions - self._frame_start, self.functions))
@@ -336,7 +368,7 @@ class Emu:
                 self.uc.emu_stop()
             return 0
         elif command == 4:
-            self.drawing = self._pass_memory(args[0])
+            self.drawing, self.shown = self._pass_memory(args[0]), False
         elif command not in (5, 6):
             return 0
         self.commands.append((command, payload))

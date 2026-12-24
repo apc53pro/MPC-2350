@@ -33,5 +33,8 @@ class SurfaceCacheTest(unittest.TestCase):
     def test_budget(self):
         self.check("budget")
 
+    def test_overlap(self):
+        self.check("overlap")
+
     def test_eviction(self):
         self.check("eviction")

@@ -18,12 +18,12 @@ def also(keys, more):
 
 
 class PlayCase(TempCase):
-    def play(self, maps, start=None, **options):
+    def play(self, maps, start=None, kind=Game, **options):
         image, symbols = program()
         shutil.rmtree(self.tmp / "hl", ignore_errors=True)
         copy_card_files(self.tmp / "hl", maps)
         values = {"first_map": start.encode() + b"\0"} if start else {}
-        game = Game(image, root=self.tmp, symbols=symbols, frame_us=50000, values=values, **options)
+        game = kind(image, root=self.tmp, symbols=symbols, frame_us=50000, values=values, **options)
         game.run(9_000_000_000)
         return game
 
@@ -94,6 +94,20 @@ class WeaponTest(PlayCase):
         self.assertNotEqual(seen[33][0], seen[47][0])
         self.assertIn(seen["shot"], (5, 6, 7), "its firing movements")
         self.assertIn("crowbar", seen[74][0])
+
+    def test_new_model_overlaps_drawing(self):
+        """The next weapon's texture does not wait until the GPU has drawn the frame before."""
+        sent = {0x10B: 0, 3: 0}
+
+        class Watch(Game):
+            def _do_gpu(self, command, pointer, words):
+                if command in sent and self.frame > 33:
+                    address, _, size = self._args(pointer, words)
+                    sent[command] += size if 0x580000 <= address < 0x680000 else 0
+                return super()._do_gpu(command, pointer, words)
+        self.play(["c1a2"], kind=Watch, frames=48, keys=also(OFFICE, {THREE: [(34, 34)]}), buttons={FIRE: [(38, 39)]})
+        self.assertGreater(sent[0x10B], 0)
+        self.assertEqual(sent[3], 0)
 
     def test_last_weapon_and_light(self):
         seen = {}

@@ -47,7 +47,7 @@ Run single-player Half-Life as a NARM program on the MPC-2350, using Valve's pub
 | Output | 640x480, RGB565, nearest sampling | No filtering |
 | GPU shading | One texture, times a color or vertex colors | **No blending**, so no lightmap pass and no real translucency |
 
-The GPU accepts no uploads while a pass is running, so upload time and render time add up.
+The GPU accepted no uploads while a pass was running, so upload time and render time added up. Since protocol 0.4 most uploads overlap drawing (`step5-progress.md`).
 
 ## Structure
 

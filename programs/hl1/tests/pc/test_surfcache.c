@@ -33,6 +33,18 @@ static void make_pack(void) {
     asset_pack = (const uint8_t *)pack;
 }
 
+// What the GPU may still be reading: the textures of the frame before.
+static GpuTexture drawn[4096];
+static int drawn_count, late_started;
+static uint64_t early_bytes, late_bytes;
+static void check_upload(uint32_t address, uint32_t bytes, int during_pass) {
+    if (!during_pass) { late_started = 1; late_bytes += bytes; return; }
+    CHECK(!late_started);               // behind one that waits, it would wait too
+    early_bytes += bytes;
+    for (int i = 0; i < drawn_count; ++i)
+        CHECK(address >= drawn[i].base + drawn[i].pitch * (uint32_t)drawn[i].t_max || drawn[i].base >= address + bytes);
+}
+
 static uint32_t made(int face, int mip) {
     GpuTexture t;
     surf_begin_frame(1 << 20);
@@ -205,6 +217,38 @@ int main(int argc, char **argv) {
             surf_set_light(level, level);
         }
         CHECK(users > 0 && lit > users && face >= 0);
+    } else if (!strcmp(argv[1], "overlap")) {
+        // Frames that see `wide` surfaces, and `step` new ones each. Nothing the frame before uses may go out early.
+        static const struct { int wide, step, frames, spot; } views[] = {{60, 6, 1500, 0}, {60, 6, 300, 1}, {700, 120, 300, 0}, {1500, 700, 60, 0}};
+        static GpuTexture seen[4096];
+        for (int v = 0; v < 4; ++v) {
+            surf_begin_frame(0);
+            CHECK_EQ(surf_flush(), 0);
+            early_bytes = late_bytes = 0;
+            drawn_count = 0;
+            pc_on_upload = check_upload;
+            for (int f = 0; f < views[v].frames; ++f) {
+                int n = 0;
+                surf_begin_frame(200000);
+                if (views[v].spot) {
+                    float p[3];
+                    before_face((f * views[v].step + 20) % map.submodels[0].faces, 6, p);
+                    SurfSpot spot = {{p[0], p[1], p[2]}, 200, {255, 200, 150}, 0};
+                    surf_set_spots(&spot, 1);
+                }
+                for (int i = 0; i < views[v].wide; ++i)
+                    if (surf_get((f * views[v].step + i) % faces, 0, &tex) && n < 4096) seen[n++] = tex;
+                late_started = 0;
+                CHECK_EQ(surf_flush(), 0);
+                memcpy(drawn, seen, sizeof seen);
+                drawn_count = n;
+            }
+            pc_on_upload = NULL;
+            surf_set_spots(NULL, 0);
+            CHECK(early_bytes > 0);
+            if (v == 0) CHECK(early_bytes > late_bytes * 9);        // the ordinary case
+            if (v == 1) CHECK(late_bytes > 0);                      // walls lit in place
+        }
     } else if (!strcmp(argv[1], "eviction")) {
         // Fill the ring several times over. Whatever a frame uses must stay intact until its end.
         uint64_t total = 0;

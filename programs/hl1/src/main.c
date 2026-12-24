@@ -301,7 +301,7 @@ static int frame(int number) {
     if (target < 0) return -1;
     t0 = plat_micros();
     if (sample) average(&ms.wait, t0 - t1);
-    if (rec_upload(target) < 0 || surf_flush() < 0 || figure_flush() < 0 || sheet_flush() < 0 || rec_submit() < 0) return -1;
+    if (rec_upload(target) < 0 || figure_flush() < 0 || surf_flush() < 0 || sheet_flush() < 0 || rec_submit() < 0) return -1;
     if (sample) average(&ms.send, plat_micros() - t0);
     submitted = target;
     return 0;
@@ -452,7 +452,7 @@ int main(void) {
             figure_forget();
             sheet_forget();
             surf_forget_all();          // graphics memory now holds the other program's data
-            if (text_upload()) return 3;
+            if (text_upload()) return 3;        // these uploads wait for the GPU, so none after them meets an old pass
             plat_mouse_capture(1);
             int dx, dy, wheel;
             plat_mouse(&dx, &dy, &wheel);

@@ -41,7 +41,7 @@ void figure_new_map(void);                  // entities changed; textures stay
 int  figure_find(const char *model);        // "models/barney.mdl". A number for Figure.file, or -1: not in the program
 // Reads the textures that the figures lack: one, or all of them if the GPU is idle. Before drawing.
 void figure_prepare(int all);
-int  figure_flush(void);                    // sends new textures while the GPU is idle; negative on failure
+int  figure_flush(void);                    // sends new textures; negative on failure
 void figure_forget(void);                   // graphics memory was lost
 void figure_draw(const Figure *f);          // after world_draw. Flat-colored until its texture is there
 int  figure_variants(int file);              // how many bodies it has
