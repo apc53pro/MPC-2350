@@ -40,10 +40,8 @@ uint mc_tp_inventory_grass_color=0xff;
 #endif
 uint mc_tp_inventory_grass(void){return mc_tp_inventory_grass_color;}
 int mc_tp_armor_ready,mc_tp_armor_id=-1,mc_tp_armor_layer;
-/* One texture per worn piece: four pieces (two layers) are drawn per frame. */
-#define MC_TP_ARMOR_CACHE 4
-uint mc_tp_armor_cache_pixels[MC_TP_ARMOR_CACHE*512*MC_PIXEL_BYTES],mc_tp_armor_cache_masks[MC_TP_ARMOR_CACHE*64];
-int mc_tp_armor_cache_key[MC_TP_ARMOR_CACHE],mc_tp_armor_cache_next,mc_tp_armor_slot;
+/* armor/*_1.png and *_2.png by material and layer, in flash. */
+uint *mc_tp_armor_sheet[10],*mc_tp_armor_sheet_mask[10];
 int mc_tp_gui_left,mc_tp_gui_top,mc_tp_gui_width,mc_tp_gui_height,mc_tp_gui_output;
 uint *mc_tp_gui_pixels,*mc_tp_gui_masks;
 #ifdef MC10_NANO_GPU
@@ -69,12 +67,10 @@ __prefer_sram void mc_tp_gui_gpu_quad(float *v,uint *texture,uint *mask,int widt
     mc_gpu_world_quad(v,texture,mask,width,height,0,t,(uint)r|((uint)g<<8)|((uint)b<<16));
 }
 #endif
-/* Chest (64x64), large chest (128x64) and sign (64x32) textures are each
- * kept once loaded: chests and signs in one view no longer reload each other
- * from the card. */
-uint mc_tp_object_store[(4096+8192+2048)/4*MC_PIXEL_BYTES],mc_tp_object_store_mask[(4096+8192+2048)/32];
+/* The current chest (64x64), large chest (128x64) or sign (64x32) texture,
+ * in flash. */
 uint *mc_tp_object_atlas_p,*mc_tp_object_mask_p;
-int mc_tp_object_kind,mc_tp_object_width,mc_tp_object_height,mc_tp_object_loaded[4];
+int mc_tp_object_kind,mc_tp_object_width,mc_tp_object_height;
 float mc_tp_object_base[16];
 int mc_tp_object_load(int kind);
 
@@ -98,16 +94,15 @@ float mc_tp_wrap(float x)
 {while(x< -180)x=x+360;while(x>=180)x=x-360;return x;}
 void mc_third_init(void)
 {
-    int i;uint offset;MCPixel color;mc_third_mode=0;mc_third_frame_mode=0;mc_third_status=0;mc_third_distance=4;
+    int i;uint size,*grass;mc_third_mode=0;mc_third_frame_mode=0;mc_third_status=0;mc_third_distance=4;
     mc_tp_yaw=0;mc_tp_previous_yaw=0;mc_tp_limb=0;mc_tp_old_limb=0;mc_tp_limb_phase=0;mc_tp_ticks=0;
     mc_tp_frame_captured=0;mc_tp_armor_ready=0;mc_tp_armor_id=-1;
-    for(i=0;i<MC_TP_ARMOR_CACHE;i=i+1)mc_tp_armor_cache_key[i]=0;
-    mc_tp_object_kind=0;for(i=0;i<4;i=i+1)mc_tp_object_loaded[i]=0;
+    mc_tp_object_kind=0;
     mc_tp_projection_active=0;mc_tp_gui_active=0;
     for(i=0;i<3;i=i+1){mc_tp_tick_position[i].lo=mc_fp_values[i].lo;mc_tp_tick_position[i].hi=mc_fp_values[i].hi;mc_tp_old_position[i].lo=mc_fp_values[i].lo;mc_tp_old_position[i].hi=mc_fp_values[i].hi;}
     /* BlockGrass.getBlockColor: ColorizerGrass(temperature=.5,humidity=1).
      * Use the source grass color lookup in the build's pixel format. */
-    if(mc_asset_find("misc/grasscolor.png")){offset=mc_asset_read_u32(&mc_asset_record[0],20)+(uint)(127*256+127)*MC_PIXEL_BYTES;if(narm_file_read(&mc_asset_path[0],&color,offset,MC_PIXEL_BYTES,mc_game_storage)==MC_PIXEL_BYTES)mc_tp_inventory_grass_color=(uint)color;}
+    grass=(uint *)mc_asset_text("mc10/grass_color",&size);if(grass)mc_tp_inventory_grass_color=*grass;
 }
 void mc_third_cycle(void)
 {mc_third_mode=mc_third_mode+1;if(mc_third_mode>2)mc_third_mode=0;}
@@ -296,25 +291,15 @@ void mc_tp_model_box(int part,float inflation,uint *pixels,uint *mask)
         mc_vm_submit(&mc_vm_vertices[0],pixels,mask,64,32,normals[side*3]*(mirror?-1.0f:1.0f),normals[side*3+1],normals[side*3+2],0xffffff);
     }
 }
-/* Loads into mc_tp_armor_slot's cached texture; 1 on success. */
+/* The sheet of an armor piece, 0..9, or -1. */
 int mc_tp_load_armor(int id,int layer)
 {
-    char name[48];char *prefix;uint bytes=0;int i,kind=(id-298)/4,key=id*4+layer,slot;uint *pixels,*masks;
-    if(id<298||id>317)return 0;
-    for(slot=0;slot<MC_TP_ARMOR_CACHE;slot=slot+1)if(mc_tp_armor_cache_key[slot]==key){mc_tp_armor_slot=slot;return 1;}
-    slot=mc_tp_armor_cache_next;mc_tp_armor_cache_next=(slot+1)%MC_TP_ARMOR_CACHE;mc_tp_armor_cache_key[slot]=0;
-    pixels=&mc_tp_armor_cache_pixels[slot*512*MC_PIXEL_BYTES];masks=&mc_tp_armor_cache_masks[slot*64];
+    char name[48];char *prefix;int kind=(id-298)/4,sheet=kind*2+layer-1;
+    if(id<298||id>317)return -1;
+    if(mc_tp_armor_sheet[sheet])return sheet;
     prefix=kind==0?"cloth":(kind==1?"chain":(kind==2?"iron":(kind==3?"diamond":"gold")));
     name[0]=0;mc_world_append(name,48,"armor/");mc_world_append(name,48,prefix);mc_world_append(name,48,layer==2?"_2.png":"_1.png");
-    if(!mc_asset_read_payload(name,pixels,2048*MC_PIXEL_BYTES,&bytes)||bytes!=2048*MC_PIXEL_BYTES)return 0;
-    for(i=0;i<64;i=i+1)masks[i]=0xffffffff;
-    if(mc_asset_find(name)&&mc_asset_read_u32(&mc_asset_record[0],32)!=0){bytes=0;if(!mc_asset_read_mask(name,masks,256,&bytes)||bytes!=256)return 0;}
-#ifdef MC10_NANO_GPU
-    /* Changes only here: drawn every frame without re-hashing. */
-    mc_gpu_static_region(mc_tp_armor_cache_pixels,sizeof(mc_tp_armor_cache_pixels));
-    mc_gpu_static_region(mc_tp_armor_cache_masks,sizeof(mc_tp_armor_cache_masks));
-#endif
-    mc_tp_armor_cache_key[slot]=key;mc_tp_armor_slot=slot;return 1;
+    return mc_asset_image(name,64,32,&mc_tp_armor_sheet[sheet],&mc_tp_armor_sheet_mask[sheet])?sheet:-1;
 }
 int mc_tp_full3d(int id)
 {return id==280||id==352||id==346||(id>=256&&id<=258)||id==267||(id>=268&&id<=279)||(id>=283&&id<=286)||(id>=290&&id<=294);}
@@ -335,16 +320,16 @@ void mc_tp_held_item(struct MCItemStack *stack)
 }
 void mc_tp_render_model(void)
 {
-    int part,pass,id,type;float inflation;
+    int part,pass,id,type,sheet;float inflation;
     if(!mc_vm_skin_ready){mc_third_status=2;return;}
-    for(part=0;part<7;part=part+1)mc_tp_model_box(part,part==6?.5f:0,&mc_vm_skin[0],&mc_vm_skin_mask[0]);
+    for(part=0;part<7;part=part+1)mc_tp_model_box(part,part==6?.5f:0,mc_vm_skin,mc_vm_skin_mask);
     for(pass=0;pass<4;pass=pass+1)
     {
         id=mc_tp_frame_armor[3-pass];if(id<298||id>317)continue;
-        if(!mc_tp_load_armor(id,pass==2?2:1)){mc_third_status=2;continue;}inflation=pass==2?.5f:1.0f;
+        sheet=mc_tp_load_armor(id,pass==2?2:1);if(sheet<0){mc_third_status=2;continue;}inflation=pass==2?.5f:1.0f;
         for(part=0;part<7;part=part+1)
             if((pass==0&&(part==0||part==6))||(pass==1&&(part==1||part==2||part==3))||(pass==2&&(part==1||part==4||part==5))||(pass==3&&(part==4||part==5)))
-                mc_tp_model_box(part,inflation+(part==6?.5f:0),&mc_tp_armor_cache_pixels[mc_tp_armor_slot*512*MC_PIXEL_BYTES],&mc_tp_armor_cache_masks[mc_tp_armor_slot*64]);
+                mc_tp_model_box(part,inflation+(part==6?.5f:0),mc_tp_armor_sheet[sheet],mc_tp_armor_sheet_mask[sheet]);
     }
     /* Source RenderPlayer head-slot block path, e.g. a carved pumpkin. Armor
      * models above intentionally ignore non-ItemArmor entries. */
@@ -383,18 +368,23 @@ void mc_third_draw(void)
     mc_viewmodel_faces=0;mc_tp_render_model();mc_third_faces=mc_viewmodel_faces;mc_tp_projection_active=0;mc_tp_frame_captured=0;
 }
 
-/* Orthographic GUI adapter. Borrow ONLY the shared asset-pixel scratch, after
- * all terrain submissions finish. Source GUI does not use camera depth. */
+/* Orthographic GUI adapter. Source GUI does not use camera depth. */
+#ifdef MC10_NANO_GPU
+#define MC_TP_GUI_DEPTH 256 /* only 16x16 block icons are drawn by the CPU */
+#else
+#define MC_TP_GUI_DEPTH 5120
+#endif
+float mc_tp_gui_depth[MC_TP_GUI_DEPTH];
 void mc_tp_gui_begin(int x,int y,int width,int height)
 {
-    int i;float *depth=(float *)&mc_asset_pixels[0];mc_tp_gui_left=x;mc_tp_gui_top=y;mc_tp_gui_width=width;mc_tp_gui_height=height;mc_tp_gui_active=1;mc_tp_gui_output=0;mc_tp_gui_gpu=0;
+    int i;float *depth=mc_tp_gui_depth;mc_tp_gui_left=x;mc_tp_gui_top=y;mc_tp_gui_width=width;mc_tp_gui_height=height;mc_tp_gui_active=1;mc_tp_gui_output=0;mc_tp_gui_gpu=0;
     for(i=0;i<width*height;i=i+1)depth[i]=-3.402823466e38f;
 }
 float mc_tp_edge(float ax,float ay,float bx,float by,float px,float py)
 {return (px-ax)*(by-ay)-(py-ay)*(bx-ax);}
 void mc_tp_gui_triangle(float *vertices,int a,int b,int c,uint *texture,uint *mask,int width,int height,float light,uint tint)
 {
-    float *depth=(float *)&mc_asset_pixels[0],area,w0,w1,w2,z,u,v,px,py,minimum,maximum;int x,y,x0,x1,y0,y1,tx,ty,pixel,bit,index;uint color;MCPixel *bytes=(MCPixel *)texture;
+    float *depth=mc_tp_gui_depth,area,w0,w1,w2,z,u,v,px,py,minimum,maximum;int x,y,x0,x1,y0,y1,tx,ty,pixel,bit,index;uint color;MCPixel *bytes=(MCPixel *)texture;
     a=a*5;b=b*5;c=c*5;area=mc_tp_edge(vertices[a],vertices[a+1],vertices[b],vertices[b+1],vertices[c],vertices[c+1]);if(area==0)return;
     minimum=vertices[a];if(vertices[b]<minimum)minimum=vertices[b];if(vertices[c]<minimum)minimum=vertices[c];maximum=vertices[a];if(vertices[b]>maximum)maximum=vertices[b];if(vertices[c]>maximum)maximum=vertices[c];x0=(int)minimum-1;x1=(int)maximum+1;
     minimum=vertices[a+1];if(vertices[b+1]<minimum)minimum=vertices[b+1];if(vertices[c+1]<minimum)minimum=vertices[c+1];maximum=vertices[a+1];if(vertices[b+1]>maximum)maximum=vertices[b+1];if(vertices[c+1]>maximum)maximum=vertices[c+1];y0=(int)minimum-1;y1=(int)maximum+1;
@@ -483,24 +473,16 @@ int mc_third_block_icon(struct MCItemStack *stack,int x,int y)
 }
 
 /* Static tile models share ModelBox winding/UV and the same native world
- * depth. One small raw-atlas LRU avoids 16 permanent lighting atlases; each
- * face is cropped into the existing armor scratch before RGB332 shading. */
+ * depth. Each face is cropped into the armor scratch before shading. */
 int mc_tp_object_load(int kind)
 {
-    char *name=kind==1?"item/chest.png":(kind==2?"item/largechest.png":"item/sign.png");uint bytes=0;int i,width,height,texels,offset;
+    char *name=kind==1?"item/chest.png":(kind==2?"item/largechest.png":"item/sign.png");int width,height;
     if(kind<1||kind>3)return 0;
-    width=kind==2?128:64;height=kind==3?32:64;texels=width*height;offset=kind==1?0:(kind==2?4096:12288);
-    mc_tp_object_atlas_p=&mc_tp_object_store[offset/4*MC_PIXEL_BYTES];mc_tp_object_mask_p=&mc_tp_object_store_mask[offset/32];
-    mc_tp_object_width=width;mc_tp_object_height=height;
-    if(mc_tp_object_loaded[kind]){mc_tp_object_kind=kind;return 1;}
-    mc_tp_object_kind=0;
-    if(!mc_asset_find(name))return 0;
-    if((int)mc_asset_read_u32(&mc_asset_record[0],8)!=width||(int)mc_asset_read_u32(&mc_asset_record[0],12)!=height)return 0;
-    if(!mc_asset_read_payload(name,mc_tp_object_atlas_p,(uint)texels*MC_PIXEL_BYTES,&bytes)||bytes!=(uint)texels*MC_PIXEL_BYTES)return 0;
-    for(i=0;i<texels/32;i=i+1)mc_tp_object_mask_p[i]=0xffffffff;
-    if(mc_asset_find(name)&&mc_asset_read_u32(&mc_asset_record[0],32)!=0)
-    {bytes=0;if(!mc_asset_read_mask(name,mc_tp_object_mask_p,(uint)texels/8,&bytes)||bytes!=(uint)((texels+31)/32*4))return 0;}
-    mc_tp_object_loaded[kind]=1;mc_tp_object_kind=kind;return 1;
+    width=kind==2?128:64;height=kind==3?32:64;
+    if(mc_tp_object_kind==kind)return 1;
+    mc_tp_object_kind=0;mc_tp_object_width=width;mc_tp_object_height=height;
+    if(!mc_asset_image(name,width,height,&mc_tp_object_atlas_p,&mc_tp_object_mask_p))return 0;
+    mc_tp_object_kind=kind;return 1;
 }
 void mc_tp_object_quad(float nx,float ny,float nz)
 {

@@ -7,9 +7,8 @@ generates its art at launch and needs only one file on the SD card.
 ## Run
 
 Copy `orbital_forge.narm` to the MPC-2350 SD card and launch it from File
-Manager in foreground mode. Use the current NARM GPU SDK firmware (API 1.19,
-GPU interface 1.1, including PRESENT_BEGIN and PRESENT_END) and the Nano GPU
-image with GPU vertex setup, SKIP, depth DISCARD, and overlapped PRESENT.
+Manager in foreground mode. Use the current NARM GPU SDK firmware (API 1.22,
+GPU interface 2.0) and the Nano GPU image with compact records (protocol 0.4).
 
 | Key | Action |
 | --- | --- |
@@ -22,7 +21,7 @@ image with GPU vertex setup, SKIP, depth DISCARD, and overlapped PRESENT.
 
 | Chapter | Visible work |
 | --- | --- |
-| Interceptor | A banking spacecraft uses compact 64-byte GPU-setup triangles, face culling, D24 occlusion, and a Gouraud canopy and exhaust. A resident RGB565 sprite supplies the ringed planet. |
+| Interceptor | A banking spacecraft uses 28-byte triangles that the GPU sets up, face culling, D24 occlusion, and a Gouraud canopy and exhaust. A resident RGB565 sprite supplies the ringed planet. |
 | Reactor | A rotating crystal combines perspective-correct texture replacement, flat modulation, and Gouraud modulation. The panels exercise independent clamp and repeat modes. A keyed energy layer reveals the surfaces beneath it. |
 | Vector Gate | The tunnel uses hardware lines and rectangles. The scene scissor clips the outer rings and moving keyed RGB565 sprites at the viewport edge. |
 

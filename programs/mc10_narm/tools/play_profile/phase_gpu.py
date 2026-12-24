@@ -12,7 +12,7 @@ while at + 12 <= len(data):
     while oi < len(offsets) and offsets[oi] <= at:
         passes_at[offsets[oi]] = passes; oi += 1
     c, a1, a2 = struct.unpack_from('<III', data, at); at += 12
-    if c == 3: at += a2
+    if c in (3, 0x10b): at += a2
     elif c == 4: passes += 1
 for o in offsets[oi:]: passes_at[o] = passes
 times = []

@@ -1,0 +1,408 @@
+// Current-frame occlusion for the 20 x 15 Nano GPU tile grid. The final
+// clipped, quantized triangles are the authority, including moving doors,
+// bodies and cars. No guessed building silhouettes or previous-frame depth.
+
+// One triangle of a record: corners 0..2, depths 3..5 and the pixel bounds
+// 6 (left, right) and 7 (top, bottom). `second` picks the second triangle
+// of a strip. A record holds the corners b, c, a, then d, of the fan
+// (a, b, c), (a, c, d); its depths, if any, follow in the same order.
+#define CS_POINT 0x3fff3fffu
+CS_HOT void cs_face(const uint *r, int second, uint *f) {
+    uint head = r[0];
+    if (head & NARM_GPU_RECORD_SCISSOR) r += 2;
+    const uint *z = (head & NARM_GPU_RECORD_STRIP) ? r+5 : r+4;
+    if (second) {
+        f[1] = r[2] & CS_POINT; f[2] = r[4] & CS_POINT;
+        f[4] = z[1]; f[5] = z[3];
+    } else {
+        f[1] = r[1] & CS_POINT; f[2] = r[2] & CS_POINT;
+        f[4] = z[0]; f[5] = z[1];
+    }
+    f[0] = r[3] & CS_POINT;
+    if (head & NARM_GPU_RECORD_DEPTH) f[3] = z[2];
+    else { f[3] = 0; f[4] = 0; f[5] = 0; }
+    uint l = f[0]&65535u, t = f[0]>>16, e = l, d = t;
+    for (int i = 1; i < 3; ++i) {
+        uint x = f[i]&65535u, y = f[i]>>16;
+        if (x < l) l = x;
+        if (x > e) e = x;
+        if (y < t) t = y;
+        if (y > d) d = y;
+    }
+    f[6] = ((l+7u)>>4) | (((e+8u)>>4)<<16);
+    f[7] = ((t+7u)>>4) | (((d+8u)>>4)<<16);
+}
+
+// The tiles of an unclipped face, as gdBounds holds them.
+CS_HOT uint cs_face_tiles(const uint *f) {
+    return ((f[6]&65535u)>>5) | (((f[7]&65535u)>>5)<<5) |
+           ((((f[6]>>16)-1u)>>5)<<10) | ((((f[7]>>16)-1u)>>5)<<15);
+}
+
+// Whether a record holds unclipped flat triangles with corner depths, drawn
+// with these state bits and LESS.
+int cs_is_world(const uint *r, uint flags) {
+    return (r[0] & ~(0xffffffu | NARM_GPU_RECORD_STRIP)) == NARM_GPU_RECORD_DEPTH &&
+           (r[1] & ~CS_POINT & flags) == flags && !(r[2] & ~CS_POINT);
+}
+
+// One edge's minimum on all 32 x 32 pixel centres, in the same Q4
+// coordinates and winding as gd_bin_record (which tests the maximum).
+int cs_edge_min(int a, int b, int x, int y) {
+    return a * (a < 0 ? x + 496 : x) + b * (b < 0 ? y + 496 : y);
+}
+
+int cs_edge_span(int a, int b) {
+    return ((a < 0 ? -a : a) + (b < 0 ? -b : b))*496;
+}
+
+// Affine D24 plane of a large projected triangle. Return the lower (-1)
+// or upper (+1) bound at the first tile, plus signed tile steps. Tight
+// bounds can separate overlapping sloped panels whose vertex ranges
+// overlap. Small or skinny triangles keep the whole vertex range.
+CS_HOT void cs_tile_plane(const uint *f, int tx, int ty, int side, int *z) {
+    int x = (int)(f[0]&65535u), y = (int)(f[0]>>16);
+    int x1 = (int)(f[1]&65535u)-x, y1 = (int)(f[1]>>16)-y;
+    int x2 = (int)(f[2]&65535u)-x, y2 = (int)(f[2]>>16)-y;
+    int area = x1*y2-y1*x2;
+    int size = (int)((f[6]>>16)-(f[6]&65535u));
+    int h = (int)((f[7]>>16)-(f[7]&65535u));
+    if (h > size) size = h;
+    // Use the actual vertex extent, even when a scissor crops the bounds.
+    int span = size*16+16;
+    if (x1 > span || x1 < -span || x2 > span || x2 < -span ||
+        y1 > span || y1 < -span || y2 > span || y2 < -span) return;
+    int magnitude = area < 0 ? -area : area;
+    if (magnitude < 262144 || magnitude < span*span/8) return;
+    int base = (int)(f[3]>>8);
+    float dz1 = (float)((int)(f[4]>>8)-base), dz2 = (float)((int)(f[5]>>8)-base);
+    float dx = (dz1*y2-dz2*y1)/area, dy = (dz2*x1-dz1*x2)/area;
+    // A tile's outermost centres are 248 Q4 units from its centre.
+    // Allow 512 depth codes for float error, the discarded fractional
+    // byte and truncation of at most 19 horizontal + 14 vertical steps.
+    float radius = 248.0f*(cs_absf(dx)+cs_absf(dy))+512.0f;
+    z[0] = base+(int)(dx*(tx*512+256-x)+dy*(ty*512+256-y)+side*radius);
+    z[1] = (int)(512.0f*dx);
+    z[2] = (int)(512.0f*dy);
+}
+
+// All but one edge include the whole tile. Remember the remaining
+// edge with positive winding. An exact reversed edge closes the tile
+// under the GPU's top-left fill rule, even on the diagonal itself.
+// Tile counts and fill cursors are scratch until gd_prepare_pass.
+uint cs_cover_pair(int t, int s, uint u, uint v, uint farZ) {
+    uint start = s > 0 ? u : v, end = s > 0 ? v : u;
+    uint prior = gdTable[300+t];
+    if (prior != 0xffffffffu && gdTileCount[t] == end && gdTileFill[t] == start)
+        return prior > farZ ? prior : farZ;
+    gdTileCount[t] = start;
+    gdTileFill[t] = end;
+    gdTable[300+t] = farZ;
+    return 0xffffffffu;
+}
+
+int cs_cover_tiles(const uint *f) {
+    uint farZ = f[3];
+    if (f[4] > farZ) farZ = f[4];
+    if (f[5] > farZ) farZ = f[5];
+    // Ignore distant surfaces. Leave extra room for GPU depth rounding.
+    if (farZ >= 0xffe00000u) return 0;
+    farZ = (farZ>>8)+16u;
+    // Round the scissor inward. Never occlude a partially clipped tile.
+    int left = (int)(((f[6] & 65535u) + 31u) >> 5), right = (int)(f[6] >> 21);
+    int top = (int)(((f[7] & 65535u) + 31u) >> 5), bottom = (int)(f[7] >> 21);
+    if (left >= right || top >= bottom) return 0;
+    int x0 = (int)(f[0] & 65535u), y0 = (int)(f[0] >> 16);
+    int x1 = (int)(f[1] & 65535u), y1 = (int)(f[1] >> 16);
+    int x2 = (int)(f[2] & 65535u), y2 = (int)(f[2] >> 16);
+    int area = (x1-x0)*(y2-y0)-(y1-y0)*(x2-x0);
+    int s = area > 0 ? 1 : -1;
+    // Reject slivers even as half of a pair. At this area the entire
+    // depth range over 640 pixels fits the GPU's gradient registers.
+    if (area*s <= 4*640*16) return 0;
+    int a0 = (y0-y1)*s, b0 = (x1-x0)*s;
+    int a1 = (y1-y2)*s, b1 = (x2-x1)*s;
+    int a2 = (y2-y0)*s, b2 = (x0-x2)*s;
+    int x = left*512+8, y = top*512+8;
+    int e0 = cs_edge_min(a0,b0,x-x0,y-y0);
+    int e1 = cs_edge_min(a1,b1,x-x1,y-y1);
+    int e2 = cs_edge_min(a2,b2,x-x2,y-y2);
+    int d0 = cs_edge_span(a0,b0), d1 = cs_edge_span(a1,b1), d2 = cs_edge_span(a2,b2);
+    int plane[3];
+    plane[0] = (int)farZ; plane[1] = 0; plane[2] = 0;
+    if (right-left >= 3 && bottom-top >= 3) cs_tile_plane(f,left,top,1,plane);
+    int covered = 0;
+    for (int ty = top; ty < bottom; ++ty) {
+        int v0 = e0, v1 = e1, v2 = e2;
+        int t = ty*20+left;
+        int depth = plane[0];
+        for (int tx = left; tx < right; ++tx) {
+            uint limit = (uint)depth < farZ ? (uint)depth : farZ;
+            if (gdTable[t] > limit && v0+d0 >= 0 && v1+d1 >= 0 && v2+d2 >= 0) {
+                uint z = limit;
+                if (v0 <= 0 || v1 <= 0 || v2 <= 0) {
+                    if (v1 > 0 && v2 > 0) z = cs_cover_pair(t,s,f[0],f[1],limit);
+                    else if (v0 > 0 && v2 > 0) z = cs_cover_pair(t,s,f[1],f[2],limit);
+                    else if (v0 > 0 && v1 > 0) z = cs_cover_pair(t,s,f[2],f[0],limit);
+                    else z = 0xffffffffu;
+                }
+                if (z < gdTable[t]) {
+                    if (gdTable[t] == 0xffffffffu) ++covered;
+                    gdTable[t] = z;
+                    // A single plane covering the tile can also hide
+                    // parallel faces much closer than a tile's depth span.
+                    int single = v0 > 0 && v1 > 0 && v2 > 0 && z == (uint)depth;
+                    gdListsHot[t] = single ? (uint)plane[1] : 0u;
+                    gdListsHot[t+300] = single ? (uint)plane[2] : 0u;
+                }
+            }
+            ++t;
+            depth += plane[1];
+            v0 += a0*512; v1 += a1*512; v2 += a2*512;
+        }
+        plane[0] += plane[2];
+        e0 += b0*512; e1 += b1*512; e2 += b2*512;
+    }
+    return covered;
+}
+
+// For two slopes with the same sign the front face's farthest and
+// back face's nearest depths occur on opposite sides of a tile.
+// At a common sample we can remove the smaller slope over 31 pixels.
+CS_HOT int cs_shared_slope(int a, int b) {
+    if (a > 0 && b > 0) return a < b ? a : b;
+    if (a < 0 && b < 0) return a > b ? -a : -b;
+    return 0;
+}
+
+// Subpixel slivers can saturate the GPU's depth gradient. In that
+// case the three vertex depths no longer bound every drawn sample.
+// The largest gradient numerator is bounded by depth range * Q4 span.
+// Its limit is area * 2^30 in Q24.8. Round the range and span outward.
+CS_HOT uint cs_nearest_depth(const uint *f) {
+    uint lo = f[3], hi = lo;
+    if (f[4] < lo) lo = f[4];
+    if (f[5] < lo) lo = f[5];
+    if (f[4] > hi) hi = f[4];
+    if (f[5] > hi) hi = f[5];
+    uint w = (f[6] >> 16) - (f[6]&65535u), h = (f[7] >> 16) - (f[7]&65535u);
+    uint threshold = (((hi-lo)>>16)+1u) * ((w > h ? w : h)+1u) >> 10;
+    if (threshold) {
+        int x = (int)(f[0]&65535u), y = (int)(f[0]>>16);
+        int area = ((int)(f[1]&65535u)-x)*((int)(f[2]>>16)-y) -
+                   ((int)(f[2]&65535u)-x)*((int)(f[1]>>16)-y);
+        if ((uint)(area < 0 ? -area : area) <= threshold) return 0;
+    }
+    return lo>>8;
+}
+
+// The nearest corner of a world record, or 0 when a face within `size`
+// pixels might saturate its gradient (then each face needs its own test).
+CS_HOT uint cs_nearest_corner(const uint *r, uint size) {
+    int strip = (r[0] & NARM_GPU_RECORD_STRIP) != 0u;
+    if (strip) ++r;
+    uint a = r[4], b = r[5], c = r[6];
+    uint lo = a, hi = a;
+    if (b < lo) lo = b;
+    if (b > hi) hi = b;
+    if (c < lo) lo = c;
+    if (c > hi) hi = c;
+    if (strip) {
+        a = r[7];
+        if (a < lo) lo = a;
+        if (a > hi) hi = a;
+    }
+    return (((hi-lo)>>16)+1u)*(size+1u) >> 10 ? 0u : lo>>8;
+}
+
+// Binning and hidden-surface rejection visit the same tiles. Emit
+// surviving references directly into the SDK's normal hot/cold lists.
+// The largest edge value on a tile is at a corner. Stepping those
+// maxima by 32 pixels avoids recomputing six products per tile.
+CS_HOT int cs_edge_max(int a, int b, int x, int y) {
+    return a * (a > 0 ? x+496 : x) + b * (b > 0 ? y+496 : y);
+}
+
+// Tiles stamped `skip` in gdTileFill already have the record: the first
+// triangle of its strip put them there.
+CS_HOT unsigned short *cs_bin_span(const uint *f, uint bounds, uint nearZ, uint skip, unsigned short *out) {
+    int left = (int)(bounds&31u), top = (int)((bounds>>5)&31u);
+    int right = (int)((bounds>>10)&31u), bottom = (int)((bounds>>15)&31u);
+    int plane[3];
+    plane[0] = (int)nearZ; plane[1] = 0; plane[2] = 0;
+    if (nearZ && nearZ < 0xffffffu && right-left >= 3 && bottom-top >= 3)
+        cs_tile_plane(f,left,top,-1,plane);
+
+    int x0 = (int)(f[0]&65535u), y0 = (int)(f[0]>>16);
+    int x1 = (int)(f[1]&65535u), y1 = (int)(f[1]>>16);
+    int x2 = (int)(f[2]&65535u), y2 = (int)(f[2]>>16);
+    int s = (x1-x0)*(y2-y0) > (y1-y0)*(x2-x0) ? 1 : -1;
+    int a0 = (y0-y1)*s, b0 = (x1-x0)*s;
+    int a1 = (y1-y2)*s, b1 = (x2-x1)*s;
+    int a2 = (y2-y0)*s, b2 = (x0-x2)*s;
+    int x = left*512+8, y = top*512+8;
+    int e0 = cs_edge_max(a0,b0,x-x0,y-y0);
+    int e1 = cs_edge_max(a1,b1,x-x1,y-y1);
+    int e2 = cs_edge_max(a2,b2,x-x2,y-y2);
+    // Most faces are small enough for their vertex depth bound alone.
+    // Keep the plane and shared-slope work out of this inner loop.
+    if (!(plane[1]|plane[2])) {
+        for (int ty = top; ty <= bottom; ++ty) {
+            int t = ty*20+left;
+            int v0 = e0, v1 = e1, v2 = e2;
+            for (int tx = left; tx <= right; ++tx) {
+                if ((v0|v1|v2) >= 0 && gdTable[t] >= nearZ && gdTileFill[t] != skip) {
+                    *out++ = (unsigned short)t;
+                    ++gdTileCount[t];
+                }
+                ++t;
+                v0 += a0*512; v1 += a1*512; v2 += a2*512;
+            }
+            e0 += b0*512; e1 += b1*512; e2 += b2*512;
+        }
+        return out;
+    }
+    for (int ty = top; ty <= bottom; ++ty) {
+        int t = ty*20+left;
+        int v0 = e0, v1 = e1, v2 = e2, depth = plane[0];
+        for (int tx = left; tx <= right; ++tx) {
+            if ((v0|v1|v2) >= 0 && gdTable[t] >= nearZ && gdTileFill[t] != skip && (depth<=0 || gdTable[t] >= (uint)depth)) {
+                int shared = 0;
+                if (gdTable[t] != 0xffffffffu)
+                    shared = cs_shared_slope(plane[1],(int)gdListsHot[t]) +
+                             cs_shared_slope(plane[2],(int)gdListsHot[t+300]);
+                if (!shared || (int)gdTable[t] >= depth + shared - ((shared+31)>>5)) {
+                    *out++ = (unsigned short)t;
+                    ++gdTileCount[t];
+                }
+            }
+            ++t;
+            depth += plane[1];
+            v0 += a0*512; v1 += a1*512; v2 += a2*512;
+        }
+        plane[0] += plane[2];
+        e0 += b0*512; e1 += b1*512; e2 += b2*512;
+    }
+    return out;
+}
+
+CS_HOT void cs_bin_world(uint paintEnd) {
+    uint face[8], other[8];
+    memset(gdTable,255,2400);
+    int covered = 0;
+    for (uint i = paintEnd; i < gdCount; ++i) {
+        uint b = gdBounds[i];
+        uint dx = ((b >> 10) & 31u) - (b & 31u);
+        uint dy = ((b >> 15) & 31u) - ((b >> 5) & 31u);
+        if (dx*dy < 4u) continue;
+        const uint *r = gd_record_at(gdRecordAt[i]);
+        if (!cs_is_world(r,CS_3D_FLAGS)) continue;
+        cs_face(r,0,face);
+        covered += cs_cover_tiles(face);
+        if (r[0] & NARM_GPU_RECORD_STRIP) {
+            cs_face(r,1,face);
+            covered += cs_cover_tiles(face);
+        }
+    }
+
+    // Only 3D triangles and the initial ground rectangle precede the
+    // HUD. The rectangle and colour-only street paint are drawn first.
+    gd_begin_bins();
+    memset(gdTileFill,0,1200); // Its stamps are record numbers from here on.
+    uint keep = 0, refs = 0, budget = 0, next = 0;
+    int dropped = 0;
+    unsigned short *out = gdRefNext;
+    for (uint i = 0; i < gdCount; ++i) {
+        uint b = gdBounds[i];
+        uint x = b&31u, y = (b>>5)&31u;
+        uint dx = ((b>>10)&31u)-x, dy = ((b>>15)&31u)-y;
+        uint area = (dx+1u)*(dy+1u);
+        uint at = gdRecordAt[i];
+        const uint *r = gd_record_at(at);
+        int tri = (r[0]&NARM_GPU_KIND_MASK) == NARM_GPU_KIND_TRIANGLE;
+        int strip = tri && (r[0]&NARM_GPU_RECORD_STRIP);
+        uint nearZ = 0, otherZ = 0;
+        int faces = tri && dx && dy;
+        if (faces) {
+            cs_face(r,0,face);
+            if (strip) cs_face(r,1,other);
+        }
+        if (covered >= 32) {
+            if (i < paintEnd) { nearZ = 0xffffffu; otherZ = nearZ; }
+            else if (tri && cs_is_world(r,NARM_GPU_DEPTH_TEST)) {
+                nearZ = cs_nearest_corner(r,(dx > dy ? dx : dy)*32u+32u);
+                if (nearZ) otherZ = nearZ;
+                else {
+                    if (!faces) {
+                        cs_face(r,0,face);
+                        if (strip) cs_face(r,1,other);
+                    }
+                    nearZ = cs_nearest_depth(face);
+                    if (strip) otherZ = cs_nearest_depth(other);
+                }
+            }
+        }
+        // Keep a record's tiles together, just as gd_bin_record does.
+        if (gdRefColdFrom == GD_MAX_RECORDS && refs+area > gdHotRefs) {
+            gdRefColdFrom = keep;
+            out = gdRefTile;
+        }
+        unsigned short *first = out;
+        // A thin street marking or pillar in a single row or column
+        // needs no edge setup. The GPU still clips its boundary pixels.
+        if (strip && (!dx || !dy) && otherZ < nearZ) nearZ = otherZ;
+        if (area == 1u) {
+            uint t = y*20u+x;
+            if (gdTable[t] >= nearZ) {
+                *out++ = (unsigned short)t;
+                ++gdTileCount[t];
+            }
+        } else if (!dx || !dy || !tri) {
+            for (uint ty = y; ty <= y+dy; ++ty) {
+                uint t = ty*20u+x;
+                for (uint tx = 0; tx <= dx; ++tx) {
+                    if (gdTable[t] >= nearZ) {
+                        *out++ = (unsigned short)t;
+                        ++gdTileCount[t];
+                    }
+                    ++t;
+                }
+            }
+        } else {
+            out = cs_bin_span(face,strip ? cs_face_tiles(face) : b,nearZ,0xffffffffu,out);
+            if (strip) {
+                for (unsigned short *n = first; n != out; ++n) gdTileFill[*n] = i+1u;
+                out = cs_bin_span(other,cs_face_tiles(other),otherZ,i+1u,out);
+            }
+        }
+        uint count = (uint)(out-first);
+        if (!count) {
+            if (tri) dropped += (r[0]&NARM_GPU_RECORD_STRIP) ? 2 : 1;
+            continue;
+        }
+        // Compact in draw order, without crossing a staging boundary.
+        uint words = at>>24;
+        if (next < gdHotWords && next+words > gdHotWords) next = gdHotWords;
+        uint *dst = gd_record_at(next*4u);
+        if (dst != r) {
+            dst[0] = r[0]; dst[1] = r[1]; dst[2] = r[2];
+            if (words > 3u) dst[3] = r[3];
+            if (words >= 7u) { dst[4] = r[4]; dst[5] = r[5]; dst[6] = r[6]; }
+            for (uint n = words >= 7u ? 7u : 4u; n < words; ++n) dst[n] = r[n];
+        }
+        gdRecordAt[keep] = next*4u | (words<<24);
+        next += words;
+        gdBounds[keep++] = b | (count<<20);
+        refs += count;
+        budget += area;
+    }
+    gdRefNext = out;
+    gdRefKept = refs;
+    gdBinned = keep;
+    gdFan = 0;
+    gdCount = keep;
+    csStatTris -= dropped;
+    gdRecordWords = next;
+    // Reserve the full bounds in case a prepared pass has to be rebuilt.
+    gdRefCount = budget;
+}

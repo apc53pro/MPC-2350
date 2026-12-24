@@ -1,0 +1,5 @@
+# Game data converted from your own Half-Life install. Never commit it.
+/data/
+# Third-party source, fetched as described in README.md.
+/vendor/
+__pycache__/

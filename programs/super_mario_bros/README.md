@@ -1,6 +1,6 @@
 # Super Mario Bros. (1985) for NARM, revision 2
 
-Copy `SuperMarioBros-v2.narm` to the MPC‑2350’s SD card or internal storage and launch it as a foreground NARM application. The build targets the RP2350 Cortex‑M33 and requires NARM API 1.20 (audio interface 2.0) with the Tang Nano 20K GPU interface, depth discard, and asynchronous present support. The executable includes the game data from the supplied World ROM and starts directly.
+Copy `SuperMarioBros-v2.narm` to the MPC‑2350’s SD card or internal storage and launch it as a foreground NARM application. The build targets the RP2350 Cortex‑M33 and requires NARM API 1.22 (audio and GPU interfaces 2.0) with a Tang Nano 20K GPU image of protocol 0.4. The executable includes the game data from the supplied World ROM and starts directly.
 
 ## Controls
 

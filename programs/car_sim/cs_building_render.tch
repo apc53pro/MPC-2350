@@ -1,0 +1,272 @@
+#ifndef CS_BUILDING_RENDER_TCH
+#define CS_BUILDING_RENDER_TCH
+
+#include "cs_glass_render.tch"
+
+int cs_inside(struct CsBuilding *a) {
+    return cs_absf(csCamPos[0]-a->x)<a->rx && cs_absf(csCamPos[2]-a->z)<a->rz &&
+           csCamPos[1]<a->top && csCamPos[1]>=0;
+}
+
+
+void cs_entry_door(struct CsBuilding *a) {
+    float zero[3]={0,0,0};
+    float x=a->x, z=a->z-a->rz;
+    for (int i=-1; i<=1; i+=2)
+        cs_detail_box(x+i*0.93f,z+0.20f,0.08f,0.28f,0,CS_DOOR_TOP,CS_IRON);
+    cs_detail_box(x,z+0.20f,1.01f,0.28f,CS_DOOR_TOP,2.76f,CS_IRON);
+    cs_detail_box(x,z+0.18f,0.61f,0.32f,2.63f,2.73f,0x83f8a0u);
+    int w=a->door;
+    cs_set_object(&csWallRot[w*9],&csWallCentre[w*3]);
+    cs_part(0,0,0,CS_LEAF*0.5f,CS_DOOR_TOP*0.5f,0.067f,0x54703cu);
+    cs_part(0,0.47f,0,0.695f,0.655f,0.078f,0x312923u);
+    cs_part(0,0.47f,0,0.641f,0.61f,0.086f,0x88694bu);
+    cs_part(0,-1.05f,0,0.78f,0.16f,0.082f,0x737775u);
+    cs_part(0.62f,-0.28f,0,0.08f,0.20f,0.10f,0x3a3632u);
+    cs_part(0.50f,-0.25f,0,0.20f,0.038f,0.15f,CS_GOLD);
+    cs_set_object(0,zero);
+}
+
+const char *cs_entry_name(int kind) {
+    if (kind==CS_OFFICE) return "ALDER";
+    if (kind==CS_BANK) return "BANK";
+    if (kind==CS_SHOP) return "MART";
+    if (kind==CS_FLATS) return "FLATS";
+    if (kind==CS_HOTEL) return "HOTEL";
+    if (kind==CS_GARAGE) return "AUTO";
+    return "DEPOT";
+}
+
+void cs_entry_sign(struct CsBuilding *a, float dist) {
+    float x=a->x, plane=a->z-a->rz;
+    // Consistent green band, illuminated door strip and brass pull.
+    cs_detail_box(x,plane-0.78f,cs_minf(4.8f,a->rx-0.2f),0.8f,2.95f,3.88f,0x47412au);
+    cs_panel(2,plane-1.62f,x-4.6f,x+4.6f,2.97f,3.09f,0x83f8a0u);
+    if (dist<29) cs_city_sign(2,-1,plane-1.63f,x,3.14f,0.094f,cs_entry_name(a->kind));
+    if (dist<36) {
+        for (int i=-1; i<=1; i+=2)
+            cs_detail_box(x+i*1.21f,plane-0.14f,0.10f,0.16f,0,2.99f,0x79db8eu);
+    }
+}
+
+void cs_draw_stair(struct CsBuilding *a, int w, float y, int detail) {
+    float zero[3]={0,0,0};
+    float x=a->x+a->rx-1.7f, z=a->z-CS_RUN*0.5f;
+    // The pitched slab shows under the steps when looking up from below.
+    cs_set_object(&csWallRot[w*9],&csWallCentre[w*3]);
+    cs_part(0,-0.025f,0,1.30f,0.09f,csWallHalf[w*3+2],0x79726bu);
+    if (!detail) { cs_set_object(0,zero); return; }
+    cs_part(1.18f,0.934f,0.429f,0.055f,0.055f,csWallHalf[w*3+2],CS_GOLD);
+    for (int i=-1; i<=1; ++i)
+        cs_part(1.235f,0.87f,0.43f+i*3.49f,0.070f,0.042f,0.040f,CS_IRON);
+    cs_set_object(0,zero);
+    for (int i=0; i<20; ++i) {
+        float bottom=y+i*0.20f, edge=z+i*0.38f;
+        cs_flat(x,edge+0.19f,1.30f,0.19f,bottom+0.20f,(i==0 || i==19) ? 0x62b6e8u : 0xb0b9bfu);
+        if (csCamPos[2]<edge) {
+            cs_panel(2,edge,x-1.30f,x+1.30f,bottom,bottom+0.20f,0x58544eu);
+            cs_panel(2,edge-0.006f,x-1.30f,x+1.30f,bottom+0.16f,bottom+0.20f,0xa6aaadu);
+        }
+        if (csCamPos[1]>bottom+0.20f)
+            cs_flat(x,edge+0.025f,1.29f,0.025f,bottom+0.205f,0x73675fu);
+    }
+}
+
+void cs_room_item(int w, int type, int detail) {
+    const float *p=&csWallCentre[w*3], *h=&csWallHalf[w*3];
+    int kind=csCityKind[w];
+    float x=p[0], z=p[2], rx=h[0], rz=h[2], low=p[1]-h[1], top=p[1]+h[1];
+    uint paint=csWallColour[w];
+    if (kind==CS_FLOOR) {
+        if (csCamPos[1]>top) cs_flat(x,z,rx,rz,top,paint);
+        else if (csCamPos[1]<low) cs_flat(x,z,rx,rz,low,0xb7c0c9u);
+        if (top>0.1f && rx==1.5f) {
+            if (csCamPos[2]<z-rz) cs_panel(2,z-rz,x-rx,x+rx,low,top,CS_IRON);
+            if (csCamPos[2]>z+rz) cs_panel(2,z+rz,x-rx,x+rx,low,top,CS_IRON);
+        }
+        return;
+    }
+    if (!cs_sphere_visible(p,csWallRadius[w]+0.83f)) return;
+    cs_detail_box(x,z,rx,rz,low,top,paint);
+    if (!detail) return;
+    if (csGfxShadows && kind!=CS_DIVIDER)
+        cs_flat(x-0.07f,z-0.06f,rx+0.11f,rz+0.10f,low+0.013f,cs_city_mix(paint,CS_IRON,119));
+    float face=z-rz-0.028f;
+    if (kind==CS_DESK) {
+        cs_detail_box(x,z,rx+0.07f,rz+0.055f,top-0.08f,top+0.045f,0x779dc2u);
+        if (top-low>0.7f) {
+            float u=rx>1.6f ? x-rx*0.46f : x;
+            cs_detail_box(u,z,0.08f,0.08f,top,top+0.27f,CS_IRON);
+            cs_detail_box(u,z,0.44f,0.06f,top+0.22f,top+0.78f,CS_IRON);
+            cs_panel(2,z-0.071f,u-0.39f,u+0.39f,top+0.27f,top+0.73f,0x845737u);
+            cs_detail_box(u,z-0.31f,0.34f,0.09f,top+0.04f,top+0.08f,CS_IRON);
+            if (rx>1.6f) cs_detail_box(x+0.58f,z-0.15f,0.20f,0.26f,top+0.045f,top+0.10f,0xd1e1eau);
+        }
+        if (type==CS_BANK && rx>3) {
+            cs_panel(2,face,x-rx+0.23f,x+rx-0.23f,low+0.15f,top-0.16f,0x537899u);
+            for (int s=-1; s<=1; s+=2)
+                cs_detail_box(x+rx*0.7f*s,z,0.62f,0.16f,top,top+0.41f,0x38444du);
+        }
+    } else if (kind==CS_SHELF) {
+        for (int k=0; k<3; ++k) {
+            float y=low+(top-low)*k/3;
+            cs_panel(2,face,x-rx,x+rx,y+0.07f,y+0.14f,0xb5b7b4u);
+            for (int i=0; i<5; ++i) {
+                float u=x-rx+(i+0.5f)*rx*0.40f;
+                uint item=(i+k)%3==0 ? 0x3579cau : (i+k)%3==1 ? 0x608659u : 0xa9cbddu;
+                cs_panel(2,face,u-rx*0.15f,u+rx*0.15f,y+0.14f,y+0.42f,item);
+            }
+        }
+    } else if (kind==CS_SEAT) {
+        cs_detail_box(x,z+rz-0.07f,rx,0.11f,top,top+0.61f,paint);
+        for (int s=-1; s<=1; s+=2)
+            cs_detail_box(x+s*(rx-0.09f),z,0.105f,rz,top,top+0.22f,paint);
+    } else if (kind==CS_CRATE) {
+        for (int s=-1; s<=1; s+=2)
+            cs_detail_box(x+s*rx*0.56f,z,0.086f,rz+0.024f,low,top+0.018f,CS_IRON);
+        cs_panel(2,face,x-0.30f,x+0.30f,top-0.58f,top-0.20f,0xb2cdd8u);
+    } else if (kind==CS_BED) {
+        cs_detail_box(x,z,rx,rz,top-0.20f,top+0.06f,0xdfedeeu);
+        cs_detail_box(x,z-0.43f,rx,rz-0.42f,top-0.13f,top+0.12f,0x815031u);
+        cs_detail_box(x,z+0.87f,0.76f,0.34f,top+0.06f,top+0.21f,0xe4eeefu);
+    }
+}
+
+void cs_room_trim(struct CsBuilding *a, int k) {
+    float x=a->x,z=a->z,y=k*CS_RISE;
+    float rx=a->rx-0.4f,rz=a->rz-0.4f;
+    float sx=x+a->rx-1.7f;
+    uint accent=a->kind==CS_BANK || a->kind==CS_HOTEL ? 0x384298u :
+                a->kind==CS_GARAGE || a->kind==CS_WAREHOUSE ? 0x3879adu :
+                a->kind==CS_FLATS ? 0x58789au : 0x6c6644u;
+    // Warm recessed ceiling fixtures and wall trim clear of the panes.
+    for (int s=-1; s<=1; s+=2) {
+        float side=x+s*(rx-0.023f);
+        cs_panel(0,side,z-rz,z+rz,y,y+0.22f,CS_IRON);
+        cs_panel(0,side,z-rz,z+rz,y+2.90f,y+3.10f,accent);
+        for (int i=-1; i<=1; i+=2) {
+            float mid=z+i*rz*0.58f;
+            cs_flat(x+s*rx*0.47f,mid,1.25f,0.35f,y+3.74f,0x777774u);
+            cs_flat(x+s*rx*0.47f,mid,1.19f,0.30f,y+3.73f,0xc9f4ffu);
+        }
+    }
+    float front=z-rz;
+    if (k==0) {
+        float run=cs_minf(3.7f,rz*0.29f);
+        cs_flat(x,front+run,1.16f,run,0.013f,accent);
+        cs_flat(x,front+run,1.08f,run-0.08f,0.021f,cs_city_mix(accent,CS_IRON,60));
+        if (csCamPos[2]>front+0.7f && cs_city_visible(x,2.94f,front,1.1f)) {
+            cs_panel(2,front+0.04f,x-0.77f,x+0.77f,2.76f,3.32f,0x426a32u);
+            cs_city_sign(2,1,front+0.058f,x,2.84f,0.055f,"EXIT");
+        }
+    }
+    if (a->kind==CS_BANK || a->kind==CS_HOTEL || a->kind==CS_OFFICE) {
+        // Brass border along the reception counter and corridor lights.
+        float wallZ=z+0.14f*a->rz-0.14f, u=x-rx*0.52f;
+        if (csCamPos[2]<wallZ && cs_city_visible(u,y+2.22f,wallZ,3.3f)) {
+            cs_panel(2,wallZ,u-3.1f,u+3.1f,y+1.40f,y+2.94f,CS_IRON);
+            cs_panel(2,wallZ-0.02f,u-3.1f,u+3.1f,y+1.40f,y+1.53f,CS_GOLD);
+            cs_city_sign(2,-1,wallZ-0.04f,u,y+1.84f,0.116f,cs_entry_name(a->kind));
+        }
+        for (int s=-1; s<=1; s+=2) {
+            cs_flat(x+s*1.34f,z-rz*0.59f,0.036f,rz*0.39f,y+0.018f,CS_GOLD);
+            cs_flat(x+s*2.25f,z,0.17f,rz*0.73f,y+3.74f,0xc4edffu);
+        }
+    } else if (a->kind==CS_GARAGE || a->kind==CS_WAREHOUSE) {
+        for (int s=-1; s<=1; s+=2)
+            cs_flat(x+s*1.34f,z,0.072f,rz*0.76f,y+0.016f,CS_GOLD);
+        for (int i=-3; i<=3; ++i)
+            cs_flat(x,z+i*2.0f,0.27f,0.085f,y+0.016f,0xb8c6d0u);
+    }
+    // A floor number and up-arrow on the stair return wall.
+    char number[3];
+    int level=k+1;
+    number[0]=(char)(48+level%10); number[1]=0;
+    if (level>9) { number[1]=number[0]; number[0]='1'; number[2]=0; }
+    float wall=sx-1.54f;
+    cs_panel(0,wall,z-1.15f,z+1.15f,y+0.92f,y+2.60f,accent);
+    cs_city_sign(0,-1,wall-0.03f,z,y+1.21f,0.15f,number);
+    if (level<a->levels) {
+        float end=z-CS_RUN*0.5f;
+        cs_flat(sx,end-0.83f,0.12f,0.53f,y+0.021f,CS_GOLD);
+        for (int i=0; i<4; ++i)
+            cs_flat(sx,end-0.22f-i*0.13f,0.13f+0.111f*i,0.066f,y+0.022f,CS_GOLD);
+        cs_flat(sx,z+CS_RUN*0.5f+0.81f,0.52f,0.26f,y+3.73f,0xc9f4ffu);
+        if (csCamPos[2]<end && cs_city_visible(sx,y+3.2f,end,1.6f)) {
+            cs_detail_box(sx,end-0.25f,1.28f,0.055f,y+2.99f,y+3.77f,CS_IRON);
+            cs_panel(2,end-0.313f,sx-1.17f,sx+1.17f,y+3.03f,y+3.10f,CS_GOLD);
+            cs_city_sign(2,-1,end-0.32f,sx,y+3.21f,0.061f,"STAIRS");
+        }
+    }
+    if (a->kind==CS_BANK && !k) {
+        float back=z+rz-0.04f;
+        cs_panel(2,back,x-1.28f,x+1.28f,0,3.2f,CS_IRON);
+        float p[3];
+        ++csStamp;
+        for (int j=0; j<8; ++j) {
+            p[0]=x+1.13f*csRing[2*j]; p[1]=1.55f+1.13f*csRing[2*j+1]; p[2]=back-0.04f;
+            cs_vertex(j,p);
+        }
+        for (int j=1; j<7; ++j) cs_triangle(0,j,j+1,0xb9b5a9u,CS_3D_FLAGS);
+        cs_panel(2,back-0.07f,x-0.08f,x+0.08f,0.95f,2.15f,CS_IRON);
+        cs_panel(2,back-0.07f,x-0.60f,x+0.60f,1.47f,1.63f,CS_IRON);
+    }
+}
+
+void cs_room(struct CsBuilding *a, int level, int inside, int detail) {
+    float x=a->x, z=a->z, rx=a->rx, rz=a->rz;
+    cs_flat(x,z,rx,rz,a->top-0.22f,0xb7c0c9u);
+    for (int k=0; k<a->levels; ++k) {
+        if (k<level-1 || k>level+1) {
+            if (!inside) cs_flat(x,z,rx,rz,k*CS_RISE,0x968e85u);
+            continue;
+        }
+        for (int w=a->face[k*5+4]; w<a->floorStart[k+1]; ++w) {
+            int kind=csCityKind[w];
+            if (kind==CS_STAIR) {
+                if (k<=level && cs_sphere_visible(&csWallCentre[w*3],csWallRadius[w]+1))
+                    cs_draw_stair(a,w,k*CS_RISE,detail);
+            } else if (k==level || kind==CS_FLOOR || kind==CS_DIVIDER ||
+                       (inside && csCamPos[0]>x+rx-3.4f && cs_absf(csCamPos[2]-z)<5))
+                cs_room_item(w,a->kind,detail);
+        }
+    }
+    if (detail) cs_room_trim(a,level);
+}
+
+void cs_building_draw(struct CsBuilding *a) {
+    float x=a->x,z=a->z,rx=a->rx,rz=a->rz;
+    float dx=csCamPos[0]-x,dz=csCamPos[2]-z;
+    int inside=cs_inside(a);
+    float nx=cs_maxf(0,cs_absf(dx)-rx), nz=cs_maxf(0,cs_absf(dz)-rz);
+    float dist=sqrtf(nx*nx+nz*nz);
+    if (!inside && !cs_city_visible(x,a->top*0.5f,z,sqrtf(rx*rx+rz*rz+a->top*a->top*0.25f))) return;
+    if (!inside && (cs_outside_view(x,a->top*0.5f,z,rx+0.5f,a->top*0.5f,rz+2) ||
+                    cs_hidden(x,z,rx+0.5f,rz+2,0,a->top))) return;
+    int level=(int)cs_clampf(csCamPos[1]/CS_RISE,0,a->levels-1);
+    int first=inside && level>0 ? level-1 : 0;
+    int last=inside && level+2<a->levels ? level+2 : a->levels;
+    // At street-block distances keep the openings and the slabs behind
+    // them, but drop the inside faces of the far side of the building.
+    int distant=dist>75;
+    for (int face=0; face<4; ++face) {
+        float normal=(face<2 ? dz : dx)*(face&1 ? 1 : -1);
+        if (distant && normal<=(face<2 ? rz : rx)) continue;
+        cs_window_wall(a,face,first,last,dist<34);
+    }
+    if (csCamPos[1]>=a->top) cs_flat(x,z,rx,rz,a->top,0x999691u);
+    if (first==0 && (!distant || dz<-rz) && cs_city_visible(x,1.8f,z-rz,5.3f)) {
+        if (dz<=-rz && dist<46) cs_entry_sign(a,dist);
+        if (dist<25 || cs_absf(a->angle)>0.01f) cs_entry_door(a);
+        else cs_panel(2,z-rz+0.2f,x-CS_LEAF*0.5f,x+CS_LEAF*0.5f,0,CS_DOOR_TOP,0x54593du);
+    }
+    if (inside || dist<25) cs_room(a,level,inside,dist<11);
+    else {
+        // Unfurnished detail level. Retain the open sightlines, slabs
+        // and solid stair core behind the windows.
+        for (int i=0; i<=a->levels; ++i)
+            cs_flat(x,z,rx,rz,i*CS_RISE,i==0 ? 0x73655du : 0x918b88u);
+        cs_panel(0,x+rx-3,z-CS_RUN*0.5f,z+CS_RUN*0.5f,0,a->top,0x716c61u);
+    }
+}
+#endif

@@ -53,14 +53,7 @@ int mc_main_find_paths(void)
     length = length - 1;
     while (directory[length] != '/') length = length - 1;
     directory[length + 1] = 0;
-    return mc_game_join_path(mc_asset_path, directory, MC_ASSET_FILENAME) &&
-           mc_game_join_path(mc_options_path, directory, "options.txt") &&
-           mc_game_join_path(mc_block_mesh_path, directory, "blocks10.dat") &&
-           mc_game_join_path(mc_block_index_path, directory, "blocks10.idx") &&
-           mc_game_join_path(mc_block_tint_path, directory, MC_BLOCK_TINT_FILENAME) &&
-           mc_game_join_path(mc_block_color_path, directory, "biomecolor10.dat") &&
-           mc_game_join_path(mc_math_path, directory, "math10.dat") &&
-           mc_game_join_path(mc_sky_path, directory, "sky10.dat") &&
+    return mc_game_join_path(mc_options_path, directory, "options.txt") &&
            mc_game_join_path(mc_game_saves_path, directory, "saves") &&
            mc_game_join_path(mc_game_profiles_path, directory, "profiles") &&
            mc_game_join_path(mc_game_profile_world_path, directory, "profile_world.txt");

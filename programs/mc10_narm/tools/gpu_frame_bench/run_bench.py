@@ -107,23 +107,23 @@ def main():
         def video(u, cmd, ptr, words, call):
             on = state['on']
             if trace is not None:
-                if cmd == 3:
-                    trace.extend(struct.pack('<3I', 3, call[0], call[2])); trace.extend(u.mem_read(call[1], call[2]))
+                if cmd in (3, 0x10b):
+                    trace.extend(struct.pack('<3I', cmd, call[0], call[2])); trace.extend(u.mem_read(call[1], call[2]))
                 elif cmd in (4, 6):
                     trace.extend(struct.pack('<3I', cmd, call[0], 0))
                 elif cmd == 7:
                     trace.extend(struct.pack('<3I', 0x108, call[0], call[1]))
             if cmd == 0x100: return 1 - (state['presents'] & 1)
             if cmd == 1:
-                u.mem_write(call[0], struct.pack('<16I', 0x20080300, 0x800000, 0x258000, 1024, 320, 1048576,
+                u.mem_write(call[0], struct.pack('<16I', 0x20080400, 0x800000, 0x258000, 1024, 100, 1048576,
                                                  50400000, 0, 2, 256, 2, 1024, 2048, 640, 480, 511))
                 return 0
-            if cmd == 3 and on:
+            if cmd in (3, 0x10b) and on:
                 data = bytes(u.mem_read(call[1], call[2]))
                 state['bytes'] += call[2]; state['wire'] += wire_size(data); state['calls'] += 1
             if cmd == 4 and on: state['passes'] += 1
             if cmd == 7: state['presents'] += 1
-            if cmd in (3, 4, 6, 7): return 0
+            if cmd in (3, 0x10b, 4, 6, 7): return 0
             raise AssertionError(('video', cmd))
 
         uc.mem_write(ctx+8, struct.pack('<I', api))

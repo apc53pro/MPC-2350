@@ -121,7 +121,7 @@
 #define TRACE_MAGIC 0x50414354
 #define TRACE_VERSION 1
 
-uint pal_rgb332[128] = {
+const uint pal_rgb332[128] = {
     0x00, 0x00, 0x00, 0x00, 0x00, 0xDB, 0x27, 0xE0,
     0x00, 0x00, 0x00, 0x00, 0x00, 0xDB, 0x27, 0xF7,
     0x00, 0x00, 0x00, 0x00, 0x00, 0xDB, 0x27, 0x1F,
@@ -140,7 +140,7 @@ uint pal_rgb332[128] = {
     0x00, 0xDB, 0x27, 0xF6, 0x00, 0xF6, 0x00, 0xDB
 };
 
-uint namco_tile_from_map[128] = {
+const uint namco_tile_from_map[128] = {
     0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10,
     0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10,
     0x40, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0xCF, 0x10, 0x10,
@@ -153,7 +153,7 @@ uint namco_tile_from_map[128] = {
 
 char playfield_src[869] = "0UUUUUUUUUUUU45UUUUUUUUUUUU1L............rl............RL.ebbf.ebbbf.rl.ebbbf.ebbf.RLPr  l.r   l.rl.r   l.r  lPRL.guuh.guuuh.gh.guuuh.guuh.RL..........................RL.ebbf.ef.ebbbbbbf.ef.ebbf.RL.guuh.rl.guuyxuuh.rl.guuh.RL......rl....rl....rl......R2BBBBf.rzbbf rl ebbwl.eBBBB3     L.rxuuh gh guuyl.R          L.rl          rl.R          L.rl mjs--tjn rl.R     UUUUUh.gh i      q gh.gUUUUU      .   i      q   .      BBBBBf.ef i      q ef.eBBBBB     L.rl okkkkkkp rl.R          L.rl          rl.R          L.rl ebbbbbbf rl.R     0UUUUh.gh guuyxuuh gh.gUUUU1L............rl............RL.ebbf.ebbbf.rl.ebbbf.ebbf.RL.guyl.guuuh.gh.guuuh.rxuh.RLP..rl.......  .......rl..PR6bf.rl.ef.ebbbbbbf.ef.rl.eb87uh.gh.rl.guuyxuuh.rl.gh.gu9L......rl....rl....rl......RL.ebbbbwzbbf.rl.ebbwzbbbbf.RL.guuuuuuuuh.gh.guuuuuuuuh.RL..........................R2BBBBBBBBBBBBBBBBBBBBBBBBBB3";
 
-uint tile_idx[4096] = {
+const uint tile_idx[4096] = {
     0x00000000, 0x00000000, 0x00000003, 0x03030000, 0x00000300, 0x00030300, 0x00030300, 0x00000303,
     0x00030300, 0x00000303, 0x00030300, 0x00000303, 0x00000303, 0x00000300, 0x00000003, 0x03030000,
     0x00000000, 0x00000000, 0x00000000, 0x03030000, 0x00000003, 0x03030000, 0x00000000, 0x03030000,
@@ -668,7 +668,7 @@ uint tile_idx[4096] = {
     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000
 };
 
-uint sprite_idx[4096] = {
+const uint sprite_idx[4096] = {
     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
     0x00000000, 0x00000000, 0x00000000, 0x02020000, 0x00000000, 0x00000000, 0x00000202, 0x02020000,
     0x00000000, 0x00000000, 0x02020002, 0x00000000, 0x00000000, 0x00000002, 0x00000002, 0x00000000,
@@ -1186,18 +1186,18 @@ uint sprite_idx[4096] = {
 uint video_ram[1008];
 uint color_ram[1008];
 
-int level_fruit[21] = {1,2,3,3,4,4,5,5,6,6,7,7,8,8,8,8,8,8,8,8,8};
-int level_bonus[21] = {10,30,50,50,70,70,100,100,200,200,300,300,500,500,500,500,500,500,500,500,500};
-int level_fright[21] = {360,300,240,180,120,300,120,120,60,300,120,60,60,180,60,60,1,60,1,1,1};
+const int level_fruit[21] = {1,2,3,3,4,4,5,5,6,6,7,7,8,8,8,8,8,8,8,8,8};
+const int level_bonus[21] = {10,30,50,50,70,70,100,100,200,200,300,300,500,500,500,500,500,500,500,500,500};
+const int level_fright[21] = {360,300,240,180,120,300,120,120,60,300,120,60,60,180,60,60,1,60,1,1,1};
 
-int scatter_x[4] = {25, 2, 27, 0};
-int scatter_y[4] = {0, 0, 30, 30};
-int ghost_start_x[4] = {112, 112, 96, 128};
-int ghost_start_y[4] = {116, 140, 140, 140};
-int ghost_house_x[4] = {112, 112, 96, 128};
-int ghost_house_y[4] = {140, 140, 140, 140};
-int fruit_sprite_tile[9] = {0,0,1,2,4,5,6,3,7};
-int fruit_color[9] = {0,0x14,0x0F,0x15,0x14,0x17,0x09,0x16,0x16};
+const int scatter_x[4] = {25, 2, 27, 0};
+const int scatter_y[4] = {0, 0, 30, 30};
+const int ghost_start_x[4] = {112, 112, 96, 128};
+const int ghost_start_y[4] = {116, 140, 140, 140};
+const int ghost_house_x[4] = {112, 112, 96, 128};
+const int ghost_house_y[4] = {140, 140, 140, 140};
+const int fruit_sprite_tile[9] = {0,0,1,2,4,5,6,3,7};
+const int fruit_color[9] = {0,0x14,0x0F,0x15,0x14,0x17,0x09,0x16,0x16};
 
 char trace_path[11] = "PDEATH.BIN";
 

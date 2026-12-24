@@ -19,6 +19,8 @@
 #define SP_TABLE (SP_PASS + NARM_GPU_PASS_BYTES)
 #define SP_LIST (SP_TABLE + NARM_GPU_TABLE_BYTES)
 #define SP_RECORDS (SP_LIST + 32u)
+#define SP_RECORD_WORDS 4u // A rectangle with depth
+#define SP_RECORD_BYTES (SP_RECORD_WORDS * 4u)
 #define SP_BACKGROUND 0x1125u
 #define SP_NEAR 0x400000u
 #define SP_MID 0x800000u
@@ -33,7 +35,7 @@
 unsigned char spQuery[NARM_GPU_QUERY_BYTES];
 unsigned char spTable[NARM_GPU_TABLE_BYTES];
 unsigned char spPass[NARM_GPU_PASS_BYTES];
-unsigned char spRecord[NARM_GPU_RECTANGLE_BYTES];
+unsigned spRecord[SP_RECORD_WORDS];
 
 unsigned sp_get16(const unsigned char *bytes) {
     return (unsigned)bytes[0] | ((unsigned)bytes[1] << 8);
@@ -62,29 +64,17 @@ int sp_status() {
 
 int sp_rect(unsigned slot, int x0, int x1, unsigned flags, unsigned compare,
             unsigned rgb, unsigned depth) {
-    struct NarmGpuPrimitive rect;
-    memset(&rect, 0, sizeof(rect));
-    rect.kind = NARM_GPU_KIND_RECTANGLE;
-    rect.flags = flags;
-    rect.shade = NARM_GPU_SHADE_FLAT;
-    rect.depth_function = compare;
-    rect.rgb888 = rgb;
-    rect.scissor[2] = NARM_GPU_WIDTH;
-    rect.scissor[3] = NARM_GPU_HEIGHT;
-    rect.bounds[0] = x0;
-    rect.bounds[1] = SP_Y;
-    rect.bounds[2] = x1;
-    rect.bounds[3] = SP_Y + 1;
-    rect.depth = depth;
-    return narm_gpu_encode_primitive(spRecord, &rect) == 0 &&
-           narm_gpu_write_heap(SP_RECORDS + slot * NARM_GPU_RECTANGLE_BYTES,
-                               spRecord, NARM_GPU_RECTANGLE_BYTES) == 0;
+    spRecord[0] = NARM_GPU_KIND_RECTANGLE | NARM_GPU_RECORD_DEPTH | rgb;
+    spRecord[1] = NARM_GPU_POINT(x0 * 16, SP_Y * 16) | flags;
+    spRecord[2] = NARM_GPU_POINT(x1 * 16, (SP_Y + 1) * 16) | NARM_GPU_POINT_FUNCTION(compare);
+    spRecord[3] = depth << 8;
+    return narm_gpu_write_heap(SP_RECORDS + slot * SP_RECORD_BYTES, spRecord, SP_RECORD_BYTES) == 0;
 }
 
 int sp_run_pass(unsigned target, unsigned flags, unsigned count, unsigned token) {
     unsigned char list[12];
     for (unsigned i = 0; i < count; ++i)
-        sp_put32(list + i * 4, SP_RECORDS + i * NARM_GPU_RECTANGLE_BYTES);
+        sp_put32(list + i * 4, NARM_GPU_REFERENCE(SP_RECORDS + i * SP_RECORD_BYTES, SP_RECORD_WORDS));
     // All records occupy a few pixels inside tile 0. Other bins stay empty.
     if (narm_gpu_encode_tile(spTable, count ? SP_LIST : 0u, count) != 0)
         return 0;
@@ -165,7 +155,7 @@ int show_probe_check_caps() {
         spQuery[NARM_GPU_CAPS_MINOR] != NARM_GPU_PROTOCOL_MINOR ||
         spQuery[NARM_GPU_CAPS_BUS_BITS] != 8 || spQuery[NARM_GPU_CAPS_TILE_SIDE] != 32 ||
         sp_get32(spQuery + NARM_GPU_CAPS_SDRAM_BYTES) != NARM_GPU_SDRAM_BYTES ||
-        sp_get32(spQuery + NARM_GPU_CAPS_PRIMITIVE_BYTES) != NARM_GPU_PRIMITIVE_BYTES ||
+        sp_get32(spQuery + NARM_GPU_CAPS_RECORD_BYTES) != NARM_GPU_RECORD_BYTES ||
         sp_get32(spQuery + NARM_GPU_CAPS_WIDTH) != NARM_GPU_WIDTH ||
         sp_get32(spQuery + NARM_GPU_CAPS_HEIGHT) != NARM_GPU_HEIGHT ||
         (sp_get32(spQuery + NARM_GPU_CAPS_FEATURE_MASK) & 0x100u) == 0)

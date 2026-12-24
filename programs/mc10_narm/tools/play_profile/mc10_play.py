@@ -9,6 +9,8 @@ import argparse, bisect, collections, json, math, os, struct, sys, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "Compiler_For_NARM" / "tools"))
+import narm_image
 from native_numeric_probe import install as install_numeric, invoke as numeric_invoke
 
 from unicorn import Uc, UC_ARCH_ARM, UC_MODE_THUMB, UC_HOOK_CODE, UC_HOOK_BLOCK, UcError
@@ -44,32 +46,22 @@ class Game:
         uc = s.uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
         try: uc.ctl_set_tcg_buffer_size(512 * 1024 * 1024)  # avoid the translation-buffer crash on large SRAM text
         except Exception as e: print('tcg buffer size not set:', e)
-        uc.mem_map(s.text, al(max(u32(0x20), 4096), 4096)); uc.mem_map(s.arena, 0x1000000)
+        uc.mem_map(s.arena, 0x1000000)
         uc.mem_map(s.ctx, 0x2000); uc.mem_map(s.stack, 0x10000)
-        uc.mem_write(s.text, img[u32(0x1c):u32(0x1c)+u32(0x20)])
-        size = u32(0x2c); data = al(size, u32(0x3c))
-        if size: uc.mem_write(s.arena, img[u32(0x28):u32(0x28)+size])
-        if u32(0x38): uc.mem_write(s.arena+data, img[u32(0x34):u32(0x34)+u32(0x38)])
-        for address, offset, sz, msz in ((s.fast_text, u32(0x88), u32(0x8c), u32(0x8c)),
-                                         (s.fast_data, u32(0x90), u32(0x94), u32(0x94)+u32(0x98))):
-            if msz: uc.mem_map(address, al(msz, 4096))
-            if sz: uc.mem_write(address, img[offset:offset+sz])
-        for i in range(u32(0x54)):
-            patch, target, kind, flags = struct.unpack_from('<IIHH', img, u32(0x50)+12*i)
-            if not kind: continue
-            base = {1: s.arena, 2: s.text, 3: s.text, 4: s.ctx, 5: s.fast_data, 6: s.fast_text}[kind]
-            uc.mem_write((s.fast_data if flags & 1 else s.arena)+patch, pack((base+target) | (kind in (3, 6))))
+        s.loaded = narm_image.load_unicorn(uc, img, text=s.text, data=s.arena, fast=s.fast_data, code_sram=s.fast_text)
         uc.mem_write(s.stop, b'\x70\x47'); uc.reg_write(UC_ARM_REG_R9, s.arena); uc.reg_write(UC_ARM_REG_R10, s.ctx)
-        if u32(0x94) or u32(0x98): uc.reg_write(UC_ARM_REG_R11, s.fast_data)
-        imports = [struct.unpack_from('<I', img, u32(0x58)+i*8)[0] for i in range(u32(0x5c))]
+        imports = [service for service, _ in s.loaded.image.imports]
         # symbols
         s.funcs = []; s.globals = {}
         for line in open(args.map):
-            sec, off, name = line.split(); off = int(off, 16)
-            if sec == 'text': s.funcs.append((s.text+off, name))
-            elif sec == 'fast': s.funcs.append((s.fast_text+off, name))
-            elif sec == 'data': s.globals[name] = s.arena+off
-            elif sec == 'fdata': s.globals[name] = s.fast_data+off
+            sec, off, name = line.split()[:3]; off = int(off, 16)
+            # section names written by NARMCC_MAP
+            base = {'flash': narm_image.CODE_FLASH, 'psram': narm_image.CODE_PSRAM,
+                    'sram': narm_image.CODE_SRAM, 'prefer': narm_image.CODE_SRAM_PREFER,
+                    'data': narm_image.DATA, 'fdata': narm_image.FAST_DATA, 'rodata': narm_image.RODATA}[sec]
+            address = s.loaded.placement[base] + off
+            if sec in ('data', 'fdata', 'rodata'): s.globals[name] = address
+            else: s.funcs.append((address, name))
         s.funcs.sort(); s.fstarts = [a for a, _ in s.funcs]
         # state
         s.cycles = 0.0; s.blockn = {}; s.prof = None
@@ -86,9 +78,9 @@ class Game:
         # Trap any data access in the slack: past the arena (rodata, data, bss,
         # heap), past the SRAM data region, or below the 32 KB stack.
         from unicorn import UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
-        rodata, data, bss, heap, stack = u32(0x2c), u32(0x38), u32(0x40), u32(0x4c), u32(0x48)
-        arena_end = s.arena + al(al(al(rodata, max(u32(0x3c), 4)) + data, max(u32(0x44), 4)) + bss, 4) + heap
-        fast_end = s.fast_data + u32(0x94) + u32(0x98)
+        stack = s.loaded.image.stack_bytes
+        arena_end = s.arena + s.loaded.data_bytes
+        fast_end = s.fast_data + s.loaded.image.size(narm_image.FAST_DATA)
         stack_top = s.stack + 0xf000
         s.guard_ranges = [(arena_end, s.arena + 0x1000000, 'past data arena'),
                           (fast_end, s.fast_data + al(fast_end - s.fast_data, 4096), 'past SRAM data'),
@@ -146,7 +138,8 @@ class Game:
             cmd, ptr, n = r[1], r[2], r[3]; args = words(u, ptr, n)
             if cmd == 0x12: return numeric_invoke(u, ptr, n)
             if cmd == 0:
-                s.cycles += 375*20; s.frame['yields'] += 1
+                if not s.__dict__.get('free_yields'): s.cycles += 375*20
+                s.frame['yields'] += 1
                 if s.on_tick: s.on_tick(s)
                 return 0
             if cmd == 1: return int(s.now_us()/1000)
@@ -188,15 +181,15 @@ class Game:
             if cmd == 3:
                 p = s.path(a[0])
                 if p.exists(): p.unlink(); return 0
-                return -2
+                return -3  # FILE_IO_ERR_NOT_FOUND
             if cmd == 4: s.path(a[0]).replace(s.path(a[1])); return 0
             if cmd == 5:
                 p = s.path(a[0])
-                if not p.is_file(): return -2
+                if not p.is_file(): return -3  # FILE_IO_ERR_NOT_FOUND
                 u.mem_write(a[2], pack(p.stat().st_size)); return 0
             if cmd == 6:
                 p = s.path(a[0])
-                if not p.is_file(): return -2
+                if not p.is_file(): return -3  # FILE_IO_ERR_NOT_FOUND
                 data = s.files.get(p)
                 if data is None: data = s.files[p] = p.read_bytes()
                 chunk = data[a[2]:a[2]+a[3]]; u.mem_write(a[1], chunk)
@@ -215,7 +208,7 @@ class Game:
             if cmd == 9: return 0
             if cmd == 10:
                 p = s.path(a[0])
-                if not p.is_dir(): return -2
+                if not p.is_dir(): return -3  # FILE_IO_ERR_NOT_FOUND
                 entries = sorted(p.iterdir())
                 if a[1] >= len(entries): return 0
                 e = entries[a[1]]; name = e.name.encode()
@@ -226,31 +219,34 @@ class Game:
         def video(u, r):
             cmd, ptr, n = r[1], r[2], r[3]; a = words(u, ptr, n); f = s.frame
             if cmd == 1:
-                u.mem_write(a[0], pack(0x20080300, 0x800000, 0x258000, 1024, 320, 1048576,
+                u.mem_write(a[0], pack(0x20080400, 0x800000, 0x258000, 1024, 100, 1048576,
                                        50400000, 0, 2, 256, 2, 1024, 2048, 640, 480, 511)); return 0
             if cmd == 0x100: return s.back
-            if cmd == 3:
+            if cmd in (3, 0x10b):
                 data = bytes(u.mem_read(a[1], a[2]))
                 f['heap_bytes'] += a[2]; f['wire_bytes'] += wire_size(data); f['heap_calls'] += 1
-                lay = getattr(s.a, 'layout', 'new')
-                rec, lst = ((0x281000, 0x501000), (0x501000, 0x521000)) if lay == 'new' else ((0x29a000, 0x390000), (0x281000, 0x29a000))
-                if rec[0] <= a[0] < rec[1]: f['record_bytes'] += a[2]
-                elif lst[0] <= a[0] < lst[1]: f['list_bytes'] += a[2]
-                elif a[0] < 0x281000: f['pass_bytes'] += a[2]
-                else: f['asset_bytes'] += a[2]
+                # Two banks of pass+table, lists and records (mc10_gpu.tc).
+                bank, at = divmod(a[0] - 0x280000, 0x59000)
+                f['asset_bytes' if bank > 1 else 'pass_bytes' if at < 0x1000 else 'list_bytes' if at < 0xd000 else 'record_bytes'] += a[2]
+                if cmd == 0x10b and bank == s.__dict__.get('drawing_bank'):
+                    raise AssertionError(('upload into a pass that may still be drawing', hex(a[0]), a[2]))
                 if s.trace is not None:
-                    s.trace.extend(pack(3, a[0], a[2])); s.trace.extend(data)
+                    s.trace.extend(pack(cmd, a[0], a[2])); s.trace.extend(data)
                 return 0
             if cmd == 4:
-                f['passes'] += 1
+                f['passes'] += 1; s.drawing_bank = (a[0] - 0x280000) // 0x59000
+                # Fixed clock: time advances per submitted pass, which sits at
+                # the same place in every frame whatever the present timing.
+                if getattr(s, 'fixed_pass_us', 0): s.cycles += 375 * s.fixed_pass_us
                 if s.trace is not None: s.trace.extend(pack(4, a[0], 0))
                 return 0
             if cmd == 6:
-                f['fences'] += 1
+                f['fences'] += 1; s.drawing_bank = None
                 if s.trace is not None: s.trace.extend(pack(6, a[0], 0))
                 return 0
             if cmd == 5: f['copies'] += 1; return 0
-            if cmd == 7:
+            if cmd == 0x10a: return 0
+            if cmd in (7, 0x109):
                 if s.trace is not None: s.trace.extend(pack(0x108, a[0], a[1]))
                 s.on_present(); return 0
             if cmd == 2:
@@ -298,6 +294,16 @@ class Game:
         if s.presents % 8 == 0 and not os.environ.get('NOFLUSH'):
             s.flush_req = True; s.raw_stop()
 
+    def set_time(s, ticks):
+        """Set the open world's time of day (MCWorldInfo.world_time_lo/hi):
+        0 sunrise, 6000 noon, 12500 sunset, 18000 midnight."""
+        base = s.gaddr('mc_world_list'); at = 64 + 80 + 7 * 4
+        for off in range(0, 64, 4):
+            info = struct.unpack('<I', bytes(s.uc.mem_read(s.gaddr('mc_runtime_world') + off, 4)))[0]
+            if base <= info < base + 0x10000:
+                s.uc.mem_write(info + at, struct.pack('<II', ticks, 0)); return
+        raise SystemExit('no open world')
+
     def run(s, on_frame, on_tick=None):
         s.on_frame = on_frame; s.on_tick = on_tick; s.exit_status = None
         uc = s.uc
@@ -309,10 +315,15 @@ class Game:
         s.raw_stop = uc.emu_stop
         def user_stop(): s.user_stopped = True; s.raw_stop()
         uc.emu_stop = user_stop
-        uc.emu_start((s.text+u32(0x18)) | 1, s.stop)
+        uc.emu_start(s.loaded.entry, s.stop)
         while s.flush_req and not s.user_stopped:
-            s.flush_req = False; uc.ctl_flush_tb()
+            s.flush_req = False
+            for add in s.__dict__.pop('late_hooks', ()): add()
+            uc.ctl_flush_tb()
             uc.emu_start(uc.reg_read(UC_ARM_REG_PC) | 1, s.stop)
+        # The stack starts zeroed, so the lowest written byte is its deepest use.
+        used = bytes(uc.mem_read(s.stack, 0xf000)); s.stack_used = len(used.lstrip(b'\0'))
+        print(f'stack used {s.stack_used} bytes', flush=True)
 
     def func_of(s, address):
         i = bisect.bisect_right(s.fstarts, address)-1

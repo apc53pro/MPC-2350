@@ -66,7 +66,7 @@ char mc_options_button_text[MC_OPTIONS_BUTTONS][64];
 char mc_options_labels[MC_OPTIONS_LABEL_BYTES];
 char mc_options_file[MC_OPTIONS_FILE_BYTES];
 uint mc_options_background[256 * MC_PIXEL_BYTES];
-uint mc_options_slider_knob[40 * MC_PIXEL_BYTES];
+uint *mc_options_slider_knob;
 uint mc_options_label_bytes;
 int mc_options_button_count;
 int mc_options_screen;
@@ -741,7 +741,7 @@ void mc_options_draw_contents(void)
             narm_half_blit(mc_options_buttons[i].x_position,mc_options_buttons[i].y_position,150,20,
                            mc_menu_button_pixels(&mc_options_buttons[i],0));
             knob_x=mc_options_buttons[i].x_position+(int)(mc_options_float_value(mc_options_button_option[i])*142.0f);
-            narm_half_blit(knob_x,mc_options_buttons[i].y_position,8,20,&mc_options_slider_knob[0]);
+            narm_half_blit(knob_x,mc_options_buttons[i].y_position,8,20,mc_options_slider_knob);
             color=mc_menu_button_hovered(&mc_options_buttons[i])?0xffffa0:0xe0e0e0;
             mc_menu_draw_centered_string(mc_options_button_text[i],mc_options_buttons[i].x_position+75,mc_options_buttons[i].y_position+6,color);
         }
@@ -882,23 +882,22 @@ int mc_options_labels_valid(void)
 
 int mc_options_init(void)
 {
-    uint bytes; int i,index; MCPixel *pixels; MCPixel *background_source;
+    int i,index; uint *background,*mask; MCPixel *pixels; MCPixel *background_source;
     mc_options_ready=0;
     mc_options_fallback_labels=0;
     if (!mc_asset_read_payload("mc10/options/labels",&mc_options_labels[0],MC_OPTIONS_LABEL_BYTES,&mc_options_label_bytes)||!mc_options_labels_valid())
     { mc_options_fallback_labels=1; mc_options_label_bytes=0; }
     pixels=(MCPixel *)&mc_options_background[0];
-    if (mc_asset_load_image("gui/background.png") &&
-        mc_asset_loaded_width==mc_asset_loaded_height &&
-        (mc_asset_loaded_width==16 || mc_asset_loaded_width==32))
+    if (!mc_asset_image("gui/background.png",16,16,&background,&mask) ||
+        !mc_asset_image("mc10/options/slider_knob_8x20",8,20,&mc_options_slider_knob,&mask)) return 0;
     {
         /* GuiScreen.drawBackground repeats the complete owned texture every
          * 32 screen pixels. The original 1.0 image is 16x16, so nearest
-         * sampling expands each source texel twice; accept 32x32 packs too. */
-        background_source=(MCPixel *)&mc_asset_pixels[0];
+         * sampling expands each source texel twice. */
+        background_source=(MCPixel *)background;
         for (i=0;i<1024;i=i+1)
         {
-            index=mc_asset_loaded_width==16?(i>>6)*16+((i&31)>>1):i;
+            index=(i>>6)*16+((i&31)>>1);
             uint c=background_source[index];
 #ifdef MC10_RGB565_ASSETS
             pixels[i]=(MCPixel)(((c>>13)<<11)|((((c>>5)&63)>>2)<<5)|((c&31)>>2));
@@ -907,28 +906,8 @@ int mc_options_init(void)
 #endif
         }
     }
-    else
-        for (i=0;i<1024;i=i+1)
-#ifdef MC10_RGB565_ASSETS
-            pixels[i]=(MCPixel)mc_gpu_color565(MC_COLOR_DARK);
-#else
-            pixels[i]=(MCPixel)MC_COLOR_DARK;
-#endif
-    if (!mc_asset_read_payload("mc10/options/slider_knob_8x20",&mc_options_slider_knob[0],160*MC_PIXEL_BYTES,&bytes) || bytes!=160*MC_PIXEL_BYTES)
-    {
-        MCPixel *source=(MCPixel *)&mc_menu_button_200[MC_MENU_BUTTON_200_WORDS];
-        MCPixel *knob=(MCPixel *)&mc_options_slider_knob[0];
-        int y,x;
-        for (y=0;y<20;y=y+1)
-            for (x=0;x<4;x=x+1)
-            {
-                knob[y*8+x]=source[y*200+x];
-                knob[y*8+4+x]=source[y*200+196+x];
-            }
-    }
 #ifdef MC10_NANO_GPU
     mc_gpu_static_region(mc_options_background, sizeof(mc_options_background));
-    mc_gpu_static_region(mc_options_slider_knob, sizeof(mc_options_slider_knob));
 #endif
     mc_options_load(); mc_options_ready=1; return 1;
 }

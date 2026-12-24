@@ -1,0 +1,38 @@
+[
+ {
+  "instr_fast": 8275213,
+  "instr_text": 1112017,
+  "heap_bytes": 224576,
+  "wire_bytes": 148595,
+  "heap_calls": 860,
+  "record_bytes": 208712,
+  "list_bytes": 13432,
+  "pass_bytes": 2432,
+  "passes": 1,
+  "yields": 2,
+  "file_calls": 1,
+  "file_read": 4096,
+  "t_us": 1164062.0219356667,
+  "gpu_last_triangles": 0,
+  "occ_culled": 53,
+  "greedy_count": 0,
+  "ms_cpu": 37.58354106666667
+ },
+ {
+  "instr_fast": 8211559,
+  "instr_text": 246887,
+  "heap_bytes": 224204,
+  "wire_bytes": 148705,
+  "heap_calls": 860,
+  "record_bytes": 208320,
+  "list_bytes": 13452,
+  "pass_bytes": 2432,
+  "passes": 1,
+  "yields": 64,
+  "t_us": 1195783.8558003004,
+  "gpu_last_triangles": 0,
+  "occ_culled": 53,
+  "greedy_count": 0,
+  "ms_cpu": 30.44183386666667
+ }
+]

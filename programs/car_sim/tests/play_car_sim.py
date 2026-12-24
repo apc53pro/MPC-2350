@@ -18,11 +18,13 @@ from unicorn.arm_const import UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_AR
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 sys.path.insert(0, str(HERE.parent))
-from check_car_sim import Machine, SOUND_BANK, execute, build_replay, load_frames  # noqa: E402
+from check_car_sim import Machine, execute, build_replay, load_frames  # noqa: E402
 
 COMPILER = ROOT.parent / "Compiler_For_NARM/narmcc.exe"
 KEYS = dict(W=0x1A, S=0x16, A=4, C=6, D=7, E=8, F=9, X=0x1B, R=0x15, T=0x17, L=0x0F, M=0x10, Z=0x1D,
-            ESC=0x29, ENTER=0x28, SPACE=0x2C, F1=0x3A, F3=0x3C)
+            ESC=0x29, ENTER=0x28, TAB=0x2B, B=0x05, SPACE=0x2C, F1=0x3A, F3=0x3C, G=0x0A, SHIFT=0xE1,
+            CTRL=0xE0, ALT=0xE2, RALT=0xE6, V=0x19, P=0x13, Q=0x14, UP=0x52, DOWN=0x51, RIGHT=0x4F)
+KEYS.update({str(i): 0x1D + i for i in range(1, 10)})
 LEFT, RIGHT, MIDDLE = 1, 2, 4
 FRAME_US = 33_333
 
@@ -30,7 +32,7 @@ FRAME_US = 33_333
 def build(out, *defines):
     """The program itself, plus `defines` (CS_PLAY turns on the test's symbols)."""
     out.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run([str(COMPILER), str(ROOT / "programs/car_sim/car_sim.tc"), "-O3", "-DCS_PLAY=1",
+    subprocess.run([str(COMPILER), str(ROOT / "programs/car_sim/car_sim.tc"), "-O3", "--preemptive", "-DCS_PLAY=1",
                     *[f"-D{d}" for d in defines], "-I", str(ROOT / "sdk"), "-I", str(COMPILER.parent),
                     "-o", str(out)], check=True, capture_output=True)
     return out
@@ -154,6 +156,11 @@ class Player(Machine):
         return len(data)
 
     def tick(self):
+        # Unicorn 2.1 on Windows can fault in the host translation cache
+        # during the bank stair climb even with a flush every 64 frames.
+        # Flush at an input service boundary, preserving the guest state.
+        if sys.platform == "win32" and self.frame_number and self.frame_number % 16 == 0:
+            self.uc.ctl_flush_tb()
         self.frame_number += 1
         self.clock_us += FRAME_US // 2
         if self.done:

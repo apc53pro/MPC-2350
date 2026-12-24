@@ -270,16 +270,17 @@ void fmMouseLeftRelease(int x, int y)
     }
 }
 
+/* wheel > 0: towards you (down), as the firmware reports it */
 void fmMouseWheel(int wheel)
 {
     if (wheel > 8) wheel = 8;
     if (wheel < -8) wheel = -8;
     if (fmOverlayOpen()) return;
-    if (mode == 0) fmScrollTo(scrollTop - wheel * 3);
+    if (mode == 0) fmScrollTo(scrollTop + wheel * 3);
     else if (mode == 1) fmEdWheel(wheel);
     else if (mode == 4 && imageCacheReady != 0) {
         int steps = wheel > 0 ? wheel : -wheel;
-        while (steps > 0) { fmActivate(wheel > 0 ? A_ZOOM_IN : A_ZOOM_OUT); steps = steps - 1; }
+        while (steps > 0) { fmActivate(wheel < 0 ? A_ZOOM_IN : A_ZOOM_OUT); steps = steps - 1; }
     }
 }
 

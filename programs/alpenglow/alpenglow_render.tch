@@ -1,0 +1,28 @@
+// ALPENGLOW renderer: an alpine lake at sunset, ray cast on the CPU.
+//
+// The scene is real geometry: two height grids in world space, conifers and
+// boulders placed on them by hashing the ground, a water plane, and pines
+// built from branch segments. Per frame:
+//
+//   1. ag_light_grid()  casts the sun's shadows across both grids and finds how
+//                       open to the sky each cell is.
+//   2. ag_walk()        walks a vertical plane of rays outward from the eye, one
+//                       plane per column edge. Every step can cover part of the
+//                       column as seen by the eye and by the eye mirrored under
+//                       the lake, so one walk finds the scene and its
+//                       reflection. Coarse maximum grids let it leap over open
+//                       water and hidden ground.
+//   3. ag_column()      gathers up to eight visibility samples per pixel from the
+//                       two planes at its edges and shades each surface found in
+//                       them. Smooth ground, water and the far forest are shaded
+//                       in a checkerboard and interpolated in between. Sky,
+//                       water, reflections and the near pines complete the
+//                       pixel; a filmic curve and blue-noise dithering turn it
+//                       into RGB565.
+//
+// The same source builds for the board (NARMCC) and the PC preview (GCC).
+
+#include "ag_scene.tch"
+#include "ag_shade.tch"
+#include "ag_pines.tch"
+#include "ag_view.tch"

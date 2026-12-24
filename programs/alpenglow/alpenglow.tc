@@ -1,0 +1,231 @@
+// ALPENGLOW: a mountain lake at sunset, ray cast by the RP2350 in under a
+// second. One 640x480 frame, computed from 3D geometry when the program
+// starts; alpenglow_render.tch explains how.
+//
+// The CPU computes every pixel. Finished strips of 8 columns go to the GPU
+// while the next ones render, and the GPU copies them to the back buffer.
+//
+// Keys: T shows or hides the render time, Space renders again, Escape exits.
+// A star after the time means that some columns ran late (see ag_schedule).
+//
+// Build: programs/build_alpenglow.ps1
+
+#include "narm.tch"
+#include "narm_gpu.tch"
+
+#define HOT __prefer_sram
+#define HOTDATA __prefer_sram
+#define INLINE __prefer_sram
+#define cosf(x) narm_cos(x)
+#define sinf(x) narm_sin(x)
+#include "alpenglow_render.tch"
+
+const unsigned char agNearFile[] = {
+#embed "terrain_near.bin"
+};
+const unsigned char agFarFile[] = {
+#embed "terrain_far.bin"
+};
+const unsigned char agNoiseFile[] = {
+#embed "noise.bin"
+};
+const unsigned char agBlueFile[] = {
+#embed "blue.bin"
+};
+
+#define AG_IMAGE_BASE 0x400000u
+#define AG_STRIP_BYTES (AG_STRIP * AG_H * 2)
+#define AG_PART_BYTES 956u        // the largest upload packet
+
+unsigned agTarget;
+unsigned agToken = 1000u;
+unsigned agStart;                 // when the render began
+unsigned agRenderUs;              // how long the last one took
+int agLate;                       // strips drawn with coarser sampling
+int agError;
+
+void ag_send_part(int x, const unsigned short *pixels, int part) {
+    unsigned base = AG_IMAGE_BASE + (unsigned)(x / AG_STRIP) * AG_STRIP_BYTES;
+    unsigned at = (unsigned)part * AG_PART_BYTES;
+    int r = narm_gpu_write_heap(base + at, (const unsigned char *)pixels + at, AG_PART_BYTES);
+    if (part == AG_STRIP - 1 && r >= 0) {
+        // Eight packets fall 32 bytes short of the strip.
+        at = at + AG_PART_BYTES;
+        r = narm_gpu_write_heap(base + at, (const unsigned char *)pixels + at, AG_STRIP_BYTES - at);
+    }
+    if (r < 0 && !agError) agError = r;
+}
+
+// Copies a picture in GPU memory, its rows tightly packed, to the back buffer.
+int ag_copy(unsigned base, int x, int y, int width, int height) {
+    struct NarmGpuCopy c;
+    c.source_kind = NARM_GPU_COPY_HEAP;
+    c.source_target = 0;
+    c.target = agTarget;
+    c.source_x = 0;
+    c.source_y = 0;
+    c.dest_x = x;
+    c.dest_y = y;
+    c.width = width;
+    c.height = height;
+    c.base = base;
+    c.image_width = width;
+    c.image_height = height;
+    c.pitch = width * 2;
+    c.reserved = 0;
+    return narm_gpu_copy_rect(&c);
+}
+
+// The latest time, in ms, for each tenth strip to be done if the frame is to
+// take less than a second: the estimated times (tools/measure.py --profile)
+// plus what is left over. A strip that starts later than this uses coarser
+// sampling, which is about a sixth faster.
+const short agSchedule[9] = { 75, 215, 365, 495, 625, 720, 805, 885, 960 };
+
+void ag_schedule(int strip) {
+    int k = strip / 10;
+    int due = agSchedule[k] * 1000 + (agSchedule[k + 1] - agSchedule[k]) * (strip - k * 10) * 100;
+    agHurry = (int)(narm_micros() - agStart) > due;
+    agLate = agLate + agHurry;
+}
+
+int ag_send_end(int x) {
+    if (agError) return agError;
+    // This strip has gone out, and the one after it is rendered.
+    int next = x / AG_STRIP + 2;
+    if (next < AG_W / AG_STRIP) ag_schedule(next);
+    return ag_copy(AG_IMAGE_BASE + (unsigned)(x / AG_STRIP) * AG_STRIP_BYTES, x, 0, AG_STRIP, AG_H);
+}
+
+int ag_begin() {
+    int target = narm_gpu_back_target();
+    if (target < 0) return target;
+    agTarget = (unsigned)target;
+    return 0;
+}
+
+int ag_present() {
+    int r = narm_gpu_fence(++agToken);
+    if (r < 0) return r;
+    return narm_gpu_present(agTarget, ++agToken);
+}
+
+// Renders and shows the picture. The time covers everything from loading the
+// grids to the picture being on screen.
+int ag_frame() {
+    agStart = narm_micros();
+    agError = 0;
+    agHurry = 0;
+    agLate = 0;
+    int r = ag_begin();
+    if (r < 0) return r;
+    memcpy(agNear, agNearFile, sizeof(agNear));
+    memcpy(agFar, agFarFile, sizeof(agFar));
+    memcpy(agNoise, agNoiseFile, sizeof(agNoise));
+    memcpy(agBlue, agBlueFile, sizeof(agBlue));
+    r = ag_render();
+    if (r < 0) return r;
+    r = ag_present();
+    agRenderUs = narm_micros() - agStart;
+    return r;
+}
+
+// ---- The render time, in the corner ----
+
+#define AG_LABEL_BASE (AG_IMAGE_BASE + (AG_W / AG_STRIP) * AG_STRIP_BYTES)
+#define AG_LABEL_W 96
+#define AG_LABEL_H 22
+unsigned short agLabel[AG_LABEL_W * AG_LABEL_H];
+
+// 5x7 glyphs, a byte per row: 0 to 9, point, s, star.
+const unsigned char agGlyphs[13][7] = {
+    { 14, 17, 19, 21, 25, 17, 14 }, { 4, 12, 4, 4, 4, 4, 14 }, { 14, 17, 1, 2, 4, 8, 31 },
+    { 31, 2, 4, 2, 1, 17, 14 }, { 2, 6, 10, 18, 31, 2, 2 }, { 31, 16, 30, 1, 1, 17, 14 },
+    { 6, 8, 16, 30, 17, 17, 14 }, { 31, 1, 2, 4, 8, 8, 8 }, { 14, 17, 17, 14, 17, 17, 14 },
+    { 14, 17, 17, 15, 1, 2, 12 }, { 0, 0, 0, 0, 0, 12, 12 }, { 0, 0, 14, 16, 14, 1, 30 },
+    { 0, 4, 21, 14, 21, 4, 0 }
+};
+
+void ag_glyph(int cell, int glyph) {
+    for (int y = 0; y < 14; ++y) {
+        int bits = agGlyphs[glyph][y >> 1];
+        for (int x = 0; x < 10; ++x)
+            if ((bits >> (4 - (x >> 1))) & 1) agLabel[(y + 4) * AG_LABEL_W + 6 + cell * 12 + x] = 0xffdeu;
+    }
+}
+
+int ag_label() {
+    int ms = (int)(agRenderUs / 1000u);
+    if (ms > 9999) ms = 9999;
+    for (int i = 0; i < AG_LABEL_W * AG_LABEL_H; ++i) agLabel[i] = 0x2104u;
+    ag_glyph(0, ms / 1000);
+    ag_glyph(1, 10);
+    ag_glyph(2, ms / 100 % 10);
+    ag_glyph(3, ms / 10 % 10);
+    ag_glyph(4, ms % 10);
+    ag_glyph(5, 11);
+    if (agLate) ag_glyph(6, 12);
+    const unsigned char *p = (const unsigned char *)agLabel;
+    for (unsigned at = 0u; at < sizeof(agLabel); at = at + AG_PART_BYTES) {
+        unsigned n = sizeof(agLabel) - at;
+        int r = narm_gpu_write_heap(AG_LABEL_BASE + at, p + at, n < AG_PART_BYTES ? n : AG_PART_BYTES);
+        if (r < 0) return r;
+    }
+    return ag_copy(AG_LABEL_BASE, AG_W - AG_LABEL_W - 8, AG_H - AG_LABEL_H - 8, AG_LABEL_W, AG_LABEL_H);
+}
+
+// Shows the finished picture again, with or without the render time. The GPU
+// still has all strips.
+int ag_show(int label) {
+    int r = ag_begin();
+    for (int x = 0; x < AG_W && r >= 0; x = x + AG_STRIP)
+        r = ag_copy(AG_IMAGE_BASE + (unsigned)(x / AG_STRIP) * AG_STRIP_BYTES, x, 0, AG_STRIP, AG_H);
+    if (label && r >= 0) r = ag_label();
+    if (r < 0) return r;
+    return ag_present();
+}
+
+int main() {
+    int label = 0;
+    int render = 1;
+    int show = 0;
+    int failures = 0;
+    int spaceWas = 1;             // keys held at the start do not count
+    int labelWas = 1;
+    while (1) {
+        int event;
+        while ((event = narm_poll_system_event()) != NARM_EVENT_NONE) {
+            if (event == NARM_EVENT_CLOSE_REQUESTED) return 0;
+            // Another program may have used the GPU's memory in between.
+            if (event == NARM_EVENT_FOCUS_GAINED || event == NARM_EVENT_REDRAW_REQUESTED) render = 1;
+        }
+        if (narm_has_focus()) {
+            if (narm_key_down(NARM_KEY_ESCAPE)) return 0;
+            int space = narm_key_down(NARM_KEY_SPACE);
+            int t = narm_key_down(NARM_KEY_T);
+            if (space && !spaceWas) render = 1;
+            if (t && !labelWas) {
+                label = !label;
+                show = 1;
+            }
+            spaceWas = space;
+            labelWas = t;
+            int r = 0;
+            if (render) {
+                r = ag_frame();
+                if (r >= 0) show = label;
+            }
+            if (r >= 0 && show) r = ag_show(label);
+            if (r >= 0) {
+                render = 0;
+                show = 0;
+                failures = 0;
+            } else {
+                // Focus can be lost on the way: start over when it is back.
+                render = 1;
+                if (narm_has_focus() && ++failures > 3) return 1;
+            }
+        }
+        narm_sleep_ms(20);
+    }
+}

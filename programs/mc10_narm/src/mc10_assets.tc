@@ -1,34 +1,21 @@
-/* Runtime reader for tools/mc10_asset_pack.py output. */
+/* The game's images and texts: MC10/flash565.mc10 (tools/mc10_flash_pack.py),
+ * built into the program as const data. Pixels and masks are used where they
+ * lie in flash: nothing is read from the card or copied to RAM, and the GPU
+ * uploads straight from there. The program store checks the data's CRC at
+ * launch. Every image has a mask, all ones when it is opaque. */
 
 #define MC_ASSET_HEADER_BYTES 32
 #define MC_ASSET_RECORD_BYTES 40
-#define MC_ASSET_DIRECTORY_PAGE_RECORDS 160
 #define MC_ASSET_KIND_IMAGE 1
-#define MC_ASSET_FLAG_MASK 1
-#ifdef MC10_RGB565_ASSETS
-#define MC_ASSET_MAX_PIXEL_BYTES 153600
 #define MC_ASSET_VERSION 2
-#else
-#define MC_ASSET_MAX_PIXEL_BYTES 76800
-#define MC_ASSET_VERSION 1
-#endif
-#define MC_ASSET_MAX_MASK_BYTES 9600
 
-char mc_asset_header[MC_ASSET_HEADER_BYTES];
-char mc_asset_record[MC_ASSET_RECORD_BYTES];
-uint mc_asset_directory_page[MC_ASSET_DIRECTORY_PAGE_RECORDS * (MC_ASSET_RECORD_BYTES / 4)];
-uint mc_asset_pixels[MC_ASSET_MAX_PIXEL_BYTES / 4];
-uint mc_asset_mask[2400];
-uint mc_asset_record_count = 0;
-uint mc_asset_directory_offset = 0;
-uint mc_asset_directory_page_first = 0;
-uint mc_asset_directory_page_count = 0;
-uint mc_asset_payload_offset = 0;
-uint mc_asset_source_crc32 = 0;
-uint mc_asset_loaded_width = 0;
-uint mc_asset_loaded_height = 0;
-uint mc_asset_loaded_flags = 0;
-uint mc_asset_loaded_mask_bytes = 0;
+#ifdef __NARM__
+const unsigned char mc_asset_file[] = {
+#embed "../MC10/flash565.mc10"
+};
+#else
+unsigned char mc_asset_file[1048576]; /* host fixtures read the file into it */
+#endif
 int mc_asset_pack_ready = 0;
 
 uint mc_asset_read_u32(char *data, int offset)
@@ -54,181 +41,78 @@ uint mc_asset_name_hash(char *name)
 
 int mc_asset_open(void)
 {
-    int count;
-    uint file_size;
+    const uint *header = (const uint *)&mc_asset_file[0];
     mc_asset_pack_ready = 0;
-    mc_asset_directory_page_count = 0;
+    /* Saves and options.txt are on the card. */
     if (narm_storage_mount(mc_game_storage) <= 0) return 0;
-    if (narm_file_size(&mc_asset_path[0], mc_game_storage, &file_size) < 0) return 0;
-    if (file_size < MC_ASSET_HEADER_BYTES) return 0;
-    count = narm_file_read(&mc_asset_path[0], &mc_asset_header[0], 0,
-                           MC_ASSET_HEADER_BYTES, mc_game_storage);
-    if (count != MC_ASSET_HEADER_BYTES) return 0;
-    if (mc_asset_header[0] != 'M' || mc_asset_header[1] != 'C' ||
-        mc_asset_header[2] != 'A' || mc_asset_header[3] != '1') return 0;
-    if (mc_asset_read_u32(&mc_asset_header[0], 4) != MC_ASSET_VERSION) return 0;
-    mc_asset_record_count = mc_asset_read_u32(&mc_asset_header[0], 8);
-    if (mc_asset_record_count == 0 || mc_asset_record_count > 4096) return 0;
-    if (mc_asset_read_u32(&mc_asset_header[0], 12) != MC_ASSET_RECORD_BYTES) return 0;
-    mc_asset_directory_offset = mc_asset_read_u32(&mc_asset_header[0], 16);
-    mc_asset_payload_offset = mc_asset_read_u32(&mc_asset_header[0], 20);
-    mc_asset_source_crc32 = mc_asset_read_u32(&mc_asset_header[0], 24);
-    if (mc_asset_directory_offset < MC_ASSET_HEADER_BYTES) return 0;
-    if (mc_asset_payload_offset > file_size ||
-        mc_asset_directory_offset > mc_asset_payload_offset) return 0;
-    if (mc_asset_record_count * MC_ASSET_RECORD_BYTES >
-        mc_asset_payload_offset - mc_asset_directory_offset) return 0;
+    if (header[0] != 0x3141434d || header[1] != MC_ASSET_VERSION ||
+        header[3] != MC_ASSET_RECORD_BYTES || header[4] != MC_ASSET_HEADER_BYTES) return 0;
+#ifdef MC10_NANO_GPU
+    /* Never modified: drawn without re-hashing. */
+    mc_gpu_static_region(mc_asset_file, sizeof(mc_asset_file));
+#endif
     mc_asset_pack_ready = 1;
     return 1;
 }
 
-/* The standard pack fits in one read. Larger packs use the same buffer
- * one page at a time, preserving the on-disk lookup order. */
-int mc_asset_read_directory_page(uint first)
+/* The directory record of an asset: name hash, kind, width, height, flags,
+ * data offset, data bytes, mask offset, mask bytes, 0. 0 when unknown. */
+const uint *mc_asset_find(char *name)
 {
-    uint count = mc_asset_record_count - first;
-    uint bytes;
-    if (count > MC_ASSET_DIRECTORY_PAGE_RECORDS)
-        count = MC_ASSET_DIRECTORY_PAGE_RECORDS;
-    bytes = count * MC_ASSET_RECORD_BYTES;
-    mc_asset_directory_page_count = 0;
-    if (narm_file_read(&mc_asset_path[0], &mc_asset_directory_page[0],
-                       mc_asset_directory_offset + first * MC_ASSET_RECORD_BYTES,
-                       bytes, mc_game_storage) != (int)bytes) return 0;
-    mc_asset_directory_page_first = first;
-    mc_asset_directory_page_count = count;
-    return 1;
-}
-
-int mc_asset_find(char *name)
-{
-    uint wanted;
-    uint first = 0;
-    uint index;
-    int byte_index;
-    char *record;
+    const uint *header = (const uint *)&mc_asset_file[0];
+    const uint *record = (const uint *)&mc_asset_file[MC_ASSET_HEADER_BYTES];
+    uint wanted, index;
     if (!mc_asset_pack_ready && !mc_asset_open()) return 0;
     wanted = mc_asset_name_hash(name);
-    while (first < mc_asset_record_count)
+    for (index = 0; index < header[2]; index = index + 1)
     {
-        if (mc_asset_directory_page_count == 0 ||
-            mc_asset_directory_page_first != first)
-        {
-            if (!mc_asset_read_directory_page(first)) return 0;
-        }
-        for (index = 0; index < mc_asset_directory_page_count; index = index + 1)
-        {
-            record = (char *)&mc_asset_directory_page[index * (MC_ASSET_RECORD_BYTES / 4)];
-            if (mc_asset_read_u32(record, 0) != wanted) continue;
-            for (byte_index = 0; byte_index < MC_ASSET_RECORD_BYTES; byte_index = byte_index + 1)
-                mc_asset_record[byte_index] = record[byte_index];
-            return 1;
-        }
-        first = first + mc_asset_directory_page_count;
+        if (record[0] == wanted) return record;
+        record = record + MC_ASSET_RECORD_BYTES / 4;
     }
     return 0;
 }
 
-int mc_asset_load_image(char *name)
+/* The pixels (rows padded to four) and mask of an image of a known size. */
+int mc_asset_image(char *name, int width, int height, uint **pixels, uint **mask)
 {
-    uint kind;
-    uint data_offset;
-    uint data_bytes;
-    uint mask_offset;
-    uint mask_bytes;
-    int count;
-    if (!mc_asset_find(name)) return 0;
-    kind = mc_asset_read_u32(&mc_asset_record[0], 4);
-    if (kind != MC_ASSET_KIND_IMAGE) return 0;
-    mc_asset_loaded_width = mc_asset_read_u32(&mc_asset_record[0], 8);
-    mc_asset_loaded_height = mc_asset_read_u32(&mc_asset_record[0], 12);
-    mc_asset_loaded_flags = mc_asset_read_u32(&mc_asset_record[0], 16);
-    data_offset = mc_asset_read_u32(&mc_asset_record[0], 20);
-    data_bytes = mc_asset_read_u32(&mc_asset_record[0], 24);
-    mask_offset = mc_asset_read_u32(&mc_asset_record[0], 28);
-    mask_bytes = mc_asset_read_u32(&mc_asset_record[0], 32);
-    if (mc_asset_loaded_width == 0 || mc_asset_loaded_width > 1024 ||
-        mc_asset_loaded_height == 0 || mc_asset_loaded_height > 1024) return 0;
-    uint pitch = ((mc_asset_loaded_width+3u)&~3u)*MC_PIXEL_BYTES;
-    if (data_bytes != pitch*mc_asset_loaded_height ||
-        data_bytes > MC_ASSET_MAX_PIXEL_BYTES) return 0;
-    if (mask_bytes > MC_ASSET_MAX_MASK_BYTES) return 0;
-    count = narm_file_read(&mc_asset_path[0], &mc_asset_pixels[0], data_offset,
-                           data_bytes, mc_game_storage);
-    if (count != (int)data_bytes) return 0;
-    mc_asset_loaded_mask_bytes = 0;
-    if (mask_bytes != 0)
-    {
-        count = narm_file_read(&mc_asset_path[0], &mc_asset_mask[0], mask_offset,
-                               mask_bytes, mc_game_storage);
-        if (count != (int)mask_bytes) return 0;
-        mc_asset_loaded_mask_bytes = mask_bytes;
-    }
+    const uint *record = mc_asset_find(name);
+    if (!record || record[1] != MC_ASSET_KIND_IMAGE ||
+        record[2] != (uint)width || record[3] != (uint)height) return 0;
+    *pixels = (uint *)&mc_asset_file[record[5]];
+    *mask = (uint *)&mc_asset_file[record[7]];
     return 1;
+}
+
+/* A text or table where it lies; 0 when unknown. */
+char *mc_asset_text(char *name, uint *bytes)
+{
+    const uint *record = mc_asset_find(name);
+    if (!record) return 0;
+    *bytes = record[6];
+    return (char *)&mc_asset_file[record[5]];
 }
 
 int mc_asset_read_payload(char *name, void *buffer, uint capacity,
                           uint *size_out)
 {
-    uint data_offset;
-    uint data_bytes;
-    int count;
-    if (!mc_asset_find(name)) return 0;
-    data_offset = mc_asset_read_u32(&mc_asset_record[0], 20);
-    data_bytes = mc_asset_read_u32(&mc_asset_record[0], 24);
-    if (data_bytes > capacity) return 0;
-    count = narm_file_read(&mc_asset_path[0], buffer, data_offset,
-                           data_bytes, mc_game_storage);
-    if (count != (int)data_bytes) return 0;
-    *size_out = data_bytes;
+    uint bytes;
+    char *text = mc_asset_text(name, &bytes);
+    if (!text || bytes > capacity) return 0;
+    memcpy(buffer, text, bytes);
+    *size_out = bytes;
     return 1;
-}
-
-int mc_asset_read_mask(char *name, void *buffer, uint capacity,
-                       uint *size_out)
-{
-    uint mask_offset;
-    uint mask_bytes;
-    int count;
-    if (!mc_asset_find(name)) return 0;
-    mask_offset = mc_asset_read_u32(&mc_asset_record[0], 28);
-    mask_bytes = mc_asset_read_u32(&mc_asset_record[0], 32);
-    if (mask_bytes == 0 || mask_bytes > capacity) return 0;
-    count = narm_file_read(&mc_asset_path[0], buffer, mask_offset,
-                           mask_bytes, mc_game_storage);
-    if (count != (int)mask_bytes) return 0;
-    *size_out = mask_bytes;
-    return 1;
-}
-
-void mc_asset_draw_loaded(int x, int y)
-{
-    if ((mc_asset_loaded_flags & MC_ASSET_FLAG_MASK) &&
-        mc_asset_loaded_mask_bytes != 0)
-        narm_half_blit_masked(x, y, (int)mc_asset_loaded_width,
-                              (int)mc_asset_loaded_height,
-                              &mc_asset_pixels[0], &mc_asset_mask[0]);
-    else
-        narm_half_blit(x, y, (int)mc_asset_loaded_width,
-                       (int)mc_asset_loaded_height, &mc_asset_pixels[0]);
 }
 
 int mc_asset_self_test(void)
 {
+    uint *pixels, *mask, bytes;
     if (!mc_asset_pack_ready && !mc_asset_open()) return 0;
-    if (!mc_asset_find("terrain.png")) return 0;
-    if (mc_asset_read_u32(&mc_asset_record[0], 8) != 256) return 0;
-    if (mc_asset_read_u32(&mc_asset_record[0], 12) != 256) return 0;
-    if (!mc_asset_find("misc/grasscolor.png")) return 0;
-    if (mc_asset_read_u32(&mc_asset_record[0], 8) != 256) return 0;
-    if (mc_asset_read_u32(&mc_asset_record[0], 12) != 256) return 0;
-    if (!mc_asset_find("title/mclogo.png")) return 0;
-    if (!mc_asset_find("mc10/title/logo_310x44")) return 0;
-    if (!mc_asset_find("mc10/font/default_metrics")) return 0;
-    if (!mc_asset_find("mc10/menu/labels")) return 0;
-    if (!mc_asset_find("mc10/menu/splashes")) return 0;
-    if (!mc_asset_find("mc10/menu/button_200x20_hover")) return 0;
-    if (!mc_asset_find("mc10/menu/button_98x20_hover")) return 0;
+    if (!mc_asset_image("mc10/terrain", 256, 256, &pixels, &mask)) return 0;
+    if (!mc_asset_image("mc10/tiles/terrain", 16, 4096, &pixels, &mask)) return 0;
+    if (!mc_asset_image("mc10/tiles/items", 16, 4096, &pixels, &mask)) return 0;
+    if (!mc_asset_text("mc10/font/mask", &bytes) || bytes != 2048) return 0;
+    if (!mc_asset_text("mc10/font/default_metrics", &bytes) || bytes != 256) return 0;
+    if (!mc_asset_text("mc10/menu/labels", &bytes)) return 0;
+    if (!mc_asset_text("mc10/menu/splashes", &bytes)) return 0;
     return 1;
 }
-

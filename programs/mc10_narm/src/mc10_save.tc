@@ -31,12 +31,17 @@
  * - Weather timers are written as loaded (weather does not tick yet).
  * - SD cost: every firmware file call opens, seeks and closes the file, so
  *   calls are kept few. Region headers are cached (only the game writes
- *   them while it runs), a chunk record is written from the 80 KB stream
- *   staging buffer (idle at every save point) in one or two calls, and
- *   level.dat is replaced with four calls once its files are known.
- *   An autosave writes level.dat at once and then one modified chunk per
- *   frame boundary, so the chunk writes spread over a few frames. Quitting
- *   and eviction still save at once.
+ *   them while it runs) and level.dat is replaced with four calls once its
+ *   files are known.
+ * - While playing, a frame does at most one step of a save. A chunk record
+ *   is built whole in the stream staging buffer (its contents are those of
+ *   that moment), written 16 KB a frame, and the region header follows in a
+ *   frame of its own. The record never goes over the chunk's old one: until
+ *   the header is written the file still holds the previous version, so
+ *   losing power in between loses only the new one. level.dat takes three
+ *   frames: write level.dat_new, delete level.dat_old, the two renames.
+ *   mc_save_settle finishes at once: quitting, pausing, and before a chunk
+ *   is read back whose record is still in the buffer.
  */
 #ifdef MC10_WORLD_EDIT
 #define MC_SAVE_EXTRA_BYTES 16384
@@ -60,6 +65,7 @@ int mc_save_write_player=1; /* 0: a new world's first level.dat */
 uint mc_save_last_ms;
 
 /* Chest and furnace tile entities (mc10_tiles.tc). */
+void mc_pop_populate_finish(void);
 int mc_tile_find(int x,int y,int z);
 void mc_tiles_evict(int slot);
 int mc_tile_capture(int slot,int element);
@@ -415,24 +421,84 @@ uint mc_save_timestamp(void)
     return q;
 }
 int mc_save_be32_at(unsigned char *d){return (int)(((uint)d[0]<<24)|((uint)d[1]<<16)|((uint)d[2]<<8)|d[3]);}
+/* The chunk record being written (one at a time). */
+#define MC_SAVE_SLICE 16384 /* bytes a frame; whole sectors */
+int mc_save_io; /* 0 none, 1 record, 2 region header */
+int mc_save_io_x,mc_save_io_z;
+uint mc_save_io_entry,mc_save_io_sector,mc_save_io_need,mc_save_io_at,mc_save_io_next,mc_save_io_left;
+char mc_save_io_path[MC_WORLD_PATH_CAP];
 int mc_save_level_known; /* level.dat exists, level.dat_old exists, _new does not */
 /* Region headers are cached by mc_region_header (mc10_region.tc), shared
  * with chunk loading. */
 void mc_save_headers_reset(void){mc_region_headers_reset();mc_save_level_known=0;}
-/* RegionFile.write for one chunk. */
+int mc_save_io_failed(void)
+{
+    int i;struct MCResidentChunk *r;
+    mc_save_io=0;mc_save_errors=mc_save_errors+1;
+    mc_region_headers_reset();
+    for(i=0;i<MC_RUNTIME_CHUNKS;i=i+1)
+    {
+        /* Still here: the next autosave tries again. */
+        r=&mc_runtime_chunks[i];
+        if(r->state==1&&r->chunk.x_position==mc_save_io_x&&r->chunk.z_position==mc_save_io_z)mc_edit_modified[i]=1;
+    }
+    mc_edit_say("Could not save a chunk");
+    return -1;
+}
+/* One card write of the pending record. 1 nothing left, 0 more, -1 failed. */
+int mc_save_io_step(void)
+{
+    uint n,location;int h;unsigned char *hdr;
+    if(!mc_save_io)return 1;
+    if(mc_save_io==1)
+    {
+        n=mc_save_io_left;if(n>MC_SAVE_SLICE)n=MC_SAVE_SLICE;
+        if(n&&narm_file_write(mc_save_io_path,&mc_stream_staging[mc_save_io_next],mc_save_io_at,n,mc_game_storage)!=(int)n)return mc_save_io_failed();
+        mc_save_io_next=mc_save_io_next+n;mc_save_io_at=mc_save_io_at+n;mc_save_io_left=mc_save_io_left-n;
+        if(!mc_save_io_left)mc_save_io=2;
+        return 0;
+    }
+    /* Header last: offset, then timestamp. */
+    h=mc_region_header(mc_save_io_path,1);
+    if(h<0)return mc_save_io_failed();
+    hdr=&mc_region_hdr[h*8192];
+    if(mc_save_io_sector+mc_save_io_need>mc_region_hdr_sectors[h])mc_region_hdr_sectors[h]=mc_save_io_sector+mc_save_io_need;
+    n=mc_save_io_entry*4;
+    location=(mc_save_io_sector<<8)|mc_save_io_need;
+    hdr[n]=(unsigned char)(location>>24);hdr[n+1]=(unsigned char)(location>>16);
+    hdr[n+2]=(unsigned char)(location>>8);hdr[n+3]=(unsigned char)location;
+    location=mc_save_timestamp();
+    hdr[4096+n]=(unsigned char)(location>>24);hdr[4096+n+1]=(unsigned char)(location>>16);
+    hdr[4096+n+2]=(unsigned char)(location>>8);hdr[4096+n+3]=(unsigned char)location;
+    /* Offset and timestamp in one call, from the cached header (the bytes
+     * between them are the file's own, unchanged). */
+    if(narm_file_write(mc_save_io_path,&hdr[n],n,4100,mc_game_storage)!=4100)return mc_save_io_failed();
+    mc_save_io=0;mc_save_chunks_written=mc_save_chunks_written+1;
+    return 1;
+}
+int mc_save_pending_chunk(int x,int z){return mc_save_io&&mc_save_io_x==x&&mc_save_io_z==z;}
+int mc_save_io_finish(void)
+{
+    int result;
+    do result=mc_save_io_step();while(!result);
+    return result;
+}
+/* RegionFile.write for one chunk: builds its record and leaves it pending
+ * for mc_save_io_step. */
 int mc_save_chunk(int slot)
 {
     struct MCResidentChunk *r=&mc_runtime_chunks[slot];struct MCSaveExtra *x=&mc_save_extra[slot];
-    uint sectors_total,length,location,old_sector,old_count,need,sector,i,entry,run_start,run;int k,h;
+    uint sectors_total,length,location,old_sector,old_count,need,sector,i,run_start,run;int k,h;
     unsigned char *hdr;
     if(r->state!=1)return 0;
+    mc_save_io_finish(); /* the buffer may hold another record */
     if(!x->valid||x->overflow){mc_save_errors=mc_save_errors+1;return -1;}
     if(!mc_save_crc_ready)mc_save_crc_init();
     mc_region_region_x=mc_region_floor_div(r->chunk.x_position,32);mc_region_region_z=mc_region_floor_div(r->chunk.z_position,32);
     if(!mc_region_make_path(mc_runtime_world.info))return -1;
-    for(k=0;mc_world_path[k];k=k+1)mc_save_path[k]=mc_world_path[k];mc_save_path[k]=0;
-    entry=(uint)((r->chunk.x_position&31)+(r->chunk.z_position&31)*32);
-    h=mc_region_header(mc_save_path,1);
+    for(k=0;mc_world_path[k];k=k+1)mc_save_io_path[k]=mc_world_path[k];mc_save_io_path[k]=0;
+    mc_save_io_entry=(uint)((r->chunk.x_position&31)+(r->chunk.z_position&31)*32);
+    h=mc_region_header(mc_save_io_path,1);
     if(h<0){mc_save_errors=mc_save_errors+1;return -1;}
     hdr=&mc_region_hdr[h*8192];sectors_total=mc_region_hdr_sectors[h];
     if(sectors_total>MC_SAVE_MAX_SECTORS)return -1;
@@ -444,30 +510,24 @@ int mc_save_chunk(int slot)
         old_sector=location>>8;old_count=location&255;
         if(old_sector+old_count<=sectors_total)for(k=0;k<(int)old_count;k=k+1)mc_save_used[old_sector+(uint)k]=1;
     }
-    location=(uint)mc_save_be32_at(&hdr[entry*4]);old_sector=location>>8;old_count=location&255;
-    if(old_sector+old_count>sectors_total){old_sector=0;old_count=0;}
     /* Count the NBT, then size the zlib stream: header, stored blocks, adler. */
-    mc_save_begin(0,mc_save_path,0);mc_save_emit_chunk(slot);
+    mc_save_begin(0,mc_save_io_path,0);mc_save_emit_chunk(slot);
     length=2+mc_save_total+5*((mc_save_total+65534)/65535)+4;
     need=(length+5)/4096+1;
     if(need>=256)return -1;
-    if(old_sector!=0&&old_count==need)sector=old_sector;
-    else
+    /* Free sectors, the chunk's old ones not among them. */
+    run=0;run_start=0;
+    for(i=2;i<sectors_total&&run<need;i=i+1)
     {
-        for(i=0;i<old_count;i=i+1)mc_save_used[old_sector+i]=0;
-        sector=0;run=0;run_start=0;
-        for(i=2;i<sectors_total&&run<need;i=i+1)
-        {
-            if(mc_save_used[i]){run=0;continue;}
-            if(run==0)run_start=i;
-            run=run+1;
-        }
-        if(run>=need)sector=run_start;
-        else sector=sectors_total;
+        if(mc_save_used[i]){run=0;continue;}
+        if(run==0)run_start=i;
+        run=run+1;
     }
-    /* Record: length, compression 2, zlib stream, through the staging
-     * buffer (a whole record of a chunk without extras fits in it). */
-    mc_save_begin(1,mc_save_path,sector*4096);
+    if(run>=need)sector=run_start;
+    else sector=sectors_total;
+    /* Record: length, compression 2, zlib stream, in the staging buffer. Of
+     * a record that does not fit, only the last part stays pending. */
+    mc_save_begin(1,mc_save_io_path,sector*4096);
     mc_save_out_buf=(unsigned char *)&mc_stream_staging[0];mc_save_out_cap=MC_STREAM_STAGE_BYTES;
     mc_save_out((length+1)>>24);mc_save_out(((length+1)>>16)&255);mc_save_out(((length+1)>>8)&255);mc_save_out((length+1)&255);
     mc_save_out(2);mc_save_out(0x78);mc_save_out(0x01);
@@ -479,22 +539,12 @@ int mc_save_chunk(int slot)
         /* Appended: keep the file a whole number of sectors. */
         while(((mc_save_file_pos+mc_save_fill)&4095)!=0)mc_save_out(0);
     }
-    mc_save_flush();
     if(mc_save_error<0){mc_region_hdr_valid[h]=0;mc_save_errors=mc_save_errors+1;return -1;}
-    if(sector+need>sectors_total)mc_region_hdr_sectors[h]=sector+need;
-    /* Header last: offset, then timestamp. */
-    location=(sector<<8)|need;
-    hdr[entry*4]=(unsigned char)(location>>24);hdr[entry*4+1]=(unsigned char)(location>>16);
-    hdr[entry*4+2]=(unsigned char)(location>>8);hdr[entry*4+3]=(unsigned char)location;
-    location=mc_save_timestamp();
-    hdr[4096+entry*4]=(unsigned char)(location>>24);hdr[4096+entry*4+1]=(unsigned char)(location>>16);
-    hdr[4096+entry*4+2]=(unsigned char)(location>>8);hdr[4096+entry*4+3]=(unsigned char)location;
-    /* Offset and timestamp in one call, from the cached header (the bytes
-     * between them are the file's own, unchanged). */
-    if(narm_file_write(mc_save_path,&hdr[entry*4],entry*4,4100,mc_game_storage)!=4100){mc_region_hdr_valid[h]=0;return -1;}
+    mc_save_io=1;mc_save_io_x=r->chunk.x_position;mc_save_io_z=r->chunk.z_position;
+    mc_save_io_sector=sector;mc_save_io_need=need;
+    mc_save_io_at=mc_save_file_pos;mc_save_io_next=0;mc_save_io_left=mc_save_fill;
     mc_edit_modified[slot]=0;x->saved_tick=mc_world_clock_ticks;
     x->had_items=mc_save_items_in(r->chunk.x_position,r->chunk.z_position)>0;
-    mc_save_chunks_written=mc_save_chunks_written+1;
     return 1;
 }
 
@@ -564,10 +614,38 @@ void mc_save_emit_level(void)
     mc_save_end();
     mc_fp_next=mark;
 }
-/* SaveHandler.saveWorldInfoAndPlayer */
-int mc_save_level(void)
+/* SaveHandler.saveWorldInfoAndPlayer. mc_save_level_begin writes
+ * level.dat_new, mc_save_level_step the rest, one part a call. */
+int mc_save_level_part; /* 0 nothing left, 1 delete level.dat_old, 2 rename */
+int mc_save_level_step(void)
+{
+    if(!mc_save_level_part)return 1;
+    if(mc_save_level_part==1)
+    {
+        if(mc_save_level_known||narm_file_exists(mc_save_path2,mc_game_storage))narm_file_delete(mc_save_path2,mc_game_storage);
+        mc_save_level_part=2;return 0;
+    }
+    mc_save_level_part=0;
+    if(mc_save_level_known)narm_file_rename(mc_save_path3,mc_save_path2,mc_game_storage);
+    else
+    {
+        if(narm_file_exists(mc_save_path3,mc_game_storage))narm_file_rename(mc_save_path3,mc_save_path2,mc_game_storage);
+        if(narm_file_exists(mc_save_path3,mc_game_storage))narm_file_delete(mc_save_path3,mc_game_storage);
+    }
+    if(narm_file_rename(mc_save_path,mc_save_path3,mc_game_storage)<0){mc_save_level_known=0;return -1;}
+    mc_save_level_known=1;
+    return 1;
+}
+int mc_save_level_finish(void)
+{
+    int result;
+    do result=mc_save_level_step();while(!result);
+    return result;
+}
+int mc_save_level_begin(void)
 {
     struct MCWorldInfo *w=mc_runtime_world.info;int k;
+    mc_save_level_finish();
     if(mc_save_player_overflow)return -1;
     if(!mc_save_crc_ready)mc_save_crc_init();
     if(!mc_world_save_path(w->folder,"level.dat_new"))return -1;
@@ -588,21 +666,19 @@ int mc_save_level(void)
     mc_save_out(mc_save_total&255);mc_save_out((mc_save_total>>8)&255);mc_save_out((mc_save_total>>16)&255);mc_save_out(mc_save_total>>24);
     mc_save_flush();
     if(mc_save_error<0){mc_save_level_known=0;return -1;}
-    if(mc_save_level_known)
-    {
-        /* level.dat and level.dat_old exist: the same three steps. */
-        narm_file_delete(mc_save_path2,mc_game_storage);
-        narm_file_rename(mc_save_path3,mc_save_path2,mc_game_storage);
-    }
-    else
-    {
-        if(narm_file_exists(mc_save_path2,mc_game_storage))narm_file_delete(mc_save_path2,mc_game_storage);
-        if(narm_file_exists(mc_save_path3,mc_game_storage))narm_file_rename(mc_save_path3,mc_save_path2,mc_game_storage);
-        if(narm_file_exists(mc_save_path3,mc_game_storage))narm_file_delete(mc_save_path3,mc_game_storage);
-    }
-    if(narm_file_rename(mc_save_path,mc_save_path3,mc_game_storage)<0){mc_save_level_known=0;return -1;}
-    mc_save_level_known=1;
+    mc_save_level_part=1;
     return 1;
+}
+int mc_save_level(void)
+{
+    if(mc_save_level_begin()<0)return -1;
+    return mc_save_level_finish();
+}
+/* Finish what is being written, now. */
+void mc_save_settle(void)
+{
+    if(mc_save_level_finish()<0)mc_edit_say("Could not save the world");
+    mc_save_io_finish();
 }
 
 /* ------------------------------------------------------------- policy */
@@ -614,20 +690,24 @@ int mc_save_needed(int slot,int quitting)
     entities=x->had_items||mc_save_items_in(r->chunk.x_position,r->chunk.z_position)>0;
     if(quitting){if(entities&&mc_world_clock_ticks!=x->saved_tick)return 1;}
     else if(entities&&mc_world_clock_ticks-x->saved_tick>=600)return 1;
+    /* What only grew or decayed is saved every 30 s, not every 2 s. */
+    if(mc_edit_modified[slot]==2&&!quitting)return mc_world_clock_ticks-x->saved_tick>=600;
     return mc_edit_modified[slot];
 }
-/* World.saveWorld. An autosave (quitting 0) writes level.dat now and leaves
- * the chunk pass to mc_save_frame_boundary, one chunk per boundary. */
+/* World.saveWorld. An autosave (quitting 0) only writes level.dat_new here
+ * and leaves the rest to mc_save_frame_boundary. */
 int mc_save_chunk_pass,mc_save_chunk_cursor,mc_save_pass_failed;
 void mc_save_world(int quitting)
 {
-    int i,failed=0;
-    if(mc_save_level()<0)failed=1;
+    int i,failed=0,errors;
+    if(quitting)mc_pop_populate_finish(); /* or it would stay half done */
+    if((quitting?mc_save_level():mc_save_level_begin())<0)failed=1;
     if(quitting)
     {
-        mc_save_chunk_pass=0;
+        mc_save_chunk_pass=0;errors=mc_save_errors;
         for(i=0;i<MC_RUNTIME_CHUNKS;i=i+1)
             if(mc_save_needed(i,quitting)&&mc_save_chunk(i)<0)failed=1;
+        mc_save_io_finish();if(mc_save_errors!=errors)failed=1;
         if(failed)mc_edit_say("Could not save the world");
     }
     else {mc_save_chunk_pass=1;mc_save_chunk_cursor=0;mc_save_pass_failed=failed;}
@@ -646,44 +726,68 @@ void mc_save_chunk_step(void)
     if(mc_save_pass_failed)mc_edit_say("Could not save the world");
 }
 /* Before a slot is replaced: save it, then its items leave with it. */
-void mc_save_evict(int slot)
+int mc_save_evict(int slot)
 {
-    struct MCResidentChunk *r=&mc_runtime_chunks[slot];int i,cx,cz;
-    if(r->state!=1)return;
+    struct MCResidentChunk *r=&mc_runtime_chunks[slot];int i,cx,cz,wrote=0;
+    if(r->state!=1)return 0;
     cx=r->chunk.x_position;cz=r->chunk.z_position;
     if(mc_save_needed(slot,1))
     {
-        uint started=narm_millis();
+        uint started=narm_millis();wrote=1;
         if(mc_save_chunk(slot)<0)mc_edit_say("Could not save a chunk");
         mc_render_save_ms=(uint)(narm_millis()-started);
     }
     for(i=0;i<MC_ITEM_MAX;i=i+1)if(mc_save_item_chunk(&mc_items[i],cx,cz))mc_items[i].active=0;
     mc_tiles_evict(slot);
+    return wrote;
 }
 /* Autosave runs at the next frame boundary after the tick that asks. */
 void mc_save_tick(void)
 {
     if(mc_world_clock_div(40,0)==0)mc_save_pending=1;
 }
-void mc_save_frame_boundary(void)
+/* 1 when something was written: the frame has had its share of work. While
+ * the window lacks a chunk, that comes first: a record already built (the
+ * next eviction needs its buffer) is written every other frame, the rest of
+ * an autosave waits. */
+int mc_save_turn,mc_save_waited;
+int mc_surface_busy(void);
+int mc_save_frame_boundary(void)
 {
     uint started;
     /* Never inside a stream load or rebuild: those pump without frames. */
-    if(!mc_stream_ready())return;
+    if(!mc_stream_ready())return 0;
+    mc_save_turn=!mc_save_turn;
+    if(!mc_stream_target_complete()&&(!mc_save_io||mc_save_turn))return 0;
+    /* Nor on top of a surface rebuild, for a few frames. */
+    if((mc_save_io||mc_save_level_part||mc_save_chunk_pass||mc_save_pending)&&mc_save_waited<6&&mc_surface_busy())
+    {mc_save_waited=mc_save_waited+1;return 0;}
+    mc_save_waited=0;
+    if(mc_save_io||mc_save_level_part)
+    {
+        started=narm_millis();
+        if(mc_save_level_part){if(mc_save_level_step()<0)mc_save_pass_failed=1;}
+        else mc_save_io_step();
+        mc_render_save_ms=(uint)(narm_millis()-started);
+        return 1;
+    }
+    if(mc_save_chunk_pass&&mc_pop_active)return 0;
     if(mc_save_chunk_pass)
     {
         started=narm_millis();mc_save_chunk_step();
         mc_render_save_ms=(uint)(narm_millis()-started);
-        return;
+        return 1;
     }
-    if(!mc_save_pending)return;
+    if(!mc_save_pending)return 0;
     started=narm_millis();
     mc_save_pending=0;mc_save_world(0);
     mc_render_save_ms=(uint)(narm_millis()-started);
+    return 1;
 }
 void mc_save_reset(void)
 {
     int i;
+    mc_save_settle();
     mc_save_pending=0;mc_save_errors=0;mc_save_chunks_written=0;
     mc_save_chunk_pass=0;mc_save_headers_reset();
     /* The icon cache was rebuilt after the chunks restored their items. */

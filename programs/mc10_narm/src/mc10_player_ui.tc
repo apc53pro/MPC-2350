@@ -8,25 +8,18 @@
  * Fixed-resolution RGB332 adaptation; converted assets only, never PNG decode.
  * UI caches are private: terrain may overwrite the shared asset scratch later. */
 #ifdef MC10_PLAYER_FOUNDATION
-/* One container panel at a time (sprite 0), reloaded when a screen opens:
- * up to 176x222 (GuiChest), then the furnace's flame/arrow strip (sprite 6,
- * 24x31), then the HUD sheets. */
-#define MC_UI_PANEL_WORDS (44*222*MC_PIXEL_BYTES)
-#define MC_UI_PANEL_MASKS 1221
-#define MC_UI_STRIP_WORDS (6*31*MC_PIXEL_BYTES)
-#define MC_UI_STRIP_MASKS 24
-#define MC_UI_PIXEL_WORDS (MC_UI_PANEL_WORDS+MC_UI_STRIP_WORDS+2900*MC_PIXEL_BYTES)
-#define MC_UI_MASK_WORDS (MC_UI_PANEL_MASKS+MC_UI_STRIP_MASKS+400)
+/* Panels, HUD parts and item tiles are drawn from flash. Sprites: 0 the open
+ * container's panel, 1 hotbar, 2 selection, 3 icons, 4 and 5 the empty and
+ * full experience bar, 6 the furnace's flame and arrow strip. */
 #define MC_UI_ICON_COUNT 128
-struct MCUISprite {int pixel;int mask;int width;int height;};
+struct MCUISprite {uint *pixels;uint *mask;int width;int height;};
 struct MCUISprite mc_ui_sprites[7];
-uint mc_ui_pixels[MC_UI_PIXEL_WORDS];
-uint mc_ui_masks[MC_UI_MASK_WORDS];
+uint *mc_ui_tiles[2],*mc_ui_tile_masks[2]; /* terrain and item sheets, 16x16 tiles one below the other */
 uint mc_ui_icon_pixels[MC_UI_ICON_COUNT*64*MC_PIXEL_BYTES];
 uint mc_ui_icon_masks[MC_UI_ICON_COUNT*8];
 int mc_ui_icon_ids[MC_UI_ICON_COUNT],mc_ui_icon_damage[MC_UI_ICON_COUNT];
 uint mc_ui_scratch_pixels[256*MC_PIXEL_BYTES],mc_ui_scratch_masks[32];
-int mc_ui_pixel_used,mc_ui_mask_used,mc_ui_icon_used,mc_player_ui_ready;
+int mc_ui_icon_used,mc_player_ui_ready;
 int mc_hud_underwater,mc_hud_hardcore;
 uint mc_hud_ticks;
 struct MCJavaRandom mc_hud_random;
@@ -35,74 +28,31 @@ int mc_third_block_icon(struct MCItemStack *stack,int x,int y);
 void mc_third_inventory_preview(int left,int top,int mouse_x,int mouse_y);
 #endif
 
-int mc_ui_asset_mask(int x,int y)
-{int bit=y*(int)mc_asset_loaded_width+x;if(!mc_asset_loaded_mask_bytes)return 1;return (mc_asset_mask[bit>>5]&((uint)1<<(31-(bit&31))))!=0;}
-int mc_ui_crop_loaded(int index,int x,int y,int width,int height)
+int mc_ui_sprite_load(int index,char *name,int width,int height)
 {
-    int words=((width+3)/4)*height*MC_PIXEL_BYTES,mask_words=(width*height+31)/32,row,column,bit;MCPixel *output,*input;
     struct MCUISprite *sprite=&mc_ui_sprites[index];
-    if(index<0||index>=7||x<0||y<0||x+width>(int)mc_asset_loaded_width||y+height>(int)mc_asset_loaded_height)return 0;
-    if(mc_ui_pixel_used+words>MC_UI_PIXEL_WORDS||mc_ui_mask_used+mask_words>MC_UI_MASK_WORDS)return 0;
-    sprite->pixel=mc_ui_pixel_used;sprite->mask=mc_ui_mask_used;sprite->width=width;sprite->height=height;
-    for(row=0;row<words;row=row+1)mc_ui_pixels[mc_ui_pixel_used+row]=0;
-    for(row=0;row<mask_words;row=row+1)mc_ui_masks[mc_ui_mask_used+row]=0;
-    output=(MCPixel *)&mc_ui_pixels[mc_ui_pixel_used];input=(MCPixel *)&mc_asset_pixels[0];
-    for(row=0;row<height;row=row+1)for(column=0;column<width;column=column+1)
-    {
-        output[row*((width+3)&~3)+column]=input[(y+row)*(((int)mc_asset_loaded_width+3)&~3)+x+column];
-        bit=row*width+column;if(mc_ui_asset_mask(x+column,y+row))mc_ui_masks[mc_ui_mask_used+(bit>>5)]=mc_ui_masks[mc_ui_mask_used+(bit>>5)]|((uint)1<<(31-(bit&31)));
-    }
-    mc_ui_pixel_used=mc_ui_pixel_used+words;mc_ui_mask_used=mc_ui_mask_used+mask_words;return 1;
+    sprite->width=width;sprite->height=height;
+    return mc_asset_image(name,width,height,&sprite->pixels,&sprite->mask);
 }
 /* The panel's current picture: -1 none, else an MC_CONTAINER_* kind (a
  * chest's rows count as kind 2 + rows). */
 int mc_ui_panel_loaded=-1;
-/* Copy rows [src_y, src_y+rows) of the loaded image, columns [src_x,
- * src_x+width), into a fixed sprite area starting at row dest_row. */
-__prefer_sram void mc_ui_copy_rows(int index,int pixel,int mask,int width,int height,int dest_row,int src_x,int src_y,int rows)
-{
-    struct MCUISprite *sprite=&mc_ui_sprites[index];int row,column,bit;MCPixel *output,*input;
-    sprite->pixel=pixel;sprite->mask=mask;sprite->width=width;sprite->height=height;
-    output=(MCPixel *)&mc_ui_pixels[pixel];input=(MCPixel *)&mc_asset_pixels[0];
-    for(row=0;row<rows;row=row+1)for(column=0;column<width;column=column+1)
-    {
-        output[(dest_row+row)*((width+3)&~3)+column]=input[(src_y+row)*(((int)mc_asset_loaded_width+3)&~3)+src_x+column];
-        bit=(dest_row+row)*width+column;
-        if(mc_ui_asset_mask(src_x+column,src_y+row))mc_ui_masks[mask+(bit>>5)]=mc_ui_masks[mask+(bit>>5)]|((uint)1<<(31-(bit&31)));
-        else mc_ui_masks[mask+(bit>>5)]=mc_ui_masks[mask+(bit>>5)]&~((uint)1<<(31-(bit&31)));
-    }
-}
 /* GuiInventory/GuiCrafting/GuiChest/GuiFurnace backgrounds. GuiChest draws
- * the top rows*18+17 rows of gui/container.png and its bottom 96 rows; they
- * are stored stacked. Loaded at a frame boundary, when the screen opens. */
+ * the top rows*18+17 rows of gui/container.png and its bottom 96 rows: one
+ * panel for a chest (3 rows) and one for a large chest (6). */
 int mc_ui_panel_load(int kind,int rows)
 {
-    int key=kind==MC_CONTAINER_CHEST?kind+rows:kind,top;
+    int key=kind==MC_CONTAINER_CHEST?kind+rows:kind;
     if(key==mc_ui_panel_loaded)return 1;
     mc_ui_panel_loaded=-1;
     if(kind==MC_CONTAINER_CHEST)
-    {
-        top=rows*18+17;
-        if(!mc_asset_load_image("gui/container.png")||mc_asset_loaded_width<176||mc_asset_loaded_height<222)return 0;
-        mc_ui_copy_rows(0,0,0,176,top+96,0,0,0,top);
-        mc_ui_copy_rows(0,0,0,176,top+96,top,0,126,96);
-    }
-    else
-    {
-        if(!mc_asset_load_image(kind==MC_CONTAINER_PLAYER?"gui/inventory.png":(kind==MC_CONTAINER_WORKBENCH?"gui/crafting.png":"gui/furnace.png")))return 0;
-        if(mc_asset_loaded_width<(kind==MC_CONTAINER_FURNACE?200:176)||mc_asset_loaded_height<166)return 0;
-        mc_ui_copy_rows(0,0,0,176,166,0,0,0,166);
-        if(kind==MC_CONTAINER_FURNACE)mc_ui_copy_rows(6,MC_UI_PANEL_WORDS,MC_UI_PANEL_MASKS,24,31,0,176,0,31);
-    }
+    {if(!mc_ui_sprite_load(0,rows==6?"mc10/ui/chest6":"mc10/ui/chest3",176,rows*18+113))return 0;}
+    else if(!mc_ui_sprite_load(0,kind==MC_CONTAINER_PLAYER?"mc10/ui/player":(kind==MC_CONTAINER_WORKBENCH?"mc10/ui/workbench":"mc10/ui/furnace"),176,166))return 0;
     mc_ui_sheet_generation=mc_ui_sheet_generation+1;
-#ifdef MC10_NANO_GPU
-    mc_gpu_static_region(mc_ui_pixels, sizeof(mc_ui_pixels));
-    mc_gpu_static_region(mc_ui_masks, sizeof(mc_ui_masks));
-#endif
     mc_ui_panel_loaded=key;return 1;
 }
 void mc_ui_draw_sprite(int index,int x,int y)
-{struct MCUISprite *sprite=&mc_ui_sprites[index];narm_half_blit_masked(x,y,sprite->width,sprite->height,&mc_ui_pixels[sprite->pixel],&mc_ui_masks[sprite->mask]);}
+{struct MCUISprite *sprite=&mc_ui_sprites[index];narm_half_blit_masked(x,y,sprite->width,sprite->height,sprite->pixels,sprite->mask);}
 #ifdef MC10_NANO_GPU
 struct MCGpuTexMemo mc_ui_region_memo[64];
 #endif
@@ -110,7 +60,7 @@ uint mc_ui_sheet_generation=1;
 void mc_ui_draw_region(int index,int x,int y,int u,int v,int width,int height)
 {
     struct MCUISprite *sprite=&mc_ui_sprites[index];int row,column,bit,source_bit,words=((width+3)/4)*height*MC_PIXEL_BYTES,mask_words=(width*height+31)/32;
-    MCPixel *out=(MCPixel *)&mc_ui_scratch_pixels[0],*input=(MCPixel *)&mc_ui_pixels[sprite->pixel];
+    MCPixel *out=(MCPixel *)&mc_ui_scratch_pixels[0],*input=(MCPixel *)sprite->pixels;
     if(width<=0||height<=0||words>256*MC_PIXEL_BYTES||mask_words>32||u<0||v<0||u+width>sprite->width||v+height>sprite->height)return;
 #ifdef MC10_NANO_GPU
     /* A region of a loaded sheet never changes until the sheets reload, so
@@ -128,7 +78,7 @@ void mc_ui_draw_region(int index,int x,int y,int u,int v,int width,int height)
     for(row=0;row<mask_words;row=row+1)mc_ui_scratch_masks[row]=0;
     for(row=0;row<height;row=row+1)for(column=0;column<width;column=column+1)
     {out[row*((width+3)&~3)+column]=input[(v+row)*((sprite->width+3)&~3)+u+column];bit=row*width+column;source_bit=(v+row)*sprite->width+u+column;
-     if(mc_ui_masks[sprite->mask+(source_bit>>5)]&((uint)1<<(31-(source_bit&31))))mc_ui_scratch_masks[bit>>5]=mc_ui_scratch_masks[bit>>5]|((uint)1<<(31-(bit&31)));}
+     if(sprite->mask[source_bit>>5]&((uint)1<<(31-(source_bit&31))))mc_ui_scratch_masks[bit>>5]=mc_ui_scratch_masks[bit>>5]|((uint)1<<(31-(bit&31)));}
 #ifdef MC10_NANO_GPU
     if(x<320&&y<240&&x+width>0&&y+height>0)
     {
@@ -142,18 +92,18 @@ void mc_ui_draw_region(int index,int x,int y,int u,int v,int width,int height)
 }
 int mc_ui_cache_item(struct MCItemStack *stack)
 {
-    int index,tile,row,column,bit,x,y,r,g,b;uint color,tint;MCPixel *output,*input;
+    int index,tile,bit,r,g,b,sheet=stack->id>=256;uint color,tint;MCPixel *output,*input;
     if(stack->count<=0)return 1;
     tile=mc_item_icon(stack->id,stack->damage);if(tile<0)return 1;
     for(index=0;index<mc_ui_icon_used;index=index+1)if(mc_ui_icon_ids[index]==stack->id&&mc_ui_icon_damage[index]==mc_item_icon_key(stack->id,stack->damage))return 1;
     if(mc_ui_icon_used==MC_UI_ICON_COUNT)return 0;index=mc_ui_icon_used;mc_ui_icon_used=index+1;
     mc_ui_icon_ids[index]=stack->id;mc_ui_icon_damage[index]=mc_item_icon_key(stack->id,stack->damage);
-    output=(MCPixel *)&mc_ui_icon_pixels[index*64*MC_PIXEL_BYTES];input=(MCPixel *)&mc_asset_pixels[0];x=(tile&15)*16;y=(tile>>4)*16;
-    for(row=0;row<8;row=row+1)mc_ui_icon_masks[index*8+row]=0;
+    output=(MCPixel *)&mc_ui_icon_pixels[index*64*MC_PIXEL_BYTES];input=(MCPixel *)&mc_ui_tiles[sheet][tile*64*MC_PIXEL_BYTES];
+    memcpy(&mc_ui_icon_masks[index*8],&mc_ui_tile_masks[sheet][tile*8],32);
     tint=mc_menu_rgb888_to_rgb332(mc_item_icon_color(stack->id,stack->damage));
-    for(row=0;row<16;row=row+1)for(column=0;column<16;column=column+1)
+    for(bit=0;bit<256;bit=bit+1)
     {
-        bit=row*16+column;color=input[(y+row)*256+x+column];
+        color=input[bit];
         /* Same explicit RGB332 multiplication boundary as the terrain tint
          * path, with source inventory colors rather than a guessed biome. */
 #ifdef MC10_RGB565_ASSETS
@@ -166,7 +116,6 @@ int mc_ui_cache_item(struct MCItemStack *stack)
         g=((int)((color>>2)&7)*(int)((tint>>2)&7)+3)/7;
         b=((int)(color&3)*(int)(tint&3)+1)/3;output[bit]=(MCPixel)((r<<5)|(g<<2)|b);
 #endif
-        if(mc_ui_asset_mask(x+column,y+row))mc_ui_icon_masks[index*8+(bit>>5)]=mc_ui_icon_masks[index*8+(bit>>5)]|((uint)1<<(31-(bit&31)));
     }
     return 1;
 }
@@ -178,24 +127,19 @@ int mc_player_ui_icon(struct MCItemStack *stack,uint **pixels,uint **mask)
 }
 int mc_player_ui_init(void)
 {
-    int i,terrain=0;mc_player_ui_ready=0;mc_ui_sheet_generation=mc_ui_sheet_generation+1;mc_ui_icon_used=0;mc_hud_ticks=0;
-    mc_ui_pixel_used=MC_UI_PANEL_WORDS+MC_UI_STRIP_WORDS;mc_ui_mask_used=MC_UI_PANEL_MASKS+MC_UI_STRIP_MASKS;mc_ui_panel_loaded=-1;
-    if(!mc_ui_panel_load(MC_CONTAINER_PLAYER,0))return 0;
-    if(!mc_asset_load_image("gui/gui.png")||!mc_ui_crop_loaded(1,0,0,182,22)||!mc_ui_crop_loaded(2,0,22,24,22))return 0;
-    if(!mc_asset_load_image("gui/icons.png")||!mc_ui_crop_loaded(3,0,0,88,54)||!mc_ui_crop_loaded(4,0,64,182,5)||!mc_ui_crop_loaded(5,0,69,182,5))return 0;
-    if(!mc_asset_load_image("gui/items.png")||mc_asset_loaded_width!=256||mc_asset_loaded_height!=256)return 0;
-    for(i=0;i<40;i=i+1)
-    {if(mc_inventory_slots[i].id>=256){if(!mc_ui_cache_item(&mc_inventory_slots[i]))return 0;}else if(mc_inventory_slots[i].count>0&&mc_item_icon(mc_inventory_slots[i].id,mc_inventory_slots[i].damage)>=0)terrain=1;}
-    if(terrain)
-    {
-        if(!mc_asset_load_image("terrain.png")||mc_asset_loaded_width!=256||mc_asset_loaded_height!=256)return 0;
-        for(i=0;i<40;i=i+1)if(mc_inventory_slots[i].id<256&&!mc_ui_cache_item(&mc_inventory_slots[i]))return 0;
-    }
+    int i;mc_player_ui_ready=0;mc_ui_sheet_generation=mc_ui_sheet_generation+1;mc_ui_icon_used=0;mc_hud_ticks=0;
+    mc_ui_panel_loaded=-1;
+    if(!mc_ui_panel_load(MC_CONTAINER_PLAYER,0)||!mc_ui_sprite_load(1,"mc10/ui/hotbar",182,22)||
+       !mc_ui_sprite_load(2,"mc10/ui/selection",24,22)||!mc_ui_sprite_load(3,"mc10/ui/icons",88,54)||
+       !mc_ui_sprite_load(4,"mc10/ui/bar_empty",182,5)||!mc_ui_sprite_load(5,"mc10/ui/bar_full",182,5)||
+       !mc_ui_sprite_load(6,"mc10/ui/furnace_strip",24,31)||
+       !mc_asset_image("mc10/tiles/terrain",16,4096,&mc_ui_tiles[0],&mc_ui_tile_masks[0])||
+       !mc_asset_image("mc10/tiles/items",16,4096,&mc_ui_tiles[1],&mc_ui_tile_masks[1]))return 0;
+    for(i=0;i<40;i=i+1)if(mc_inventory_slots[i].id>=256&&!mc_ui_cache_item(&mc_inventory_slots[i]))return 0;
+    for(i=0;i<40;i=i+1)if(mc_inventory_slots[i].id<256&&!mc_ui_cache_item(&mc_inventory_slots[i]))return 0;
 #ifdef MC10_NANO_GPU
-    /* Sheets and icons are written here and only appended later (a new icon
-     * slot is filled before its first draw). */
-    mc_gpu_static_region(mc_ui_pixels, sizeof(mc_ui_pixels));
-    mc_gpu_static_region(mc_ui_masks, sizeof(mc_ui_masks));
+    /* Icons are written here and only appended later (a new icon slot is
+     * filled before its first draw). */
     mc_gpu_static_region(mc_ui_icon_pixels, sizeof(mc_ui_icon_pixels));
     mc_gpu_static_region(mc_ui_icon_masks, sizeof(mc_ui_icon_masks));
 #endif

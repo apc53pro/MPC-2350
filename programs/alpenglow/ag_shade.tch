@@ -1,0 +1,384 @@
+// ALPENGLOW: the light of the sky, of surfaces and of the lake. Each function
+// leaves a linear color in agR, agG, agB.
+
+#define AG_REFL 256               // reflected rows below the horizon
+#define AG_PAIRS (AG_REFL / 2)    // sky and reflections are kept per two rows
+
+// Color of the sky and clouds towards (dx, up, 1).
+HOT void ag_sky_color(float dx, float up) {
+    float inv = 1.0f / sqrtf(dx * dx + up * up + 1.0f);
+    float e = up * inv;
+    float mu = (dx * agSunX + up * agSunY + agSunZ) * inv;     // cosine to the sun
+    float warm = 0.5f + 0.5f * mu;
+    float low = ag_expn(e * 7.5f);
+    float mid = ag_expn(e * 2.6f);
+    float glow = warm * warm;
+    // Zenith blue, a violet band, and a warm horizon that is pink away from
+    // the sun and gold near it.
+    float r = 0.050f + mid * 0.21f + low * (0.50f + 0.95f * glow);
+    float g = 0.115f + mid * 0.22f + low * (0.19f + 0.48f * glow);
+    float b = 0.310f + mid * 0.33f - low * (0.13f + 0.30f * glow);
+
+    // A cloud deck, lit from below and from the side by the low sun.
+    float k = 17.0f / (up + 0.10f);
+    float px = dx * k + 30.0f;
+    float pz = k + 52.0f;
+    AG_TAP_VARS
+    AG_TAPS(px * 92.16f, pz * 133.12f)
+    AG_ROUND
+    float n = AG_VALUE;
+    AG_TAPS(px * 268.8f + 2304.0f, pz * 371.2f)
+    AG_ROUND
+    n = n + (float)AG_RAW * (0.55f * AG_UNIT);
+    // The same cloud a little sunward: thinner there means light arrives.
+    float s = n;
+    px = px + agSunX * 0.9f;
+    pz = pz + agSunZ * 0.9f;
+    AG_TAPS(px * 92.16f, pz * 133.12f)
+    AG_ROUND
+    s = AG_VALUE - s;
+    AG_TAPS(px * 268.8f + 2304.0f, pz * 371.2f)
+    AG_ROUND
+    s = s + (float)AG_RAW * (0.55f * AG_UNIT);
+    AG_TAPS(px * 793.6f, pz * 1049.6f + 1280.0f)
+    AG_ROUND
+    n = n + (float)AG_RAW * (0.28f * AG_UNIT);
+    float a = (n + 0.10f) * 1.55f;
+    if (a > 0.0f) {
+        a = a > 1.0f ? 1.0f : a;
+        float thin = 1.0f - a;
+        a = a * a * (3.0f - 2.0f * a) * 0.96f * ag_clamp01(up * 12.0f);
+        // Edges that face the sun, and thin veils, catch the light.
+        float lit = ag_clamp01(0.36f - s * 1.7f + 0.30f * thin);
+        lit = lit * lit * (3.0f - 2.0f * lit);
+        float cr = 0.165f + lit * (1.45f + 0.75f * glow);
+        float cg = 0.150f + lit * (0.58f + 0.52f * glow);
+        float cb = 0.275f + lit * (0.30f + 0.18f * glow);
+        float haze = low * 0.55f;
+        cr = cr + (r - cr) * haze;
+        cg = cg + (g - cg) * haze;
+        cb = cb + (b - cb) * haze;
+        r = r + (cr - r) * a;
+        g = g + (cg - g) * a;
+        b = b + (cb - b) * a;
+    }
+    agR = r;
+    agG = g;
+    agB = b;
+}
+
+// Points the direction-dependent values at a column.
+HOT void ag_aim(float rayx) {
+    float len = sqrtf(1.0f + rayx * rayx);
+    float warm = 0.5f + 0.5f * (rayx * agSunX + agSunZ) / len;
+    warm = warm * warm;
+    agRayX = rayx;
+    agSlant = len;
+    agSine = 1.0f / (AG_FOCAL * len);
+    agHazeR = 0.40f + 0.95f * warm;
+    agHazeG = 0.31f + 0.42f * warm;
+    agHazeB = 0.42f - 0.05f * warm;
+}
+
+// Lights the surface color in agR, agG, agB and adds the air in front of it.
+// sun is the sunlight that lands on the surface, back its tilt from the sun.
+HOT void ag_finish(float t, float y, float sun, float sky, float back) {
+    if (sun < 0.0f) sun = 0.0f;
+    // Sun, blue sky, and warm light scattered back by the sunlit side.
+    float bounce = 0.075f - back * 0.02f;
+    float r = agR * (sun * 6.00f + sky * 0.31f + bounce);
+    float g = agG * (sun * 2.75f + sky * 0.40f + bounce * 0.62f);
+    float b = agB * (sun * 1.12f + sky * 0.74f + bounce * 0.60f);
+    agR = r;
+    agG = g;
+    agB = b;
+    if (t < 100.0f) return;       // the air is clear up to here
+    // Haze, thicker in the valley than around the peaks, and mist on the lake.
+    if (y < 0.0f) y = 0.0f;
+    float od = t * agSlant / (11500.0f + y * (11500.0f / 520.0f));
+    if (y < 130.0f) {
+        float mist = t - 500.0f;
+        if (mist > 0.0f) od = od + mist * ag_expn(y * (1.0f / 38.0f)) * (1.0f / 3000.0f);
+    }
+    float tr = ag_expn(od);
+    float ha = 1.0f - tr;
+    agR = r * tr + agHazeR * ha;
+    agG = g * tr + agHazeG * ha;
+    agB = b * tr + agHazeB * ha;
+}
+
+HOTDATA float agSurfaceT;         // depth of the last smooth ag_surface(), or 0
+
+// The visible surface at depth t in the current column, height y.
+// kind: 0 ground, 1 tree, 2 rock.
+HOT void ag_shade(float t, int kind, float y) {
+    // A touch nearer than the hit, so that a crest shows its side facing the eye.
+    float z = kind == 0 && t > 1000.0f ? t * 0.994f : t;
+    float x = agRayX * z;
+    // On the near bank, rows are centimeters apart on a 10 m grid: two share a lookup.
+    float moved = t - agSurfaceT;
+    if (moved < 0.0f) moved = -moved;
+    if (kind || t > 80.0f || moved > t * 0.012f) {
+        ag_surface(x, z, kind == 0);
+        agSurfaceT = kind ? 0.0f : t;
+    }
+    AG_TAP_VARS
+    float nx = -agSx;
+    float nz = -agSz;
+    float sky = agSky;
+    float r;
+    float g;
+    float b;
+    if (kind == 1) {
+        ag_tree(x, z, 1.0f, 0.0f);
+        float hf = agTreeFrac;
+        AG_TAPS(x * (2.3f * 256.0f) + z * 256.0f, y * (1.9f * 256.0f))
+        float n = (float)AG_RAW * (0.6f * AG_UNIT);
+        nx = nx * 0.5f + agTreeX * 2.6f + n;
+        nz = nz * 0.5f + agTreeZ * 2.6f;
+        float inv = 1.0f / sqrtf(nx * nx + nz * nz + 0.35f);
+        float ndl = (nx * agSunX + nz * agSunZ + 0.59f * agSunY) * inv * 0.80f + 0.20f;
+        float tint = (float)(int)(agTreeHash & 1023u) * (1.0f / 1023.0f);
+        agR = 0.026f + 0.030f * tint * tint;
+        agG = 0.058f + 0.012f * tint;
+        agB = 0.027f;
+        ag_finish(t, y, agSun * (0.12f + 0.88f * hf) * ndl, sky * (0.22f + 0.78f * hf) * (1.0f + n), nx);
+        return;
+    }
+    float d1;
+    float xs = x * 256.0f;
+    float zs = z * 256.0f;
+    if (kind == 2) {
+        ag_rock(x, z);
+        float ny = 1.3f / (agRockY + 0.15f);
+        zs = zs + y * 208.0f;
+        AG_TAPS(xs * 6.0f, zs * 6.0f)
+        float d0 = AG_VALUE;
+        int gx = AG_GX * 2;
+        int gy = AG_GY * 2;
+        AG_TAPS(xs * 19.0f, zs * 19.0f)
+        d1 = AG_VALUE;
+        nx = agRockX * ny + (float)(gx + AG_GX) * (1.1f / 32768.0f);
+        nz = agRockZ * ny + (float)(gy + AG_GY) * (1.1f / 32768.0f);
+        float wet = 0.40f + 0.60f * ag_smooth(0.10f, 1.0f / 0.45f, y + d0 * 0.25f);   // dark at the waterline
+        float n = 0.10f * d0 + 0.05f * d1;
+        r = (0.185f + n) * wet;
+        g = (0.175f + n) * wet;
+        b = (0.170f + n) * wet;
+    } else {
+        // Relief as extra slope, at three sizes.
+        float ground = agSh;
+        float high = ag_clamp01((ground - 160.0f) * (1.0f / 200.0f));
+        float s = 0.13f - 0.099f * high;
+        float amp = (0.30f + 0.95f * high) * (1.35f / 32768.0f);
+        float u = xs * s;
+        float v = zs * s;
+        AG_TAPS(u, v)
+        float d0 = AG_VALUE;
+        int gx = AG_GX;
+        int gy = AG_GY;
+        AG_TAPS(u * 3.1f + 1792.0f, v * 3.1f)
+        d1 = AG_VALUE;
+        gx = gx + AG_GX;
+        gy = gy + AG_GY;
+        AG_TAPS(u * 8.4f, v * 8.4f)
+        float d2 = (float)AG_RAW * (0.06f * AG_UNIT);
+        nx = nx - (float)(gx + AG_GX) * amp;
+        nz = nz - (float)(gy + AG_GY) * amp;
+        float slope2 = nx * nx + nz * nz;
+        // Rock, in tilted layers.
+        float lay = 0.0f;
+        if (ground > 250.0f) {
+            AG_TAPS(ground * 11.52f + d0 * 384.0f, x)
+            lay = (float)AG_RAW * (0.080f * AG_UNIT);
+        }
+        r = 0.185f + lay + d2;
+        g = 0.162f + 0.8f * lay + d2;
+        b = 0.155f + 0.65f * lay + d2;
+        if (ground < 900.0f) {
+            // Meadow and scrub below, on gentle ground.
+            float grass = ag_smooth(1.4f, -1.0f / 0.9f, slope2);
+            if (grass > 0.0f) {
+                grass = grass * ag_smooth(720.0f, -1.0f / 420.0f, ground + 160.0f * d0);
+                r = r + (0.092f + 0.04f * d1 - r) * grass;
+                g = g + (0.098f + 0.03f * d1 - g) * grass;
+                b = b + (0.032f + 0.01f * d1 - b) * grass;
+            }
+            if (t < 140.0f) {           // needles and grit underfoot
+                AG_TAPS(xs * 19.0f, zs * 17.0f)
+                float n1 = (float)AG_RAW * (0.6f * AG_UNIT);
+                gx = AG_GX;
+                gy = AG_GY;
+                AG_TAPS(xs * 53.0f, zs * 41.0f)
+                d1 = n1 + (float)AG_RAW * (0.8f * AG_UNIT);
+                nx = nx + (float)gx * (1.4f / 32768.0f);
+                nz = nz + (float)gy * (1.4f / 32768.0f);
+                if (d1 < -0.8f) d1 = -0.8f;
+                float n = 1.0f + d1;
+                r = r * n;
+                g = g * n;
+                b = b * n;
+            }
+            if (ground < 1.3f) {        // pebbles at the shore
+                float p = ag_clamp01(1.3f - ground);
+                float n = 0.09f * d1;
+                r = r + (0.150f + n - r) * p;
+                g = g + (0.140f + n - g) * p;
+                b = b + (0.130f + n - b) * p;
+            }
+        }
+        // Snow lies where it is high and not steep.
+        float snow = 0.0f;
+        if (ground > 400.0f) snow = (ground - 700.0f + 260.0f * d0 + 120.0f * d1) * (1.0f / 240.0f);
+        if (snow > 0.0f) {
+            snow = snow > 1.0f ? 1.0f : snow;
+            float hold = 1.95f + (ground - 700.0f) * 0.0011f;
+            snow = snow * ag_smooth(hold, -1.0f / 0.8f, slope2 - 13.0f * d2);
+            r = r + (0.80f - r) * snow;
+            g = g + (0.82f - g) * snow;
+            b = b + (0.87f - b) * snow;
+            float buried = 0.45f * snow;    // snow buries the relief
+            nx = nx - (nx + agSx) * buried;
+            nz = nz - (nz + agSz) * buried;
+        }
+    }
+    float inv = 1.0f / sqrtf(1.0f + nx * nx + nz * nz);
+    agR = r;
+    agG = g;
+    agB = b;
+    ag_finish(t, y, agSun * (nx * agSunX + nz * agSunZ + agSunY) * inv,
+              sky * (0.50f + 0.50f * inv) * (1.0f + 0.35f * d1), nx);
+}
+
+// The same for reflections, which the ripples smear: no small details.
+HOT void ag_shade_soft(float t, int kind, float y) {
+    float x = agRayX * t;
+    ag_surface(x, t, 0);
+    agSurfaceT = 0.0f;
+    float nx = -agSx;
+    float nz = -agSz;
+    float sun = agSun;
+    float sky = agSky;
+    if (kind == 1) {
+        agR = 0.036f;
+        agG = 0.064f;
+        agB = 0.027f;
+        sun = sun * 0.50f;
+        sky = sky * 0.60f;
+    } else {
+        AG_TAP_VARS
+        AG_TAPS(x * (0.045f * 256.0f), t * (0.045f * 256.0f))
+        float d0 = AG_VALUE;
+        nx = nx - (float)AG_GX * (1.2f / 32768.0f);
+        nz = nz - (float)AG_GY * (1.2f / 32768.0f);
+        float slope2 = nx * nx + nz * nz;
+        float ground = agSh;
+        float r = 0.185f;
+        float g = 0.162f;
+        float b = 0.155f;
+        if (ground < 900.0f) {
+            float grass = ag_smooth(720.0f, -1.0f / 420.0f, ground + 160.0f * d0) * ag_smooth(1.4f, -1.0f / 0.9f, slope2);
+            r = r - 0.093f * grass;
+            g = g - 0.064f * grass;
+            b = b - 0.123f * grass;
+        }
+        float snow = (ground - 700.0f + 300.0f * d0) * (1.0f / 240.0f);
+        if (snow > 0.0f) {
+            snow = snow > 1.0f ? 1.0f : snow;
+            snow = snow * ag_smooth(1.95f + (ground - 700.0f) * 0.0011f, -1.0f / 0.8f, slope2);
+            r = r + (0.80f - r) * snow;
+            g = g + (0.82f - g) * snow;
+            b = b + (0.87f - b) * snow;
+        }
+        agR = r;
+        agG = g;
+        agB = b;
+    }
+    float inv = 1.0f / sqrtf(1.0f + nx * nx + nz * nz);
+    ag_finish(t, y, sun * (nx * agSunX + nz * agSunZ + agSunY) * inv, sky * (0.50f + 0.50f * inv), nx);
+}
+
+// The lake, `row` rows below the horizon. mirror[] is the reflected scene
+// summed downwards, three floats per two rows. Rows of a column come in order:
+// what changes slowly is carried from one to the next.
+HOTDATA float agCalm;
+HOTDATA float agDeep;
+HOT void ag_water(int row, const float *mirror) {
+    float q = (float)row + 0.5f;
+    float t = (AG_EYE_H * AG_FOCAL) / q;
+    float x = agRayX * t;
+    float xs = x * 256.0f;
+    float ts = t * 256.0f;
+    AG_TAP_VARS
+    // Two trains of ripples plus calm streaks; they average out with distance.
+    if (row < 90 || (row & 4) == 0) {
+        AG_TAPS(xs * 0.011f + 768.0f, ts * 0.017f)
+        float c = 0.55f + (float)AG_RAW * (0.9f * AG_UNIT);
+        agCalm = c < 0.12f ? 0.12f : c;
+    }
+    float calm = agCalm;
+    AG_TAPS(xs * 0.55f + ts * 0.21f, ts * 0.80f)
+    int first = AG_RAW;
+    AG_TAPS(xs * 1.9f - ts * 0.6f + 2816.0f, ts * 2.3f)
+    float s = (float)(first + (first >> 1) + AG_RAW) * (0.0200f * AG_UNIT) * calm;
+    float still = 250.0f / (250.0f + t);
+    // Average of the reflected rows the ripples spread over, by running sums.
+    float mid = q * 0.5f + s * still * AG_FOCAL;
+    float spread = (0.7f + 3.0f * calm) * (0.35f + 0.65f * still);
+    if (mid < spread) mid = spread;
+    float hi = mid + spread;
+    if (hi > (float)AG_PAIRS - 0.01f) hi = (float)AG_PAIRS - 0.01f;
+    float lo = mid - spread;
+    if (lo > hi - 1.0f) lo = hi - 1.0f;     // past the last reflected row
+    int i0 = (int)lo;
+    int i1 = (int)hi;
+    float f0 = lo - (float)i0;
+    float f1 = hi - (float)i1;
+    const float *c0 = mirror + i0 * 3;
+    const float *c1 = mirror + i1 * 3;
+    float w = 1.0f / (hi - lo);
+    float v = c1[0] - c0[0];
+    float r = (v + (c1[3] - c1[0]) * f1 - (c0[3] - c0[0]) * f0) * w;
+    v = c1[1] - c0[1];
+    float g = (v + (c1[4] - c1[1]) * f1 - (c0[4] - c0[1]) * f0) * w;
+    v = c1[2] - c0[2];
+    float b = (v + (c1[5] - c1[2]) * f1 - (c0[5] - c0[2]) * f0) * w;
+    // Fresnel, from the sine of the angle to the surface.
+    float m = q * agSine;
+    m = 1.0f - m + 0.44f * m * m * m - s * 1.5f;
+    float m2 = m * m;
+    float fres = 0.03f + 0.97f * m2 * m2 * m;
+    if (fres > 1.0f) fres = 1.0f;
+    float under = 1.0f - fres;
+    r = r * fres;
+    g = g * fres;
+    b = b * fres;
+    // What lies under the surface: stones in the shallows, then deep teal.
+    float k = 0.0f;
+    float shade = 0.0f;
+    if (t < 110.0f && (agDeep < 5.5f || (row & 4) == 0)) {
+        t = t + 1.2f;
+        x = agRayX * t + s * 14.0f;
+        float d = 0.25f - ag_near_h(x, t);
+        agDeep = d;
+        if (d < 4.5f) {
+            xs = x * 256.0f;
+            ts = t * 256.0f;
+            AG_TAPS(xs * 4.3f, ts * 4.3f)
+            shade = 0.75f + (float)AG_RAW * (0.60f * AG_UNIT);
+            if (d < 2.2f) {
+                float stone = ag_rock(x, t);
+                if (stone > 0.0f) {
+                    d = d - stone * 0.6f;
+                    shade = shade * (0.8f + 0.5f * agRockY - 0.5f * agRockX);
+                }
+                if (d < 0.05f) d = 0.05f;
+            }
+            k = ag_expn(d * 0.6f);
+            shade = shade * k * (1.25f - 0.25f * d);
+        }
+    }
+    agR = r + (0.010f + 0.150f * shade * k) * under;
+    agG = g + (0.046f + 0.145f * shade) * under;
+    agB = b + (0.062f + 0.120f * shade) * under;
+}

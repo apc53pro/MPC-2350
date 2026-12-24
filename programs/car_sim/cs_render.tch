@@ -2,7 +2,7 @@
 #define CS_RENDER_TCH
 
 // 3D drawing for car_sim. Every 3D triangle is a flat GPU-setup triangle
-// (gpu_draw_vertex_triangle, kind 4): a 64-byte record the GPU sets up
+// (as gpu_draw_vertex_triangle): a 16-28 byte record the GPU sets up
 // itself, so the CPU does no plane setup and uploads a fifth of a prepared
 // triangle. Before a triangle reaches the SDK it has survived:
 //   - object culling (terrain patches: bounding sphere against the frustum
@@ -19,8 +19,8 @@
 
 #include "cs_detail.tch"          // CS_FOCAL, CS_NEAR, the GRAPHICS tab's settings, car levels
 
-#define CS_INV_NEAR 4.0f
-#define CS_DEPTH_SCALE (16777214.0f / (CS_INV_NEAR - 0.002f))
+#define CS_INV_NEAR (1.0f / CS_NEAR)
+#define CS_DEPTH_SCALE (16777214.0f / (CS_INV_NEAR - 0.000125f))
 #define CS_CHECK_SIZE 8.0f
 #define CS_CHECK_CELLS 16          // squares per side of the checker window
 #define CS_GROUND_COLOUR 0x8c948cu
@@ -28,18 +28,23 @@
 #define CS_SKY_COLOUR 0xe8b878u
 #define CS_SHADOW_COLOUR 0x4a4e4au
 
-// Vertex cache slots.
-#define CS_SLOT_BODY CS_MAX_TVERTS
-#define CS_SLOT_WHEEL (CS_SLOT_BODY + CS_CAR_MAX_BODY_VERTICES)
-#define CS_SLOT_CHECK (CS_SLOT_WHEEL + 4 * CS_CAR_MAX_WHEEL_VERTICES)
-#define CS_SLOT_TEMP (CS_SLOT_CHECK + (CS_CHECK_CELLS + 1) * (CS_CHECK_CELLS + 1))
-#define CS_SLOT_WALL (CS_SLOT_TEMP + 8)
-#define CS_SLOTS (CS_SLOT_WALL + 8 * CS_MAX_WALLS)
+// Each cs_set_object starts a new vertex stamp. Draw records already own
+// the projected coordinates, so all objects can share the largest mesh's
+// slots. Only the polygon clipper needs separate, live scratch vertices.
+#define CS_SLOT_BODY 0
+#define CS_SLOT_WHEEL 0
+#define CS_SLOT_CHECK 0
+#define CS_SLOT_WALL 0
+#define CS_SLOT_TEMP CS_MAX_PATCH_VERTS
+#define CS_SLOTS (CS_SLOT_TEMP + 8)
+#if CS_CAR_MAX_BODY_VERTICES > CS_SLOT_TEMP || CS_CAR_MAX_WHEEL_VERTICES > CS_SLOT_TEMP || (CS_CHECK_CELLS+1)*(CS_CHECK_CELLS+1) > CS_SLOT_TEMP
+#error The vertex cache must fit the largest mesh
+#endif
 
 #define CS_3D_FLAGS (NARM_GPU_COLOR_WRITE | NARM_GPU_DEPTH_TEST | NARM_GPU_DEPTH_WRITE)
 
 // The camera, the current object's transform and the vertex cache are read
-// for every vertex and triangle: on-chip SRAM in the NARM build (59 KB),
+// for every vertex and triangle: on-chip SRAM in the NARM build (12 KB),
 // not PSRAM behind the 16 KB XIP cache.
 CS_HOT float csCamPos[3];
 CS_HOT float csCamRight[3];
@@ -52,9 +57,11 @@ CS_HOT float csSunLocal[3];         // sun direction in object coordinates
 CS_HOT float csVcx[CS_SLOTS];
 CS_HOT float csVcy[CS_SLOTS];
 CS_HOT float csVcz[CS_SLOTS];
-CS_HOT int csVsx[CS_SLOTS];
-CS_HOT int csVsy[CS_SLOTS];
-CS_HOT uint csVsz[CS_SLOTS];
+// cs_project clamps to 10240 by 7680 in sixteenths of a pixel. Keep
+// the extra weapon geometry in fast memory without losing precision.
+// Store each projection exactly as a GPU record consumes it.
+struct CsProjected { uint xy; uint depth; };
+CS_HOT struct CsProjected csScreen[CS_SLOTS];
 CS_HOT unsigned char csVcode[CS_SLOTS];
 CS_HOT uint csVstamp[CS_SLOTS];
 CS_HOT uint csStamp = 1;
@@ -65,7 +72,7 @@ CS_HOT float csClipY[2 * 10];
 CS_HOT float csClipZ[2 * 10];
 
 // 3D triangles sent in the current frame (the F3 profiler shows it).
-int csStatTris;
+CS_HOT int csStatTris;
 
 // ---- Camera ---------------------------------------------------------------------
 
@@ -73,7 +80,8 @@ int csStatTris;
 void cs_camera_look(const float *eye, const float *target) {
     float f[3];
     f[0] = target[0] - eye[0]; f[1] = target[1] - eye[1]; f[2] = target[2] - eye[2];
-    float l = 1.0f / sqrtf(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
+    float length = sqrtf(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
+    float l = 1.0f / length;
     f[0] *= l; f[1] *= l; f[2] *= l;
     // right = up x forward with up = (0, 1, 0)
     float rx = f[2], rz = -f[0];
@@ -86,6 +94,14 @@ void cs_camera_look(const float *eye, const float *target) {
     csCamUp[2] = -f[1] * rx;
     csCamFwd[0] = f[0]; csCamFwd[1] = f[1]; csCamFwd[2] = f[2];
     csCamPos[0] = eye[0]; csCamPos[1] = eye[1]; csCamPos[2] = eye[2];
+    if (csCity) {
+        float back[3];
+        for (int d = 0; d < 3; ++d) back[d] = -f[d];
+        float hit = cs_city_ray(target,back,length);
+        if (hit > 0.0f && hit < length)
+            for (int d = 0; d < 3; ++d)
+                csCamPos[d] = target[d]+back[d]*cs_maxf(0.0f,hit-0.18f);
+    }
 }
 
 // Camera with the car's own axes (a car-mounted view): rot columns are
@@ -141,8 +157,7 @@ CS_HOT uint cs_depth8(float iz) {
     float code = (CS_INV_NEAR - iz) * CS_DEPTH_SCALE;
     if (code <= 0.0f) return 0u;
     if (code >= 16777214.0f) return 0xfffffe00u;
-    int integer = (int)code;
-    return ((uint)integer << 8) + (uint)(int)((code - (float)integer) * 256.0f);
+    return (uint)(code * 256.0f);
 }
 
 CS_HOT void cs_project(int slot, float x, float y, float z) {
@@ -150,19 +165,23 @@ CS_HOT void cs_project(int slot, float x, float y, float z) {
     float sx = (320.0f + CS_FOCAL * x * iz) * 16.0f + 0.5f;
     float sy = (240.0f - CS_FOCAL * y * iz) * 16.0f + 0.5f;
     int ix = (int)sx, iy = (int)sy;
-    csVsx[slot] = ix < 0 ? 0 : ix > 10240 ? 10240 : ix;
-    csVsy[slot] = iy < 0 ? 0 : iy > 7680 ? 7680 : iy;
-    csVsz[slot] = cs_depth8(iz);
+    if (ix < 0) ix = 0;
+    if (ix > 10240) ix = 10240;
+    if (iy < 0) iy = 0;
+    if (iy > 7680) iy = 7680;
+    struct CsProjected *v = &csScreen[slot];
+    v->xy = (uint)ix | ((uint)iy<<16);
+    v->depth = cs_depth8(iz);
 }
 
 // Transforms object point p into slot (once per object), with its outcode:
 // 1 near, 2 left, 4 right, 8 top, 16 bottom.
-CS_HOT void cs_vertex(int slot, const float *p) {
+CS_HOT void cs_vertex_matrix(int slot, const float *p, const float *m) {
     if (csVstamp[slot] == csStamp) return;
     csVstamp[slot] = csStamp;
-    float x = csM[0] * p[0] + csM[1] * p[1] + csM[2] * p[2] + csM[3];
-    float y = csM[4] * p[0] + csM[5] * p[1] + csM[6] * p[2] + csM[7];
-    float z = csM[8] * p[0] + csM[9] * p[1] + csM[10] * p[2] + csM[11];
+    float x = m[0] * p[0] + m[1] * p[1] + m[2] * p[2] + m[3];
+    float y = m[4] * p[0] + m[5] * p[1] + m[6] * p[2] + m[7];
+    float z = m[8] * p[0] + m[9] * p[1] + m[10] * p[2] + m[11];
     csVcx[slot] = x; csVcy[slot] = y; csVcz[slot] = z;
     float fx = CS_FOCAL * x, fy = CS_FOCAL * y;
     float wx = 320.0f * z, wy = 240.0f * z;
@@ -173,10 +192,129 @@ CS_HOT void cs_vertex(int slot, const float *p) {
     if (fy > wy) code |= 8u;
     if (fy < -wy) code |= 16u;
     csVcode[slot] = code;
-    if (!code) cs_project(slot, x, y, z);
+    if (!code) {
+        // The outcode already proves the rounded sample fits the screen.
+        // Reuse both focal products instead of projecting a second time.
+        float iz = 1.0f/z;
+        int ix = (int)((320.0f + fx*iz)*16.0f+0.5f);
+        int iy = (int)((240.0f - fy*iz)*16.0f+0.5f);
+        struct CsProjected *v = &csScreen[slot];
+        v->xy = (uint)ix | ((uint)iy<<16);
+        v->depth = cs_depth8(iz);
+    }
+}
+
+CS_HOT void cs_vertex(int slot, const float *p) {
+    cs_vertex_matrix(slot,p,csM);
 }
 
 // ---- Triangles ------------------------------------------------------------------------
+
+// The record cs_emit wrote last. It can still take one more triangle while
+// gdFan == gdCount: every other record clears gdFan.
+CS_HOT uint *csLast;
+
+// Joins the triangle (a, c, d) to csLast, which holds (a, b, c) in the same
+// state, as a strip: 1 or 2 words instead of a record. See gd_fan_join.
+CS_HOT int cs_join(uint d, uint zd, int side, uint words, uint bounds) {
+    uint *r = csLast;
+    uint a = r[3], b = r[1] & 0x3fff3fffu, c = r[2];
+    int ax = (int)(a&65535u), ay = (int)(a>>16);
+    int bx = (int)(b&65535u), by = (int)(b>>16);
+    int cx = (int)(c&65535u), cy = (int)(c>>16);
+    int dx = (int)(d&65535u), dy = (int)(d>>16);
+    // The outline a, b, c, d must be convex, wound like the new triangle.
+    int s0 = (bx-ax)*(cy-ay) - (by-ay)*(cx-ax);
+    int s1 = (bx-ax)*(dy-ay) - (by-ay)*(dx-ax);
+    int s2 = (dx-cx)*(by-cy) - (dy-cy)*(bx-cx);
+    if (side > 0 ? (s0 <= 0 || s1 < 0 || s2 < 0) : (s0 >= 0 || s1 > 0 || s2 > 0)) return 0;
+    uint i = gdCount-1u, was = gdBounds[i];
+    uint x = was&31u, y = (was>>5)&31u, e = (was>>10)&31u, f = (was>>15)&31u;
+    uint refs = gdRefCount - (e-x+1u)*(f-y+1u);
+    uint n = bounds&31u;
+    if (n < x) x = n;
+    n = (bounds>>5)&31u;
+    if (n < y) y = n;
+    n = (bounds>>10)&31u;
+    if (n > e) e = n;
+    n = bounds>>15;
+    if (n > f) f = n;
+    refs += (e-x+1u)*(f-y+1u);
+    uint more = words == 7u ? 2u : 1u, end = gdRecordWords+more;
+    // Never across the end of the hot staging buffer.
+    if (refs > GD_MAX_REFS || end > gdHotWords) return 0;
+    if (more == 2u) { r[8] = zd; r[7] = r[6]; r[6] = r[5]; r[5] = r[4]; }
+    r[4] = d;
+    r[0] |= NARM_GPU_RECORD_STRIP;
+    gdBounds[i] = x | (y<<5) | (e<<10) | (f<<15);
+    gdRecordAt[i] += more<<24;
+    gdRecordWords = end;
+    gdRefCount = refs;
+    gdFan = 0;
+    return 1;
+}
+
+// The game submits only flat, already clipped, two-sided triangles.
+// Append to the hot staging buffer directly: 7 words with depth, 4
+// without, and 2 or 1 more when it extends the last one as a fan. Keep the
+// SDK for clipped ground paint, spills and flushes.
+CS_HOT void cs_emit(int a, int b, int c, uint rgb, uint flags) {
+    const struct CsProjected *screen = csScreen;
+    uint p = screen[a].xy, q = screen[b].xy, v = screen[c].xy;
+    int x = (int)(p&65535u), y = (int)(p>>16);
+    int u = (int)(q&65535u), w = (int)(q>>16);
+    int j = (int)(v&65535u), k = (int)(v>>16);
+    int side = (u-x)*(k-y) - (w-y)*(j-x);
+    if (!side) return;
+    int l = x<u ? x : u, r = x>u ? x : u;
+    int t = y<w ? y : w, d = y>w ? y : w;
+    if (j < l) l=j;
+    if (j > r) r=j;
+    if (k < t) t=k;
+    if (k > d) d=k;
+    l=(l+7)>>4; r=(r+8)>>4; t=(t+7)>>4; d=(d+8)>>4;
+    // The world fills the viewport. Only ground paint can be clipped
+    // to an earlier bottom row, before depth-tested geometry starts.
+    if (d > gdClipY1) {
+        gd_corner_triangle(p,screen[a].depth,0,q,screen[b].depth,0,v,screen[c].depth,0,flags,rgb);
+        return;
+    }
+    if (l >= r || t >= d) return;
+    uint i = gdCount, at = gdRecordWords;
+    uint tx = (uint)l>>5, ty = (uint)t>>5;
+    uint ex = (uint)(r-1)>>5, ey = (uint)(d-1)>>5;
+    uint za = screen[a].depth, zb = screen[b].depth, zc = screen[c].depth;
+    uint words = 4u, head = rgb & 0xffffffu;
+    if (flags & NARM_GPU_DEPTH_TEST) {
+        words = 7u;
+        head |= NARM_GPU_RECORD_DEPTH;
+        gdDepthUsed = 1;
+    }
+    uint bounds = tx | (ty<<5) | (ex<<10) | (ey<<15);
+    uint *record = csLast;
+    if (gdFan == i && i && record[3] == p && record[2] == q && record[0] == head &&
+        (record[1] & 0xc000c000u) == flags &&
+        (words == 4u || (record[6] == za && record[5] == zb)) &&
+        cs_join(v,zc,side,words,bounds)) return;
+    uint refs = gdRefCount+(ex-tx+1u)*(ey-ty+1u);
+    if (at+words <= gdHotWords && refs <= GD_MAX_REFS && i < GD_MAX_RECORDS && !gdFault) {
+        gdBounds[i] = bounds;
+        gdRecordAt[i] = at*4u | (words<<24);
+        gdCount = i+1;
+        gdRecordWords = at+words;
+        gdRefCount = refs;
+        record = gdRecordsHot+at;
+    } else {
+        record = gd_alloc_record(l,t,r,d,words);
+        if (!record) return;
+    }
+    record[0] = head;
+    record[1] = q | flags; record[2] = v; record[3] = p;
+    if (words == 7u) { record[4] = zb; record[5] = zc; record[6] = za; }
+    csLast = record;
+    gdFan = gdCount;
+    gdFanA = 0xffffffffu; // Nothing the SDK can join.
+}
 
 CS_HOT float cs_plane_distance(int plane, float x, float y, float z) {
     if (plane == 1) return z - CS_NEAR;
@@ -184,6 +322,37 @@ CS_HOT float cs_plane_distance(int plane, float x, float y, float z) {
     if (plane == 4) return 320.0f * z - CS_FOCAL * x;
     if (plane == 8) return 240.0f * z - CS_FOCAL * y;
     return CS_FOCAL * y + 240.0f * z;
+}
+
+// One-plane cuts dominate street views. Keep the projections of inside
+// vertices. Only the two new intersections need perspective divisions.
+// Visit edges in the same order as the multi-plane clipper, including
+// its rounding when an edge lands exactly on the clipping plane.
+CS_HOT void cs_clip_one(int a, int b, int c, int plane, uint rgb, uint flags) {
+    int src[3], fan[4];
+    src[0]=a; src[1]=b; src[2]=c;
+    int n=0, temp=CS_SLOT_TEMP;
+    float x=csVcx[c], y=csVcy[c], z=csVcz[c];
+    float before=cs_plane_distance(plane,x,y,z);
+    for (int i=0; i<3; ++i) {
+        int next=src[i];
+        float u=csVcx[next], v=csVcy[next], w=csVcz[next];
+        float after=cs_plane_distance(plane,u,v,w);
+        if ((before<0) != (after<0)) {
+            float t=before/(before-after);
+            float at=z+(w-z)*t;
+            if (at<CS_NEAR) at=CS_NEAR;
+            cs_project(temp,x+(u-x)*t,y+(v-y)*t,at);
+            fan[n++]=temp++;
+        }
+        if (after>=0) fan[n++]=next;
+        before=after;
+        x=u; y=v; z=w;
+    }
+    if (n<3) return;
+    cs_emit(fan[0],fan[1],fan[2],rgb,flags);
+    if (n==4) cs_emit(fan[0],fan[2],fan[3],rgb,flags);
+    csStatTris+=n-2;
 }
 
 // Clips the triangle of slots a, b, c against the planes in mask and draws
@@ -231,8 +400,7 @@ CS_HOT void cs_clip_triangle(int a, int b, int c, uint mask, uint rgb, uint flag
     int t0 = CS_SLOT_TEMP;
     for (int i = 1; i + 1 < count; ++i) {
         int t1 = CS_SLOT_TEMP + i, t2 = CS_SLOT_TEMP + i + 1;
-        gpu_draw_vertex_triangle(csVsx[t0], csVsy[t0], csVsz[t0], csVsx[t1], csVsy[t1], csVsz[t1],
-                                 csVsx[t2], csVsy[t2], csVsz[t2], flags, rgb, 0);
+        cs_emit(t0,t1,t2,rgb,flags);
         ++csStatTris;
     }
 }
@@ -241,13 +409,14 @@ CS_HOT void cs_clip_triangle(int a, int b, int c, uint mask, uint rgb, uint flag
 CS_HOT void cs_triangle(int a, int b, int c, uint rgb, uint flags) {
     uint ca = csVcode[a], cb = csVcode[b], cc = csVcode[c];
     if (!(ca | cb | cc)) {
-        gpu_draw_vertex_triangle(csVsx[a], csVsy[a], csVsz[a], csVsx[b], csVsy[b], csVsz[b],
-                                 csVsx[c], csVsy[c], csVsz[c], flags, rgb, 0);
+        cs_emit(a,b,c,rgb,flags);
         ++csStatTris;
         return;
     }
     if (ca & cb & cc) { return; }
-    cs_clip_triangle(a, b, c, ca | cb | cc, rgb, flags);
+    uint mask=ca|cb|cc;
+    if (!(mask & (mask-1u))) cs_clip_one(a,b,c,(int)mask,rgb,flags);
+    else cs_clip_triangle(a,b,c,mask,rgb,flags);
 }
 
 // Base colour shaded by the sun at normal n (object coordinates).
@@ -305,6 +474,7 @@ CS_HOT void cs_draw_ground() {
     cs_set_object(0, zero);
     float p[3];
     float cx = csCamPos[0], cz = csCamPos[2];
+    uint base = csCity ? 0xeaceadu : CS_GROUND_COLOUR;
     p[1] = 0.0f;
     float level = csCamRight[1] < 0.0f ? -csCamRight[1] : csCamRight[1];
     float hl = sqrtf(csCamFwd[0] * csCamFwd[0] + csCamFwd[2] * csCamFwd[2]);
@@ -313,7 +483,7 @@ CS_HOT void cs_draw_ground() {
         float up = (csCamUp[0] * csCamFwd[0] + csCamUp[2] * csCamFwd[2]) / hl;
         float yh = 240.0f - CS_FOCAL * up / hl;
         int y0 = yh < 0.0f ? 0 : yh > 480.0f ? 480 : (int)(yh + 0.5f);
-        if (y0 < 480) gpu_draw_rect(0, y0, 639, 479, CS_GROUND_COLOUR);
+        if (y0 < 480) gpu_draw_rect(0, y0, 639, 479, base);
     } else {
         float g = 600.0f;
         p[0] = cx - g; p[2] = cz - g; cs_vertex(CS_SLOT_TEMP + 0, p);
@@ -324,17 +494,17 @@ CS_HOT void cs_draw_ground() {
         for (int i = 0; i < 4; ++i) {
             int s = CS_SLOT_CHECK + i, t = CS_SLOT_TEMP + i;
             csVcx[s] = csVcx[t]; csVcy[s] = csVcy[t]; csVcz[s] = csVcz[t];
-            csVsx[s] = csVsx[t]; csVsy[s] = csVsy[t]; csVsz[s] = csVsz[t];
+            csScreen[s].xy = csScreen[t].xy; csScreen[s].depth = csScreen[t].depth;
             csVcode[s] = csVcode[t];
         }
         int s0 = CS_SLOT_CHECK;
-        cs_triangle(s0, s0 + 1, s0 + 2, CS_GROUND_COLOUR, NARM_GPU_COLOR_WRITE);
-        cs_triangle(s0, s0 + 2, s0 + 3, CS_GROUND_COLOUR, NARM_GPU_COLOR_WRITE);
+        cs_triangle(s0, s0 + 1, s0 + 2, base, NARM_GPU_COLOR_WRITE);
+        cs_triangle(s0, s0 + 2, s0 + 3, base, NARM_GPU_COLOR_WRITE);
     }
     // Checker: the CS_CHECK_CELLS^2 window of cells around the camera; dark
     // squares are those with (i + j) odd. Corners are shared. GROUND CHECKER
     // on the GRAPHICS tab turns it off.
-    if (!csGfxChecker) return;
+    if (csCity || !csGfxChecker) return;
     ++csStamp;
     int half = CS_CHECK_CELLS / 2;
     int i0 = (int)(cx / CS_CHECK_SIZE + 100000.0f) - 100000 - half;
@@ -395,14 +565,17 @@ CS_HOT void cs_draw_terrain() {
         int k = 0;
         while (k < CS_LODS - 1 && cell < csGfxMapPixels * d) { cell *= 2.0f; ++k; }
         int t0 = csPatchT0[p * CS_LODS + k], t1 = t0 + csPatchTn[p * CS_LODS + k];
+        // The fresh object stamp above allows the next patch to reuse
+        // these slots. Collision triangles still index the full terrain.
+        int first = csPatchV0[p];
         for (int t = t0; t < t1; ++t) {
             const float *pl = &csTPlane[t * 4];
             if (pl[0] * ex + pl[1] * ey + pl[2] * ez <= pl[3]) continue;
             int a = csTTri[t * 3], b = csTTri[t * 3 + 1], c = csTTri[t * 3 + 2];
-            cs_vertex(a, &csTV[a * 3]);
-            cs_vertex(b, &csTV[b * 3]);
-            cs_vertex(c, &csTV[c * 3]);
-            cs_triangle(a, b, c, csTColour[t], CS_3D_FLAGS);
+            cs_vertex(a-first, &csTV[a * 3]);
+            cs_vertex(b-first, &csTV[b * 3]);
+            cs_vertex(c-first, &csTV[c * 3]);
+            cs_triangle(a-first, b-first, c-first, csTColour[t], CS_3D_FLAGS);
         }
     }
 }
@@ -484,7 +657,7 @@ CS_HOT void cs_draw_car(int i) {
     for (int w = 0; w < 4; ++w) {
         cs_wheel_pose(w);
         cs_set_object(csWheelRot, csWheelCentre);
-        cs_draw_mesh(CS_SLOT_WHEEL + w * CS_CAR_MAX_WHEEL_VERTICES, wv, wf, wi, wp, wc, CS_PAINT);
+        cs_draw_mesh(CS_SLOT_WHEEL, wv, wf, wi, wp, wc, CS_PAINT);
     }
 }
 
@@ -517,11 +690,11 @@ CS_HOT void cs_draw_shadow() {
 
 // ---- Walls and cars ------------------------------------------------------------------
 
-// Box corners: bit 0 x, bit 1 y, bit 2 z (set = positive side). Faces (no
-// bottom) as quads, with the axis and side of their normal.
-unsigned char csBoxFace[20] = { 1, 3, 7, 5,  0, 4, 6, 2,  2, 6, 7, 3,  4, 5, 7, 6,  0, 2, 3, 1 };
-int csBoxFaceAxis[5] = { 0, 0, 1, 2, 2 };
-float csBoxFaceSign[5] = { 1.0f, -1.0f, 1.0f, 1.0f, -1.0f };
+// Box corners: bit 0 x, bit 1 y, bit 2 z (set = positive side). Walls
+// skip the last (bottom) face. Carried objects can expose all six.
+unsigned char csBoxFace[24] = { 1,3,7,5, 0,4,6,2, 2,6,7,3, 4,5,7,6, 0,2,3,1, 0,1,5,4 };
+int csBoxFaceAxis[6] = { 0, 0, 1, 2, 2, 1 };
+float csBoxFaceSign[6] = { 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, -1.0f };
 
 CS_HOT void cs_draw_walls() {
     float zero[3], p[3], n[3];
@@ -530,7 +703,7 @@ CS_HOT void cs_draw_walls() {
         const float *c = &csWallCentre[w * 3], *h = &csWallHalf[w * 3], *r = &csWallRot[w * 9];
         if (!cs_sphere_visible(c, csWallRadius[w])) continue;
         cs_set_object(0, zero);
-        int slot = CS_SLOT_WALL + w * 8;
+        int slot = CS_SLOT_WALL;
         for (int f = 0; f < 5; ++f) {
             int axis = csBoxFaceAxis[f];
             float sg = csBoxFaceSign[f];
@@ -571,7 +744,7 @@ CS_HOT void cs_draw_cars(int skipActive) {
         float boxCentre[3], n[3], grown[3];
         cs_car_box(csC, boxCentre);
         grown[0] = CS_BOX_HX + 0.3f; grown[1] = CS_BOX_HY + 0.3f; grown[2] = CS_BOX_HZ + 0.3f;
-        if (cs_box_depth(csCamPos, boxCentre, csRot, grown, n) > 0.0f) continue;
+        if (cs_box_depth(csCamPos, boxCentre, csRot, csOnFoot ? csBoxHalf : grown, n) > 0.0f) continue;
         if (csGfxShadows) cs_draw_shadow();
         cs_draw_car(i);
     }

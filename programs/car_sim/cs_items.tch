@@ -1,0 +1,269 @@
+#ifndef CS_ITEMS_TCH
+#define CS_ITEMS_TCH
+
+// Loose items keep the two simulated ends plus a point at the old grip,
+// so their orientation and spin survive release.
+struct CsJoint csLoose[CS_ITEMS*3];
+int csDropped[CS_ITEMS+1];       // 0 inventory/held, 1 moving, 2 at rest
+int csLooseCount;
+float csQuietTime[CS_ITEMS+1];
+// One physical instance can have exactly one owner: a hand, a slot,
+// a magazine well or the world. Slot zero means the item isn't on the belt.
+int csBeltSlot[CS_ITEMS+1] = {0,0,1,2,3,5,0,0};
+int csSlotDenied;
+float csDeniedTime;
+
+int cs_slot_item(int slot, int skip) {
+    for (int id = 1; id <= CS_ITEMS; ++id)
+        if (csBeltSlot[id] == slot && id != skip) return id;
+    return 0;
+}
+
+const char *cs_item_name(int id) {
+    if (id == CS_PISTOL) return "GLOCK";
+    if (id == CS_CARBINE) return "M16";
+    if (cs_mag_for(id) == CS_PISTOL) return "GLOCK MAG";
+    if (cs_mag_for(id) == CS_CARBINE) return "M16 MAG";
+    if (id == CS_CASE) return "CASE";
+    return "EMPTY";
+}
+
+void cs_loadout() {
+    csMainItem = CS_PISTOL; csOffItem = 0;
+    csLooseCount = 0; csDeniedTime = 0.0f;
+    for (int i = 1; i <= CS_ITEMS; ++i) {
+        csDropped[i] = 0; csBeltSlot[i] = 0;
+        if (cs_mag_for(i)) csMagazine[i] = cs_mag_for(i) == CS_PISTOL ? 12 : 24;
+    }
+    csBeltSlot[CS_CARBINE] = 1; csBeltSlot[CS_PISTOL_MAG] = 2;
+    csBeltSlot[CS_CARBINE_MAG] = 3; csBeltSlot[CS_CASE] = 5;
+    csInserted[CS_PISTOL] = CS_PISTOL_MAG_B;
+    csInserted[CS_CARBINE] = CS_CARBINE_MAG_B;
+}
+
+void cs_copy_motion(struct CsJoint *dst, const struct CsJoint *src) {
+    for (int d = 0; d < 3; ++d) {
+        dst->p[d] = src->p[d]; dst->old[d] = src->old[d]; dst->v[d] = src->v[d];
+    }
+}
+
+void cs_hold(int mainId, int offId) {
+    if (mainId == csMainItem && offId == csOffItem) return;
+    int oldMain = csMainItem, oldOff = csOffItem, oldBase = csOffBase;
+    // During a hand-off the items keep their world poses and velocities.
+    // The grip constraints ease onto the receiving wrists during the draw.
+    int transfer = mainId == oldOff && offId == oldMain;
+    if (transfer && oldMain && oldOff) {
+        struct CsJoint temp;
+        for (int i = 0; i < 2; ++i) {
+            cs_copy_motion(&temp,&csBody[CS_BREECH+i]);
+            cs_copy_motion(&csBody[CS_BREECH+i],&csBody[oldBase+i]);
+            cs_copy_motion(&csBody[oldBase+i],&temp);
+        }
+    }
+    csMainItem = mainId; csOffItem = offId;
+    csBeltSlot[mainId] = 0; csBeltSlot[offId] = 0;
+    cs_weapon_reset();
+    if (offId && offId == oldOff && csOffBase != oldBase) {
+        for (int i = 0; i < 2; ++i) cs_copy_motion(&csBody[csOffBase+i],&csBody[oldBase+i]);
+    }
+    if (!transfer && mainId && mainId != oldMain) cs_item_seed(mainId,1,CS_BREECH);
+    if (!transfer && offId && offId != oldOff) cs_item_seed(offId,0,csOffBase);
+    if (csGripCount) csDrawTime = 0.24f;
+}
+
+void cs_hand_set(int off, int id) {
+    if (off) cs_hold(csMainItem,id);
+    else cs_hold(id,csOffItem);
+}
+
+// R transfers the actual magazine at the end of the reach. While the
+// gun is in the left hand the receiving/inserting hand is the right.
+void cs_finish_mag() {
+    int id = csInserted[csWeapon];
+    if (id && !csSupportItem) {
+        csInserted[csWeapon] = 0;
+        cs_hand_set(!csGunLeft,id);
+    } else if (!id && cs_mag_for(csSupportItem) == csWeapon) {
+        csInserted[csWeapon] = csSupportItem;
+        cs_hand_set(!csGunLeft,0);
+    }
+}
+
+// Both mouse and keyboard use the same transfer. An empty hand takes
+// the selected object. An occupied hand stores, stacks or exchanges.
+int cs_slot_accepts(int slot, int held) {
+    if (slot < 1 || slot > CS_BELT_SLOTS) return 0;
+    if (!held) return 1;
+    if (slot == 1) return cs_is_gun(held);
+    if (cs_is_gun(held)) return 0;
+    int first = cs_slot_item(slot,0);
+    return cs_mag_for(held) || !first || !cs_slot_item(slot,first);
+}
+
+void cs_slot_click(int off, int slot, int second) {
+    if (csLimp || csGetUp > 0.0f || csReload > 0.0f || csThrowItem) return;
+    int held = off ? csOffItem : csMainItem;
+    if (!cs_slot_accepts(slot,held)) {
+        csSlotDenied = slot == 1 ? 1 : cs_is_gun(held) ? 2 : 3;
+        csDeniedTime = 1.4f;
+        return;
+    }
+    csDeniedTime = 0.0f;
+    int take = cs_slot_item(slot,0);
+    int rest = take ? cs_slot_item(slot,take) : 0;
+    if (rest && second) take = rest;
+    if (held) {
+        if (cs_mag_for(held) && cs_mag_for(take) && !rest) take = 0;
+        csBeltSlot[held] = slot;
+    }
+    cs_hand_set(off,take);
+}
+
+// Select an accessible item near the feet. Prefer the one being looked at
+// when several lie in reach, and never reach through a car or wall.
+int cs_pickup_near() {
+    if (!csLooseCount) return 0;
+    int best = 0;
+    float score = -10.0f;
+    float sp = cs_sin_slow(csHumanPitch), cp = cs_sin_slow(1.5707963f - cs_absf(csHumanPitch));
+    float *eye = &csBody[CS_HEAD].p[0];
+    for (int i = 1; i <= CS_ITEMS; ++i) {
+        if (!csDropped[i]) continue;
+        float ray[3];
+        for (int d = 0; d < 3; ++d) ray[d] = csLoose[(i-1)*3].p[d] - eye[d];
+        float len = sqrtf(cs_dot3(ray,ray));
+        if (len > 2.65f || len < 0.001f) continue;
+        for (int d = 0; d < 3; ++d) ray[d] /= len;
+        float facing = (ray[0]*csHumanFx + ray[2]*csHumanFz)*cp - sp*ray[1];
+        if (facing < -0.15f || facing - len*0.25f <= score) continue;
+        int blocked = 0;
+        int count = csCity ? cs_city_query(eye[0],eye[2],len,len,eye[1]-len,eye[1]+len) : csWallCount;
+        for (int j = 0; j < CS_CARS + count; ++j) {
+            int k = csCity && j >= CS_CARS ? CS_CARS + csCityNear[j-CS_CARS] : j;
+            struct CsObstacle o;
+            cs_human_obstacle(&o,k);
+            if (cs_shot_box(eye,ray,&o,len) < len-0.025f) blocked = 1;
+        }
+        if (!blocked) { best = i; score = facing - len*0.25f; }
+    }
+    return best;
+}
+
+void cs_release_item(int off, float speed) {
+    int id = off ? csOffItem : csMainItem;
+    if (!id) return;
+    int base = off ? csOffBase : CS_BREECH;
+    struct CsJoint *p = &csLoose[(id-1)*3];
+    float sp = cs_sin_slow(csHumanPitch), cp = cs_sin_slow(1.5707963f - cs_absf(csHumanPitch));
+    for (int i = 0; i < 3; ++i) {
+        struct CsJoint *src = &csBody[i == 2 ? CS_HAND+1-off : base+i];
+        cs_copy_motion(&p[i],src);
+        p[i].mass = cs_item_mass(id)*(i == 2 ? 0.20f : 0.4f);
+        p[i].radius = i == 2 ? 0.025f : src->radius;
+        p[i].v[0] += csHumanFx*cp*speed;
+        p[i].v[1] += ((i == 1 ? 0.33f : 0.06f)-sp)*speed;
+        p[i].v[2] += csHumanFz*cp*speed;
+    }
+    csDropped[id] = 1; ++csLooseCount; csQuietTime[id] = 0.0f;
+    cs_hand_set(off,0);
+}
+
+// Loose items only simulate while moving. Keep their solver in flash
+// to leave SRAM for the bodies and draw records used on every frame.
+void cs_loose_link(struct CsJoint *a, struct CsJoint *b, float length) {
+    float delta[3];
+    for (int d = 0; d < 3; ++d) delta[d] = b->p[d]-a->p[d];
+    float len = sqrtf(cs_dot3(delta,delta));
+    if (len < 0.00001f) return;
+    float w = (1.0f - length/len)/(a->mass+b->mass);
+    for (int d = 0; d < 3; ++d) {
+        a->p[d] += delta[d]*b->mass*w;
+        b->p[d] -= delta[d]*a->mass*w;
+    }
+}
+
+// Run even while driving. Sleeping items only need a cheap moving-car
+// proximity test to wake. Work on the same field of obstacles as the body.
+void cs_loose_step(float dt) {
+    for (int id = 1; id <= CS_ITEMS; ++id) {
+        if (!csDropped[id]) continue;
+        struct CsJoint *p = &csLoose[(id-1)*3];
+        if (csDropped[id] == 2) {
+            for (int i = 0; i < CS_CARS; ++i) {
+                struct CsCar *c = &csCars[i];
+                if (c->sleeping || cs_dot3(&c->vel[0],&c->vel[0]) < 0.001f) continue;
+                if (cs_absf(c->pos[0]-p->p[0]) < 3.0f && cs_absf(c->pos[2]-p->p[2]) < 3.0f)
+                    csDropped[id] = 1;
+            }
+            if (csDropped[id] == 2) continue;
+            csQuietTime[id] = 0.0f;
+        }
+        cs_nearby_at(&p->p[0],0.8f);
+        int patch = cs_human_on_patch(p->p[0],p->p[2]);
+        for (int i = 0; i < 3; ++i) {
+            p[i].v[1] -= CS_G*dt;
+            for (int d = 0; d < 3; ++d) {
+                p[i].old[d] = p[i].p[d];
+                p[i].p[d] += p[i].v[d]*dt;
+            }
+        }
+        float h = cs_absf(cs_handle_height(id)), length = csItemLength[id];
+        float diagonal = sqrtf(h*h + length*length);
+        for (int pass = 0; pass < 3; ++pass) {
+            cs_loose_link(p,&p[2],h);
+            cs_loose_link(&p[1],&p[2],diagonal);
+            cs_loose_link(p,&p[1],length);
+            for (int i = 0; i < 3; ++i) {
+                struct CsJoint *j = &p[i];
+                if (csNearbyCount) cs_human_contact(j,pass==0,dt,CS_LOOSE_BODY);
+                float n[3], floorY = patch ? cs_ground(j->p[0],j->p[2],n) : 0.0f;
+                if (j->p[1] < floorY+j->radius) {
+                    j->p[1] = floorY+j->radius;
+                    j->p[0] += (j->old[0]-j->p[0])*dt*10.0f;
+                    j->p[2] += (j->old[2]-j->p[2])*dt*10.0f;
+                }
+            }
+        }
+        float speed2 = 0.0f;
+        for (int i = 0; i < 3; ++i) {
+            for (int d = 0; d < 3; ++d) {
+                float v = (p[i].p[d]-p[i].old[d])/dt;
+                p[i].v[d] = cs_clampf(v,-35.0f,35.0f);
+                speed2 += v*v;
+            }
+        }
+        csQuietTime[id] = speed2 < 0.003f ? csQuietTime[id]+dt : 0.0f;
+        if (csQuietTime[id] > 0.3f) csDropped[id] = 2;
+    }
+}
+
+// Shift selects the opposite hand for numbered slots, cycling and Q.
+// Latch the throwing hand on press, so releasing Shift first is harmless.
+void cs_inventory_input(int off, int cycle, int swap, int use, int held, float dt) {
+    if (csLimp || csGetUp > 0.0f || csReload > 0.0f) return;
+    int id = off ? csOffItem : csMainItem;
+    if (csThrowItem) {
+        if (held) csThrowTime = cs_minf(1.0f,csThrowTime+dt);
+        else {
+            float speed = csThrowTime < 0.22f ? 0.0f : csThrowTime*10.0f;
+            cs_release_item(csThrowItem == csOffItem,speed);
+        }
+        return;
+    }
+    if (swap) { cs_hold(csOffItem,csMainItem); return; }
+    if (cycle) { cs_slot_click(off,1,0); return; }
+    if (use) {
+        if (id) { csThrowItem = id; csThrowTime = 0.0f; }
+        else {
+            int pick = cs_pickup_near();
+            if (pick) {
+                csDropped[pick] = 0; --csLooseCount;
+                cs_hand_set(off,pick);
+            }
+        }
+        return;
+    }
+}
+
+#endif

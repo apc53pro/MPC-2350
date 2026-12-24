@@ -1,0 +1,488 @@
+#ifndef CS_CITY_RENDER_TCH
+#define CS_CITY_RENDER_TCH
+
+// World-space scenery for Port Alder. The road surface and markings are
+// coplanar ground paint. Everything standing on them uses the same clipped,
+// depth-tested triangles as the people and vehicles.
+#define CS_ASPHALT 0x514b48u
+#define CS_PAVING 0xa5aab0u
+#define CS_MARKING 0xbacbd1u
+#define CS_GOLD 0x58b7ebu
+#define CS_IRON 0x3c3228u
+
+uint cs_city_mix(uint a, uint b, int t) {
+    uint u = (uint)(256-t), v = (uint)t;
+    uint rb = ((a&0xff00ffu)*u+(b&0xff00ffu)*v)>>8;
+    uint g = ((a&0xff00u)*u+(b&0xff00u)*v)>>8;
+    return (rb&0xff00ffu) | (g&0xff00u);
+}
+
+int cs_city_visible(float x, float y, float z, float radius) {
+    float p[3];
+    p[0]=x; p[1]=y; p[2]=z;
+    return cs_sphere_visible(p,radius);
+}
+
+float cs_city_range(float x, float z) {
+    float dx=x-csCamPos[0], dz=z-csCamPos[2];
+    return sqrtf(dx*dx+dz*dz);
+}
+
+void cs_city_quad(uint colour) {
+    cs_triangle(0,1,2,colour,CS_3D_FLAGS);
+    cs_triangle(0,2,3,colour,CS_3D_FLAGS);
+}
+
+// Vertical panel normal to X or Z. u runs across the face in world units.
+int cs_panel(int axis, float plane, float left, float right, float low, float high, uint colour) {
+    int u = 2-axis;
+    float p[3];
+    ++csStamp;
+    p[axis]=plane; p[u]=left; p[1]=low; cs_vertex(0,p);
+    p[u]=right; cs_vertex(1,p);
+    p[1]=high; cs_vertex(2,p);
+    p[u]=left; cs_vertex(3,p);
+    if (csVcode[0] & csVcode[1] & csVcode[2] & csVcode[3]) return 0;
+    cs_city_quad(colour);
+    return 1;
+}
+
+void cs_flat(float x, float z, float rx, float rz, float y, uint colour) {
+    float p[3];
+    ++csStamp;
+    p[0]=x-rx; p[1]=y; p[2]=z-rz; cs_vertex(0,p);
+    p[0]=x+rx; cs_vertex(1,p);
+    p[2]=z+rz; cs_vertex(2,p);
+    p[0]=x-rx; cs_vertex(3,p);
+    cs_city_quad(colour);
+}
+
+// Small architectural trim, from the front, side and underside if visible.
+void cs_detail_box(float x, float z, float rx, float rz, float lo, float hi, uint colour) {
+    if (csCamPos[0] < x-rx) cs_panel(0,x-rx,z-rz,z+rz,lo,hi,cs_city_mix(colour,CS_IRON,62));
+    if (csCamPos[0] > x+rx) cs_panel(0,x+rx,z-rz,z+rz,lo,hi,colour);
+    if (csCamPos[2] < z-rz) cs_panel(2,z-rz,x-rx,x+rx,lo,hi,cs_city_mix(colour,CS_IRON,88));
+    if (csCamPos[2] > z+rz) cs_panel(2,z+rz,x-rx,x+rx,lo,hi,cs_city_mix(colour,CS_IRON,31));
+    if (csCamPos[1] > hi) cs_flat(x,z,rx,rz,hi,cs_city_mix(colour,0xfffaffu,30));
+    if (csCamPos[1] < lo) cs_flat(x,z,rx,rz,lo,cs_city_mix(colour,CS_IRON,130));
+}
+
+// One 52 m stretch of a street between consecutive intersections.
+void cs_street_paint(int across, float x, float z, float u, float v, float width, float length, uint colour) {
+    if (across) cs_paint(x+v,z+u,length,width,0,colour);
+    else cs_paint(x+u,z+v,width,length,0,colour);
+}
+
+void cs_street(int across, float x, float z) {
+    float d = cs_city_range(x,z);
+    if (d > 110 || !cs_city_visible(x,0,z,21)) return;
+    cs_street_paint(across,x,z,-0.085f,-15,0.17f,30,CS_GOLD);
+    if (d > 66) return;
+    for (int k = -1; k <= 1; k += 2) {
+        cs_street_paint(across,x,z,4.05f*k,-15,0.10f,30,CS_MARKING);
+        if (d > 44) continue;
+        // Curbside parking bays, stop bars and zebra crossings.
+        for (int j = -2; j <= 2; ++j)
+            cs_street_paint(across,x,z,k > 0 ? 4.1f : -6.7f,j*6.0f,2.6f,0.09f,CS_MARKING);
+        cs_street_paint(across,x,z,k > 0 ? 0.1f : -4.05f,14.8f*k,3.95f,0.35f,0xd3dfdfu);
+        float end = k > 0 ? 16.0f : -18.4f;
+        for (int j = -4; j <= 4; ++j)
+            cs_street_paint(across,x,z,1.48f*j-0.37f,end,0.74f,2.4f,0xd1d9dbu);
+    }
+}
+
+#include "cs_city_visibility.tch"
+#include "cs_valley_render.tch"
+
+void cs_city_streets() {
+    float zero[3] = {0,0,0};
+    // Rays that reach the ground inside the asphalt square never show
+    // the plain or the baseplate. A corner ray is at most 1.33 units
+    // long per unit of view depth. Allow for camera roll and rounding.
+    float radius=CS_EDGE-cs_maxf(cs_absf(csCamPos[0]),cs_absf(csCamPos[2]));
+    int clip=radius>4 && csCamPos[1]>CS_NEAR && csCamUp[1]>0.1f;
+    if (clip) {
+        float slope=csCamFwd[1]+0.70f*cs_absf(csCamRight[1])+1.35f*csCamPos[1]/radius;
+        int bottom=(int)cs_clampf(244+CS_FOCAL*slope/csCamUp[1],0,480);
+        gpu_draw_set_clip(0,0,640,bottom);
+    }
+    cs_draw_ground();
+    cs_set_object(0,zero);
+    // The street grid meets the four pass roads on level ground.
+    cs_paint(-CS_PLAIN,-CS_PLAIN,2*CS_PLAIN,2*CS_PLAIN,0,0x65958bu);
+    if (clip) gpu_draw_reset_clip();
+    cs_paint(-CS_EDGE,-CS_EDGE,2*CS_EDGE,2*CS_EDGE,0,CS_ASPHALT);
+    for (int side=-1; side<=1; side+=2) {
+        float start=side>0 ? CS_EDGE : -CS_PLAIN;
+        float run=CS_PLAIN-CS_EDGE;
+        for (int axis=0; axis<2; ++axis) {
+            cs_street_paint(axis,0,0,-6,start,12,run,CS_ASPHALT);
+            cs_street_paint(axis,0,0,-0.11f,start,0.22f,run,CS_GOLD);
+            cs_street_paint(axis,0,0,-5.59f,start,0.18f,run,CS_MARKING);
+            cs_street_paint(axis,0,0,5.41f,start,0.18f,run,CS_MARKING);
+        }
+    }
+    for (int b = 0; b < CS_BLOCKS; ++b) {
+        float x = cs_block_centre(b%6), z = cs_block_centre(b/6);
+        float d = cs_city_range(x,z);
+        if (d > 136 || !cs_city_visible(x,0,z,28)) continue;
+        cs_paint(x-19,z-19,38,38,0,0xd0d3d2u);
+        cs_paint(x-18.68f,z-18.68f,37.36f,37.36f,0,CS_PAVING);
+        if (csDistrict[b] == CS_PARK) {
+            for (int i = 0; i < 2; ++i)
+                for (int j = 0; j < 2; ++j)
+                    cs_paint(x-16+i*18,z-16+j*18,14,14,0,0x578b74u);
+        }
+        if (csDistrict[b] == CS_GARAGE) {
+            cs_paint(x-5,z-19,10,38,0,CS_ASPHALT);
+            cs_paint(x-0.10f,z-18,0.20f,36,0,CS_GOLD);
+        }
+        if (d > 58) continue;
+        for (int w = csCityFirst[b]; csGfxShadows && w < csCityFirst[b+1]; ++w) {
+            struct CsBuilding *building=&csBuilding[b];
+            if (building->kind && w==building->first) {
+                cs_paint(building->x-building->rx-2,building->z-building->rz-2,
+                         2*building->rx+2,2*building->rz+2,0,0x7b736eu);
+                w=building->end-1;
+                continue;
+            }
+            const float *c = &csWallCentre[w*3], *h = &csWallHalf[w*3];
+            int type = csCityKind[w];
+            if (type == CS_TRUNK) {
+                cs_paint(c[0]-2.5f,c[2]-3.2f,3.15f,2.9f,-0.6f,0x656961u);
+            } else if (type <= CS_WAREHOUSE || type == CS_FREIGHT) {
+                // Contact shadow, capped at the edge of the pavement.
+                float x0 = cs_maxf(x-18.7f,c[0]-h[0]-3.1f);
+                float z0 = cs_maxf(z-18.7f,c[2]-h[2]-3.5f);
+                cs_paint(x0,z0,c[0]+h[0]-x0,c[2]+h[2]-z0,0,0x7b736eu);
+            }
+        }
+        if (csDistrict[b] == CS_BANK) {
+            cs_paint(x-11,z-10,22,18,0,0x909eabu);
+            cs_paint(x-3,z-13,6,12,0,0x303588u);
+            cs_paint(x-2.9f,z-12.9f,5.8f,11.8f,0,0x403fafu);
+        }
+        if (csDistrict[b] == CS_GARAGE) {
+            cs_paint(x-5,z-14,10,28,0,0x36302eu);
+            for (int i=-1; i<=1; i+=2)
+                cs_paint(x+i*4.65f,z-14,0.12f,28,0,CS_GOLD);
+        }
+    }
+    for (int i = 0; i <= 6; ++i) {
+        float u = CS_STREET*(i-3);
+        for (int j = 0; j < 6; ++j) {
+            float v = cs_block_centre(j);
+            cs_street(0,u,v);
+            cs_street(1,v,u);
+        }
+    }
+}
+
+// Sign lettering is a handful of solid strokes cut from the game's own
+// glyphs. Restrict it to the nearest storefronts, where it can be read.
+void cs_city_sign(int axis, int side, float plane, float mid, float y, float step, const char *name) {
+    int length = 0;
+    while (name[length]) ++length;
+    float dir = (axis == 0 ? side : -side)*step;
+    float left = mid - (float)(length*6-1)*dir*0.5f;
+    for (int k = 0; k < length; ++k) {
+        const uint *g = cs_glyph((int)name[k]);
+        for (int j = 0; j < 7; ++j) {
+            int from = -1;
+            for (int i = 0; i <= 5; ++i) {
+                int bit = j*5+i;
+                if (i < 5 && (g[bit/32] & (0x80000000u >> (bit&31)))) {
+                    if (from < 0) from = i;
+                } else if (from >= 0) {
+                    float bottom = y+(6-j)*step;
+                    cs_panel(axis,plane,left+(k*6+from)*dir,left+(k*6+i)*dir,bottom,bottom+step,0xcff6ffu);
+                    from = -1;
+                }
+            }
+        }
+    }
+}
+
+void cs_garage_detail(float x, float z, int workshop) {
+    if (cs_city_range(x,z) > 54 || !cs_city_visible(x,2,z,16)) return;
+    for (int k=-1; k<=1; k+=2) {
+        if (!workshop || k<0) cs_panel(0,x+4.93f*k,z-14,z+14,0.9f,1.6f,CS_GOLD);
+        else cs_panel(0,x+4.93f,z-14,z+14,0.38f,0.58f,CS_GOLD);
+        cs_panel(0,x+0.47f*k,z-9,z+9,0.54f,4.8f,0x55483bu);
+        for (int j=-1; j<=1; ++j) {
+            cs_flat(x+2.7f*k,z+9*j,1.4f,0.23f,4.74f,0xc7f6ffu);
+            cs_panel(0,x+0.52f*k,z+j*7-0.40f,z+j*7+0.4f,0.54f,4.8f,CS_GOLD);
+        }
+        float face = z+14.06f*k;
+        for (int j=-1; j<=1; j+=2) {
+            if (workshop && j>0) continue;
+            cs_panel(2,face,x+10*j-4,x+10*j+4,0.1f,3.9f,CS_IRON);
+            cs_panel(2,face+k*0.06f,x+10*j-3.85f,x+10*j+3.85f,0.1f,3.75f,0x655d55u);
+            cs_panel(2,face+k*0.09f,x+10*j-3.85f,x+10*j+3.85f,2.5f,2.68f,CS_GOLD);
+        }
+    }
+}
+
+// Horizontal window ribbons, pilasters, storefronts and recessed glazing.
+// Only outward-facing sides reach here. Distance is to the closest point
+// on this face, so a long wall keeps detail as the player walks along it.
+void cs_front(int kind, int axis, int side, float plane, float mid, float radius,
+              float low, float high, uint paint, float distance, int haze) {
+    uint wall = cs_city_mix(paint,CS_IRON,side > 0 ? (axis ? 0 : 25) : (axis ? 80 : 53));
+    uint mist = 0xd1c3b0u;
+    wall = cs_city_mix(wall,mist,haze);
+    float a = mid-radius, b = mid+radius;
+    int visible = cs_panel(axis,plane,a,b,low,high,wall);
+    if (!visible && (distance > 35 || (kind != CS_SHOP && kind != CS_HOTEL && kind != CS_OFFICE))) return;
+    if (distance > 104 || kind == CS_TRIM || kind == CS_TILL ||
+        kind == CS_PIER || kind == CS_SIGNAL || kind == CS_TRUNK || kind == CS_LAMP) return;
+    float face = plane+side*0.055f;
+    if (kind == CS_FREIGHT) {
+        if (distance > 32) return;
+        uint seam = cs_city_mix(wall,CS_IRON,74);
+        for (float u = a+0.38f; u < b; u += 0.68f)
+            cs_panel(axis,face,u,u+0.11f,0.16f,high-0.16f,seam);
+        if (high > 4) cs_panel(axis,face,a,b,2.6f,2.8f,CS_IRON);
+        return;
+    }
+    if (kind == CS_GARAGE) {
+        cs_panel(axis,face,a,b,low,low+0.44f,CS_GOLD);
+        if (axis == 2 && distance < 36) {
+            cs_panel(axis,face,mid-5,mid+5,low+0.55f,high-0.35f,0x4a3a31u);
+            cs_city_sign(axis,side,plane+side*0.09f,mid,low+1,0.18f,"PARK");
+        }
+        return;
+    }
+    if (kind == CS_WAREHOUSE) {
+        cs_panel(axis,face,a,b,high-0.55f,high,0x686052u);
+        if (distance > 72) return;
+        cs_panel(axis,face,a+1,b-1,high-2.8f,high-1.0f,0x685647u);
+        if (distance < 45) {
+            for (int k = -1; k < 2; ++k) {
+                float u = mid+k*radius*0.62f;
+                cs_panel(axis,face,u-2.8f,u+2.8f,0,4.7f,0x6c6965u);
+                cs_panel(axis,face,u-2.9f,u+2.9f,4.7f,5.1f,CS_GOLD);
+                if (distance < 24)
+                    for (int j = 1; j < 5; ++j) cs_panel(axis,plane+side*0.09f,u-2.8f,u+2.8f,j*0.9f,j*0.9f+0.08f,CS_IRON);
+            }
+        }
+        return;
+    }
+    int glass = kind == CS_OFFICE;
+    uint tint = glass ? 0xba9660u : kind == CS_FLATS ? 0x655242u : 0x806447u;
+    uint pane = cs_city_mix(cs_city_mix(tint,CS_IRON,side > 0 ? 10 : 85),mist,haze);
+    uint band = cs_city_mix(wall,CS_IRON,80);
+    float y = kind == CS_BANK ? 8.6f : 4.5f;
+    float pitch = distance > 65 ? 7.8f : 3.9f;
+    float inset = glass ? 0.38f : 1.1f;
+    if (high > 7) {
+        for (int row = 0; y < high-1.2f; ++row) {
+            float top = cs_minf(high-0.95f,y+pitch*(glass ? 0.79f : 0.54f));
+            uint shade = row%3 == 1 ? cs_city_mix(pane,0xe7d5bfu,27) : pane;
+            cs_panel(axis,face,a+inset,b-inset,y,top,shade);
+            y += pitch;
+        }
+    }
+    if (distance > 65) return;
+    cs_panel(axis,face,a,b,high-0.66f,high,band);
+    float base = kind == CS_BANK ? 8.2f : 4.1f;
+    if (distance < 55 && high > base+1) {
+        int count = (int)(radius*0.53f);
+        float width = glass ? 0.09f : kind == CS_HOTEL ? 0.5f : 0.34f;
+        for (int j = 1; j < count; ++j) {
+            float u = a + (2*radius*j)/count;
+            cs_panel(axis,plane+0.105f*side,u-width,u+width,base,high-0.7f,wall);
+        }
+    }
+    if (kind == CS_BANK) {
+        cs_panel(axis,face,a,b,low,low+0.38f,band);
+        cs_panel(axis,face,a,b,low+2.3f,low+2.6f,band);
+        if (axis == 2 && side < 0 && distance < 48) {
+            cs_panel(axis,face,mid-5.4f,mid+5.4f,low+0.38f,low+2.3f,0x52422fu);
+            cs_city_sign(axis,side,plane-0.12f,mid,low+0.64f,0.20f,"BANK");
+        }
+        return;
+    }
+    // Decorative storefronts on closed faces. The green doorways use
+    // cs_open_face so no painted panel can cover the actual opening.
+    float canopy = plane+0.90f*side;
+    cs_panel(axis,face,a+0.55f,b-0.55f,0.32f,3.15f,0x55412fu);
+    uint accent = kind == CS_SHOP ? (paint == 0x9cadccu ? 0x497234u : 0x3956cdu) :
+                  kind == CS_HOTEL ? 0x374e95u : glass ? 0x765841u : 0x414852u;
+    cs_panel(axis,face,a,b,3.16f,3.88f,accent);
+    if (distance > 35) return;
+    for (float u = a+2; u < b-0.7f; u += 3.1f)
+        cs_panel(axis,plane+side*0.095f,u,u+0.19f,0.32f,3.14f,wall);
+    cs_panel(axis,plane+side*0.125f,mid-1.3f,mid+1.3f,0,2.85f,band);
+    for (int i = -1; i <= 1; i += 2)
+        cs_panel(axis,plane+side*0.15f,mid+i*0.09f,mid+i*1.1f,0.21f,2.60f,0x81634bu);
+    if (kind == CS_FLATS) return;
+    if (axis == 0) cs_detail_box(canopy,mid,0.90f,5,3,3.89f,accent);
+    else cs_detail_box(mid,canopy,5,0.90f,3,3.89f,accent);
+    if (distance > 25 || cs_absf(csCamPos[2-axis]-mid) > radius+3) return;
+    if (glass) {
+        for (int k = 0; k < 3; ++k)
+            cs_panel(axis,plane+1.83f*side,mid-0.6f+k*0.46f,mid-0.28f+k*0.46f,
+                     3.12f,3.46f+k*0.15f,CS_GOLD);
+    } else {
+        const char *name = kind == CS_HOTEL ? "HOTEL" : paint == 0x9cadccu ? "CAFE" : "MART";
+        cs_city_sign(axis,side,plane+1.84f*side,mid,3.105f,0.095f,name);
+    }
+}
+
+// Faceted spreading crown, made from two offset rings and a low peak.
+void cs_crown(float x, float z, uint leaf, float d) {
+    float p[3];
+    ++csStamp;
+    for (int i = 0; i < 8; ++i) {
+        float u = csRing[2*i], v = csRing[2*i+1];
+        p[0]=x+u*2.25f; p[1]=3.65f+0.2f*(i&1); p[2]=z+v*2.25f; cs_vertex(i,p);
+        if (d < 47) {
+            p[0]=x+u*1.64f+0.18f; p[1]=5.42f; p[2]=z+v*1.64f; cs_vertex(i+8,p);
+        }
+    }
+    p[0]=x; p[2]=z; p[1]=2.4f; cs_vertex(16,p);
+    p[0]=x+0.24f; p[1]=6.24f; cs_vertex(17,p);
+    uint dark = cs_city_mix(leaf,0x252c18u,99);
+    uint light = cs_city_mix(leaf,0x91c9e6u,75);
+    int step = d < 47 ? 1 : 2;
+    for (int i=0; i<8; i+=step) {
+        int j=(i+step)&7;
+        uint col = i < 3 ? leaf : i < 6 ? dark : cs_city_mix(leaf,dark,130);
+        cs_triangle(i,j,16,dark,CS_3D_FLAGS);
+        if (step == 1) {
+            float dx = csCamPos[0]-x, dz = csCamPos[2]-z;
+            if (dx*(csRing[2*i]+csRing[2*j])+dz*(csRing[2*i+1]+csRing[2*j+1]) > -1.0f) {
+                cs_triangle(i,j,j+8,col,CS_3D_FLAGS);
+                cs_triangle(i,j+8,i+8,col,CS_3D_FLAGS);
+            }
+            cs_triangle(i+8,j+8,17,i < 4 ? light : leaf,CS_3D_FLAGS);
+        } else cs_triangle(i,j,17,col,CS_3D_FLAGS);
+    }
+}
+
+void cs_furniture(int kind, float x, float z, uint paint, float d) {
+    if (kind == CS_TRUNK) {
+        cs_detail_box(x,z,0.21f,0.21f,0,3.4f,0x364964u);
+        cs_crown(x,z,paint,d);
+    } else if (kind == CS_LAMP) {
+        cs_detail_box(x,z,0.13f,0.13f,0,5.7f,CS_IRON);
+        cs_detail_box(x+1.20f,z,1.38f,0.12f,5.52f,5.74f,CS_IRON);
+        cs_detail_box(x+2.28f,z,0.58f,0.31f,5.30f,5.60f,0xa4e4ffu);
+    } else {
+        cs_detail_box(x,z,0.16f,0.16f,0,4.6f,0x48505bu);
+        cs_detail_box(x,z,0.40f,0.40f,2.95f,4.85f,CS_IRON);
+        if (d > 45) return;
+        for (int axis=0; axis<=2; axis+=2) {
+            float u = axis ? x : z, plane = axis ? z : x;
+            float face = plane+(csCamPos[axis] < plane ? -0.42f : 0.42f);
+            for (int k=0; k<3; ++k) {
+                uint bulb = k != axis ? 0x221b16u : axis ? 0x414bfdu : 0x94fa52u;
+                cs_panel(axis,face,u-0.20f,u+0.20f,3.14f+k*0.56f,3.54f+k*0.56f,bulb);
+            }
+        }
+    }
+}
+
+void cs_city_object(int w) {
+    const float *c = &csWallCentre[w*3], *h = &csWallHalf[w*3];
+    int kind = csCityKind[w];
+    float d = cs_city_range(c[0],c[2]);
+    uint paint = csWallColour[w];
+    if (kind == CS_TRUNK || kind == CS_SIGNAL || kind == CS_LAMP) {
+        if (d < (kind == CS_TRUNK ? 85 : 62) && cs_city_visible(c[0],3,c[2],4.5f) &&
+            !cs_hidden(c[0],c[2],3,3,0,6.3f))
+            cs_furniture(kind,c[0],c[2],paint,d);
+        return;
+    }
+    if (!cs_sphere_visible(c,csWallRadius[w])) return;
+    float lo = c[1]-h[1], hi = c[1]+h[1];
+    if (cs_hidden(c[0],c[2],h[0]+2,h[2]+2,lo,hi)) return;
+    int haze = (int)cs_clampf((d-29)*1.24f,0,194);
+    for (int axis=0; axis<=2; axis+=2) {
+        float delta = csCamPos[axis]-c[axis];
+        if (cs_absf(delta) <= h[axis]) continue;
+        int side = delta < 0 ? -1 : 1;
+        float plane = c[axis]+side*h[axis];
+        int u = 2-axis;
+        float dx = cs_absf(delta)-h[axis];
+        float dz = cs_maxf(0,cs_absf(csCamPos[u]-c[u])-h[u]);
+        float dist = sqrtf(dx*dx+dz*dz);
+        cs_front(kind,axis,side,plane,c[u],h[u],lo,hi,paint,dist,haze);
+    }
+    if (csCamPos[1] > hi) cs_flat(c[0],c[2],h[0],h[2],hi,cs_city_mix(paint,0xe8e4dcu,45));
+    if (lo > 0 && csCamPos[1] < lo) cs_flat(c[0],c[2],h[0],h[2],lo,cs_city_mix(paint,CS_IRON,113));
+}
+
+#include "cs_building_render.tch"
+
+// Keep the actual downtown silhouette on the drive back. At long range
+// each building costs at most three faces. Omit street and roof furniture.
+void cs_skyline(int b, float d) {
+    if (d>2150) return;
+    float dx=cs_block_centre(b%6)-csCamPos[0], dz=cs_block_centre(b/6)-csCamPos[2];
+    if (dx*csCamFwd[0]+dz*csCamFwd[2]-csCamPos[1]*csCamFwd[1]<-45) return;
+    int haze=(int)cs_clampf(62+d*0.086f,0,243);
+    struct CsBuilding *a=&csBuilding[b];
+    for (int w=csCityFirst[b]; w<csCityFirst[b+1]; ++w) {
+        if (a->kind && w==a->first) {
+            cs_detail_box(a->x,a->z,a->rx,a->rz,0,a->top,cs_city_mix(a->tint,0xeaceadu,haze));
+            w=a->end-1;
+        } else if (csCityKind[w]<=CS_WAREHOUSE) {
+            const float *c=&csWallCentre[3*w], *h=&csWallHalf[3*w];
+            cs_detail_box(c[0],c[2],h[0],h[2],0,c[1]+h[1],cs_city_mix(csWallColour[w],0xeaceadu,haze));
+        }
+    }
+}
+
+void cs_pines() {
+    for (int road=0; road<4; ++road) {
+        float mid=csCamPos[road<2 ? 2 : 0]*(road&1 ? -1 : 1);
+        if (mid<CS_GROVE_START-215 || cs_absf(csCamPos[road<2 ? 0 : 2])>280) continue;
+        int start=cs_grove_first(road,mid-215), end=cs_grove_first(road,mid+215+CS_GROVE_STEP);
+        for (int w=start; w<end && w<csWallCount; ++w) {
+            const float *c=&csWallCentre[3*w];
+            float h=csWallHalf[3*w+1], y=c[1]-h, x=c[0], z=c[2];
+            if (!cs_sphere_visible(c,h*2)) continue;
+            float dist=cs_city_range(x,z);
+            uint col=cs_city_mix(csWallColour[w],0xeaceadu,(int)cs_clampf(dist*0.55f,0,137));
+            if (dist<75) cs_detail_box(x,z,0.24f,0.24f,y,y+1.4f*h,0x334761u);
+            float p[3];
+            ++csStamp;
+            for (int i=0; i<4; ++i) {
+                p[0]=x+csRing[4*i]*h*0.61f;
+                p[1]=y+(dist<75 ? 0.36f*h : -0.09f);
+                p[2]=z+csRing[4*i+1]*h*0.61f;
+                cs_vertex(i,p);
+            }
+            p[0]=x; p[1]=y+2.78f*h; p[2]=z; cs_vertex(4,p);
+            for (int i=0; i<4; ++i) cs_triangle(i,(i+1)&3,4,i<2 ? col : cs_city_mix(col,CS_IRON,58),CS_3D_FLAGS);
+        }
+    }
+}
+
+void cs_city_draw() {
+    cs_view_planes();
+    cs_find_cover();
+    cs_valley_draw();
+    cs_pines();
+    int outside=cs_absf(csCamPos[0])>134 || cs_absf(csCamPos[2])>134;
+    for (int b=0; b<CS_BLOCKS; ++b) {
+        float x = cs_block_centre(b%6), z = cs_block_centre(b/6);
+        if (outside) {
+            float d=cs_city_range(x,z);
+            if (d>csGfxDrawDistance) { cs_skyline(b,d); continue; }
+        }
+        float h = csDistrict[b] == CS_OFFICE ? 35.0f : 18.0f;
+        if (!cs_city_visible(x,h,z,h+17)) continue;
+        struct CsBuilding *a=&csBuilding[b];
+        for (int w=csCityFirst[b]; w<csCityFirst[b+1]; ++w) {
+            if (a->kind && w==a->first) {
+                cs_building_draw(a);
+                w=a->end-1;
+            } else cs_city_object(w);
+        }
+        if (csDistrict[b] == CS_GARAGE) cs_garage_detail(x,z,a->kind);
+    }
+}
+#endif

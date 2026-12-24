@@ -22,7 +22,7 @@ STATE_OFFSET = 92          # MCResidentChunk.state
 
 p = argparse.ArgumentParser()
 p.add_argument('image'); p.add_argument('map'); p.add_argument('--root', required=True)
-p.add_argument('--fresh', action='store_true'); p.add_argument('--layout', default='new')
+p.add_argument('--fresh', action='store_true')
 p.add_argument('--creative', action='store_true', help='poke creative mode (instant breaking)')
 p.add_argument('--trace-dir', default='', help='write GPU traces before/after each step')
 p.add_argument('--options', help='options.txt to install')
@@ -35,7 +35,6 @@ root = Path(a.root)
 if a.fresh or not root.exists():
     if root.exists(): shutil.rmtree(root)
     (root/'MC10').mkdir(parents=True)
-    for f in (FW/'mc10_narm_build47_pipelined_frames/MC10').iterdir(): shutil.copy(f, root/'MC10'/f.name)
     shutil.copy(a.image, root/'MC10/mc10_narm.narm')
     shutil.copytree(FW/'MC10/saves', root/'MC10/saves')
 if a.options: shutil.copy(a.options, root/'MC10/options.txt')
@@ -50,7 +49,7 @@ wall = time.time()
 def chunk_base(i): return g.gaddr('mc_runtime_chunks') + i*CHUNK_BYTES
 def slot_of(x, z):
     cx, cz = x >> 4, z >> 4
-    for i in range(9):
+    for i in range(12):  # MC_RUNTIME_CHUNKS
         b = chunk_base(i)
         state = struct.unpack('<i', bytes(g.uc.mem_read(b+STATE_OFFSET, 4)))[0]
         px, pz = struct.unpack('<ii', bytes(g.uc.mem_read(b+20, 8)))
@@ -102,7 +101,7 @@ def on_frame(g_):
         st['frames'] += 1
     if st['frames'] < 3 or busy(): return
     st['wait'] -= 1
-    if st['wait'] > 0: return
+    if st['wait'] > 0 or g.rd('mc_edit_attack_presses') or g.rd('mc_edit_use_presses'): return  # clicks wait for a game tick
     step = st['step']
     base = g.gaddr('mc_runtime_player')
     bx, by, bz = struct.unpack('<3i', bytes(g.uc.mem_read(base + BLOCK_OFFSET, 12)))

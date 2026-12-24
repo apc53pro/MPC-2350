@@ -7,6 +7,8 @@ from pathlib import Path
 import argparse,ctypes as C,hashlib,json,math,random,struct,subprocess,sys,time
 GAME=Path('C:/Users/enzob/OneDrive/Documentos/RP2350_GP_Computer/Firmware/resource_development/programs/mc10_narm')
 HERE=Path(__file__).resolve().parent
+sys.path.insert(0,str(Path(__file__).resolve().parents[4]/'Compiler_For_NARM'/'tools'))
+import narm_image
 sys.path.insert(0,'C:/Users/enzob/Documents/Codex/2026-10-13/co/work/arm_tools')
 def f32(v):return struct.unpack('<f',struct.pack('<f',v))[0]
 def fbits(v):return struct.unpack('<I',struct.pack('<f',v))[0]
@@ -21,17 +23,10 @@ class Probe:
   self.regs=UC_ARM_REG_R0,UC_ARM_REG_R9,UC_ARM_REG_R10,UC_ARM_REG_SP,UC_ARM_REG_LR,UC_ARM_REG_PC,UC_ARM_REG_FPEXC
   raw=path.read_bytes();u32=lambda o:struct.unpack_from('<I',raw,o)[0];align=lambda n,a:(n+a-1)&~(a-1)
   self.text,self.arena,self.context,self.stack,self.stop=0x100000,0x2000000,0x3000000,0x4000000,0x3001000
-  uc=self.uc=Uc(UC_ARCH_ARM,UC_MODE_THUMB);self.entry=self.text+u32(0x18)
-  uc.mem_map(self.text,align(max(u32(0x20),4096),4096));uc.mem_map(self.arena,0x800000)
+  uc=self.uc=Uc(UC_ARCH_ARM,UC_MODE_THUMB)
+  uc.mem_map(self.arena,0x800000)
   uc.mem_map(self.context,0x2000);uc.mem_map(self.stack,0x10000)
-  uc.mem_write(self.text,raw[u32(0x1c):u32(0x1c)+u32(0x20)]);size=u32(0x2c);data=align(size,u32(0x3c))
-  if size:uc.mem_write(self.arena,raw[u32(0x28):u32(0x28)+size])
-  if u32(0x38):uc.mem_write(self.arena+data,raw[u32(0x34):u32(0x34)+u32(0x38)])
-  for i in range(u32(0x54)):
-   patch,target,kind,_=struct.unpack_from('<IIHH',raw,u32(0x50)+12*i)
-   if not kind:continue
-   value=self.arena+target if kind==1 else (self.text+target)|(kind==3)if kind in(2,3)else self.context
-   uc.mem_write(self.arena+patch,struct.pack('<I',value))
+  self.entry=narm_image.load_unicorn(uc,raw,text=self.text,data=self.arena).entry&~1
   invoke=self.context+0x1200;video=self.context+0x1300;self.math_calls=0;self.blit_calls=0
   for at in (self.stop,invoke,video):uc.mem_write(at,b'\x70\x47')
   uc.mem_write(self.stack,b'\x5a'*64)

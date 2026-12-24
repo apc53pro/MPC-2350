@@ -3,9 +3,12 @@ import argparse
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import tempfile
 
 ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(Path(__file__).resolve().parents[4]/'Compiler_For_NARM'/'tools'))
+import narm_image
 
 
 def execute(path,result,interface=True):
@@ -17,17 +20,9 @@ def execute(path,result,interface=True):
     align=lambda n,a:(n+a-1)&~(a-1)
     text,arena,context,stack,stop,submit=0x100000,0x2000000,0x3000000,0x4000000,0x3001000,0x3001100
     uc=Uc(UC_ARCH_ARM,UC_MODE_THUMB)
-    uc.mem_map(text,align(max(u32(0x20),4096),4096));uc.mem_map(arena,0x800000)
+    uc.mem_map(arena,0x800000)
     uc.mem_map(context,0x2000);uc.mem_map(stack,0x10000)
-    uc.mem_write(text,image[u32(0x1c):u32(0x1c)+u32(0x20)])
-    robytes=u32(0x2c);dataoff=align(robytes,u32(0x3c))
-    if robytes:uc.mem_write(arena,image[u32(0x28):u32(0x28)+robytes])
-    if u32(0x38):uc.mem_write(arena+dataoff,image[u32(0x34):u32(0x34)+u32(0x38)])
-    for i in range(u32(0x54)):
-        patch,target,kind,_=struct.unpack_from('<IIHH',image,u32(0x50)+i*12)
-        if not kind:continue
-        value=arena+target if kind==1 else (text+target)|(kind==3) if kind in (2,3) else context
-        uc.mem_write(arena+patch,struct.pack('<I',value))
+    loaded=narm_image.load_unicorn(uc,image,text=text,data=arena)
     uc.mem_write(stop,b'\x70\x47');uc.mem_write(submit,b'\x70\x47')
     if interface:
         uc.mem_write(context+56,struct.pack('<I',context+0x100))
@@ -45,7 +40,7 @@ def execute(path,result,interface=True):
         cpu.reg_write(UC_ARM_REG_R0,result&0xffffffff)
         cpu.reg_write(UC_ARM_REG_PC,cpu.reg_read(UC_ARM_REG_LR))
     uc.hook_add(UC_HOOK_CODE,hook)
-    uc.emu_start((text+u32(0x18))|1,stop,count=2000000)
+    uc.emu_start(loaded.entry,stop,count=2000000)
     assert uc.reg_read(UC_ARM_REG_PC)==stop
     assert len(calls)==int(interface)
     assert uc.reg_read(UC_ARM_REG_R0)==(result if interface else -1)&0xffffffff

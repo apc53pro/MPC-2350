@@ -16,7 +16,6 @@ p.add_argument('--yaw-step', type=float, default=0.0, help='turn while measuring
 p.add_argument('--out', default='play')
 p.add_argument('--trace', help='write GPU command trace of profiled frames')
 p.add_argument('--fresh', action='store_true')
-p.add_argument('--layout', default='new')
 p.add_argument('--walk', type=float, default=0, help='hold W this many simulated seconds after gameplay; time and profile chunk streaming')
 p.add_argument('--profile-load', action='store_true', help='profile from world select to the first gameplay frame, then stop')
 p.add_argument('--f3', action='store_true', help='turn the F3 profiler overlay on before measuring')
@@ -27,6 +26,13 @@ p.add_argument('--crossings', type=int, default=1, help='chunk streams to comple
 p.add_argument('--dump-cache', default='', help='prefix: dump surface cache arrays after each stream')
 p.add_argument('--dump-prof', default='', help='write the raw per-block instruction profile (JSON: address -> count)')
 p.add_argument('--watch', default='', help='comma-separated functions: count calls by caller during profiled frames')
+p.add_argument('--time', type=int, help='time of day in ticks, set at the first gameplay frame (18000 is midnight)')
+p.add_argument('--yaw', type=float, help='view yaw in degrees at the first gameplay frame')
+p.add_argument('--pitch', type=float, default=None, help='set the view pitch in degrees at the first gameplay frame (90 = straight down)')
+p.add_argument('--after', action='store_true', help='with --walk: after the last crossing, stop walking, apply --pitch and profile --frames gameplay frames')
+p.add_argument('--start-shift', type=float, default=0, help='with --walk --teleport: first move the player this many blocks in +x (new, generated terrain)')
+p.add_argument('--camera', type=int, default=0, help='press F5 this many times at the first gameplay frame (1 back view, 2 front view)')
+p.add_argument('--hold', type=int, default=0, help='put one item of this id in the selected hotbar slot at the first gameplay frame')
 p.add_argument('--fixed-clock', action='store_true', help='time advances 30 ms per present plus sleeps/yields only (instruction-independent: traces of two builds align)')
 a = p.parse_args()
 
@@ -34,13 +40,13 @@ root = Path(a.root)
 if a.fresh or not root.exists():
     if root.exists(): shutil.rmtree(root)
     (root/'MC10').mkdir(parents=True)
-    for f in (FW/'mc10_narm_build47_pipelined_frames/MC10').iterdir(): shutil.copy(f, root/'MC10'/f.name)
     shutil.copy(a.image, root/'MC10/mc10_narm.narm')
     shutil.copytree(FW/'MC10/saves', root/'MC10/saves')
 if a.options: shutil.copy(a.options, root/'MC10/options.txt')
 
 if a.fixed_clock: a.cpi_text = a.cpi_fast = 0.0
 g = Game(a)
+if a.fixed_clock: g.fixed_pass_us = 30000
 watch = collections.Counter()
 if a.watch:
     from unicorn import UC_HOOK_CODE
@@ -83,6 +89,10 @@ def on_tick(g):
                 Path(f'{a.dump_cache}_{n}.json').write_text(json.dumps(out))
             if n >= a.crossings:
                 for (cmd, caller), v in (g.file_log or {}).items(): print('FILES', cmd, caller, v, flush=True)
+                if a.after:
+                    st['walking'] = 0; g.keys.append((0x1a, 2))
+                    if a.pitch is not None: g.uc.mem_write(g.gaddr('mc_player') + 28, struct.pack('<f', a.pitch))
+                    st['settle'] = 3; st['s'] = 4; g.prof = collections.Counter(); return
                 g.uc.emu_stop(); return
             st['stream_t0'] = None; g.prof = collections.Counter(); st['post_prof'] = 1; st['post_c0'] = g.cycles; st['tp_wait'] = 3; return
         if t > st['walk_end']:
@@ -113,16 +123,19 @@ def shift_player(g, dx, dz):
         g.uc.mem_write(base + slot*8, struct.pack('<d', v + d))
 
 def on_frame(g):
-    if a.fixed_clock: g.cycles += 375*30000
     f = g.frames[-1]
     st = stage
     if st.get('post_prof'):
         st['post_prof'] = 0
         print(f"FIRST FRAME after crossing {st['crossed']}: {(g.cycles - st['post_c0'])/375000:.1f} ms after the stream", flush=True)
         print(g.report(g.prof, 25, out=a.out + f"_post{st['crossed']}.txt"), flush=True); g.prof = None
-    if st.get('walking') and st.get('stream_t0') is None and st.get('crossed'):
+    if st.get('walking') and st.get('stream_t0') is None and (st.get('crossed') or a.f3):
         ms = (f.get('instr_text', 0)*a.cpi_text + f.get('instr_fast', 0)*a.cpi_fast)/375000
-        print(f"AFTER crossing {st['crossed']}: frame {ms:.1f} ms CPU, {f.get('file_calls', 0)} SD calls", flush=True)
+        fp = struct.unpack('<3d', bytes(g.uc.mem_read(g.gaddr('mc_fp_values'), 24)))
+        print(f"AFTER crossing {st['crossed']}: frame {ms:.1f} ms CPU, {f.get('file_calls', 0)} SD calls, "
+              f"gpu tris {g.rd('mc_render_gpu_last_triangles', '<I')}, greedy {g.rd('mc_render_greedy_count')}, "
+              f"geometry {g.rd('mc_render_geometry_count')}, cull frame {g.rd('mc_render_cull_frame_allowed')}, "
+              f"pos {fp[0]:.1f} {fp[1]:.1f} {fp[2]:.1f}", flush=True)
     if a.teleport and st.get('walking') and st.get('stream_t0') is None:
         st['tp_wait'] = st.get('tp_wait', 0) - 1
         if st['tp_wait'] <= 0:
@@ -133,7 +146,23 @@ def on_frame(g):
     if st['s'] == 2:
         if g.rd('mc_render_cache_ready') and g.rd('mc_render_terrain_ready') and f.get('passes', 0):
             st['game_frames'] += 1
+            if a.fixed_clock and st['game_frames'] == 1:
+                # Same phase of the game clock in every build from here on.
+                g.free_yields = True; g.cycles = (g.cycles // 375000000 + 2) * 375000000
+                now = int(g.now_us() / 1000)
+                for name in ('mc_game_last_time', 'mc_game_last_look'): g.wr(name, now, '<I')
+                for name in ('mc_game_accumulator', 'mc_game_tick_backlog'): g.wr(name, 0)
             if a.f3 and st['game_frames'] == 1: g.keys.extend([(F3, 1), (F3, 2)])
+            if a.time is not None and st['game_frames'] == 1: g.set_time(a.time)
+            if a.yaw is not None and st['game_frames'] == 1:
+                g.uc.mem_write(g.gaddr('mc_player') + 24, struct.pack('<f', a.yaw))
+            if a.pitch is not None and st['game_frames'] == 1:
+                g.uc.mem_write(g.gaddr('mc_player') + 28, struct.pack('<f', a.pitch))
+            if a.camera and st['game_frames'] == 1: g.wr('mc_game_camera_toggle_pending', a.camera)
+            if a.hold and st['game_frames'] == 1:
+                # struct MCItemStack {id,count,damage,tag_offset,tag_bytes}
+                slot = g.gaddr('mc_inventory_slots') + 20 * g.rd('mc_inventory_selected')
+                g.uc.mem_write(slot, struct.pack('<5i', a.hold, 1, 0, 0, 0))
             if a.scenario and not st.get('scenario_done') and st['game_frames'] >= 2:
                 ESC, E, LEFT = 0x29, 0x08, 0x50
                 st['scenario_done'] = 1; st['s'] = 10; st['t_play'] = g.now_us()/1e6; st['end'] = 9.0
@@ -150,6 +179,7 @@ def on_frame(g):
                     if not a.teleport: g.keys.append((0x1a, 1))
                     if a.jump: g.keys.append((0x2c, 1))
                     st['tp_wait'] = 2
+                    if a.start_shift: shift_player(g, a.start_shift, 0.0); st['tp_wait'] = 1000000
                     st['walking'] = 1; st['walk_end'] = g.now_us()/1e6 + a.walk; g.prof = None
                     st['s'] = 99
                 if a.profile_load:
@@ -157,8 +187,14 @@ def on_frame(g):
                     print(g.report(g.prof, 60, out=a.out+'_load.txt'), flush=True)
                     for (cmd, caller), v in g.file_log.items(): print('FILES', cmd, caller, v, flush=True)
                     g.uc.emu_stop()
+    elif st['s'] == 4:
+        st['settle'] -= 1
+        if st['settle'] <= 0: st['s'] = 3
     elif st['s'] == 3:
         results.append(f)
+        for name in ('mc_render_gpu_last_triangles', 'mc_occ_culled', 'mc_render_greedy_count'):
+            try: f[name.replace('mc_render_', '').replace('mc_', '')] = g.rd(name, '<I')
+            except Exception: pass
         if len(results) >= a.frames:
             g.uc.emu_stop()
     if g.presents % 20 == 0:
@@ -182,4 +218,4 @@ if results:
     for (cmd, caller), v in (g.file_log or {}).items(): print('FILES', cmd, caller, v)
     Path(a.out+'_frames.json').write_text(json.dumps(results, indent=1))
     if a.dump_prof: Path(a.dump_prof).write_text(json.dumps({hex(k): v for k, v in g.prof.items()}))
-    if a.trace: Path(a.trace).write_bytes(g.trace)
+if a.trace: Path(a.trace).write_bytes(g.trace)  # also for walk/stream runs

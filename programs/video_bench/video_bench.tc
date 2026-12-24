@@ -1,0 +1,567 @@
+// VIDEO BENCH: measures what a full-screen video player on the MPC-2350
+// could get from the CPU-GPU link, the GPU's heap-to-screen copy and the SD
+// card. Results appear on screen and are appended to VIDBENCH.TXT on the SD
+// card, so runs at different GPU_CLOCK settings can be compared.
+//
+// Tests, in order:
+//  1. Link uploads (WRITE_HEAP) of 1 MB with three packet sizes and two data
+//     patterns. Random data encodes as literal words (the video worst case,
+//     about 1.06 encoded bytes per byte); zeros encode to almost nothing, so
+//     they show the cost that does not depend on wire bytes. A two-point fit
+//     of the random runs splits the time into a cost per packet and a cost
+//     per byte.
+//  2. GPU copy of a 640x480 RGB565 heap image to the back buffer (COPY_RECT).
+//  3. Full raw frames: upload 614,400 bytes, copy, present. This is the
+//     ceiling for uncompressed 640x480 16-bit video.
+//  4. SD card: write a 4 MB file, read it back in 4, 16 and 64 KB chunks,
+//     and time a 4 KB read at the start and at the end of the file (each
+//     firmware read opens the file and seeks). The file is deleted after.
+//
+// Errors print as negative numbers: firmware service errors, or -1000 SD
+// not mounted, -1001 short write, -1002 short read.
+//
+// Escape exits when the tests are done. Change the link clock with
+// GPU_CLOCK over USB serial between runs, not while this program runs.
+
+#include "narm.tch"
+
+#define GD_MASK_CACHE_ENTRIES 512u
+#define GD_MAX_RECORDS 1200u
+#define GD_MAX_REFS 16384u
+// GPU memory: the SDK's masks end at 0x370000. Its image range is unused.
+#define GD_IMAGE_BASE 0x370000u
+#define GD_IMAGE_END 0x400000u
+#include "narm_gpu_draw.tch"
+
+#define VB_FRAME_BASE 0x400000u      // 640x480 RGB565 image, 614,400 bytes
+#define VB_FRAME_BYTES 614400u
+#define VB_BULK_BASE 0x500000u       // upload target region for test 1
+#define VB_BULK_BYTES 0x100000u
+#define VB_BUF_BYTES 65536u
+#define VB_STRIP_ROWS 48u            // pattern rows held in the buffer
+#define VB_STRIP_BYTES (VB_STRIP_ROWS * 1280u)
+#define VB_SD_FILE "/VIDBENCH.BIN"
+#define VB_LOG_FILE "/VIDBENCH.TXT"
+#define VB_SD_BYTES 4194304u
+
+unsigned vbBuf[VB_BUF_BYTES / 4];
+unsigned vbToken = 0x5600;
+int vbError;                         // first negative service result, or 0
+
+// ---- Text: 5x7 font, ASCII 32..95, column bytes with bit 0 at the top ----
+
+const unsigned char vbFont[320] = {
+    0x00,0x00,0x00,0x00,0x00, 0x00,0x00,0x5F,0x00,0x00, 0x00,0x07,0x00,0x07,0x00, 0x14,0x7F,0x14,0x7F,0x14,
+    0x24,0x2A,0x7F,0x2A,0x12, 0x23,0x13,0x08,0x64,0x62, 0x36,0x49,0x55,0x22,0x50, 0x00,0x05,0x03,0x00,0x00,
+    0x00,0x1C,0x22,0x41,0x00, 0x00,0x41,0x22,0x1C,0x00, 0x08,0x2A,0x1C,0x2A,0x08, 0x08,0x08,0x3E,0x08,0x08,
+    0x00,0x50,0x30,0x00,0x00, 0x08,0x08,0x08,0x08,0x08, 0x00,0x60,0x60,0x00,0x00, 0x20,0x10,0x08,0x04,0x02,
+    0x3E,0x51,0x49,0x45,0x3E, 0x00,0x42,0x7F,0x40,0x00, 0x42,0x61,0x51,0x49,0x46, 0x21,0x41,0x45,0x4B,0x31,
+    0x18,0x14,0x12,0x7F,0x10, 0x27,0x45,0x45,0x45,0x39, 0x3C,0x4A,0x49,0x49,0x30, 0x01,0x71,0x09,0x05,0x03,
+    0x36,0x49,0x49,0x49,0x36, 0x06,0x49,0x49,0x29,0x1E, 0x00,0x36,0x36,0x00,0x00, 0x00,0x56,0x36,0x00,0x00,
+    0x00,0x08,0x14,0x22,0x41, 0x14,0x14,0x14,0x14,0x14, 0x41,0x22,0x14,0x08,0x00, 0x02,0x01,0x51,0x09,0x06,
+    0x32,0x49,0x79,0x41,0x3E, 0x7E,0x11,0x11,0x11,0x7E, 0x7F,0x49,0x49,0x49,0x36, 0x3E,0x41,0x41,0x41,0x22,
+    0x7F,0x41,0x41,0x22,0x1C, 0x7F,0x49,0x49,0x49,0x41, 0x7F,0x09,0x09,0x01,0x01, 0x3E,0x41,0x41,0x51,0x32,
+    0x7F,0x08,0x08,0x08,0x7F, 0x00,0x41,0x7F,0x41,0x00, 0x20,0x40,0x41,0x3F,0x01, 0x7F,0x08,0x14,0x22,0x41,
+    0x7F,0x40,0x40,0x40,0x40, 0x7F,0x02,0x04,0x02,0x7F, 0x7F,0x04,0x08,0x10,0x7F, 0x3E,0x41,0x41,0x41,0x3E,
+    0x7F,0x09,0x09,0x09,0x06, 0x3E,0x41,0x51,0x21,0x5E, 0x7F,0x09,0x19,0x29,0x46, 0x46,0x49,0x49,0x49,0x31,
+    0x01,0x01,0x7F,0x01,0x01, 0x3F,0x40,0x40,0x40,0x3F, 0x1F,0x20,0x40,0x20,0x1F, 0x7F,0x20,0x18,0x20,0x7F,
+    0x63,0x14,0x08,0x14,0x63, 0x03,0x04,0x78,0x04,0x03, 0x61,0x51,0x49,0x45,0x43, 0x00,0x00,0x7F,0x41,0x41,
+    0x02,0x04,0x08,0x10,0x20, 0x41,0x41,0x7F,0x00,0x00, 0x04,0x02,0x01,0x02,0x04, 0x40,0x40,0x40,0x40,0x40
+};
+
+unsigned vbGlyph[128];               // 64 glyphs x 2 words, row-major masks
+
+#define VB_LINES 25
+#define VB_COLS 52
+char vbText[VB_LINES * VB_COLS];
+unsigned vbColor[VB_LINES];
+int vbLineCount;
+char vbStatus[VB_COLS];
+
+// Everything logged, for VIDBENCH.TXT.
+#define VB_LOG_BYTES 4096
+char vbLog[VB_LOG_BYTES];
+unsigned vbLogUsed;
+
+void vb_build_font() {
+    for (int c = 0; c < 64; ++c) {
+        unsigned w0 = 0, w1 = 0;
+        for (int row = 0; row < 7; ++row)
+            for (int col = 0; col < 5; ++col) {
+                if (!((vbFont[c * 5 + col] >> row) & 1u)) continue;
+                int bit = row * 5 + col;
+                if (bit < 32) w0 |= 0x80000000u >> bit;
+                else w1 |= 0x80000000u >> (bit - 32);
+            }
+        vbGlyph[c * 2] = w0;
+        vbGlyph[c * 2 + 1] = w1;
+    }
+}
+
+void vb_text(int x, int y, const char *s, unsigned rgb) {
+    for (int i = 0; s[i]; ++i) {
+        int c = s[i];
+        if (c >= 'a' && c <= 'z') c -= 32;
+        if (c < 32 || c > 95) c = '?';
+        c -= 32;
+        if (c) gpu_draw_mask(x + i * 12, y, 5, 7, &vbGlyph[c * 2], 2, rgb);
+    }
+}
+
+// Redraws the whole screen and waits for it to show.
+int vb_show() {
+    gpu_draw_clear(0x201008u);
+    gpu_draw_rect(0, 0, 639, 21, 0x603010u);
+    vb_text(8, 4, "VIDEO BENCH  LINK / COPY / SD", 0xffffffu);
+    for (int i = 0; i < vbLineCount; ++i)
+        vb_text(8, 28 + i * 17, &vbText[i * VB_COLS], vbColor[i]);
+    gpu_draw_rect(0, 458, 639, 479, 0x302020u);
+    vb_text(8, 462, vbStatus, 0x80ffffu);
+    return gpu_draw_present();
+}
+
+void vb_status(const char *s) {
+    int i = 0;
+    while (s[i] && i < VB_COLS - 1) { vbStatus[i] = s[i]; ++i; }
+    vbStatus[i] = 0;
+    vb_show();
+}
+
+// ---- Line building ----
+
+char vbLine[VB_COLS];
+int vbLen;
+
+void lb_reset() { vbLen = 0; vbLine[0] = 0; }
+
+void lb_str(const char *s) {
+    for (int i = 0; s[i] && vbLen < VB_COLS - 1; ++i) vbLine[vbLen++] = s[i];
+    vbLine[vbLen] = 0;
+}
+
+void lb_uint(unsigned v) {
+    char tmp[12];
+    int n = 0;
+    do { tmp[n++] = (char)('0' + v % 10u); v /= 10u; } while (v);
+    while (n && vbLen < VB_COLS - 1) vbLine[vbLen++] = tmp[--n];
+    vbLine[vbLen] = 0;
+}
+
+// v in hundredths, printed as X.YY
+void lb_fixed2(unsigned v) {
+    lb_uint(v / 100u);
+    lb_str(".");
+    unsigned f = v % 100u;
+    if (f < 10u) lb_str("0");
+    lb_uint(f);
+}
+
+void lb_pad(int col) {
+    while (vbLen < col && vbLen < VB_COLS - 1) vbLine[vbLen++] = ' ';
+    vbLine[vbLen] = 0;
+}
+
+// Hundredths of MB/s (10^6 bytes) for bytes moved in us microseconds.
+unsigned vb_mbps100(unsigned bytes, unsigned us) {
+    if (!us) return 0;
+    // bytes * 100 / us, without overflowing for bytes up to 40 MB.
+    unsigned hi = bytes / us, rem = bytes % us;
+    return hi * 100u + rem * 100u / us;
+}
+
+void lb_emit(unsigned rgb) {
+    if (vbLineCount == VB_LINES) {
+        for (int i = 1; i < VB_LINES; ++i) {
+            for (int j = 0; j < VB_COLS; ++j) vbText[(i - 1) * VB_COLS + j] = vbText[i * VB_COLS + j];
+            vbColor[i - 1] = vbColor[i];
+        }
+        --vbLineCount;
+    }
+    for (int j = 0; j < VB_COLS; ++j) vbText[vbLineCount * VB_COLS + j] = vbLine[j];
+    vbColor[vbLineCount++] = rgb;
+    for (int j = 0; j < vbLen && vbLogUsed < VB_LOG_BYTES - 2; ++j) vbLog[vbLogUsed++] = vbLine[j];
+    if (vbLogUsed < VB_LOG_BYTES - 2) { vbLog[vbLogUsed++] = '\r'; vbLog[vbLogUsed++] = '\n'; }
+    lb_reset();
+}
+
+void vb_heading(const char *s) {
+    lb_reset();
+    lb_str(s);
+    lb_emit(0x40d0ffu);
+}
+
+void vb_fail(const char *what) {
+    lb_reset();
+    lb_str(what);
+    lb_str(" FAILED, ERROR -");
+    lb_uint((unsigned)(-vbError));
+    lb_emit(0x4040ffu);
+}
+
+int vb_check(int r) {
+    if (r < 0 && !vbError) vbError = r;
+    return r >= 0;
+}
+
+// ---- Test data ----
+
+unsigned vbSeed = 0x12345678u;
+
+unsigned vb_random() {
+    vbSeed ^= vbSeed << 13;
+    vbSeed ^= vbSeed >> 17;
+    vbSeed ^= vbSeed << 5;
+    return vbSeed;
+}
+
+// Random words: no word fits the 0/8/16-bit upload codes, so every word is
+// sent as a literal, as raw video pixels would be.
+void vb_fill_random() {
+    for (unsigned i = 0; i < VB_BUF_BYTES / 4; ++i) {
+        unsigned w = vb_random();
+        // Bit 22 set and bit 23 clear: the high half is never a sign
+        // extension of the low half, so the word cannot use a short code.
+        w = (w | 0x00400000u) & ~0x00800000u;
+        vbBuf[i] = w;
+    }
+}
+
+void vb_fill_zero() {
+    for (unsigned i = 0; i < VB_BUF_BYTES / 4; ++i) vbBuf[i] = 0;
+}
+
+// 48 rows of a colour gradient with noise in the low bits, so it encodes as
+// literals but still shows a recognisable picture.
+void vb_fill_picture() {
+    unsigned short *p = (unsigned short *)vbBuf;
+    for (unsigned y = 0; y < VB_STRIP_ROWS; ++y)
+        for (unsigned x = 0; x < 640u; ++x) {
+            unsigned r = (x * 31u) / 639u;
+            unsigned g = (y * 63u) / (VB_STRIP_ROWS - 1u);
+            unsigned b = 31u - r;
+            unsigned n = vb_random();
+            unsigned px = (r << 11) | (g << 5) | b;
+            px ^= n & 0x0821u;         // lowest bit of each channel
+            if (px == 0u) px = 0x0821u;
+            p[y * 640u + x] = (unsigned short)px;
+        }
+}
+
+// ---- Test 1: link uploads ----
+
+// Uploads `total` bytes from vbBuf in `chunk`-byte WRITE_HEAP packets into
+// the bulk region, then fences. Returns microseconds, or 0 on failure.
+unsigned vb_upload_run(unsigned total, unsigned chunk) {
+    unsigned src = 0, dst = 0, sent = 0;
+    unsigned char *base = (unsigned char *)vbBuf;
+    unsigned t0 = narm_micros();
+    while (sent < total) {
+        unsigned n = total - sent < chunk ? total - sent : chunk;
+        if (src + n > VB_BUF_BYTES) src = 0;
+        if (dst + n > VB_BULK_BYTES) dst = 0;
+        if (!vb_check(narm_gpu_write_heap(VB_BULK_BASE + dst, base + src, n))) return 0;
+        src += n; dst += n; sent += n;
+    }
+    if (!vb_check(narm_gpu_fence(++vbToken))) return 0;
+    unsigned t = narm_micros() - t0;
+    return t ? t : 1;
+}
+
+void vb_upload_line(const char *pattern, unsigned chunk, unsigned total, unsigned us) {
+    lb_reset();
+    lb_str(pattern);
+    lb_pad(7);
+    lb_uint(chunk);
+    lb_str(" B");
+    lb_pad(15);
+    lb_fixed2(vb_mbps100(total, us));
+    lb_str(" MB/S");
+    lb_pad(29);
+    unsigned packets = (total + chunk - 1u) / chunk;
+    lb_fixed2((unsigned)((us * 100u) / packets));
+    lb_str(" US/PKT");
+    lb_emit(0xffffffu);
+}
+
+void vb_test_link() {
+    unsigned total = 1048576u;
+    unsigned big = NARM_GPU_MAX_UPLOAD_BYTES;     // 956
+    vb_heading("1. LINK UPLOADS, 1 MB EACH");
+    lb_reset();
+    lb_str("DATA   PACKET  SPEED         TIME/PACKET");
+    lb_emit(0xa0a0a0u);
+
+    vb_status("LINK: RANDOM DATA...");
+    vb_fill_random();
+    unsigned tBig = vb_upload_run(total, big);
+    if (!tBig) { vb_fail("UPLOAD"); return; }
+    vb_upload_line("RANDOM", big, total, tBig);
+    unsigned tMid = vb_upload_run(total, 512u);
+    if (!tMid) { vb_fail("UPLOAD"); return; }
+    vb_upload_line("RANDOM", 512u, total, tMid);
+    unsigned tSmall = vb_upload_run(total, 128u);
+    if (!tSmall) { vb_fail("UPLOAD"); return; }
+    vb_upload_line("RANDOM", 128u, total, tSmall);
+
+    vb_status("LINK: ZERO DATA...");
+    vb_fill_zero();
+    unsigned tZero = vb_upload_run(total, big);
+    if (!tZero) { vb_fail("UPLOAD"); return; }
+    vb_upload_line("ZERO", big, total, tZero);
+    unsigned tZeroSmall = vb_upload_run(total, 128u);
+    if (!tZeroSmall) { vb_fail("UPLOAD"); return; }
+    vb_upload_line("ZERO", 128u, total, tZeroSmall);
+
+    // t = packets * a + bytes * b, from the 956- and 128-byte random runs.
+    unsigned nBig = (total + big - 1u) / big, nSmall = total / 128u;
+    if (tSmall > tBig) {
+        unsigned perPacket100 = (unsigned)(((tSmall - tBig) * 100u) / (nSmall - nBig));
+        unsigned packetUs = (perPacket100 * nBig) / 100u;
+        unsigned byteUs = tBig > packetUs ? tBig - packetUs : 1u;
+        lb_reset();
+        lb_str("FIT: ");
+        lb_fixed2(perPacket100);
+        lb_str(" US/PACKET + BYTES AT ");
+        lb_fixed2(vb_mbps100(total, byteUs));
+        lb_str(" MB/S");
+        lb_emit(0x80ff80u);
+        lb_reset();
+        lb_str("956 B PACKETS: ");
+        lb_uint((packetUs * 100u) / tBig);
+        lb_str("% PER-PACKET, ");
+        lb_uint(100u - (packetUs * 100u) / tBig);
+        lb_str("% PER-BYTE");
+        lb_emit(0x80ff80u);
+    }
+}
+
+// ---- Tests 2 and 3: heap-to-screen copy and raw frames ----
+
+int vb_upload_frame() {
+    unsigned char *base = (unsigned char *)vbBuf;
+    for (unsigned off = 0; off < VB_FRAME_BYTES; ) {
+        unsigned inStrip = off % VB_STRIP_BYTES;
+        unsigned n = NARM_GPU_MAX_UPLOAD_BYTES;
+        if (n > VB_STRIP_BYTES - inStrip) n = VB_STRIP_BYTES - inStrip;
+        if (!vb_check(narm_gpu_write_heap(VB_FRAME_BASE + off, base + inStrip, n))) return 0;
+        off += n;
+    }
+    return 1;
+}
+
+int vb_copy_frame(unsigned target) {
+    struct NarmGpuCopy c;
+    c.source_kind = NARM_GPU_COPY_HEAP;
+    c.source_target = 0;
+    c.target = target;
+    c.source_x = 0; c.source_y = 0;
+    c.dest_x = 0; c.dest_y = 0;
+    c.width = 640; c.height = 480;
+    c.base = VB_FRAME_BASE;
+    c.image_width = 640; c.image_height = 480; c.pitch = 1280;
+    c.reserved = 0;
+    return vb_check(narm_gpu_copy_rect(&c));
+}
+
+void vb_test_frames() {
+    vb_heading("2. GPU COPY 640X480 HEAP IMAGE TO SCREEN");
+    vb_status("COPY: UPLOADING TEST PICTURE...");
+    vb_fill_picture();
+    if (!vb_upload_frame() || !vb_check(narm_gpu_fence(++vbToken))) { vb_fail("UPLOAD"); return; }
+
+    int target = narm_gpu_back_target();
+    if (!vb_check(target)) { vb_fail("BACK TARGET"); return; }
+    unsigned copies = 20u;
+    unsigned t0 = narm_micros();
+    for (unsigned i = 0; i < copies; ++i)
+        if (!vb_copy_frame((unsigned)target)) break;
+    vb_check(narm_gpu_fence(++vbToken));
+    unsigned tCopy = narm_micros() - t0;
+    // The SDK's record of the back buffer's contents is now wrong.
+    gd_invalidate_buffers();
+    if (vbError) { vb_fail("COPY"); return; }
+    lb_reset();
+    lb_str("COPY: ");
+    lb_fixed2((tCopy * 100u / copies) / 1000u);
+    lb_str(" MS/FRAME (");
+    lb_fixed2(vb_mbps100(VB_FRAME_BYTES * copies, tCopy));
+    lb_str(" MB/S PIXELS)");
+    lb_emit(0xffffffu);
+
+    vb_heading("3. RAW 640X480 FRAMES: UPLOAD+COPY+PRESENT");
+    unsigned frames = 20u, tUp = 0, tCp = 0, tPr = 0;
+    unsigned tStart = narm_micros();
+    for (unsigned f = 0; f < frames && !vbError; ++f) {
+        unsigned a = narm_micros();
+        if (!vb_upload_frame() || !vb_check(narm_gpu_fence(++vbToken))) break;
+        unsigned b = narm_micros();
+        target = narm_gpu_back_target();
+        if (!vb_check(target) || !vb_copy_frame((unsigned)target) ||
+            !vb_check(narm_gpu_fence(++vbToken))) break;
+        unsigned c = narm_micros();
+        if (!vb_check(narm_gpu_present((unsigned)target, ++vbToken))) break;
+        unsigned d = narm_micros();
+        tUp += b - a; tCp += c - b; tPr += d - c;
+    }
+    unsigned tAll = narm_micros() - tStart;
+    // The SDK's record of each buffer's contents is now wrong.
+    gd_invalidate_buffers();
+    if (vbError) { vb_fail("FRAME"); return; }
+    lb_reset();
+    lb_str("UPLOAD ");
+    lb_fixed2((tUp * 100u / frames) / 1000u);
+    lb_str(" MS (");
+    lb_fixed2(vb_mbps100(VB_FRAME_BYTES * frames, tUp));
+    lb_str(" MB/S), COPY ");
+    lb_fixed2((tCp * 100u / frames) / 1000u);
+    lb_str(" MS");
+    lb_emit(0xffffffu);
+    lb_reset();
+    lb_str("PRESENT WAIT ");
+    lb_fixed2((tPr * 100u / frames) / 1000u);
+    lb_str(" MS, ");
+    lb_fixed2(frames * 10000000u / (tAll / 10u));
+    lb_str(" FPS");
+    lb_emit(0xffffffu);
+    lb_reset();
+    lb_str("NO-VSYNC CEILING: ");
+    lb_fixed2(frames * 10000000u / ((tUp + tCp) / 10u));
+    lb_str(" FPS");
+    lb_emit(0x80ff80u);
+}
+
+// ---- Test 4: SD card ----
+
+void vb_sd_line(const char *what, unsigned bytes, unsigned us) {
+    lb_reset();
+    lb_str(what);
+    lb_pad(18);
+    lb_fixed2(vb_mbps100(bytes, us));
+    lb_str(" MB/S");
+    lb_emit(0xffffffu);
+}
+
+unsigned vb_sd_read_all(unsigned chunk) {
+    unsigned t0 = narm_micros();
+    for (unsigned off = 0; off < VB_SD_BYTES; off += chunk) {
+        int r = narm_file_read(VB_SD_FILE, vbBuf, off, chunk, NARM_STORAGE_SD);
+        if (!vb_check(r)) return 0;
+        if ((unsigned)r != chunk) { vbError = -1002; return 0; }
+    }
+    unsigned t = narm_micros() - t0;
+    return t ? t : 1;
+}
+
+unsigned vb_sd_read_at(unsigned off, unsigned times) {
+    unsigned t0 = narm_micros();
+    for (unsigned i = 0; i < times; ++i) {
+        int r = narm_file_read(VB_SD_FILE, vbBuf, off, 4096u, NARM_STORAGE_SD);
+        if (!vb_check(r)) return 0;
+        if (r != 4096) { vbError = -1002; return 0; }
+    }
+    return (narm_micros() - t0) / times;
+}
+
+void vb_test_sd() {
+    vb_heading("4. SD CARD, 4 MB FILE");
+    // Mount, exists and delete return 1 or 0; reads and writes return the
+    // byte count or a negative error, and a write creates the file.
+    int mounted = narm_storage_mount(NARM_STORAGE_SD);
+    if (mounted <= 0) { vbError = mounted ? mounted : -1000; vb_fail("SD MOUNT"); return; }
+    if (narm_file_exists(VB_SD_FILE, NARM_STORAGE_SD) > 0)
+        narm_file_delete(VB_SD_FILE, NARM_STORAGE_SD);
+
+    vb_status("SD: WRITING 4 MB...");
+    vb_fill_random();
+    unsigned t0 = narm_micros();
+    for (unsigned off = 0; off < VB_SD_BYTES; off += VB_BUF_BYTES) {
+        int r = narm_file_write(VB_SD_FILE, vbBuf, off, VB_BUF_BYTES, NARM_STORAGE_SD);
+        if (!vb_check(r)) break;
+        if ((unsigned)r != VB_BUF_BYTES) { vbError = -1001; break; }
+    }
+    unsigned tWrite = narm_micros() - t0;
+    if (vbError) { vb_fail("SD WRITE"); narm_file_delete(VB_SD_FILE, NARM_STORAGE_SD); return; }
+    vb_sd_line("WRITE 64 KB", VB_SD_BYTES, tWrite);
+
+    unsigned chunks[3];
+    chunks[0] = 4096u; chunks[1] = 16384u; chunks[2] = 65536u;
+    for (int i = 0; i < 3 && !vbError; ++i) {
+        vb_status("SD: READING 4 MB...");
+        unsigned t = vb_sd_read_all(chunks[i]);
+        if (!t) break;
+        lb_reset();
+        lb_str("READ ");
+        lb_uint(chunks[i] / 1024u);
+        lb_str(" KB");
+        char tmp[VB_COLS];
+        for (int j = 0; j <= vbLen; ++j) tmp[j] = vbLine[j];
+        vb_sd_line(tmp, VB_SD_BYTES, t);
+    }
+    if (!vbError) {
+        vb_status("SD: SEEK COST...");
+        unsigned atStart = vb_sd_read_at(0, 16u);
+        unsigned atEnd = vb_sd_read_at(VB_SD_BYTES - 4096u, 16u);
+        if (!vbError) {
+            lb_reset();
+            lb_str("4 KB READ AT START ");
+            lb_uint(atStart);
+            lb_str(" US, AT END ");
+            lb_uint(atEnd);
+            lb_str(" US");
+            lb_emit(0xffffffu);
+        }
+    }
+    if (vbError) vb_fail("SD READ");
+    narm_file_delete(VB_SD_FILE, NARM_STORAGE_SD);
+}
+
+// ---- Main ----
+
+void vb_save_log() {
+    unsigned size = 0;
+    if (narm_file_exists(VB_LOG_FILE, NARM_STORAGE_SD) > 0 &&
+        narm_file_size(VB_LOG_FILE, NARM_STORAGE_SD, &size) < 0) return;
+    narm_file_write(VB_LOG_FILE, vbLog, size, vbLogUsed, NARM_STORAGE_SD);
+}
+
+int main() {
+    vb_build_font();
+    vb_status("STARTING...");
+
+    unsigned char caps[64];
+    lb_reset();
+    if (narm_gpu_get_caps(caps) >= 0) {
+        unsigned hz = caps[24] | (caps[25] << 8) | (caps[26] << 16) | ((unsigned)caps[27] << 24);
+        lb_str("GPU ");
+        lb_uint(caps[0]);
+        lb_str(".");
+        lb_uint(caps[1]);
+        lb_str(", CORE ");
+        lb_fixed2(hz / 10000u);
+        lb_str(" MHZ. NOTE GPU_CLOCK.");
+    } else {
+        lb_str("GPU CAPS UNAVAILABLE");
+    }
+    lb_emit(0xa0a0a0u);
+
+    vb_test_link();
+    vbError = 0;
+    vb_test_frames();
+    vbError = 0;
+    vb_test_sd();
+
+    vb_heading("DONE. RESULTS APPENDED TO VIDBENCH.TXT");
+    vb_save_log();
+    vb_status("ESC TO EXIT");
+
+    while (1) {
+        int event = narm_poll_system_event();
+        if (event == NARM_EVENT_CLOSE_REQUESTED) return 0;
+        if (event == NARM_EVENT_FOCUS_GAINED) {
+            gpu_draw_invalidate_assets();
+            vb_show();
+        }
+        if (narm_has_focus() && narm_key_down(NARM_KEY_ESCAPE)) return 0;
+        narm_sleep_ms(20);
+    }
+}

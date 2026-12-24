@@ -38,7 +38,9 @@
 #define CS_WALL_MU 0.50f
 #define CS_CAR_MU 0.35f
 #define CS_RESTITUTION 0.15f
-#define CS_MAX_WALLS 8
+// Avoid an 8 KiB multiple here. Corresponding centres, half-extents
+// and rotations would keep evicting one another from the XIP cache.
+#define CS_MAX_WALLS 7104
 
 float csBoxPoint[CS_BOX_POINTS * 3];
 
@@ -49,12 +51,15 @@ float csWallRot[CS_MAX_WALLS * 9];    // columns: local x, y, z axes
 float csWallRadius[CS_MAX_WALLS];     // bounding sphere radius
 uint csWallColour[CS_MAX_WALLS];
 
-int csActive;                         // the driven car
+int csActive;                         // selected car, also valid while walking
+int csOnFoot;                         // neither car has a driver
 
 void cs_wall_add(float x, float z, float hx, float hy, float hz, float yaw, uint colour) {
     if (csWallCount >= CS_MAX_WALLS) return;
     int w = csWallCount++;
-    float c = cs_sin_slow(yaw + 1.5707963f), s = cs_sin_slow(yaw);
+    // Exact axes keep the slabs aligned with their meshes.
+    float c = csCity && yaw == 0.0f ? 1.0f : cs_sin_slow(yaw + 1.5707963f);
+    float s = cs_sin_slow(yaw);
     float *r = &csWallRot[w * 9];
     // Columns: x = (c, 0, -s), y = (0, 1, 0), z = (s, 0, c).
     r[0] = c;    r[1] = 0.0f; r[2] = s;
@@ -69,12 +74,20 @@ void cs_wall_add(float x, float z, float hx, float hy, float hz, float yaw, uint
 // The crash-test area west of the features (teleport 9): a long wall to
 // scrape along, a head-on wall at the end of a 100 m run-up, an angled wall
 // and a block. Walls stand on the flat baseplate.
-void cs_walls_init() {
+void cs_test_walls() {
     csWallCount = 0;
     cs_wall_add(-100.0f, 10.0f, 0.5f, 0.6f, 40.0f, 0.0f, 0xa8acb0u);     // long wall
     cs_wall_add(-112.0f, 62.0f, 14.0f, 0.6f, 0.5f, 0.0f, 0xa8acb0u);     // head-on wall
     cs_wall_add(-126.0f, 22.0f, 0.5f, 0.6f, 10.0f, 0.5f, 0xa8acb0u);     // angled wall
     cs_wall_add(-120.0f, -4.0f, 1.0f, 0.5f, 1.0f, 0.3f, 0x20c0e0u);      // block
+}
+
+#include "cs_city.tch"
+
+void cs_walls_init() {
+    cs_glass_reset();
+    if (csCity) cs_city_build();
+    else cs_test_walls();
     int k = 0;
     for (int ix = -1; ix <= 1; ++ix)
         for (int iy = -1; iy <= 1; ++iy)
@@ -406,15 +419,38 @@ CS_HOT void cs_tyres_box(struct CsCar *a, struct CsCar *b, const float *centre, 
     }
 }
 
+// Test the swept body samples before resolving the sill. A previous
+// contact with the frame can otherwise consume the car's impact speed.
+int cs_car_glass(struct CsCar *a, int w) {
+    int axis=cs_glass_axis(w), u=2-axis;
+    const float *c=&csWallCentre[w*3], *h=&csWallHalf[w*3];
+    float now[3], old[3];
+    for (int i=0; i<CS_BOX_POINTS; ++i) {
+        cs_car_point(a,&csBoxPoint[i*3],now);
+        if (cs_absf(now[u]-c[u])>h[u] || cs_absf(now[1]-c[1])>h[1]) continue;
+        cs_car_point_prev(a,&csBoxPoint[i*3],old);
+        float sign=old[axis]<c[axis] ? -1 : 1;
+        float speed=(now[axis]-old[axis])/csStep;
+        if (sign*speed < -2.0f && (now[axis]-c[axis])*sign<=0.2f) {
+            cs_shatter(w,now,cs_clampf(speed,-9,9));
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // Car a against every wall near it.
 CS_HOT void cs_collide_walls(struct CsCar *a) {
     float n[3], p[3], push = 0.0f, pn[3];
-    for (int w = 0; w < csWallCount; ++w) {
+    int count = csCity ? cs_city_query(a->pos[0],a->pos[2],2.4f,2.4f,a->pos[1]-2.4f,a->pos[1]+2.4f) : csWallCount;
+    for (int k = 0; k < count; ++k) {
+        int w = csCity ? csCityNear[k] : k;
         const float *c = &csWallCentre[w * 3], *r = &csWallRot[w * 9], *h = &csWallHalf[w * 3];
         // Quick test in the wall's frame: is the car within 2.4 m of its box?
         float dx = a->pos[0] - c[0], dz = a->pos[2] - c[2];
-        float lx = r[0] * dx + r[6] * dz, lz = r[2] * dx + r[8] * dz;
+        float lx = r[0] * dx + r[6] * dz, lz = r[2] * dx + r[5]*(a->pos[1]-c[1]) + r[8] * dz;
         if (cs_absf(lx) > h[0] + 2.4f || cs_absf(lz) > h[2] + 2.4f) continue;
+        if (csCity && csCityKind[w]==CS_GLASS && cs_car_glass(a,w)) continue;
         for (int i = 0; i < CS_BOX_POINTS; ++i) {
             cs_car_point(a, &csBoxPoint[i * 3], p);
             float d = cs_box_depth(p, c, &csWallRot[w * 9], &csWallHalf[w * 3], n);
@@ -422,6 +458,7 @@ CS_HOT void cs_collide_walls(struct CsCar *a) {
             float q[3];
             cs_car_point_prev(a, &csBoxPoint[i * 3], q);
             d = cs_wall_depth(p, q, c, &csWallRot[w * 9], &csWallHalf[w * 3], n);
+            if (csCity && csCityKind[w]==CS_DOOR) cs_door_contact(w,p,&a->vel[0],n,a->mass);
             cs_contact(a, 0, p, n, CS_WALL_MU);
             if (d > push) { push = d; pn[0] = n[0]; pn[1] = n[1]; pn[2] = n[2]; }
         }
@@ -525,16 +562,18 @@ CS_HOT int cs_engine_steady(struct CsCar *c) {
 // One physics step of every car, then their collisions. Leaves csC on the
 // driven car.
 CS_HOT void cs_world_step(float dt) {
+    if (csCity) { cs_doors_step(dt); cs_glass_step(dt); }
+    int driver = csOnFoot ? -1 : csActive;
     for (int i = 0; i < CS_CARS; ++i) {
         struct CsCar *c = &csCars[i];
         c->impact = 0.0f;
         c->scrape = 0.0f;
         for (int k = 0; k < 3; ++k) c->prevPos[k] = c->pos[k];
         for (int k = 0; k < 9; ++k) c->prevRot[k] = c->rot[k];
-        if (i != csActive && c->sleeping) continue;
+        if (i != driver && c->sleeping) continue;
         csC = c;
         cs_car_step(dt);
-        if (i != csActive) {
+        if (i != driver) {
             float v2 = cs_dot3(&c->vel[0], &c->vel[0]), w2 = cs_dot3(&c->ang[0], &c->ang[0]);
             c->restTime = v2 < 0.0025f && w2 < 0.0025f ? c->restTime + dt : 0.0f;
             if (c->restTime > 1.0f && cs_engine_steady(c)) {
@@ -546,10 +585,10 @@ CS_HOT void cs_world_step(float dt) {
         }
     }
     for (int i = 0; i < CS_CARS; ++i)
-        if (i == csActive || !csCars[i].sleeping) cs_collide_walls(&csCars[i]);
+        if (i == driver || !csCars[i].sleeping) cs_collide_walls(&csCars[i]);
     for (int i = 0; i < CS_CARS; ++i)
         for (int k = i + 1; k < CS_CARS; ++k)
-            if (!csCars[i].sleeping || !csCars[k].sleeping || i == csActive || k == csActive)
+            if (!csCars[i].sleeping || !csCars[k].sleeping || i == driver || k == driver)
                 cs_collide_cars(&csCars[i], &csCars[k]);
     for (int i = 0; i < CS_CARS; ++i) {
         struct CsCar *c = &csCars[i];

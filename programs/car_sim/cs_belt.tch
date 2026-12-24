@@ -1,0 +1,49 @@
+#ifndef CS_BELT_TCH
+#define CS_BELT_TCH
+
+// Drawing and hit testing share the same rectangles. Hands sit in the
+// order seen by the player, left (off) then right (main).
+#define CS_SLOT_X 70
+#define CS_SLOT_Y 424
+#define CS_SLOT_W 96
+#define CS_SLOT_H 46
+#define CS_SLOT_STEP 101
+#define CS_HAND_X 168
+#define CS_HAND_Y 377
+#define CS_HAND_W 120
+#define CS_HAND_H 42
+#define CS_HAND_STEP 184
+
+int csInvOpen, csInvX, csInvY, csInvOff;
+int csHeldSlot, csSlotUsed, csSlotOff;
+uint csButtonWas, csButtonUsed;
+
+int cs_belt_slot(int x, int y) {
+    int u = x-CS_SLOT_X;
+    if (y < CS_SLOT_Y || y >= CS_SLOT_Y+CS_SLOT_H || u < 0 ||
+        u >= CS_BELT_SLOTS*CS_SLOT_STEP || u%CS_SLOT_STEP >= CS_SLOT_W) return 0;
+    return 1+u/CS_SLOT_STEP;
+}
+
+int cs_belt_hand(int x, int y) {
+    if (y < CS_HAND_Y || y >= CS_HAND_Y+CS_HAND_H) return -1;
+    if (x >= CS_HAND_X && x < CS_HAND_X+CS_HAND_W) return 1;
+    if (x >= CS_HAND_X+CS_HAND_STEP && x < CS_HAND_X+CS_HAND_STEP+CS_HAND_W) return 0;
+    return -1;
+}
+
+void cs_belt_click(int x, int y, uint buttons) {
+    if (csHeldSlot) {
+        // The button corresponds to the physical hand. Releasing the
+        // number after a click must not draw the same item back out.
+        csSlotUsed = 1;
+        cs_slot_click((buttons & NARM_MOUSE_BUTTON_LEFT) != 0,csHeldSlot,0);
+    } else if (csInvOpen) {
+        int hand = cs_belt_hand(x,y);
+        if (hand >= 0) csInvOff = hand;
+        int slot = cs_belt_slot(x,y);
+        if (slot) cs_slot_click(csInvOff,slot,y >= CS_SLOT_Y+CS_SLOT_H/2);
+    }
+}
+
+#endif

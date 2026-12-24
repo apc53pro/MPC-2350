@@ -101,7 +101,7 @@ static void config_round_trip(void) {
         sprintf(want, "\n%s\n", l);
         if (strstr(first, want)) { ++same; printf("  not changed: %s\n", l); }
     }
-    check("config_round_trip: lines", lines, 70, 70);
+    check("config_round_trip: lines", lines, 77, 77);
     check("config_round_trip: every line was changed", same, 0, 0);
 }
 
@@ -180,7 +180,7 @@ static void config_range(void) {
 static void config_duplicate_binding(void) {
     defaults();
     read("controls.throttle=9\ncontrols.brake=9\ncontrols.left=26\n");
-    check("config_duplicate_binding: all 18 distinct", distinct(), 1, 1);
+    check("config_duplicate_binding: all distinct", distinct(), 1, 1);
     check("config_duplicate_binding: the later line wins", csBind[CS_ACT_BRAKE], 9, 9);
     defaults();
     read("controls.throttle=22\n");     // the brake's key, and no brake line

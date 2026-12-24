@@ -95,14 +95,14 @@ class Launch:
                 return 0
             assert not self.offline
             if cmd == 1:
-                uc.mem_write(args[0],pack(0x20080300,0x800000,0x258000,1024,320,1048576,
+                uc.mem_write(args[0],pack(0x20080400,0x800000,0x258000,1024,100,1048576,
                                           50400000,0,2,256,2,1024,2048,640,480,self.features))
             elif cmd == 0x100:
                 return self.back
-            elif cmd == 3:
+            elif cmd in (3,0x10b):
                 target,source,size = args
                 assert 0x280000 <= target <= 0x800000-size and 0 < size <= 956
-                self.trace.extend(pack(3,target,size))
+                self.trace.extend(pack(cmd,target,size))
                 self.trace.extend(uc.mem_read(source,size))
                 self.upload_count += 1
             elif cmd == 4:

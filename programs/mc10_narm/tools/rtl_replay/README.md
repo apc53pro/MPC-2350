@@ -2,7 +2,7 @@
 
 Replays a GPU command trace (from `tools/play_profile/run_play.py --trace` or
 `tools/gpu_frame_bench`) through the Nano-20K-GPU Verilator core at the board
-profile (50.4 MHz core, 25.2 MHz virtual host) and prints every pass's render
+profile (by default the 58.5 MHz core of the compact-records worktree, protocol 0.4) and prints every pass's render
 time, the preceding upload time and, for the last N passes, raster and state
 shares. The GPU repository is used read-only; the build goes to a directory
 you choose.

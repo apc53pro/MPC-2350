@@ -1,0 +1,811 @@
+// ALPENGLOW: visibility, columns and output.
+
+#define AG_SUB 4                  // vertical visibility samples per pixel
+#define AG_ROWS (AG_H * AG_SUB)
+#define AG_EDGES 4                // columns between sky and reflection samples
+
+// Set by the platform when the frame runs late: coarser sampling from there on.
+HOTDATA int agHurry;
+
+// Walks one vertical plane of rays. rows[] gets, per sample row, depth * 1024
+// << 2 | kind + 1, or 0 where no ground covers it (sky above the horizon,
+// water below). refl[], when not null, gets the same for the eye mirrored in
+// the lake, one sample per row, counted down from the horizon. Returns the
+// first covered sample row and leaves the row after the last one in agLow.
+// rows[] must be clear.
+HOTDATA int agLow;
+HOT int ag_walk(float rayx, unsigned *rows, unsigned *refl) {
+    AG_HEIGHT_VARS
+    // The height grid in use; the walk starts on the near one.
+    const unsigned short *grid = agNear;
+    const short *blocks = agNearMax;
+    int width = AG_NW;
+    int bwidth = AG_NBW;
+    float kx = rayx * (256.0f / AG_NCELL);
+    float cx = -AG_NX0 * (256.0f / AG_NCELL);
+    float kz = 256.0f / AG_NCELL;
+    float cz = -AG_NZ0 * (256.0f / AG_NCELL);
+    float slope = 1.0f / (AG_NCELL * 24.0f);
+    float end = AG_NEAR_END;
+    int near = 1;
+
+    float hor = AG_HORIZON * (float)AG_SUB;
+    float scale = AG_FOCAL * (float)AG_SUB;
+    int top = AG_ROWS;            // first covered row, moving up
+    int rtop = 100000;            // reflected rows covered, moving down
+    int rbase = AG_REFL;          // first reflected row covered so far
+    int wet = 1;
+    int joined = 0;               // the last step touched the visible edge
+    // Start depths differ from column to column, which breaks up moire.
+    int random = (int)((ag_hash((int)(rayx * 1000.0f), 77) >> 8) & 255u);
+    float t = 13.0f + (float)random * (0.09f / 256.0f);
+    float stride = 0.0052f + (float)random * (0.0010f / 256.0f);
+    if (agHurry) stride = stride * 1.5f;
+    float wood = 0.0f;
+    int woodAge = 0;
+    float check = 0.0f;           // depth where the current block ends
+    unsigned before = 0u;         // depth code of the last step
+    float across = 1.0e9f;        // depth per 1/256 cell of x
+    int ahead = 0;
+    if (kx > 0.001f || kx < -0.001f) across = 1.0f / kx;
+    if (rayx > 0.0f) ahead = 2048;
+    // Sight lines that graze what is covered so far: ground at depth t shows
+    // if it rises above t * see - 9 or, mirrored, t * mirrored - 9 ...
+    float see = ((float)AG_HORIZON - (float)AG_H) * (1.0f / AG_FOCAL);
+    float mirrored = 1000.0f;
+    agLow = 0;
+    if (refl) {
+        rtop = 0;
+        mirrored = 0.0f;
+        memset(refl, 0, AG_REFL * 4);
+    }
+    while (top > 0) {
+        if (t >= end) {
+            if (!near) break;
+            near = 0;
+            grid = agFar;
+            blocks = agFarMax;
+            width = AG_FW;
+            bwidth = AG_FBW;
+            kx = rayx * (256.0f / AG_FCELL);
+            cx = -AG_FX0 * (256.0f / AG_FCELL);
+            kz = 256.0f / AG_FCELL;
+            cz = -AG_FZ0 * (256.0f / AG_FCELL);
+            slope = 1.0f / (AG_FCELL * 24.0f);
+            across = across * (AG_FCELL / AG_NCELL);
+            end = AG_FAR_END;
+            check = t;
+            stride = stride * 1.65f;
+        }
+        float h;
+        gx = (int)(t * kx + cx);
+        gz = (int)(t * kz + cz);
+        float over = t * see + AG_EYE_H;          // hidden below this height,
+        if (refl) {                               // and in the mirror below this
+            float under = t * mirrored - AG_EYE_H;
+            if (under < over) over = under;
+        }
+        if (t >= check) {
+            // A new block: leap over it if nothing in it can be seen.
+            int hm = blocks[(gz >> 11) * bwidth + (gx >> 11)];
+            check = ((float)((gz | 2047) + 1) - cz) / kz;
+            float ex = ((float)((gx & ~2047) + ahead) - cx) * across;
+            if (ex < check) check = ex;
+            check = check + 0.05f;
+            if (check < t + 0.05f) check = t + 0.05f;
+            if (hm < 0) {
+                wet = 1;
+                joined = 0;
+                t = check;
+                continue;
+            }
+            hm = hm + (hm > 2 && t > 40.0f ? 28 : 2);
+            if ((float)hm < over && over > 0.0f) {
+                joined = 0;
+                t = check;
+                continue;
+            }
+        }
+        AG_HEIGHT(h, grid, width)
+        float step = t * stride;
+        if (h < -0.75f) {         // open water: the bed climbs to a shore slowly
+            wet = 1;
+            joined = 0;
+            step = step + step;
+            h = h * -1.6f;
+            t = t + (step < h ? h : step);
+            continue;
+        }
+        if (t < 60.0f) step = 0.06f + t * 0.0080f;
+        // Hidden ground: nothing shows before the ground climbs to the sight
+        // line, so step by the distance to it.
+        float gap = over - h - (t < 90.0f ? 1.2f : 28.0f);
+        if (gap > 0.0f) {
+            joined = 0;
+            gap = gap * 0.6f;
+            t = t + (gap > step ? gap : step);
+            continue;
+        }
+        int kind = 0;
+        if (h < 2.5f) {
+            if (t < 300.0f && h < 1.8f) {
+                float q = ag_rock(rayx * t, t) + (h < 0.0f ? h * 0.35f : h);
+                if (q > h) {
+                    h = q;
+                    kind = 2;
+                }
+            }
+        } else if (h < 620.0f) {
+            if (t > 90.0f) {
+                float x = rayx * t;
+                if (woodAge <= 0) {
+                    float sx = (float)hb * slope;
+                    float sz = (float)(hc - ha) * (slope * (1.0f / 256.0f));
+                    wood = ag_wood(x, t, h, sx * sx + sz * sz);
+                    woodAge = 8;
+                }
+                --woodAge;
+                if (wood > 0.0f) {
+                    float q = ag_tree(x, t, wood, over - h);
+                    if (q > 0.6f) {
+                        h = h + q;
+                        kind = 1;
+                    }
+                }
+            }
+        }
+        if (h > 260.0f && kind == 0) {
+            // Rock relief.
+            float a = (h - 260.0f) * (1.0f / 500.0f);
+            a = a > 1.0f ? 1.0f : a;
+            float x = rayx * t;
+            h = h + a * (36.0f * ag_noise(x * (0.045f * 256.0f), t * (0.045f * 256.0f)));
+        }
+        if (h > 0.0f && h > over) {
+            float inv = 1.0f / t;
+            unsigned code = ((unsigned)(int)(t * 1024.0f) << 2) | (unsigned)(kind + 1);
+            float ys = hor - (h - AG_EYE_H) * scale * inv;
+            int y = ys < 0.0f ? 0 : (int)(ys + 0.999f);
+            if (y < top) {
+                int shore = (int)(hor + AG_EYE_H * scale * inv) + 1;
+                if (shore > top) shore = top;
+                if (!before) agLow = shore;
+                int n = shore - y;
+                unsigned d = 0u;
+                // One surface since the last step: spread the depth over it.
+                if (joined && n > 1 && kind == 0) d = (((code >> 2) - (before >> 2)) / (unsigned)n) << 2;
+                unsigned c = code;
+                unsigned *o = rows + y;
+                for (; n > 0; --n) {
+                    o[0] = c;
+                    o = o + 1;
+                    c = c - d;
+                }
+                top = y;
+                see = (hor - (float)top) * (1.0f / (AG_FOCAL * (float)AG_SUB));
+                joined = 1;
+            } else {
+                joined = y < top + 3;
+            }
+            before = code;
+            if (refl) {
+                int yr = (int)((h + AG_EYE_H) * AG_FOCAL * inv);
+                if (yr > AG_REFL) yr = AG_REFL;
+                if (t < 150.0f) {
+                    // Stones and banks near the eye cover separate patches.
+                    for (int i = (int)(AG_EYE_H * AG_FOCAL * inv); i < yr; ++i)
+                        if (!refl[i]) refl[i] = code;
+                } else {
+                    int from = rtop;
+                    if (wet) {    // the shore: its reflection starts at the water
+                        int lo = (int)(AG_EYE_H * AG_FOCAL * inv);
+                        if (lo < rbase) {
+                            int stop = rbase < yr ? rbase : yr;
+                            for (int i = lo; i < stop; ++i)
+                                if (!refl[i]) refl[i] = code;
+                            rbase = lo;
+                            if (stop > rtop) rtop = stop;
+                        }
+                        wet = 0;
+                    }
+                    if (yr > rtop) {
+                        for (int i = rtop; i < yr; ++i)
+                            if (!refl[i]) refl[i] = code;
+                        rtop = yr;
+                    }
+                    if (rtop > from) mirrored = (float)rtop * (1.0f / AG_FOCAL);
+                }
+            }
+        } else {
+            joined = 0;
+        }
+        t = t + step;
+    }
+    return top;
+}
+
+// ---- One column ----
+
+// Work buffers. They live on the stack, which the firmware places in on-chip
+// SRAM outside the pool the grids fill; NARMCC allows 16 KB per stack frame.
+// Only the third row buffer has to come from the pool.
+struct AgWalks {
+    unsigned first[AG_ROWS];
+    unsigned second[AG_ROWS];
+};
+HOTDATA unsigned agThird[AG_ROWS];
+
+// Sky and reflections at every fourth column edge, for every second row.
+struct AgEdge {
+    float sky[AG_PAIRS * 3];          // upwards from the horizon
+    float mirror[AG_PAIRS * 3 + 3];   // reflected scene, summed downwards
+    unsigned char ready[AG_PAIRS];
+};
+struct AgWork {
+    struct AgEdge a;
+    struct AgEdge b;
+    unsigned refl[AG_REFL];
+    float mirror[AG_PAIRS * 3 + 3];   // blend of the two edges for one column
+};
+
+// Computes a sky sample of an edge. High up, where the clouds are large, every
+// second one is the mean of its neighbors.
+HOT void ag_sky_fill(struct AgEdge *edge, float ray, int pair) {
+    float *c = edge->sky + pair * 3;
+    int step = pair > 36 && pair < AG_PAIRS - 1 && (pair & 1) ? 1 : 0;
+    for (int i = pair - step; i <= pair + step; i = i + 2) {
+        if (!edge->ready[i]) {
+            float *o = edge->sky + i * 3;
+            ag_sky_color(ray, ((float)i + 0.5f) * (2.0f / AG_FOCAL));
+            o[0] = agR;
+            o[1] = agG;
+            o[2] = agB;
+            edge->ready[i] = 1;
+        }
+    }
+    if (step) {
+        c[0] = (c[-3] + c[3]) * 0.5f;
+        c[1] = (c[-2] + c[4]) * 0.5f;
+        c[2] = (c[-1] + c[5]) * 0.5f;
+        edge->ready[pair] = 1;
+    }
+}
+
+// The sky between two edges: rays ra and rb, wb of the way from a to b.
+HOTDATA float agSkyRa;
+HOTDATA float agSkyRb;
+HOTDATA float agSkyWb;
+HOT void ag_sky_at(struct AgEdge *a, struct AgEdge *b, int pair) {
+    float *p = a->sky + pair * 3;
+    float *q = b->sky + pair * 3;
+    if (!a->ready[pair]) ag_sky_fill(a, agSkyRa, pair);
+    if (!b->ready[pair]) ag_sky_fill(b, agSkyRb, pair);
+    float w = agSkyWb;
+    float v = p[0];
+    agR = v + (q[0] - v) * w;
+    v = p[1];
+    agG = v + (q[1] - v) * w;
+    v = p[2];
+    agB = v + (q[2] - v) * w;
+}
+
+// Shades what the mirrored eye sees and sums it down the column.
+HOT void ag_reflect(float rayx, const unsigned *refl, struct AgEdge *edge) {
+    float tr = 0.0f;
+    float tg = 0.0f;
+    float tb = 0.0f;
+    float *out = edge->mirror;
+    float *sky = edge->sky;
+    ag_aim(rayx);
+    memset(edge->ready, 0, AG_PAIRS);
+    out[0] = 0.0f;
+    out[1] = 0.0f;
+    out[2] = 0.0f;
+    for (int i = 0; i < AG_PAIRS; ++i) {
+        unsigned c = refl[i * 2 + 1];
+        if (!c) c = refl[i * 2];
+        float up = ((float)i + 0.5f) * (2.0f / AG_FOCAL);
+        out = out + 3;
+        if (c) {
+            float t = (float)(int)(c >> 2) * (1.0f / 1024.0f);
+            ag_shade_soft(t, (int)(c & 3u) - 1, up * t - AG_EYE_H);
+        } else {
+            if (!edge->ready[i]) ag_sky_fill(edge, rayx, i);
+            agR = sky[0];
+            agG = sky[1];
+            agB = sky[2];
+        }
+        sky = sky + 3;
+        tr = tr + agR;
+        tg = tg + agG;
+        tb = tb + agB;
+        out[0] = tr;
+        out[1] = tg;
+        out[2] = tb;
+    }
+}
+
+// The column in work, by row: the surface seen, and the display color.
+HOTDATA unsigned agSeen[AG_H];
+HOTDATA unsigned agShown[AG_H];
+
+// Display curve by float bits: 64 steps per octave from 2^-10 to 2^3.
+#define AG_TONE_FIRST 0x3A800000
+#define AG_TONE_SIZE 832
+HOTDATA unsigned char agTone[AG_TONE_SIZE];
+
+INLINE unsigned ag_tone(int bits) {
+    bits = (bits - AG_TONE_FIRST) >> 17;
+    return agTone[bits & ~(bits >> 31)];
+}
+
+// The display color, 8 bits each, of agR, agG, agB behind a plant.
+HOT unsigned ag_display(unsigned plant) {
+    if (plant) {
+        float veil = (float)(int)(255u - (plant >> 24)) * (1.0f / 255.0f);
+        agR = agR * veil + (float)(int)(plant & 255u) * (1.0f / 320.0f);
+        agG = agG * veil + (float)(int)((plant >> 8) & 255u) * (1.0f / 320.0f);
+        agB = agB * veil + (float)(int)((plant >> 16) & 255u) * (1.0f / 320.0f);
+    }
+    // The floats' bits index the curve. No color reaches 8.0, its end.
+    return ag_tone(((const int *)&agR)[0]) | (ag_tone(((const int *)&agG)[0]) << 8) | (ag_tone(((const int *)&agB)[0]) << 16);
+}
+
+// The mean of two display colors.
+#define AG_MEAN(P, Q) (((((P) ^ (Q)) & 0xfefefeu) >> 1) + ((P) & (Q)))
+
+// The mean of two display colors.
+#define AG_MEAN(P, Q) (((((P) ^ (Q)) & 0xfefefeu) >> 1) + ((P) & (Q)))
+
+// To RGB565 with blue-noise dither.
+INLINE unsigned short ag_dither(unsigned p, int d) {
+    int r = ((int)(p & 255u) * 7967 + (d << 8)) >> 16;
+    int g = ((int)((p >> 8) & 255u) * 16191 + ((d ^ 255) << 8)) >> 16;
+    int b = ((int)(p >> 16) * 7967 + (d << 8)) >> 16;
+    return (unsigned short)((r << 11) | (g << 5) | b);
+}
+
+// Shades the surface with a depth code, or takes its color from the row above when
+// this pixel is on the skipped half of the checkerboard; far away from up to
+// two rows above. Ground between trees gets by without small details. slot 0
+// or 1 keeps the color.
+HOTDATA int agKeepRow[2];
+HOTDATA unsigned agKeepCode[2];
+HOTDATA float agKeepC[2][3];
+HOTDATA int agOdd;
+HOT void ag_lit(unsigned code, float up, int row, int slot) {
+    int reach = code > (200u << 12) ? 2 : ((row ^ agOdd) & 1);
+    unsigned near = code >> 5;
+    int i = slot;
+    if (agKeepCode[i] - code + near > near + near || ((agKeepCode[i] ^ code) & 3u)) i = i ^ 1;
+    float *k = agKeepC[i];
+    if (agKeepRow[i] >= row - reach && agKeepCode[i] - code + near <= near + near && ((agKeepCode[i] ^ code) & 3u) == 0u) {
+        agR = k[0];
+        agG = k[1];
+        agB = k[2];
+        return;
+    }
+    float t = (float)(int)(code >> 2) * (1.0f / 1024.0f);
+    int kind = (int)(code & 3u) - 1;
+    if (kind == 0 && t > 300.0f && t < 1900.0f) {
+        ag_shade_soft(t, kind, AG_EYE_H + up * t);
+    } else {
+        ag_shade(t, kind, AG_EYE_H + up * t);
+    }
+    k = agKeepC[slot];
+    agKeepRow[slot] = row;
+    agKeepCode[slot] = code;
+    k[0] = agR;
+    k[1] = agG;
+    k[2] = agB;
+}
+
+// An edge pixel: sorts its samples into up to two surfaces and leaves their
+// light in agR, agG, agB. Samples that hit nothing see what is in these
+// already. All eight samples count against the sky and the water, only the
+// four corners elsewhere.
+HOT void ag_edge_pixel(const unsigned *left, const unsigned *right, float up, int row) {
+    unsigned first = 0u;
+    unsigned second = 0u;
+    int na = 0;
+    int nb = 0;
+    int none = 0;
+    int step = left[0] && right[0] ? AG_SUB - 1 : 1;
+    for (int side = 0; side < 2; ++side) {
+        for (int i = 0; i < AG_SUB; i = i + step) {
+            unsigned c = left[i];
+            if (!c) {
+                ++none;
+            } else if (!na) {
+                first = c;
+                na = 1;
+            } else if (c - first + (c >> 4) <= (c >> 3) && ((c ^ first) & 3u) == 0u) {
+                ++na;
+            } else {
+                if (!nb) second = c;
+                ++nb;
+            }
+        }
+        left = right;
+    }
+    float share = 0.25f;
+    if (step == 1) {
+        share = 0.125f;
+        // A single stray sample is not worth a surface of its own.
+        if (nb == 1 && na > 2) {
+            nb = 0;
+            ++na;
+        } else if (na == 1 && nb > 2) {
+            first = second;
+            na = nb + 1;
+            nb = 0;
+        }
+    }
+    float w = (float)none * share;
+    float r = agR * w;
+    float g = agG * w;
+    float b = agB * w;
+    ag_lit(first, up, row, 0);
+    w = (float)na * share;
+    r = r + agR * w;
+    g = g + agG * w;
+    b = b + agB * w;
+    if (nb) {
+        ag_lit(second, up, row, 1);
+        w = (float)nb * share;
+        r = r + agR * w;
+        g = g + agG * w;
+        b = b + agB * w;
+    }
+    agR = r;
+    agG = g;
+    agB = b;
+}
+
+// Points everything at a column: its ray, and the sky and reflections between
+// the sampled edges a and b.
+HOT void ag_mix(int col, const struct AgEdge *a, const struct AgEdge *b, float *mix) {
+    float in = (float)(col & (AG_EDGES - 1)) + 0.5f;
+    float wb = in * (1.0f / (float)AG_EDGES);
+    float rayx = ((float)col + 0.5f - 0.5f * (float)AG_W) * (1.0f / AG_FOCAL);
+    agSkyRa = rayx - in * (1.0f / AG_FOCAL);
+    agSkyRb = agSkyRa + (float)AG_EDGES / AG_FOCAL;
+    agSkyWb = wb;
+    const float *p = a->mirror;
+    const float *q = b->mirror;
+    for (int i = 0; i < AG_PAIRS + 1; ++i) {
+        float u = p[0];
+        float v = p[1];
+        float w = p[2];
+        mix[0] = u + (q[0] - u) * wb;
+        mix[1] = v + (q[1] - v) * wb;
+        mix[2] = w + (q[2] - w) * wb;
+        p = p + 3;
+        q = q + 3;
+        mix = mix + 3;
+    }
+    ag_aim(rayx);
+    agOdd = col & 1;
+    agKeepRow[0] = -9;
+    agKeepRow[1] = -9;
+}
+
+// Rows 0 to open - 1 (an even number) see only sky: one sample per two rows,
+// blended with the samples above and below.
+HOT void ag_open_sky(int open, struct AgEdge *a, struct AgEdge *b, const unsigned *layer) {
+    int pair = (int)AG_HORIZON / 2;
+    unsigned *out = agShown;
+    ag_sky_at(a, b, pair);
+    unsigned above = ag_display(0u);
+    --pair;
+    ag_sky_at(a, b, pair);
+    unsigned here = ag_display(0u);
+    for (int y = 0; y < open; y = y + 2) {
+        unsigned m = AG_MEAN(above, here);
+        out[0] = AG_MEAN(m, here);
+        if (pair > 0) --pair;
+        above = here;
+        if (layer) {
+            // Plants cover the sky in linear light.
+            for (int i = 0; i < 2; ++i) {
+                unsigned p = layer[i * AG_STRIP];
+                if (p) {
+                    ag_sky_at(a, b, pair + 1);
+                    out[i] = ag_display(p);
+                }
+            }
+        }
+        ag_sky_at(a, b, pair);
+        here = ag_display(0u);
+        if (!layer || !layer[AG_STRIP]) {
+            m = AG_MEAN(here, above);
+            out[1] = AG_MEAN(m, above);
+        }
+        if (layer) layer = layer + 2 * AG_STRIP;
+        out = out + 2;
+    }
+}
+
+// Fills the n rows (up to 3) skipped before row y, between colors a and b.
+HOT void ag_fill(int y, int n, unsigned a, unsigned b) {
+    unsigned *o = agShown + y;
+    unsigned m = AG_MEAN(a, b);
+    if (n == 1) {
+        o[-1] = m;
+    } else {
+        o[-1] = AG_MEAN(m, b);
+        o[-n] = AG_MEAN(m, a);
+        if (n == 3) o[-2] = m;
+    }
+}
+
+// Rows from one water sample to the next: samples lie on the same rows in all
+// columns, as ripples do, and are sparser near the eye, where the water is smooth.
+INLINE int ag_water_step(int row) {
+    int step = row > (agHurry ? 20 : 60) ? 4 : 2;
+    return step - (row & (step - 1));
+}
+
+// Rows y to the bottom see only water, with no plant in front.
+HOT void ag_open_water(int y, const float *mix) {
+    int row = y - (int)AG_HORIZON;
+    int last = AG_H - 1 - (int)AG_HORIZON;
+    unsigned p = 0u;
+    int skipped = 0;
+    while (1) {
+        ag_water(row, mix);
+        unsigned q = ag_display(0u);
+        agShown[row + (int)AG_HORIZON] = q;
+        if (skipped) ag_fill(row + (int)AG_HORIZON, skipped, p, q);
+        if (row == last) return;
+        p = q;
+        int step = ag_water_step(row);
+        if (row + step > last) step = last - row;
+        row = row + step;
+        skipped = step - 1;
+    }
+}
+
+// What each row of a column shows: 0 sky or water, AG_MIXED several surfaces,
+// AG_FOREST the same with no sky or water and far away, or one surface, as
+// depth * 1024 << 2 | kind + 1.
+#define AG_MIXED 1u
+#define AG_FOREST 0xfffffff1u
+HOT void ag_classify(const unsigned *left, const unsigned *right, unsigned *out, int count) {
+    for (; count > 0; --count) {
+        unsigned lo = left[0];
+        unsigned hi = left[AG_SUB - 1];
+        unsigned k = lo ^ hi;
+        unsigned c = lo;
+        if (hi < lo) {
+            lo = hi;
+            hi = c;
+        }
+        c = right[0];
+        k = k | (c ^ lo);
+        if (c < lo) lo = c;
+        if (c > hi) hi = c;
+        c = right[AG_SUB - 1];
+        k = k | (c ^ lo);
+        if (c < lo) lo = c;
+        if (c > hi) hi = c;
+        left = left + AG_SUB;
+        right = right + AG_SUB;
+        // Depths that agree at the corners are one surface.
+        if (hi - lo >= (lo >> 5) || (k & 3u)) lo = lo > (700u << 12) ? AG_FOREST : (hi ? AG_MIXED : 0u);
+        out[0] = lo;
+        out = out + 1;
+    }
+}
+
+// Shades one column into agShown. left and right are the walks at its edges;
+// rows before `open` see only sky, rows from `lake` on below the horizon only
+// water; a and b hold the sky and reflections at the sampled edges around it.
+//
+// Smooth ground, open water and the far forest are shaded at every second
+// pixel or less, and the pixels between are averaged from above and below. Odd
+// columns start one row later, which makes a checkerboard.
+HOT void ag_column(int open, int lake, const unsigned *left, const unsigned *right, struct AgEdge *a,
+                   struct AgEdge *b, const float *mix, const unsigned *layer) {
+    int horizon = (int)AG_HORIZON;
+    if (open > horizon) open = horizon;
+    if (lake < horizon) lake = horizon;
+    if (layer) lake = AG_H;
+    open = open & ~1;
+    if (open > 0) ag_open_sky(open, a, b, layer);
+    if (lake < AG_H) ag_open_water(lake, mix);
+    if (open >= lake) return;
+    left = left + open * AG_SUB;
+    right = right + open * AG_SUB;
+    ag_classify(left, right, agSeen + open, lake - open);
+
+    unsigned plant = 0u;
+    unsigned shown = 0u;
+    int skipped = 0;
+    int first = 1;                // at the start of a smooth run
+    int y = open;
+    while (y < lake) {
+        unsigned c = agSeen[y];
+        if (layer) plant = layer[y * AG_STRIP];
+        if (plant >= 0xfa000000u) {
+            agShown[y] = ag_display(plant);
+            ++y;
+            continue;
+        }
+        float up = ((float)(horizon - y) - 0.5f) * (1.0f / AG_FOCAL);
+        if (c <= AG_MIXED || c == AG_FOREST) {
+            if (c == AG_FOREST) {
+                // No sample will see past the surfaces.
+            } else if (y >= horizon) {
+                ag_water(y - horizon, mix);
+            } else {
+                ag_sky_at(a, b, (horizon - 1 - y) >> 1);
+            }
+            if (c) ag_edge_pixel(left + (y - open) * AG_SUB, right + (y - open) * AG_SUB, up, y);
+        } else {
+            if ((c & 3u) == 1u) {
+                float t = (float)(int)(c >> 2) * (1.0f / 1024.0f);
+                ag_shade(t, 0, AG_EYE_H + up * t);
+            } else {
+                ag_lit(c, up, y, 0);
+            }
+        }
+        unsigned p = ag_display(plant);
+        agShown[y] = p;
+        if (skipped) ag_fill(y, skipped, shown, p);
+        skipped = 0;
+        shown = p;
+        ++y;
+        if (plant || c == AG_MIXED || !(c == 0u ? y > horizon : (c & 3u) == 1u)) {
+            first = 1;
+            continue;
+        }
+        // How far does this smooth surface go on?
+        int skip = agHurry ? 3 : 1;
+        if (c == 0u) {
+            skip = ag_water_step(y - 1 - horizon) - 1;
+        } else if (first && agOdd) {
+            skip = 0;
+        }
+        first = 0;
+        unsigned near = c >> 4;
+        int k = 0;
+        while (k <= skip && y + k < lake && agSeen[y + k] - c + near <= near + near && (!layer || !layer[(y + k) * AG_STRIP])) ++k;
+        if (k > 1) {
+            skipped = k - 1;
+            y = y + skipped;
+        }
+    }
+}
+
+// Writes the shaded column as RGB565 with blue-noise dither.
+HOT void ag_write(int col, unsigned short *out) {
+    const unsigned *p = agShown;
+    const unsigned char *blue = agBlue + (col & 63);
+    for (int y = 0; y < AG_H; ++y) {
+        unsigned c = p[y];
+        int d = blue[(y & 63) << 6];
+        // Red and blue together, in the two halves of a word.
+        unsigned rb = (c & 0xff00ffu) * 31u + (unsigned)(d | (d << 16));
+        unsigned g = ((c >> 8) & 255u) * 63u + (unsigned)(d ^ 255);
+        out[0] = (unsigned short)(((rb << 3) & 0xf800u) | ((g >> 3) & 0x7e0u) | (rb >> 24));
+        out = out + AG_STRIP;
+    }
+}
+
+// ---- The frame ----
+
+// Provided by the platform. ag_send_part(x, pixels, part) is called once after
+// each column, with parts 0 to AG_STRIP - 1 of the strip finished before, so
+// that it goes out while the next one renders. ag_send_end(x) shows the strip.
+void ag_send_part(int x, const unsigned short *pixels, int part);
+int ag_send_end(int x);
+HOTDATA unsigned short agPixels[2][AG_STRIP * AG_H];
+
+HOT int ag_strips(struct AgWalks *walks) {
+    struct AgWork work;
+    unsigned *rows[3];            // walks at the left, middle and group's right edge
+    int open[3];
+    int low[3];
+    struct AgEdge *a = &work.a;
+    struct AgEdge *b = &work.b;
+    unsigned short *pixels = &agPixels[0][0];
+    unsigned short *sending = &agPixels[1][0];
+    rows[0] = walks->first;
+    rows[1] = walks->second;
+    rows[2] = agThird;
+    float ray = -0.5f * (float)AG_W / AG_FOCAL;
+    // Each buffer is clear outside the rows its last walk covered.
+    for (int i = 0; i < 3; ++i) {
+        memset(rows[i], 0, AG_ROWS * 4);
+        open[i] = 0;
+        low[i] = 0;
+    }
+    open[0] = ag_walk(ray, rows[0], work.refl);
+    low[0] = agLow;
+    ag_reflect(ray, work.refl, a);
+    int left = 0;
+    int spare = 1;
+    int right = 2;
+    for (int col = 0; col < AG_W; ++col) {
+        int c = col % AG_STRIP;
+        int g = col % AG_EDGES;
+        if (c == 0) ag_layer(col);
+        ray = ((float)(col + 1) - 0.5f * (float)AG_W) * (1.0f / AG_FOCAL);
+        if (g == 0) {
+            // The far edge of a group of columns, with its reflections.
+            float far = ray + (float)(AG_EDGES - 1) / AG_FOCAL;
+            if (low[right] > open[right]) memset(rows[right] + open[right], 0, (low[right] - open[right]) * 4);
+            open[right] = ag_walk(far, rows[right], work.refl);
+            low[right] = agLow;
+            ag_reflect(far, work.refl, b);
+        }
+        int next = right;
+        if (g < AG_EDGES - 1) {
+            next = spare;
+            if (low[next] > open[next]) memset(rows[next] + open[next], 0, (low[next] - open[next]) * 4);
+            open[next] = ag_walk(ray, rows[next], 0);
+            low[next] = agLow;
+        }
+        int sky = (open[left] < open[next] ? open[left] : open[next]) / AG_SUB;
+        int lake = ((low[left] > low[next] ? low[left] : low[next]) + AG_SUB - 1) / AG_SUB;
+        ag_mix(col, a, b, work.mirror);
+        ag_column(sky, lake, rows[left], rows[next], a, b, work.mirror, agLayerUsed ? agLayer + c : 0);
+        ag_write(col, pixels + c);
+        if (col >= AG_STRIP) ag_send_part(col - c - AG_STRIP, sending, c);
+        if (g < AG_EDGES - 1) {
+            spare = left;
+            left = next;
+        } else {
+            int k = left;
+            left = right;
+            right = k;
+            struct AgEdge *e = a;
+            a = b;
+            b = e;
+        }
+        if (c == AG_STRIP - 1) {
+            if (col >= AG_STRIP) {
+                int r = ag_send_end(col - c - AG_STRIP);
+                if (r < 0) return r;
+            }
+            unsigned short *p = pixels;
+            pixels = sending;
+            sending = p;
+        }
+    }
+    for (int part = 0; part < AG_STRIP; ++part) ag_send_part(AG_W - AG_STRIP, sending, part);
+    return ag_send_end(AG_W - AG_STRIP);
+}
+
+void ag_scene_init() {
+    // The sun: low, on the left and a little behind the viewer.
+    float az = -1.92f;            // radians from straight ahead
+    float el = 0.20f;
+    agSunX = cosf(el) * sinf(az);
+    agSunZ = cosf(el) * cosf(az);
+    agSunY = sinf(el);
+    // Filmic curve with display gamma.
+    for (int i = 0; i < AG_TONE_SIZE; ++i) {
+        float x = 1.08f / 1024.0f;
+        for (int k = i >> 6; k > 0; --k) x = x * 2.0f;
+        x = x * (1.0f + ((float)(i & 63) + 0.5f) * (1.0f / 64.0f));
+        float y = (x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f);
+        y = y > 1.0f ? 1.0f : y;
+        float s2 = sqrtf(y);
+        agTone[i] = (unsigned char)(int)(s2 * (0.80f + 0.20f * sqrtf(s2)) * 255.0f + 0.5f);
+    }
+}
+
+// Renders the frame. The grids and tiles must be loaded.
+HOT int ag_render() {
+    struct AgWalks walks;
+    ag_scene_init();
+    agSurfaceT = 0.0f;
+    ag_max_grid(agFar, agFarMax, AG_FW, AG_FH, AG_FBW, AG_FBH);
+    ag_max_grid(agNear, agNearMax, AG_NW, AG_NH, AG_NBW, AG_NBH);
+    ag_light_grid(agFar, agFarLight, AG_FW, AG_FH, AG_FCELL, 0);
+    ag_light_grid(agNear, agNearLight, AG_NW, AG_NH, AG_NCELL, 1);
+    ag_plants();
+    return ag_strips(&walks);
+}

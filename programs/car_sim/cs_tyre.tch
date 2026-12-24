@@ -592,6 +592,24 @@ CS_HOT float cs_tyre_terrain(int w, const float *m, const float *d, float *n, fl
     float loRel[3], hiRel[3], tri[9], nt[3], planeLam;
     for (int k = 0; k < 3; ++k) { loRel[k] = lo[k] - m[k]; hiRel[k] = hi[k] - m[k]; }
     int budget = CS_TYRE_MAX_TRIS;
+    if (csCity && (cs_absf(m[0]) > CS_PLAIN-2 || cs_absf(m[2]) > CS_PLAIN-2)) {
+        // Cast against the two full-resolution triangles of each cell
+        // touched by the sweep, even when that hillside is out of view.
+        int x0=cs_floor(lo[0]/CS_VALLEY_STEP), x1=cs_floor(hi[0]/CS_VALLEY_STEP);
+        int z0=cs_floor(lo[2]/CS_VALLEY_STEP), z1=cs_floor(hi[2]/CS_VALLEY_STEP);
+        for (int j=z0; j<=z1; ++j) for (int i=x0; i<=x1; ++i) {
+            for (int half=0; half<2; ++half) {
+                for (int k=0; k<3; ++k) {
+                    int ix=i+(k==1 || (k==2 && !half)), iz=j+(k==2 || (k==1 && half));
+                    tri[3*k]=ix*CS_VALLEY_STEP-m[0];
+                    tri[3*k+1]=cs_peak(ix,iz)-m[1];
+                    tri[3*k+2]=iz*CS_VALLEY_STEP-m[2];
+                }
+                if (cs_tyre_face(tyre,d,lowU,tri,&planeLam,nt))
+                    cs_tyre_edges(tyre,d,lowU,tri,loRel,hiRel,planeLam,nt);
+            }
+        }
+    }
     for (int pt = 0; pt < csPatchCount && budget > 0; ++pt) {
         const float *box = &csPatchBox[pt * 4];
         if (hi[0] <= box[0] || hi[2] <= box[1] || lo[0] >= box[2] || lo[2] >= box[3]) continue;

@@ -290,7 +290,14 @@ int mc_region_load_chunk(struct MCWorldInfo *world, int chunk_x, int chunk_z,
     if(!mc_startup_checkpoint("nbt_parse_done",result))return MC_REGION_ERR_IO;
     if (result < 0)
 #else
+#ifdef MC10_WORLD_SYSTEMS
+    mc_nbt_borrow_arrays = 1;
+    result = mc_nbt_parse(mc_nbt_io, mc_region_raw_bytes, &root);
+    mc_nbt_borrow_arrays = 0;
+    if (result < 0)
+#else
     if (mc_nbt_parse(mc_nbt_io, mc_region_raw_bytes, &root) < 0)
+#endif
 #endif
         return MC_REGION_ERR_NBT;
     mc_region_level = -1;

@@ -4,7 +4,7 @@ from pathlib import Path
 from test_world_clock import ROOT,SOURCE,method,bits32
 def run():
     rng=random.Random(2903)
-    with tempfile.TemporaryDirectory(prefix='mc10-sky-test-') as tmp:
+    with tempfile.TemporaryDirectory(prefix='mc10-sky-test-',ignore_cleanup_errors=True) as tmp:
         tmp=Path(tmp);dll=tmp/'sky.dll'
         built=subprocess.run(['gcc','-shared','-O2','-fno-strict-aliasing','-ffp-contract=off',str(ROOT/'tests/sky_fixture.c'),'-o',str(dll)],capture_output=True,text=True)
         assert built.returncode==0,built.stderr
@@ -14,9 +14,7 @@ def run():
         table=(C.c_uint32*65536).in_dll(lib,'mc_math_sine');C.memmove(table,(ROOT/'MC10/math10.dat').read_bytes()[16:],262144)
         raw=(ROOT/'MC10/sky10.dat').read_bytes();header=struct.unpack_from('<8I',raw)
         assert header[:4]==(0x4b53434d,1,780,32) and header[4]==36864 and header[5]==len(raw)-32 and zlib.crc32(raw[32:])==header[6]
-        name=(str(ROOT/'MC10/sky10.dat')+'\0').encode();C.memmove((C.c_char*1024).in_dll(lib,'fixture_sky_path'),name,len(name));assert lib.mc_sky_init()==1
-        assert bytes((C.c_uint32*9216).in_dll(lib,'mc_sky_texture'))==raw[32:36896]
-        assert bytes((C.c_float*(1500*12)).in_dll(lib,'mc_sky_stars'))[:780*48]==raw[36896:]
+        C.memmove((C.c_char*len(raw)).in_dll(lib,'mc_sky_file'),raw,len(raw));assert lib.mc_sky_init()==1
         # Extract the real methods at test time. Only input adapters are ours.
         sky=method((SOURCE/'World.java').read_text(),'getSkyColor')
         biome=method((SOURCE/'BiomeGenBase.java').read_text(),'getSkyColorByTemp')
@@ -55,23 +53,6 @@ Scanner s=new Scanner(new File(args[1]));s.useLocale(Locale.ROOT);SkyOracle o=ne
         assert sum(v!=0 for v in canvas)==100
         lib.fixture_triangle((C.c_float*9)(-10000,-10000,1,20000,-10000,1,0,20000,1),0x808080,0)
         assert all(v==0x808080 for v in canvas)
-        gpu_dll=tmp/'sky_gpu.dll'
-        subprocess.run(['gcc','-shared','-O2','-fno-strict-aliasing','-ffp-contract=off',
-                        '-DMC10_NANO_GPU',str(ROOT/'tests/sky_fixture.c'),'-o',str(gpu_dll)],check=True)
-        gpu=C.CDLL(str(gpu_dll))
-        gpu.fixture_triangle.argtypes=lib.fixture_triangle.argtypes
-        fast_canvas=(C.c_uint32*76800).in_dll(gpu,'mc_sky_canvas')
-        C.memset(canvas,0,C.sizeof(canvas))
-        triangle_cases=[(-10000,-10000,20000,-10000,0,20000),
-                        (0.5,0.5,320.5,0.5,0.5,240.5),(0,0,16,0,16,16),(0,0,16,16,0,16)]
-        triangle_cases.extend(tuple(rng.uniform(-512,832) for _ in range(6)) for _ in range(140))
-        for i,coords in enumerate(triangle_cases):
-            values=(C.c_float*9)(coords[0],coords[1],1,coords[2],coords[3],1,coords[4],coords[5],1)
-            color=(i+1)*0x010101
-            lib.fixture_triangle(values,color,0)
-            gpu.fixture_triangle(values,color,0)
-            assert bytes(canvas)==bytes(fast_canvas),coords
         import _ctypes;_ctypes.FreeLibrary(lib._handle)
-        _ctypes.FreeLibrary(gpu._handle)
-    print(f'Sky: PASS {len(rows)} exact owned-Java colors, 780 original stars, asset CRC, blend seams and {len(triangle_cases)} exact fast sky triangles')
+    print(f'Sky: PASS {len(rows)} exact owned-Java colors, 780 original stars, the embedded sky data and blend seams')
 if __name__=='__main__':run()

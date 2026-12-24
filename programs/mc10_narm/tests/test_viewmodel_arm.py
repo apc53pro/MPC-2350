@@ -8,6 +8,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+sys.path.insert(0,str(Path(__file__).resolve().parents[4]/'Compiler_For_NARM'/'tools'))
+import narm_image  # noqa: E402
 from test_viewmodel import PROJECT,ROOT,HERE,Player,Settings,Stack,Pair,fbits,dbits,scalar,integer
 sys.path.insert(0,'C:/Users/enzob/Documents/Codex/2026-10-13/co/work/arm_tools')
 
@@ -19,18 +21,10 @@ class Probe:
         self.regs=(UC_ARM_REG_R0,UC_ARM_REG_R9,UC_ARM_REG_R10,UC_ARM_REG_SP,UC_ARM_REG_LR,UC_ARM_REG_PC,UC_ARM_REG_FPEXC)
         image=path.read_bytes();u32=lambda o:struct.unpack_from('<I',image,o)[0];align=lambda n,a:(n+a-1)&~(a-1)
         self.text,self.arena,self.ctx,self.stack,self.stop,self.invoke,self.video=0x100000,0x2000000,0x3000000,0x4000000,0x3001000,0x3001200,0x3001300
-        uc=self.uc=Uc(UC_ARCH_ARM,UC_MODE_THUMB);self.entry=self.text+u32(0x18)
-        uc.mem_map(self.text,align(max(u32(0x20),4096),4096));uc.mem_map(self.arena,0x800000)
+        uc=self.uc=Uc(UC_ARCH_ARM,UC_MODE_THUMB)
+        uc.mem_map(self.arena,0x800000)
         uc.mem_map(self.ctx,0x3000);uc.mem_map(self.stack,0x10000)
-        uc.mem_write(self.text,image[u32(0x1c):u32(0x1c)+u32(0x20)])
-        size=u32(0x2c);data=align(size,u32(0x3c))
-        if size:uc.mem_write(self.arena,image[u32(0x28):u32(0x28)+size])
-        if u32(0x38):uc.mem_write(self.arena+data,image[u32(0x34):u32(0x34)+u32(0x38)])
-        for i in range(u32(0x54)):
-            patch,target,kind,_=struct.unpack_from('<IIHH',image,u32(0x50)+12*i)
-            if not kind:continue
-            value=self.arena+target if kind==1 else (self.text+target)|(kind==3) if kind in (2,3) else self.ctx
-            uc.mem_write(self.arena+patch,struct.pack('<I',value))
+        self.entry=narm_image.load_unicorn(uc,image,text=self.text,data=self.arena).entry&~1
         for p in (self.stop,self.invoke,self.video):uc.mem_write(p,b'\x70\x47')
         uc.mem_write(self.ctx+8,struct.pack('<I',self.ctx+0x100));uc.mem_write(self.ctx+0x110,struct.pack('<I',self.invoke|1))
         uc.mem_write(self.ctx+56,struct.pack('<I',self.ctx+0x200));uc.mem_write(self.ctx+0x21c,struct.pack('<I',self.video|1))

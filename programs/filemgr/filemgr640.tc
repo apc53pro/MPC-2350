@@ -173,8 +173,7 @@ int imageCacheBuildY = 0;
 int imageCacheBuildX = 0;
 
 uint activeStorage = 1;       /* 0 internal flash, 1 SD card */
-uint PROGRAM_MIN_BYTES = 160;
-uint PROGRAM_MAX_BYTES = 8388608;
+uint PROGRAM_MIN_BYTES = 100;   /* the image header */
 /* WAV playback: one voice of our own, streamed from the file through a
    ring buffer (sdk/narm_audio.tch). The table registers on first playback. */
 struct NarmAudioVoice audioVoices[1];
@@ -429,19 +428,15 @@ void initWriteBuf()
     writeBuf[15] = 0;
 }
 
+/* A NARM image starts with "NARM". The rest of the header (format version,
+ * sections, CRC) is checked by the firmware when it launches the program, so
+ * a bad or outdated image reports a failed launch instead of opening as hex. */
 int validProgramProbe()
 {
     if (programProbe[0] != 78) return 0;
     if (programProbe[1] != 65) return 0;
     if (programProbe[2] != 82) return 0;
     if (programProbe[3] != 77) return 0;
-    if ((((uint)programProbe[4]) & (uint)255) != (uint)160) return 0;
-    if ((((uint)programProbe[5]) & (uint)255) != (uint)0) return 0;
-    if ((((uint)programProbe[6]) & (uint)255) != (uint)1) return 0;
-    if ((((uint)programProbe[12]) & (uint)255) != (uint)1) return 0;
-    if ((((uint)programProbe[13]) & (uint)255) != (uint)0) return 0;
-    if ((((uint)programProbe[14]) & (uint)255) != (uint)8) return 0;
-    if ((((uint)programProbe[15]) & (uint)255) != (uint)0) return 0;
     return 1;
 }
 
@@ -460,7 +455,6 @@ int validateScratchProgram()
     }
 
     if (size < PROGRAM_MIN_BYTES) return 0;
-    if (size > PROGRAM_MAX_BYTES) return 0;
 
     clearChars(programProbe, 54);
     if (programProbeUsesRel != 0)

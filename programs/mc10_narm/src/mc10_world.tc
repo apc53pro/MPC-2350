@@ -15,7 +15,13 @@
 
 #define MC_RUNTIME_RADIUS 1
 #define MC_RUNTIME_SIDE 3
-#define MC_RUNTIME_CHUNKS 9
+#ifndef MC_RUNTIME_CHUNKS
+/* The 3x3 window that is drawn and simulated, plus chunks the player just
+ * left or is about to reach (mc10_stream.tc). At most 16: cached groups
+ * carry their slot in 4 bits. */
+#define MC_RUNTIME_CHUNKS 12
+#endif
+#define MC_RUNTIME_WINDOW 9
 #define MC_RUNTIME_OK 0
 #define MC_RUNTIME_ERR_LEVEL -40
 #define MC_RUNTIME_ERR_PLAYER -41
@@ -33,7 +39,7 @@ void mc_pop_begin_world(struct MCWorldInfo *world);
 int mc_pop_generate(int cx,int cz,char *blocks,char *metadata,char *sky,char *blocklight,char *height);
 void mc_pop_mark_generated(int slot);
 void mc_pop_after_load(int cx,int cz);
-int mc_edit_take_render(void);
+int mc_pop_active; /* a chunk is being populated, a few operations a frame */
 #endif
 
 struct MCWorldRuntime {
@@ -510,7 +516,6 @@ int mc_runtime_bootstrap(struct MCWorldInfo *world)
     if(!mc_startup_checkpoint("verify_access_begin",mc_runtime_loaded))return MC_RUNTIME_ERR_TRACE;
 #endif
 #ifdef MC10_WORLD_EDIT
-    mc_edit_take_render(); /* the first rebuild covers every slot */
 #endif
     mc_runtime_access_ok = mc_runtime_verify_access();
 #ifdef MC10_STARTUP_DIAGNOSTIC

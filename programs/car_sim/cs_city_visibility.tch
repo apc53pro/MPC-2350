@@ -1,0 +1,103 @@
+#ifndef CS_CITY_VISIBILITY_TCH
+#define CS_CITY_VISIBILITY_TCH
+
+// A tall thin facade can be outside the view even though its building's
+// bounding sphere surrounds the eye. Project the whole box onto each side
+// plane once before visiting its rows of windows and their frame pieces.
+CS_HOT float csViewPlanes[24];
+
+void cs_view_planes() {
+    for (int i=0; i<4; ++i) {
+        const float *edge=i<2 ? csCamRight : csCamUp;
+        float sign=i&1 ? -CS_FOCAL : CS_FOCAL;
+        for (int d=0; d<3; ++d) {
+            float a=csCamFwd[d]*(i<2 ? 320 : 240)+sign*edge[d];
+            csViewPlanes[6*i+d]=a;
+            csViewPlanes[6*i+d+3]=cs_absf(a);
+        }
+    }
+}
+
+int cs_outside_view(float x, float y, float z, float rx, float ry, float rz) {
+    x-=csCamPos[0]; y-=csCamPos[1]; z-=csCamPos[2];
+    for (int i=0; i<24; i+=6) {
+        const float *a=&csViewPlanes[i];
+        if (a[0]*x+a[1]*y+a[2]*z+a[3]*rx+a[4]*ry+a[5]*rz < -2) return 1;
+    }
+    return 0;
+}
+
+// Use the major horizontal viewing axis as depth. An opaque rectangular
+// building blocks the rays between its two horizontal tangents. In height
+// use the *intersection* of the near and far vertical spans, so every ray
+// kept by this test hits solid masonry before leaving the footprint.
+// Neither side of a furnished building is assumed opaque.
+struct CsCover {
+    float depth;
+    float left;
+    float right;
+    float low;
+    float high;
+};
+struct CsCover csCover[8];
+int csCoverCount, csCoverAxis;
+float csCoverSign, csCoverEye, csCoverAcross, csCoverNear;
+
+void cs_find_cover() {
+    csCoverCount=0;
+    if (cs_absf(csCamPos[0])>134 || cs_absf(csCamPos[2])>134 || csCamPos[1]<0) return;
+    csCoverAxis=cs_absf(csCamFwd[2])>=cs_absf(csCamFwd[0]) ? 2 : 0;
+    int axis=csCoverAxis, u=2-axis;
+    csCoverSign=csCamFwd[axis]<0 ? -1 : 1;
+    csCoverEye=csCamPos[axis]; csCoverAcross=csCamPos[u];
+    csCoverNear=1000;
+    for (int i=0; i<csOpaqueCount && csCoverCount<8; ++i) {
+        int w=csOpaque[i];
+        const float *c=&csWallCentre[w*3], *h=&csWallHalf[w*3];
+        float depth=csCoverSign*(c[axis]-csCoverEye);
+        float far=depth+h[axis], near=depth-h[axis];
+        if (far<2 || far>116) continue;
+        float du=c[u]-csCoverAcross;
+        if (near<1 && cs_absf(du)<h[u]+1) continue;
+        if (near<1) near=1;
+        // A blocker must pass the same draw-distance and frustum checks
+        // as the block and the closed building in cs_city_draw.
+        int b=cs_block_at(c[0],c[2]);
+        if (b<0 || !cs_sphere_visible(c,csWallRadius[w])) continue;
+        float bh=csDistrict[b]==CS_OFFICE ? 35 : 18;
+        if (!cs_city_visible(cs_block_centre(b%6),bh,cs_block_centre(b/6),bh+17)) continue;
+        float left=du-h[u], right=du+h[u], top=c[1]+h[1]-csCamPos[1];
+        struct CsCover *o=&csCover[csCoverCount];
+        // Inset by more than the rasterizer's subpixel rounding and keep
+        // a depth gap so touching faces keep the original draw order.
+        o->left=cs_maxf(-2,left/(left<0 ? near : far)+0.004f);
+        o->right=cs_minf(2,right/(right>0 ? near : far)-0.004f);
+        o->low=cs_maxf(-2,-csCamPos[1]/far+0.004f);
+        o->high=cs_minf(2,top/(top>0 ? far : near)-0.004f);
+        if (o->left>=o->right || o->low>=o->high) continue;
+        o->depth=far+0.5f;
+        csCoverNear=cs_minf(csCoverNear,o->depth);
+        ++csCoverCount;
+    }
+}
+
+// Cull a complete world-space box only when all eight corners lie strictly
+// beyond the same blocker. A miss always falls back to normal drawing.
+int cs_hidden(float x, float z, float rx, float rz, float low, float high) {
+    if (!csCoverCount) return 0;
+    float depth=csCoverSign*((csCoverAxis ? z : x)-csCoverEye);
+    float extent=csCoverAxis ? rz : rx;
+    float near=depth-extent;
+    if (near<=csCoverNear) return 0;
+    float far=depth+extent;
+    float u=(csCoverAxis ? x : z)-csCoverAcross, r=csCoverAxis ? rx : rz;
+    low-=csCamPos[1]; high-=csCamPos[1];
+    for (int i=0; i<csCoverCount; ++i) {
+        struct CsCover *o=&csCover[i];
+        if (near>o->depth && u-r>o->left*(o->left<0 ? near : far) &&
+            u+r<o->right*(o->right>0 ? near : far) &&
+            low>o->low*near && high<o->high*(o->high>0 ? near : far)) return 1;
+    }
+    return 0;
+}
+#endif

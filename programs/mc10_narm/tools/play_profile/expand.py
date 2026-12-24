@@ -1,7 +1,10 @@
 """Expand 'addr executions size' block histograms into per-instruction counts."""
 import sys, struct
-img = open(sys.argv[1], 'rb').read(); u32 = lambda o: struct.unpack_from('<I', img, o)[0]
-segs = [(0x100000, u32(0x1c), u32(0x20)), (0x20000000, u32(0x88), u32(0x8c))]
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[5] / 'Compiler_For_NARM' / 'tools'))
+import narm_image
+img = open(sys.argv[1], 'rb').read(); image = narm_image.NarmImage(img)
+segs = list(narm_image.code_segments(image, narm_image.harness_placement(image)).values())
 
 
 def mem(a, n):

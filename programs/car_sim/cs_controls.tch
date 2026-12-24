@@ -27,7 +27,14 @@
 #define CS_ACT_PLACE 15
 #define CS_ACT_RESET 16
 #define CS_ACT_LOCK30 17
-#define CS_ACTIONS 18
+#define CS_ACT_USE 18
+#define CS_ACT_RUN 19
+#define CS_ACT_CROUCH 20
+#define CS_ACT_RAGDOLL 21
+#define CS_ACT_ITEM 22
+#define CS_ACT_INVENTORY 23
+#define CS_ACT_RESUPPLY 24
+#define CS_ACTIONS 25
 
 #define CS_BIND_MOUSE 0x100     // + the button's bit: 2 right, 4 middle, 8 and 16 side buttons
 
@@ -53,6 +60,13 @@ int cs_bind_default(int action) {
     case CS_ACT_SWITCH: return 0x1b;        // X
     case CS_ACT_PLACE: return 0x13;         // P
     case CS_ACT_RESET: return 0x15;         // R
+    case CS_ACT_USE: return 0x09;           // F
+    case CS_ACT_RUN: return 0xe1;           // left Shift
+    case CS_ACT_CROUCH: return 0xe0;        // left Ctrl
+    case CS_ACT_RAGDOLL: return 0x0a;       // G
+    case CS_ACT_ITEM: return 0x14;          // Q
+    case CS_ACT_INVENTORY: return 0x2b;     // Tab
+    case CS_ACT_RESUPPLY: return 0x05;      // B
     }
     return 0x0f;                            // L: the 30 FPS lock
 }
@@ -157,13 +171,13 @@ int cs_bind_button_down(int code) {
 
 const char *cs_act_label(int action) {
     switch (action) {
-    case CS_ACT_THROTTLE: return "THROTTLE";
-    case CS_ACT_BRAKE: return "BRAKE";
-    case CS_ACT_LEFT: return "STEER LEFT";
-    case CS_ACT_RIGHT: return "STEER RIGHT";
-    case CS_ACT_HANDBRAKE: return "HANDBRAKE";
-    case CS_ACT_IGNITION: return "IGNITION / STARTER";
-    case CS_ACT_STICK: return "GEAR STICK - HOLD";
+    case CS_ACT_THROTTLE: return "THROTTLE / FORWARD";
+    case CS_ACT_BRAKE: return "BRAKE / BACK";
+    case CS_ACT_LEFT: return "STEER / MOVE LEFT";
+    case CS_ACT_RIGHT: return "STEER / MOVE RIGHT";
+    case CS_ACT_HANDBRAKE: return "HANDBRAKE / JUMP";
+    case CS_ACT_IGNITION: return "IGNITION / ENTER CAR";
+    case CS_ACT_STICK: return "STICK / AIM";
     case CS_ACT_LOOK_LEFT: return "LOOK LEFT";
     case CS_ACT_LOOK_RIGHT: return "LOOK RIGHT";
     case CS_ACT_LOOK_UP: return "LOOK UP";
@@ -171,9 +185,16 @@ const char *cs_act_label(int action) {
     case CS_ACT_RECENTRE: return "RECENTRE CAMERA";
     case CS_ACT_CAMERA: return "CHANGE CAMERA";
     case CS_ACT_DRIVETRAIN: return "DRIVETRAIN";
-    case CS_ACT_SWITCH: return "SWITCH CAR";
+    case CS_ACT_SWITCH: return "SWITCH CAR / WEAPON";
     case CS_ACT_PLACE: return "PLACE OTHER CAR";
-    case CS_ACT_RESET: return "RESET CAR";
+    case CS_ACT_RESET: return "RESET CAR / MAGAZINE";
+    case CS_ACT_USE: return "EXIT CAR / SWAP HANDS";
+    case CS_ACT_RUN: return "RUN / OFF HAND";
+    case CS_ACT_CROUCH: return "CROUCH - HOLD";
+    case CS_ACT_RAGDOLL: return "RAGDOLL / GET UP";
+    case CS_ACT_ITEM: return "PICK UP / DROP / THROW";
+    case CS_ACT_INVENTORY: return "INVENTORY - HOLD";
+    case CS_ACT_RESUPPLY: return "RETURN / RESUPPLY";
     }
     return "30 FPS LOCK";
 }
@@ -198,6 +219,13 @@ const char *cs_act_key(int action) {
     case CS_ACT_SWITCH: return "switch";
     case CS_ACT_PLACE: return "place";
     case CS_ACT_RESET: return "reset";
+    case CS_ACT_USE: return "use";
+    case CS_ACT_RUN: return "run";
+    case CS_ACT_CROUCH: return "crouch";
+    case CS_ACT_RAGDOLL: return "ragdoll";
+    case CS_ACT_ITEM: return "item";
+    case CS_ACT_INVENTORY: return "inventory";
+    case CS_ACT_RESUPPLY: return "resupply";
     }
     return "lock30";
 }

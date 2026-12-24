@@ -286,7 +286,7 @@ def header(atlas, places, glyphs):
     for code in range(0x25, 0x5B):
         x, y, w, _advance = glyphs.get(chr(code), (0, 0, 0, 0))
         out.append(f"    {x}, {y}, {w},")
-    out += ["};", "", "unsigned short csHudArt[CS_ART_W * CS_ART_H] = {"]
+    out += ["};", "", "const unsigned short csHudArt[CS_ART_W * CS_ART_H] = {"]
     pixels = list(atlas.get_flattened_data() if hasattr(atlas, "get_flattened_data") else atlas.getdata())
     words = [f"0x{(r & 0xF8) << 8 | (g & 0xFC) << 3 | b >> 3:x}" for r, g, b in pixels]
     for i in range(0, len(words), 16):

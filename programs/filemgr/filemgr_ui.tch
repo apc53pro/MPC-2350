@@ -917,29 +917,28 @@ int fmPreviewTileAt(int screen, int displayCenter, int center, int extent, int s
     return (int)(source / span);
 }
 
-void fmPreviewTriangle(int x0, int y0, int x1, int y1, int half, uint texture,
-                       long long u, long long v, long long step) {
-    uint *r = gd_record(x0, y0, x1, y1, 0x10000u, 0x40002u, 0);
+// One tile of the picture as a strip of two triangles. u and v are the planes'
+// values at the top left corner and step their change per pixel, all scaled
+// words for q = 1/2.
+void fmPreviewQuad(int x0, int y0, int x1, int y1, uint texture, uint u, uint v, uint step) {
+    uint *r = gd_alloc_record(x0, y0, x1, y1, 15u);
     if (!r) return;
-    gd_rect_bounds(r, x0, y0, x1, y1);
-    r[12] = texture; r[13] = 128; r[14] = 128; r[15] = 256;
-    int xs[3], ys[3];
-    xs[0] = x0 * 16; ys[0] = y0 * 16;
-    xs[1] = x1 * 16; ys[1] = (half ? y1 : y0) * 16;
-    xs[2] = (half ? x0 : x1) * 16; ys[2] = y1 * 16;
-    for (int i = 0; i < 3; ++i) {
-        int j = (i + 1) % 3;
-        int dx = xs[j] - xs[i], dy = ys[j] - ys[i];
-        r[20 + i * 2] = (uint)xs[i]; r[21 + i * 2] = (uint)ys[i];
-        uint *edge = &r[26 + i * 4];
-        edge[0] = (uint)-dy; edge[1] = (uint)dx;
-        edge[2] = (uint)(dy * xs[i] - dx * ys[i]);
-        edge[3] = dy < 0 || (dy == 0 && dx > 0);
-    }
-    // q = 1/8. U and V are texels scaled by 2^24 for this q.
-    r[63] = 4;
-    gd_put_i64(r + 68, u); gd_put_i64(r + 70, step);
-    gd_put_i64(r + 74, v); gd_put_i64(r + 78, step);
+    r[0] = NARM_GPU_RECORD_STRIP | NARM_GPU_RECORD_TEXTURE | 0xffffffu;
+    r[1] = NARM_GPU_TEXTURE(texture, 7, 7);
+    r[2] = NARM_GPU_POINT(x1 * 16, y0 * 16) | NARM_GPU_COLOR_WRITE;
+    r[3] = NARM_GPU_POINT(x1 * 16, y1 * 16);
+    r[4] = NARM_GPU_POINT(x0 * 16, y0 * 16);
+    r[5] = NARM_GPU_POINT(x0 * 16, y1 * 16);
+    r[6] = gd_scaled(1048576.0f); r[7] = 0; r[8] = 0;
+    r[9] = u; r[10] = step; r[11] = 0;
+    r[12] = v; r[13] = 0; r[14] = step;
+}
+
+// The scaled word of a texel position, for q = 1/2: num / divisor texels at
+// the first pixel's center, moved to that pixel's corner. The added 2^-13
+// texel keeps the rounded planes on the right side of exact texel edges.
+uint fmPreviewValue(long long num, int divisor) {
+    return gd_scaled_step((num - 128) * 4194304LL + (long long)divisor * 512, divisor);
 }
 
 void drawRenderableImage() {
@@ -953,8 +952,8 @@ void drawRenderableImage() {
     int right = fmPreviewTileAt(SCREEN_W - 1, midX, imageCenterX, imageWidth, span);
     int top = fmPreviewTileAt(IMAGE_TOP, midY, imageCenterY, imageHeight, span);
     int bottom = fmPreviewTileAt(endY - 1, midY, imageCenterY, imageHeight, span);
-    long long divisor = (long long)imageScale * step;
-    long long delta = gd_div_nearest(4294967296LL, divisor);
+    int divisor = imageScale * step;
+    uint delta = gd_scaled_step(1073741824LL, divisor);
     ++fmPreviewClock;
     for (int ty = top; ty <= bottom; ++ty) {
         for (int tx = left; tx <= right; ++tx) {
@@ -968,12 +967,9 @@ void drawRenderableImage() {
             if (x0 >= x1 || y0 >= y1) continue;
             uint texture = fmPreviewAsset(sx, sy, step);
             if (!texture) return;
-            long long u = gd_div_nearest((((long long)imageCenterX - sx) * imageScale +
-                                          (x0 - midX) * 256) * 16777216LL, divisor) + 256;
-            long long v = gd_div_nearest((((long long)imageCenterY - sy) * imageScale +
-                                          (y0 - midY) * 256) * 16777216LL, divisor) + 256;
-            fmPreviewTriangle(x0, y0, x1, y1, 0, texture, u, v, delta);
-            fmPreviewTriangle(x0, y0, x1, y1, 1, texture, u, v, delta);
+            uint u = fmPreviewValue(((long long)imageCenterX - sx) * imageScale + (x0 - midX) * 256, divisor);
+            uint v = fmPreviewValue(((long long)imageCenterY - sy) * imageScale + (y0 - midY) * 256, divisor);
+            fmPreviewQuad(x0, y0, x1, y1, texture, u, v, delta);
         }
     }
 }

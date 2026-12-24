@@ -657,8 +657,8 @@ void fmEdClick(int x, int y)
 
 void fmEdWheel(int wheel)
 {
-    if (fmEdHex) fmHexScroll(-wheel * 3);
-    else fmEdScrollLines(-wheel * 3);
+    if (fmEdHex) fmHexScroll(wheel * 3);
+    else fmEdScrollLines(wheel * 3);
 }
 
 /* ---- Keyboard ------------------------------------------------------------------ */

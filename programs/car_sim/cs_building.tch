@@ -1,0 +1,243 @@
+#ifndef CS_BUILDING_TCH
+#define CS_BUILDING_TCH
+
+// One furnished property per selected lot. On split lots the sign selects
+// which of the two shops/flats is occupied. Indices follow csDistrict.
+int csOccupied[CS_BLOCKS] = {
+     1, 0,-1, 0, 1, 0,
+     0, 1, 0, 1, 1, 1,
+     0, 1, 0,-1,-1, 1,
+     1, 1, 1, 0, 1,-1,
+    -1, 0, 1, 0,-1, 1,
+     0, 1, 1, 0,-1, 0
+};
+
+#define CS_SHELL 16
+#define CS_DOOR 17
+#define CS_FLOOR 18
+#define CS_STAIR 19
+#define CS_DIVIDER 20
+#define CS_DESK 21
+#define CS_SHELF 22
+#define CS_BED 23
+#define CS_CRATE 24
+#define CS_SEAT 25
+#define CS_MAX_STOREYS 16
+#define CS_RISE 4.0f
+#define CS_RUN 7.6f
+#define CS_LEAF 1.70f
+#define CS_DOOR_TOP 2.60f
+#define CS_DOOR_INERTIA (16.0f*CS_LEAF*CS_LEAF/3.0f)
+#define CS_GLASS 27
+#define CS_BROKEN 28
+#define CS_SILL 0.78f
+#define CS_LINTEL 2.86f
+
+struct CsBuilding {
+    int kind;
+    int levels;
+    int first;
+    int end;
+    int door;
+    int floorStart[CS_MAX_STOREYS+1];
+    // South, north, west, east then the contents of each floor.
+    int face[CS_MAX_STOREYS*5];
+    float x;
+    float z;
+    float rx;
+    float rz;
+    float top;
+    uint tint;
+    float angle;
+    float omega;
+};
+struct CsBuilding csBuilding[CS_BLOCKS];
+int csDoorBlock[CS_MAX_WALLS];
+int csDoorActive;
+
+
+// The origin of each door is its west jamb. Positive angle swings inward.
+// Rendering, contacts and rays all read the very same rotating box.
+void cs_door_pose(struct CsBuilding *a) {
+    float s=cs_sin_slow(a->angle), c=cs_sin_slow(1.5707963f-cs_absf(a->angle));
+    int w=a->door;
+    float *r=&csWallRot[9*w];
+    r[0]=c; r[2]=-s; r[6]=s; r[8]=c;
+    csWallCentre[3*w]=a->x+0.5f*CS_LEAF*(c-1);
+    csWallCentre[3*w+2]=a->z-a->rz+0.20f+0.5f*CS_LEAF*s;
+}
+
+void cs_door_kick(struct CsBuilding *a, float torqueImpulse) {
+    a->omega=cs_clampf(a->omega+torqueImpulse/CS_DOOR_INERTIA,-5.5f,5.5f);
+    csDoorActive=1;
+}
+
+void cs_doors_step(float dt) {
+    if (!csDoorActive) return;
+    csDoorActive=0;
+    for (int b=0; b<CS_BLOCKS; ++b) {
+        struct CsBuilding *a=&csBuilding[b];
+        if (!a->kind || a->omega==0) continue;
+        a->angle+=a->omega*dt;
+        if (cs_absf(a->angle)>1.53f) {
+            a->angle=cs_clampf(a->angle,-1.53f,1.53f);
+            a->omega*=-0.15f;
+        }
+        a->omega*=1-1.65f*dt;
+        float friction=0.36f*dt;
+        a->omega-=cs_clampf(a->omega,-friction,friction);
+        if (a->omega!=0) csDoorActive=1;
+        cs_door_pose(a);
+    }
+}
+
+float cs_door_arm(struct CsBuilding *a, const float *p, const float *n) {
+    return (p[0]-a->x+CS_LEAF*0.5f)*n[2]-(p[2]-a->z+a->rz-0.20f)*n[0];
+}
+
+// Relative speed includes motion of the contact point about the pin.
+// A push near the handle has more leverage than one at the hinge.
+void cs_door_contact(int w, const float *p, const float *v, const float *n, float mass) {
+    struct CsBuilding *a=&csBuilding[csDoorBlock[w]];
+    float arm=cs_door_arm(a,p,n);
+    float speed=arm*a->omega-cs_dot3(v,n);
+    if (speed>0) cs_door_kick(a,-arm*speed/(1.0f/mass+arm*arm/CS_DOOR_INERTIA));
+}
+
+int cs_block_at(float x, float z) {
+    if (cs_absf(x)>=156 || cs_absf(z)>=156) return -1;
+    int i=(int)((x+156)/CS_STREET), j=(int)((z+156)/CS_STREET);
+    return i<6 && j<6 ? i+6*j : -1;
+}
+
+#include "cs_glass.tch"
+
+int cs_door_use(const float *p, int push) {
+    int b=cs_block_at(p[0],p[2]);
+    if (b<0 || p[1]>CS_DOOR_TOP) return 0;
+    struct CsBuilding *a=&csBuilding[b];
+    if (!a->kind) return 0;
+    int w=a->door;
+    const float *r=&csWallRot[9*w];
+    float dx=p[0]-csWallCentre[3*w], dz=p[2]-csWallCentre[3*w+2];
+    float across=dx*r[0]+dz*r[6], normal=dx*r[2]+dz*r[8];
+    if (cs_absf(across)>1.10f || cs_absf(normal)>1.65f) return 0;
+    if (push) {
+        // From beside an open door, reach for the handle to swing it shut.
+        float sign=normal>0 ? -1 : 1;
+        if (cs_absf(a->angle)>1.0f) sign=a->angle>0 ? -1 : 1;
+        cs_door_kick(a,sign*42.0f);
+    }
+    return 1;
+}
+
+// Each stair has a solid, sloping underside and a continuous walking
+// surface through the tread nosings. The landings are real slab cutouts.
+void cs_stair(struct CsBuilding *a, float y) {
+    float len=sqrtf(CS_RUN*CS_RUN+CS_RISE*CS_RISE);
+    float c=CS_RUN/len, s=CS_RISE/len;
+    int w=csWallCount;
+    float mid=y+CS_RISE*0.5f-0.12f*c;
+    cs_solid(CS_STAIR,a->x+a->rx-1.7f,a->z+0.12f*s,1.30f,len*0.5f,
+             mid-0.12f,mid+0.12f,0x898683u);
+    if (w>=csWallCount) return;
+    float *r=&csWallRot[9*w];
+    r[4]=c; r[5]=s; r[7]=-s; r[8]=c;
+}
+
+void cs_storey(struct CsBuilding *a, int k) {
+    float x=a->x, z=a->z, rx=a->rx, rz=a->rz;
+    float y=k*CS_RISE, high=y+CS_RISE-0.22f, sx=x+rx-3;
+    uint tile=a->kind==CS_BANK ? 0x91abbau : a->kind==CS_HOTEL ? 0x483866u :
+              a->kind==CS_FLATS ? 0x506c88u : a->kind==CS_OFFICE ? 0x907668u : 0x898b88u;
+    if (k==0) cs_solid(CS_FLOOR,x,z,rx-0.4f,rz-0.4f,-0.21f,0,tile);
+    else {
+        cs_solid(CS_FLOOR,x-1.5f,z,rx-1.5f,rz,y-0.22f,y,tile);
+        float depth=(rz-CS_RUN*0.5f)*0.5f;
+        for (int sign=-1; sign<=1; sign+=2)
+            cs_solid(CS_FLOOR,sx+1.5f,z+sign*(rz-depth),1.5f,depth,y-0.22f,y,tile);
+    }
+    if (k+1<a->levels) cs_stair(a,y);
+    // Wall between the up-flight and the return corridor. Keep both
+    // ends clear all the way across even in the shallowest apartment.
+    cs_solid(CS_DIVIDER,sx-0.11f,z,0.11f,CS_RUN*0.5f,y,high,0x798782u);
+    float left=x-rx+0.4f, width=rx-1.8f;
+    int type=a->kind;
+    if (type==CS_WAREHOUSE || type==CS_GARAGE) {
+        for (int i=0; i<3; ++i) {
+            float u=left+1.45f+(i==1 ? 2.45f : 0);
+            cs_solid(CS_CRATE,u,z+(i-1)*4,1.05f,1.20f,y,y+(i==0 ? 2.65f : 1.35f),0x4d7499u);
+        }
+        cs_solid(CS_SHELF,x-0.6f,z+rz-1,2.4f,0.5f,y,y+2,0x615950u);
+        cs_solid(CS_DESK,x-0.6f,z+rz-3,1.9f,0.6f,y,y+1,0x485a72u);
+        if (type==CS_WAREHOUSE)
+            cs_solid(CS_CRATE,x+4.5f,z+2.3f,1.5f,1.20f,y,y+(k&1 ? 1.35f : 2.65f),0x3b608eu);
+        return;
+    }
+    int bedroom=type==CS_FLATS || (type==CS_HOTEL && k>0);
+    // Separate an office, stockroom or bedroom from the public hall.
+    float wall=z+rz*0.14f;
+    cs_solid(CS_DIVIDER,left+width*0.5f,wall,width*0.5f,0.12f,y,high,0xb1c5d3u);
+    cs_solid(CS_DIVIDER,x-1.4f,z+(rz*0.57f+1),0.12f,rz*0.43f-1,y,high,0xb1c5d3u);
+    float back=z+rz-2.05f;
+    if (bedroom) {
+        cs_solid(CS_BED,left+1.65f,back,1,1.38f,y,y+0.60f,0x624630u);
+        cs_solid(CS_SEAT,left+1.6f,z-rz*0.54f,1.12f,0.47f,y,y+0.56f,0x4b6e83u);
+        cs_solid(CS_DESK,left+1.6f,z-rz*0.54f+1.64f,0.92f,0.5f,y,y+0.58f,0x415d7eu);
+    } else {
+        cs_solid(CS_DESK,left+width*0.5f,back,cs_minf(2,width*0.32f),0.6f,y,y+0.82f,0x526d88u);
+        float half=cs_minf(rx*0.38f,rx-3.1f);
+        if (type==CS_OFFICE || (type==CS_BANK && k>0)) {
+            // Workstations in the public hall and behind the partition.
+            half=2.6f;
+            float offset=k&1 ? 1.5f : -1.5f;
+            cs_solid(CS_DESK,x+rx*0.39f,z+rz*0.37f+offset,2.3f,0.78f,y,y+0.84f,0x506982u);
+        }
+        cs_solid(CS_DESK,x-0.8f,z-rz*0.22f,half,0.64f,y,y+1.04f,0x314869u);
+        for (int i=-1; i<=1; i+=2) {
+            float u=left+width*0.42f, v=z-rz*(i<0 ? 0.52f : 0.73f);
+            int shelf=type==CS_SHOP;
+            cs_solid(shelf ? CS_SHELF : CS_SEAT,u,v,cs_minf(2.5f,width*0.33f),0.48f,
+                     y,y+(shelf ? 1.65f : 0.52f),shelf ? 0x76624du : 0x656437u);
+        }
+    }
+    if (rx>10) {
+        cs_solid(CS_SHELF,left+2.6f,z+rz*0.44f,2.2f,0.48f,y,y+1.97f,0x485878u);
+        cs_solid(CS_SEAT,x+rx*0.41f,z-rz*0.65f,1.7f,0.5f,y,y+0.55f,0x585238u);
+    }
+}
+
+// At most two buildings per block. Only full, opaque boxes can occlude.
+int csOpaque[2*CS_BLOCKS], csOpaqueCount;
+
+void cs_building(int b, int occupied, float x, float z, float rx, float rz, float height, uint tint) {
+    int kind=csDistrict[b];
+    if (!occupied) {
+        if (csWallCount<CS_MAX_WALLS) csOpaque[csOpaqueCount++]=csWallCount;
+        cs_solid(kind,x,z,rx,rz,0,height,tint);
+        return;
+    }
+    struct CsBuilding *a=&csBuilding[b];
+    a->kind=kind; a->x=x; a->z=z; a->rx=rx; a->rz=rz; a->tint=tint;
+    a->levels=(int)cs_clampf(height/CS_RISE+0.5f,2,CS_MAX_STOREYS);
+    a->top=CS_RISE*a->levels;
+    a->first=csWallCount;
+    float front=z-rz+0.20f;
+    cs_solid(CS_SHELL,x,z,rx,rz,a->top-0.22f,a->top,tint);
+    a->door=csWallCount;
+    a->angle=0; a->omega=0;
+    cs_solid(CS_DOOR,x,front,CS_LEAF*0.5f,0.067f,0,CS_DOOR_TOP,0x515133u);
+    if (a->door<csWallCount) csDoorBlock[a->door]=b;
+    for (int k=0; k<a->levels; ++k) {
+        a->floorStart[k]=csWallCount;
+        for (int face=0; face<4; ++face) {
+            a->face[k*5+face]=csWallCount;
+            cs_window_row(a,k,face);
+        }
+        a->face[k*5+4]=csWallCount;
+        cs_storey(a,k);
+    }
+    a->floorStart[a->levels]=csWallCount;
+    a->end=csWallCount;
+}
+#endif

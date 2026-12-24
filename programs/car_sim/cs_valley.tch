@@ -1,0 +1,95 @@
+#ifndef CS_VALLEY_TCH
+#define CS_VALLEY_TCH
+
+// Every distance level samples this same infinite, 16 m triangular grid.
+// The cache is independent of the active map, camera and simulation rate.
+int csCity;
+#define CS_VALLEY_STEP 16
+#define CS_EDGE 166
+#define CS_PLAIN 256
+#define CS_VALLEY_CACHE 4096
+// Keep a sample and its key adjacent. Three power-of-two arrays would
+// contend for the same two cache lines on every lookup.
+struct CsPeak {
+    int x;
+    int z;
+    float height;
+};
+struct CsPeak csPeaks[CS_VALLEY_CACHE];
+
+int cs_floor(float x) {
+    int k = (int)x;
+    return x < k ? k-1 : k;
+}
+
+float cs_valley_hash(int i, int j) {
+    uint v = (uint)i*0x9e3779b9u + (uint)j*0x85ebca6bu;
+    v ^= v >> 16;
+    v *= 0x7feb352du;
+    v ^= v >> 15;
+    return (float)(v & 65535u)*(1.0f/65535.0f);
+}
+
+float cs_ridge(float x, float z) {
+    int i = cs_floor(x), j = cs_floor(z);
+    float u = x-i, v = z-j;
+    float a = cs_valley_hash(i,j)*(1-u)+cs_valley_hash(i+1,j)*u;
+    float b = cs_valley_hash(i,j+1)*(1-u)+cs_valley_hash(i+1,j+1)*u;
+    return a+(b-a)*v;
+}
+
+// Four graded passes through a belt of crags. Keep the road and both
+// shoulders level across the crown, including the grid line on either side.
+float cs_grade(float t, float length) {
+    if (t<=0) return 0;
+    if (t>=length) return t-length*0.5f;
+    return t*t/(2*length);
+}
+
+float cs_pass(float distance) {
+    float t=distance-CS_PLAIN;
+    return 0.145f*cs_grade(t,288)-0.23f*cs_grade(t-1024,288)+0.085f*cs_grade(t-2016,288);
+}
+
+float cs_peak(int i, int j) {
+    float x = cs_absf((float)i)*CS_VALLEY_STEP, z = cs_absf((float)j)*CS_VALLEY_STEP;
+    float axis = cs_maxf(x,z);
+    if (axis <= CS_PLAIN) return 0;
+    uint slot = ((uint)i*173u + (uint)j*47u) & (CS_VALLEY_CACHE-1);
+    struct CsPeak *sample=&csPeaks[slot];
+    if (sample->x==i && sample->z==j) return sample->height;
+    float y = cs_pass(axis);
+    float side = cs_minf(x,z);
+    if (side > CS_VALLEY_STEP) {
+        float r = sqrtf(x*x+z*z);
+        float foothill = cs_clampf((axis-CS_PLAIN)*0.0036f,0,1);
+        float spur=cs_ridge((i+17)*0.04166667f,(j-25)*0.04166667f);
+        float crest = cs_maxf(0,1-cs_absf(r-1030-spur*600)*0.00113f);
+        float rough = cs_ridge(i*0.0625f,j*0.0625f)*0.58f +
+                      cs_ridge(i*0.125f,j*0.125f)*0.30f +
+                      cs_ridge(i*0.25f,j*0.25f)*0.10f + cs_valley_hash(i,j)*0.02f;
+        float rock = (58+crest*398)*rough+crest*54;
+        float apron=cs_clampf((side-CS_VALLEY_STEP)/(140+spur*318),0,1);
+        y+=rock*foothill*apron*apron*(2-apron);
+    }
+    sample->x=i; sample->z=j; sample->height=y;
+    return y;
+}
+
+float cs_valley_ground(float x, float z, float *n) {
+    float gx=x/CS_VALLEY_STEP, gz=z/CS_VALLEY_STEP;
+    int i=cs_floor(gx), j=cs_floor(gz);
+    float u=gx-i, v=gz-j;
+    float a=cs_peak(i,j), b=cs_peak(i+1,j+1), sx, sz;
+    if (u >= v) {
+        float c=cs_peak(i+1,j);
+        sx=c-a; sz=b-c;
+    } else {
+        float c=cs_peak(i,j+1);
+        sx=b-c; sz=c-a;
+    }
+    float scale=1.0f/sqrtf(CS_VALLEY_STEP*CS_VALLEY_STEP+sx*sx+sz*sz);
+    n[0]=-sx*scale; n[1]=CS_VALLEY_STEP*scale; n[2]=-sz*scale;
+    return a+sx*u+sz*v;
+}
+#endif

@@ -5,13 +5,9 @@
 #define MC_SCREEN_HEIGHT 240
 
 #ifdef MC10_RGB565_ASSETS
-#define MC_ASSET_FILENAME "assets565.mc10"
-#define MC_BLOCK_TINT_FILENAME "blocktint565.dat"
 #define MC_PIXEL_BYTES 2
 typedef unsigned short MCPixel;
 #else
-#define MC_ASSET_FILENAME "assets.mc10"
-#define MC_BLOCK_TINT_FILENAME "blocktint10.dat"
 #define MC_PIXEL_BYTES 1
 typedef unsigned char MCPixel;
 #endif

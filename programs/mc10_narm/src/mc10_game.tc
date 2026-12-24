@@ -83,18 +83,15 @@ void mc_game_apply_render_settings(void)
          * Recompile only at this already-flushed, paused frame boundary. */
         mc_render_forget_cache();
         if(mc_stream_ready())
-        {mc_render_rebuild_cancel();mc_runtime_access_ok=0;mc_stream_dirty=1;mc_stream_status=MC_STREAM_LOADING;}
+            mc_stream_block();
     }
 #endif
 #ifdef MC10_GREEDY_TERRAIN
     if(mc_render_greedy_enabled!=mc_options.greedy_meshing)
     {
         mc_render_greedy_enabled=mc_options.greedy_meshing;
-        if(mc_stream_ready()||mc_stream_status==MC_STREAM_REBUILDING)
-        {
-            mc_runtime_access_ok=0;mc_stream_dirty=1;
-            mc_render_rebuild_begin();mc_stream_status=MC_STREAM_REBUILDING;
-        }
+        mc_render_forget_cache();
+        if(mc_stream_ready())mc_stream_block();
     }
 #endif
 #ifdef MC10_NANO_GPU
@@ -285,6 +282,9 @@ void mc_game_pause(void)
 {
     uint accumulator=mc_game_accumulator; /* the frozen frame keeps its partial tick */
     mc_game_finish_render_batch();
+#ifdef MC10_WORLD_EDIT
+    mc_save_settle();
+#endif
 #ifdef MC10_NANO_GPU
     mc_gpu_discard();
 #endif
@@ -610,6 +610,7 @@ void mc_game_pump(void)
         mc_world_clock_tick();
 #ifdef MC10_WORLD_EDIT
         mc_save_tick(); /* World.tick: autosave every 40 ticks */
+        mc_tick_world(); /* updateBlocksAndPlayCaveSounds */
 #endif
 #endif
 #ifdef MC10_PLAYER_FOUNDATION
@@ -641,18 +642,9 @@ void mc_game_pump(void)
             mc_game_pause();break;
         }
     }
-#ifdef MC10_WORLD_EDIT
-    /* A tick changed the world: drop the half-drawn frame; the next frame
-     * boundary rebuilds the touched slots before drawing again. */
-    if(mc_edit_render_slots&&mc_game_frame_active)
-    {
-        mc_game_finish_render_batch();
-#ifdef MC10_NANO_GPU
-        mc_gpu_discard();
-#endif
-        mc_profile_cancel();mc_game_frame_active=0;
-    }
-#endif
+    /* A tick that changed the world leaves the frame being drawn alone: its
+     * geometry is that of the frame's start. The next boundary updates the
+     * surface cache. */
 }
 void mc_game_run(struct MCWorldInfo *world)
 {
@@ -664,14 +656,14 @@ void mc_game_run(struct MCWorldInfo *world)
 #endif
     mc_game_profile_toggle_pending=0;
     mc_profile_cancel();mc_profile_valid=0;
-    if(!mc_math_init()) {mc_ui_draw_status("BAD OR MISSING MATH10.DAT");mc_wait_for_return();return;}
+    if(!mc_math_init()) {mc_ui_draw_status("BAD MATH TABLE");mc_wait_for_return();return;}
     mc_player_init();
     if(mc_player_status){mc_ui_draw_status("UNSUPPORTED PLAYER NUMERIC STATE");mc_wait_for_return();return;}
 #ifdef MC10_WORLD_SYSTEMS
     struct MCU64 biome_seed;biome_seed.lo=world->random_seed_lo;biome_seed.hi=world->random_seed_hi;
     mc_biome_seed(&biome_seed);
     mc_world_clock_init();
-    if(!mc_sky_init()){mc_ui_draw_status("BAD OR MISSING SKY10.DAT");mc_wait_for_return();return;}
+    if(!mc_sky_init()){mc_ui_draw_status("BAD SKY DATA");mc_wait_for_return();return;}
     mc_game_camera_toggle_pending=0;
 #endif
 #ifdef MC10_PLAYER_FOUNDATION
@@ -697,7 +689,7 @@ void mc_game_run(struct MCWorldInfo *world)
     if(!mc_render_prepare_assets())
     {
 #ifdef MC10_WORLD_SYSTEMS
-        if(!mc_block_mesh_ready)mc_ui_draw_status("BAD/MISSING BLOCK MESH ASSETS");
+        if(!mc_block_mesh_ready)mc_ui_draw_status("BAD BLOCK MESH DATA");
         else mc_ui_draw_status("TERRAIN RENDER FAILED");
 #else
         mc_ui_draw_status("TERRAIN RENDER FAILED");
@@ -766,21 +758,10 @@ void mc_game_run(struct MCWorldInfo *world)
         if(!mc_game_frame_active)
         {
             mc_game_finish_render_batch();
+            int stream_busy=0;
 #ifdef MC10_WORLD_EDIT
-            {
-                int edit_slots=mc_edit_take_render();
-                mc_items_frame_boundary();
-                mc_save_frame_boundary();
-                if(edit_slots)
-                {
-                    mc_render_mark_slots_dirty(edit_slots);
-                    if(mc_stream_ready())
-                    {
-                        mc_runtime_access_ok=0;mc_stream_dirty=1;
-                        mc_render_rebuild_begin_stream();mc_stream_status=MC_STREAM_REBUILDING;
-                    }
-                }
-            }
+            mc_items_frame_boundary();
+            stream_busy=mc_save_frame_boundary();
 #endif
             int stream_result=mc_stream_request(mc_region_floor_div(mc_runtime_player.block_x,16),
                                                 mc_region_floor_div(mc_runtime_player.block_z,16));
@@ -789,6 +770,12 @@ void mc_game_run(struct MCWorldInfo *world)
                 stream_result=mc_stream_step();
                 if(stream_result==1&&mc_player_status==1)mc_player_status=0;
             }
+            else if(stream_result==1&&mc_player_status==1&&!mc_stream_target_complete())
+            {
+                /* The player reached a chunk that is still missing. */
+                mc_stream_block();stream_result=0;
+            }
+            else if(stream_result==1)stream_result=mc_stream_background(stream_busy);
             if(stream_result<0)
             {mc_profile_cancel();mc_game_pause();continue;}
             if(stream_result==0)

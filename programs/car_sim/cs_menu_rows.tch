@@ -13,7 +13,7 @@
 //             the other cars, the car detail switch size, shadows, checker.
 //   AUDIO     MASTER, ENGINE and EFFECTS volume in percent (csVol*, in
 //             cs_audio_rules.tch, which is included before this file).
-//   CONTROLS  the 18 key bindings (cs_controls.tch) and the gear stick's
+//   CONTROLS  the key bindings (cs_controls.tch) and the gear stick's
 //             sensitivity (cs_stick.tch).
 //
 // Every row is addressed as (tab, row); a value is read and written with
@@ -26,7 +26,8 @@
 #define CS_TAB_GRAPHICS 2
 #define CS_TAB_AUDIO 3
 #define CS_TAB_CONTROLS 4
-#define CS_TABS 5
+#define CS_TABS 5             // tabs with settings persisted to the config
+#define CS_TAB_MAPS CS_TABS   // world actions are separate from settings
 
 #define CS_ROW_NUMBER 0
 #define CS_ROW_SWITCH 1
@@ -116,9 +117,13 @@ void cs_vehicle_apply(int car) {
 
 #define CS_CROW_SENS CS_ACTIONS         // CONTROLS: the row after the bindings
 
-int cs_row_y(int tab, int row) { return (tab == CS_TAB_VEHICLES ? 66 : 46) + row * 18; }
+int cs_row_y(int tab, int row) {
+    if (tab == CS_TAB_CONTROLS) return 44 + row * 15;
+    return (tab == CS_TAB_VEHICLES ? 66 : 46) + row * 18;
+}
 
 int cs_tab_rows(int tab) {
+    if (tab == CS_TAB_MAPS) return 0;
     if (tab == CS_TAB_VEHICLES) return CS_VEHICLE_ROWS;
     if (tab == CS_TAB_PHYSICS) return 2;
     if (tab == CS_TAB_AUDIO) return 3;

@@ -1,7 +1,7 @@
 #ifndef CS_MENU_TCH
 #define CS_MENU_TCH
 
-// Esc menu: five tabs, VEHICLES (each car's setup and paint), PHYSICS,
+// Esc menu: MAPS plus five settings tabs, VEHICLES (each car's setup and paint), PHYSICS,
 // GRAPHICS, AUDIO and CONTROLS (key bindings, stick sensitivity), driven by
 // the mouse. The game is paused while it is open. The rows themselves (labels, ranges, what they change) are in
 // cs_menu_rows.tch; this file lays them out, draws them and handles input.
@@ -26,8 +26,7 @@
 #include "cs_config.tch"
 #include "cs_config_file.tch"
 
-// The tab bar: five tabs of CS_TAB_W pixels from x 16 (to 523), then
-// "ESC BACK" from x 529.
+// The tab bar has room for six 100-pixel tabs.
 #define CS_TAB_W 100
 #define CS_TAB_STEP 102
 
@@ -37,6 +36,7 @@
 #define CS_ID_RESUME 400
 #define CS_ID_DEFAULTS 401
 #define CS_ID_QUIT 402
+#define CS_ID_MAP 410         // + map
 #define CS_ID_TAB 1000        // + tab
 #define CS_ID_CAR 1100        // + car
 #define CS_ID_ROW 10000       // + tab * 1000 + row * 16 + part
@@ -114,19 +114,23 @@ int cs_row_part(int tab, int row, int x) {
 }
 
 int cs_menu_hit(int x, int y) {
-    for (int t = 0; t < CS_TABS; ++t)
+    for (int t = 0; t <= CS_TAB_MAPS; ++t)
         if (cs_in(x, y, 16 + t * CS_TAB_STEP, 10, 16 + t * CS_TAB_STEP + CS_TAB_W - 1, 29)) return CS_ID_TAB + t;
+    if (csMenuTab == CS_TAB_MAPS) {
+        for (int m = 0; m < 2; ++m)
+            if (cs_in(x,y,24+302*m,80,313+302*m,340)) return CS_ID_MAP+m;
+    }
     if (csMenuTab == CS_TAB_VEHICLES)
         for (int i = 0; i < CS_CARS; ++i)
             if (cs_in(x, y, 16 + i * 156, CS_CAR_Y, 163 + i * 156, CS_CAR_Y + 19)) return CS_ID_CAR + i;
     for (int r = 0; r < cs_tab_rows(csMenuTab); ++r) {
         int ry = cs_row_y(csMenuTab, r);
-        if (y < ry || y > ry + CS_ROW_H - 1) continue;
+        if (y < ry || y >= ry + (csMenuTab == CS_TAB_CONTROLS ? 15 : CS_ROW_H)) continue;
         int part = cs_row_part(csMenuTab, r, x);
         if (part >= 0) return cs_row_id(csMenuTab, r, part);
     }
     if (cs_in(x, y, 20, CS_BUTTON_Y, 131, CS_BUTTON_Y + 21)) return CS_ID_RESUME;
-    if (cs_in(x, y, 148, CS_BUTTON_Y, 267, CS_BUTTON_Y + 21)) return CS_ID_DEFAULTS;
+    if (csMenuTab != CS_TAB_MAPS && cs_in(x, y, 148, CS_BUTTON_Y, 267, CS_BUTTON_Y + 21)) return CS_ID_DEFAULTS;
     if (cs_in(x, y, 532, CS_BUTTON_Y, 615, CS_BUTTON_Y + 21)) return CS_ID_QUIT;
     return CS_ID_NONE;
 }
@@ -273,6 +277,9 @@ void cs_menu_press(int x, int y) {
         csMenuCar = id - CS_ID_CAR;
     } else if (id >= CS_ID_TAB) {
         csMenuTab = id - CS_ID_TAB;
+    } else if (id == CS_ID_MAP || id == CS_ID_MAP+1) {
+        if (id-CS_ID_MAP != csCity) cs_map_load(id-CS_ID_MAP);
+        cs_menu_close();
     } else if (id == CS_ID_RESUME) {
         cs_menu_close();
     } else if (id == CS_ID_DEFAULTS) {
@@ -382,7 +389,7 @@ void cs_menu_draw_row(int tab, int row) {
     } else if (kind == CS_ROW_BIND) {
         int waiting = csMenuBindRow == row;
         uint fill = waiting ? (csMenuRefusedUntil ? CS_MENU_REFUSED : CS_MENU_EDITING) : cs_menu_fill(cs_row_id(tab, row, 0), CS_MENU_OFF);
-        gpu_draw_rect(x, y, x + CS_BIND_W - 1, y + CS_ROW_H - 1, fill);
+        gpu_draw_rect(x, y, x + CS_BIND_W - 1, y + 14, fill);
         cs_text_centred(!waiting ? cs_bind_name(csBind[row]) : csMenuRefusedUntil ? "NOT ALLOWED" : "PRESS A KEY",
                         x, x + CS_BIND_W - 1, y);
     } else {
@@ -399,6 +406,7 @@ void cs_menu_draw_row(int tab, int row) {
 }
 
 const char *cs_tab_name(int t) {
+    if (t == CS_TAB_MAPS) return "MAPS";
     if (t == CS_TAB_VEHICLES) return "VEHICLES";
     if (t == CS_TAB_PHYSICS) return "PHYSICS";
     if (t == CS_TAB_GRAPHICS) return "GRAPHICS";
@@ -413,7 +421,68 @@ void cs_menu_car_button(int i) {
     gpu_draw_rect(x0 + 4, y + 3, x0 + 17, y + 16, csCars[i].paint);
     int x = cs_text("CAR ", x0 + 24, y + 3, 2, 0xffffffu);
     x = cs_text(cs_number(i + 1, 0), x, y + 3, 2, 0xffffffu);
-    if (i == csActive) cs_text(" YOU", x, y + 3, 2, 0xffffffu);
+    if (!csOnFoot && i == csActive) cs_text(" YOU", x, y + 3, 2, 0xffffffu);
+}
+
+// Small plan views made from the actual block types and warp positions.
+void cs_map_preview(int m) {
+    int x = 24+m*302, cx = x+145;
+    uint border = csMenuHover == CS_ID_MAP+m ? 0x72cdfau : csCity == m ? 0xa0c771u : CS_MENU_LINE;
+    gpu_draw_rect(x,80,x+289,340,border);
+    gpu_draw_rect(x+2,82,x+287,338,0x39322au);
+    cs_text_centred(m ? "PORT ALDER" : "TEST GROUNDS",x,x+289,91);
+    gpu_draw_rect(x+10,117,x+279,276,m ? 0x516752u : 0x51584cu);
+    if (m) {
+        gpu_draw_rect(x+10,193,x+279,200,0x3a3532u);
+        gpu_draw_rect(x+11,196,x+278,197,0x58b7ebu);
+        gpu_draw_rect(cx-78,119,cx+78,274,0x3a3532u);
+        for (int b = 0; b < CS_BLOCKS; ++b) {
+            int u = cx-69+(b%6)*24, v = 127+(5-b/6)*24;
+            int kind = csDistrict[b];
+            uint ink = kind == CS_PARK ? 0x71a567u : kind == CS_BANK ? 0x53bbedu :
+                       kind == CS_OFFICE ? 0xc49471u : kind == CS_WAREHOUSE ? 0x5e7796u : 0x9dacb5u;
+            gpu_draw_rect(u,v,u+17,v+17,ink);
+            gpu_draw_rect(u+2,v+2,u+15,v+4,0xd8d6cau);
+            if (kind == CS_GARAGE || kind == CS_SHOP) gpu_draw_rect(u+7,v,u+10,v+17,0x3a3532u);
+            if (csOccupied[b]) {
+                int mark=kind==CS_GARAGE ? 14 : kind==CS_SHOP || (kind==CS_FLATS && (b&1)) ?
+                         8+5*csOccupied[b] : 8;
+                int edge=kind==CS_FLATS && !(b&1) && csOccupied[b]>0 ? 7 : 16;
+                gpu_draw_rect(u+mark-2,v+edge-4,u+mark+2,v+edge,0x30372du);
+                gpu_draw_rect(u+mark-1,v+edge-3,u+mark+1,v+edge,0x83f8a0u);
+            }
+        }
+    } else {
+        for (int i = -4; i <= 4; ++i) {
+            gpu_draw_rect(cx+i*26,117,cx+i*26,276,0x62695au);
+            gpu_draw_rect(x+10,196+i*18,x+279,196+i*18,0x62695au);
+        }
+        for (int i = 0; i < 9; ++i) {
+            int u = cx+(int)(csTeleport[i*4]*0.85f);
+            int v = 205-(int)(csTeleport[i*4+1]*0.66f);
+            gpu_draw_rect(u-7,v-8,u+7,v+5,i == 2 ? 0x689a64u : 0x828e9eu);
+        }
+        gpu_draw_rect(cx-2,123,cx+2,205,0xa5a8acu);
+        for (int i = 0; i < 4; ++i) gpu_draw_rect(cx-6,166+4*i,cx+6,167+4*i,0x40bbfdu);
+        gpu_draw_rect(cx-15,250,cx+15,268,0x4a53ccu);
+        gpu_draw_rect(cx-10,254,cx+10,264,0x51584cu);
+    }
+    int u = m ? cx+3 : cx, v = m ? 206 : 205;
+    gpu_draw_rect(u-4,v-4,u+4,v+4,0x25201eu);
+    gpu_draw_rect(u-2,v-2,u+2,v+2,0x4bdfffu);
+    cs_text(m ? "GREEN ENTRANCES / FOUR MOUNTAIN PASSES" : "RAMPS / SPEED BUMPS / CRASH WALLS",x+14,286,1,0xffffffu);
+    gpu_draw_rect(x+10,303,x+279,331,cs_menu_fill(CS_ID_MAP+m,csCity == m ? 0x42633au : CS_MENU_PICK));
+    cs_text_centred(csCity == m ? "RESUME HERE" : m ? "LOAD CITY" : "LOAD TEST GROUNDS",x,x+289,309);
+}
+
+void cs_menu_maps() {
+    cs_text("CHOOSE A MAP",24,48,2,0xffffffu);
+    cs_map_preview(0);
+    cs_map_preview(1);
+    cs_text("SWITCHING MAPS RESETS CARS AND PEOPLE AND RESTORES YOUR GEAR. SETTINGS STAY.",24,354,1,0xffffffu);
+    cs_text("CITY SHORTCUTS   ALT + NUMBER ON FOOT   /   NUMBER WHEN DRIVING",24,378,1,0x81d1ffu);
+    cs_text("1  MARKET STREET    2  BANK         3  EXCHANGE SQUARE     4  HOTEL ROW     5  MOTOR WORKS",24,400,1,0xffffffu);
+    cs_text("6  FREIGHT YARDS    7  FINANCIAL DISTRICT    8  NORTH ROAD           9  CENTRAL AVENUE",24,418,1,0xffffffu);
 }
 
 void cs_menu_draw() {
@@ -422,13 +491,13 @@ void cs_menu_draw() {
     gpu_draw_rect(CS_MENU_X0, CS_MENU_Y1 - 1, CS_MENU_X1, CS_MENU_Y1, CS_MENU_LINE);
     gpu_draw_rect(CS_MENU_X0, CS_MENU_Y0, CS_MENU_X0 + 1, CS_MENU_Y1, CS_MENU_LINE);
     gpu_draw_rect(CS_MENU_X1 - 1, CS_MENU_Y0, CS_MENU_X1, CS_MENU_Y1, CS_MENU_LINE);
-    for (int t = 0; t < CS_TABS; ++t) {
+    for (int t = 0; t <= CS_TAB_MAPS; ++t) {
         int x0 = 16 + t * CS_TAB_STEP;
         uint fill = csMenuTab == t ? CS_MENU_PICK : cs_menu_fill(CS_ID_TAB + t, CS_MENU_BUTTON);
         gpu_draw_rect(x0, 10, x0 + CS_TAB_W - 1, 29, fill);
         cs_text(cs_tab_name(t), x0 + (CS_TAB_W - cs_text_width(cs_tab_name(t), 2)) / 2, 13, 2, 0xffffffu);
     }
-    cs_text("ESC BACK", 529, 13, 2, 0xffffffu);
+    if (csMenuTab == CS_TAB_MAPS) cs_menu_maps();
     gpu_draw_rect(16, 34, 623, 34, CS_MENU_LINE);
     if (csMenuTab == CS_TAB_VEHICLES)
         for (int i = 0; i < CS_CARS; ++i) cs_menu_car_button(i);
@@ -436,8 +505,11 @@ void cs_menu_draw() {
     gpu_draw_rect(16, CS_BUTTON_Y - 6, 623, CS_BUTTON_Y - 6, CS_MENU_LINE);
     gpu_draw_rect(20, CS_BUTTON_Y, 131, CS_BUTTON_Y + 21, cs_menu_fill(CS_ID_RESUME, CS_MENU_BUTTON));
     cs_text_centred("RESUME", 20, 131, CS_BUTTON_Y + 2);
-    gpu_draw_rect(148, CS_BUTTON_Y, 267, CS_BUTTON_Y + 21, cs_menu_fill(CS_ID_DEFAULTS, CS_MENU_BUTTON));
-    cs_text_centred("DEFAULTS", 148, 267, CS_BUTTON_Y + 2);
+    if (csMenuTab != CS_TAB_MAPS) {
+        gpu_draw_rect(148, CS_BUTTON_Y, 267, CS_BUTTON_Y + 21, cs_menu_fill(CS_ID_DEFAULTS, CS_MENU_BUTTON));
+        cs_text_centred("DEFAULTS", 148, 267, CS_BUTTON_Y + 2);
+    }
+    cs_text("ESC BACK",398,CS_BUTTON_Y+5,2,0xffffffu);
     gpu_draw_rect(532, CS_BUTTON_Y, 615, CS_BUTTON_Y + 21, cs_menu_fill(CS_ID_QUIT, CS_MENU_BUTTON));
     cs_text_centred("QUIT", 532, 615, CS_BUTTON_Y + 2);
 }

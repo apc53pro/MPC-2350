@@ -26,16 +26,16 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from harness import Machine, demo_fs
+from harness import FS, Machine, demo_fs
 
 # (iteration, action...) steps; list rows are 20 px tall from y=96.
 SCRIPT = [
     (40, 'label', 'hover row'), (40, 'move', 200, 126),
     (50, 'label', 'click to select'), (50, 'click', 1),
     (60, 'label', 'Down key'), (60, 'key', 0x51),
-    (70, 'label', 'wheel down (new rows)'), (70, 'wheel', -1),
-    (80, 'label', 'wheel up (rows seen before)'), (80, 'wheel', 1),
-    (90, 'label', 'wheel down again'), (90, 'wheel', -1),
+    (70, 'label', 'wheel down (new rows)'), (70, 'wheel', 1),
+    (80, 'label', 'wheel up (rows seen before)'), (80, 'wheel', -1),
+    (90, 'label', 'wheel down again'), (90, 'wheel', 1),
     (100, 'label', 'open name dialog'), (100, 'key', 0x09),
     (110, 'label', 'Esc (full repaint)'), (110, 'key', 0x29),
     (120, 'label', 'open name dialog again'), (120, 'key', 0x09),
@@ -46,6 +46,19 @@ SCRIPT = [
     (165, 'label', 'leave toolbar'), (165, 'move', 300, 300),
     (170, 'label', 'hover toolbar button again'), (170, 'move', 250, 20),
 ]
+
+
+def check_open_program(image):
+    """Enter on a format 2 image launches it; a .narm file that is not an
+    image opens in the editor instead."""
+    narm = demo_fs().trees[1]['demo9.narm']
+    for name, data, launches in (('game.narm', narm, True), ('fake.narm', b'not an image' * 20, False)):
+        fs = FS({0: {name: data}, 1: {name: data}})
+        machine = Machine(image, fs, [(40, 'click', 1), (40, 'move', 200, 106), (45, 'click', 1),
+                                      (50, 'key', 0x28)], max_iters=70).run()
+        launched = [path for path, _ in machine.spawned]
+        assert bool(launched) == launches and all(p.endswith(name) for p in launched), (name, launched)
+    print('PASS open: Enter launches a format 2 .narm; a non-image .narm is not launched')
 
 
 def main():
@@ -71,6 +84,7 @@ def main():
                   'Esc again (all cached)', 'hover toolbar button again'):
         assert by_label[label]['labels'] == 0, f'{label}: re-uploaded resident text'
     print(f'PASS residency: {len(frames)} frames; icons once, no text re-upload for seen strings')
+    check_open_program(args.image)
     if args.replay:
         with tempfile.TemporaryDirectory() as temp:
             trace = Path(temp) / 'trace.gdcmd'

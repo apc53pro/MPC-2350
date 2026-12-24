@@ -1,0 +1,135 @@
+#ifndef CS_GLASS_RENDER_TCH
+#define CS_GLASS_RENDER_TCH
+
+// Rotate each shard's own triangle about its centre. The edges are
+// independent narrow polygons. No triangle ever fills a glass face.
+void cs_draw_shards() {
+    if (!csShardCount) return;
+    float zero[3]={0,0,0};
+    cs_set_object(0,zero);
+    for (int i=0; i<CS_SHARDS; ++i) {
+        struct CsShard *s=&csShard[i];
+        if (s->age<0 || !cs_sphere_visible(&s->pos[0],3)) continue;
+        float t=s->spinTime;
+        float ct=cos(t*s->turn), st=sin(t*s->turn);
+        float cr=cos(t*s->roll), sr=sin(t*s->roll);
+        int axis=s->axis;
+        // As the lowest vertex touches the ground, tip the rigid triangle
+        // onto the floor instead of spinning its corners through the slab.
+        float bottom=0;
+        for (int j=0; j<3; ++j)
+            bottom=cs_maxf(bottom,-(s->corner[2*j]*sr+s->corner[2*j+1]*cr));
+        float upright=bottom>s->clearance ? s->clearance/bottom : 1;
+        float tilt=sqrtf(cs_maxf(0,1-upright*upright));
+        float p[9];
+        for (int j=0; j<3; ++j) {
+            float u=s->corner[2*j], v=s->corner[2*j+1];
+            float x=u*cr-v*sr, y=u*sr+v*cr;
+            p[j*3+2-axis]=s->pos[2-axis]+ct*x-st*y*tilt;
+            p[j*3+1]=s->pos[1]+y*upright;
+            p[j*3+axis]=s->pos[axis]+st*x+ct*y*tilt;
+        }
+        float width=0.64f*cs_clampf((CS_SHARD_LIFE-s->age)*3.2f,0,1);
+        uint colour=ct>0 ? 0xfffce2u : 0xf6d99fu;
+        cs_world_line(&p[0],&p[3],width,colour);
+        cs_world_line(&p[3],&p[6],width,0xfffff0u);
+        cs_world_line(&p[6],&p[0],width,colour);
+    }
+}
+
+// Two small, hollow remnants catch the light in a broken frame after the
+// loose pieces have fallen. They are decorative and have no collision.
+void cs_glass_remnant(int w, int axis) {
+    const float *c=&csWallCentre[3*w], *h=&csWallHalf[3*w];
+    if (!cs_sphere_visible(c,csWallRadius[w])) return;
+    int u=2-axis;
+    float a[3], b[3], d[3];
+    for (int k=-1; k<=1; k+=2) {
+        a[axis]=c[axis]; b[axis]=c[axis]; d[axis]=c[axis];
+        a[u]=c[u]+k*(h[u]-0.02f);
+        b[u]=a[u]-k*0.105f;
+        d[u]=a[u]-k*0.39f;
+        a[1]=c[1]+k*(h[1]-0.18f);
+        b[1]=c[1]+k*(h[1]-0.34f);
+        d[1]=c[1]+k*(h[1]-0.01f);
+        cs_world_line(a,b,0.58f,0xfff3d6u);
+        cs_world_line(b,d,0.58f,0xfff3d6u);
+        cs_world_line(d,a,0.58f,0xfff3d6u);
+    }
+}
+
+// Merge aligned piers across storeys. Both the front and back of the
+// building have real gaps. Near the player also draw the reveal surfaces.
+void cs_window_wall(struct CsBuilding *a, int face, int first, int last, int detail) {
+    int axis=face<2 ? 2 : 0, u=2-axis, side=face&1 ? 1 : -1;
+    float mid=axis ? a->x : a->z, radius=axis ? a->rx : a->rz;
+    float plane=(axis ? a->z : a->x)+side*((axis ? a->rz : a->rx)-0.20f);
+    float lo=first*CS_RISE, top=last*CS_RISE;
+    float x=axis ? mid : plane, z=axis ? plane : mid;
+    float rx=axis ? radius : 0.21f, rz=axis ? 0.21f : radius;
+    if (cs_outside_view(x,(lo+top)*0.5f,z,rx,(top-lo)*0.5f,rz) ||
+        cs_hidden(x,z,rx,rz,lo,top)) return;
+    float delta=csCamPos[axis]-plane;
+    int outside=delta*side>0;
+    float surface=plane+(delta<0 ? -0.20f : 0.20f);
+    int reveal=detail && cs_absf(delta)<24;
+    uint wall=outside ? cs_city_mix(a->tint,CS_IRON,face==0 ? 68 : face==1 ? 0 : 42) :
+                        (axis ? 0xb4c4cdu : side<0 ? 0xa3b0b8u : 0x929fabu);
+    if (!detail) wall=cs_city_mix(wall,0xccbeaau,62);
+    float left=mid-radius, right=mid+radius;
+    // The workshop has a shared concrete wall above the parking lane.
+    int shared=face==2 && a->kind==CS_GARAGE;
+    if (shared) {
+        cs_panel(axis,surface,left,right,CS_RISE,top,wall);
+        if (first) return;
+        last=1; top=CS_RISE;
+    }
+    // Use the uninterrupted column layout above the street door.
+    int row=shared ? face : 5+face;
+    int start=a->face[row], end=a->face[row+1];
+    for (int w=start+2; w<end; ++w) {
+        if (csCityKind[w]!=CS_SHELL) continue;
+        float centre=csWallCentre[3*w+u], half=csWallHalf[3*w+u];
+        cs_panel(axis,surface,centre-half,centre+half,lo,top,wall);
+        if (reveal) {
+            float edge=centre+(csCamPos[u]<centre ? -half : half);
+            cs_panel(u,edge,plane-0.20f,plane+0.20f,lo,top,0x534c45u);
+        }
+    }
+    for (int k=first; k<=last; ++k) {
+        float y=k*CS_RISE;
+        float bottom=k==first ? y : y+CS_LINTEL-CS_RISE;
+        float high=k==last ? y : y+CS_SILL;
+        if (!k && !face) {
+            cs_panel(axis,surface,left,mid-CS_LEAF*0.5f,bottom,high,wall);
+            cs_panel(axis,surface,mid+CS_LEAF*0.5f,right,bottom,high,wall);
+        } else cs_panel(axis,surface,left,right,bottom,high,wall);
+        if (reveal && k<last) {
+            float sill=y+CS_SILL, lintel=y+CS_LINTEL;
+            for (int j=0; j<2; ++j) {
+                if ((!j && csCamPos[1]<sill) || (j && csCamPos[1]>lintel)) continue;
+                float v=j ? lintel : sill;
+                uint paint=j ? 0x534c45u : 0x929da5u;
+                if (axis && !k && !face) {
+                    float r=(radius-CS_LEAF*0.5f)*0.5f;
+                    for (int s=-1; s<=1; s+=2)
+                        cs_flat(mid+s*(radius-r),plane,r,0.20f,v,paint);
+                } else if (axis) cs_flat(mid,plane,radius,0.20f,v,paint);
+                else cs_flat(plane,mid,0.20f,radius,v,paint);
+            }
+        }
+        if (csBrokenCount && detail && k<last) {
+            for (int w=a->face[5*k+face]; w<a->face[5*k+face+1]; ++w)
+                if (csCityKind[w]==CS_BROKEN) cs_glass_remnant(w,axis);
+        }
+    }
+    if (!first && face==0) {
+        float middle=cs_minf(1.90f,radius*0.22f), gap=CS_LEAF*0.5f;
+        cs_panel(2,surface,mid-middle,mid-gap,CS_SILL,CS_LINTEL,wall);
+        cs_panel(2,surface,mid+gap,mid+middle,CS_SILL,CS_LINTEL,wall);
+        cs_panel(2,surface,mid-gap,mid+gap,CS_DOOR_TOP,CS_LINTEL,wall);
+    }
+    if (!first && face==1 && a->kind==CS_BANK)
+        cs_panel(2,surface,mid-1.9f,mid+1.9f,CS_SILL,CS_LINTEL,wall);
+}
+#endif

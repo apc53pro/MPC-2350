@@ -80,7 +80,6 @@ $sourceManifest = Join-Path $PSScriptRoot 'MC10\source_manifest.json'
 $mathTool = Join-Path $PSScriptRoot 'tools\mc10_math_pack.py'
 $mathOutput = Join-Path $PSScriptRoot 'MC10\math10.dat'
 $worldAssets = @('sky10.dat','blocks10.dat','blocktint10.dat','biomecolor10.dat')
-if ($NanoGpu) { $worldAssets = @('sky10.dat','blocks10.dat','blocktint565.dat','biomecolor10.dat') }
 $outputDirectory = Split-Path -Parent $Output
 $tests = @(
     (Join-Path $PSScriptRoot 'tests\test_java_random.py'),
@@ -185,6 +184,10 @@ if ($NanoGpu) {
             --audit (Join-Path $PSScriptRoot 'MC10\blocktint10.json') --output $gpuTintOutput
         if ($LASTEXITCODE -ne 0) { throw 'MC10 RGB565 block tint conversion failed' }
     }
+    # The Nano GPU program embeds its data: flash565.mc10 and blocksflash.dat
+    # are packed from the converted files for direct reads from flash.
+    & $Python (Join-Path $PSScriptRoot 'tools\mc10_flash_pack.py')
+    if ($LASTEXITCODE -ne 0) { throw 'MC10 flash data packing failed' }
 }
 
 $profileCompilerFlags = @()
@@ -207,7 +210,7 @@ if ($NanoGpu) { $profileCompilerFlags += '-DMC10_NANO_GPU=1' }
 & $Compiler $source -I $PSScriptRoot -O3 --legacy-float-literals @profileCompilerFlags `
     --default-mode foreground `
     --name 'Minecraft 1.0 NARM' `
-    --stack-bytes 32768 `
+    --stack-bytes 16384 `
     --heap-bytes 4096 `
     -o $Output
 if ($LASTEXITCODE -ne 0) { throw 'MC10 NARM compilation failed' }
@@ -218,13 +221,14 @@ $deployDirectory = Join-Path $buildDirectory 'MC10'
 New-Item -ItemType Directory -Path $deployDirectory | Out-Null
 Copy-Item -LiteralPath $Output -Destination (Join-Path $deployDirectory 'mc10_narm.narm')
 Copy-Item -LiteralPath $Output -Destination (Join-Path $buildDirectory ($BuildName + '.narm'))
-$deployAssets = if ($NanoGpu) { @($mathOutput, $gpuAssetOutput) } else { @($mathOutput, $assetOutput) }
+# A Nano GPU build needs no data files: they are inside the .narm.
+$deployAssets = if ($NanoGpu) { @() } else { @($assetOutput) }
 foreach ($deployAsset in $deployAssets) {
     if (Test-Path -LiteralPath $deployAsset) {
         Copy-Item -LiteralPath $deployAsset -Destination $deployDirectory
     }
 }
-if ($Interactive) {
+if ($Interactive -and -not $NanoGpu) {
     foreach ($worldAsset in $worldAssets) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot ('MC10\' + $worldAsset)) -Destination $deployDirectory
     }

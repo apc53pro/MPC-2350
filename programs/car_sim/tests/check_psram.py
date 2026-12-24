@@ -25,7 +25,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "programs/car_sim"))
 import check_car_sim  # noqa: E402
-from player_arm import execute  # noqa: E402
+from player_arm import execute, narm_image  # noqa: E402
 from unicorn import UC_HOOK_BLOCK, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE, UC_MEM_WRITE  # noqa: E402
 
 TEXT, ARENA, ARENA_END = 0x100000, 0x2000000, 0x2800000   # player_arm's addresses
@@ -36,15 +36,15 @@ CYCLES_PER_INSTRUCTION = 1.3
 FRAME_MARK = 0xFFFFFFFF
 
 
-def build(compiler, scene, frames, warmup, out, high):
+def build(compiler, scene, frames, warmup, out, high, script=1):
     name = out / "psram.narm"
     map_file = out / "map.txt"
     map_file.unlink(missing_ok=True)
-    defines = [f"-DCS_FRAMES={frames}", f"-DCS_SCENE={scene}", "-DCS_SCRIPT=1",
+    defines = [f"-DCS_FRAMES={frames}", f"-DCS_SCENE={scene}", f"-DCS_SCRIPT={script}",
                f"-DCS_WARMUP={warmup}", "-DCS_CAMERA=0"]
     if high:
         defines += ["-DCS_CAR_CAP_PLAYER=2", "-DCS_CAR_CAP_OTHER=2"]
-    subprocess.run([str(compiler), str(ROOT / "programs/car_sim/car_sim.tc"), "-O3", *defines,
+    subprocess.run([str(compiler), str(ROOT / "programs/car_sim/car_sim.tc"), "-O3", "--preemptive", *defines,
                     "-I", str(ROOT / "sdk"), "-I", str(compiler.parent), "-o", str(name)],
                    check=True, stdout=subprocess.DEVNULL, env=dict(os.environ, NARMCC_MAP=str(map_file)))
     symbols = sorted((int(line.split()[1], 16), line.split()[2])
@@ -76,9 +76,9 @@ def record(binary):
             events.extend((clock[0], address, size | (0x40000000 if kind == UC_MEM_WRITE else 0)))
 
         def upload(uc, address, _size, _user):
-            # WRITE_HEAP: the firmware reads `length` bytes at `src`.
+            # WRITE_HEAP or WRITE_HEAP_DURING_PASS: the firmware reads `length` bytes at `src`.
             from unicorn.arm_const import UC_ARM_REG_R1, UC_ARM_REG_R2
-            if uc.reg_read(UC_ARM_REG_R1) != 3:
+            if uc.reg_read(UC_ARM_REG_R1) not in (3, 0x10B):
                 return
             _dest, src, length = struct.unpack("<3I", bytes(uc.mem_read(uc.reg_read(UC_ARM_REG_R2), 12)))
             if ARENA <= src < ARENA_END:
@@ -190,14 +190,19 @@ def main():
     args = parser.parse_args()
     failed = False
     with tempfile.TemporaryDirectory() as tmp:
-        for scene, high in ((1, False), (4, False), (4, True)):
-            binary, symbols = build(args.compiler.resolve(), scene, 7, 60, Path(tmp), high)
+        for scene, high, script in ((1, False, 1), (4, False, 1), (4, True, 1), (0, False, 7),
+                                    (0, False, 14), (0, False, 16)):
+            binary, symbols = build(args.compiler.resolve(), scene, 7, 60, Path(tmp), high, script)
             events, voices, _machine = record(binary)
-            text_bytes = struct.unpack_from("<I", binary.read_bytes(), 0x20)[0]
+            # flash block: code then const data (PSRAM until the flash program store exists)
+            image = narm_image.NarmImage(binary.read_bytes())
+            text_bytes = narm_image.harness_placement(image)[narm_image.RODATA] + \
+                image.size(narm_image.RODATA) - narm_image.HARNESS_TEXT
             frame, wait, code, table = replay(events, voices, text_bytes, symbols)
             ok = wait <= args.max_ms
             failed |= not ok
-            print(f"{'PASS' if ok else 'FAIL'} scene {scene}{' HIGH cars' if high else ''}: "
+            print(f"{'PASS' if ok else 'FAIL'} scene {scene}{' HIGH cars' if high else ''}"
+                  f"{' on foot ' + str(script) if script >= 5 else ''}: "
                   f"{wait:.2f} ms of a {frame:.2f} ms frame waits for PSRAM "
                   f"(limit {args.max_ms:.2f}); code {code:.2f}")
             if args.report:

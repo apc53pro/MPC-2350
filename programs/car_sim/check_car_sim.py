@@ -35,19 +35,18 @@ from player_arm import execute  # noqa: E402
 import native_numeric_probe  # noqa: E402
 from check_draw_sdk import build_replay, load_frames, f32  # noqa: E402
 
-# GD_ASSETS: 160 glyph-mask slots, then the HUD art (a 256 x 256 texture).
-MASK_BASE, MASK_END = 0x2F0000, 0x2F0000 + 160 * 1024 + 256 * 256 * 2
+# GD_ASSETS: 160 mask slots followed by the dashboard and belt textures,
+# including the power-of-two padding of both resident images.
+MASK_BASE, MASK_END = 0x2F0000, 0x2F0000 + 160 * 1024 + (256 * 256 + 128 * 128) * 2
 
 
 PROGRAM_PATH = "/car_sim.narm"                         # as narm_get_program_path reports it
-SOUND_BANK = ROOT / "programs/car_sim.snd"             # served as /car_sim.snd
 VOICE_BYTES = 72                                       # struct NarmAudioVoice
 
 
 class Machine:
-    def __init__(self, count, back=1, sound_bank=SOUND_BANK):
+    def __init__(self, count, back=1):
         self.back = back
-        self.sound_bank = sound_bank
         self.audio_table, self.audio_count = 0, 0
         self.clock_us = 1_000_000
         self.commands = []
@@ -131,7 +130,7 @@ class Machine:
                 payload = struct.pack(f"<{nwords}I", *args)
                 if cmd == 0x100:
                     result = self.back
-                elif cmd == 3:
+                elif cmd in (3, 0x10B):  # WRITE_HEAP, WRITE_HEAP_DURING_PASS
                     dest, src, length = args
                     assert 0 < length <= 956 and 0x280000 <= dest < 0x800000, args
                     payload = struct.pack("<I", dest) + bytes(uc.mem_read(src, length))
@@ -141,7 +140,7 @@ class Machine:
                         span = self.uploaded[dest - MASK_BASE:dest - MASK_BASE + length]
                         self.frame["again"] += int(span.sum())
                         span[:] = True
-                    self.commands.append((3, payload))
+                    self.commands.append((cmd, payload))
                 elif cmd in (7, 0x109):
                     assert args[0] == self.back, (args, self.back)
                     self.commands.append((7, payload))
@@ -181,10 +180,9 @@ class Machine:
         raise AssertionError("unterminated path")
 
     def file_service(self, uc, command, args):
-        """narm_file_size (5) and narm_file_read (6) of /car_sim.snd; nothing else."""
-        path = self.c_string(uc, args[0])
-        bank = self.sound_bank if path == "/car_sim.snd" else None
-        data = bank.read_bytes() if bank is not None and bank.exists() else None
+        """narm_file_size (5) and narm_file_read (6): no file exists (the sound
+        bank is built into the program; the settings file is optional)."""
+        data = None
         if command == 5:
             _, storage, size_out = args
             if data is None:
@@ -216,7 +214,9 @@ class Machine:
             started += 1
             where = f"voice {i}"
             assert channels == 1 and 0 < frames <= (1 << 24) and samples % 2 == 0, where
-            assert 0x2000000 <= samples and samples + frames * 2 <= 0x2800000, (where, hex(samples))
+            # The bank is const data: in the flash block, which the harness
+            # maps from 0x100000 up to the data at 0x2000000.
+            assert 0x100000 <= samples and samples + frames * 2 <= 0x2000000, (where, hex(samples))
             assert loop_end == 0 or loop_start < loop_end <= frames, where
             assert start_frame < frames, where
             assert 0.0 <= rate <= 8.0, (where, rate)
@@ -228,7 +228,7 @@ class Machine:
         (+ data for uploads); PRESENT is type 0x108 (target, token)."""
         out = bytearray()
         for c, d in self.commands:
-            if c == 3:
+            if c in (3, 0x10B):
                 dest = struct.unpack_from("<I", d)[0]
                 out += struct.pack("<III", 3, dest, len(d) - 4) + d[4:]
             elif c == 4:
@@ -260,8 +260,6 @@ def main():
     parser.add_argument("--replay", type=Path, help="an already built replay_frames tool")
     parser.add_argument("--first-back", type=int, default=1,
                         help="back buffer at start (0 for traces replayed on a fresh RTL core)")
-    parser.add_argument("--no-sound-bank", action="store_true",
-                        help="serve no car_sim.snd (the game must run silently)")
     parser.add_argument("--rtl-trace", type=Path,
                         help="also write the trace for mc10_narm/tools/rtl_replay (GPU time on the RTL)")
     args = parser.parse_args()
@@ -276,9 +274,9 @@ def main():
     defines += [f"-D{d}" for d in args.define]
     if args.stats:
         defines.append("-DCS_STATS_ON=1")
-    subprocess.run([str(compiler), str(ROOT / "programs/car_sim/car_sim.tc"), "-O3", *defines,
+    subprocess.run([str(compiler), str(ROOT / "programs/car_sim/car_sim.tc"), "-O3", "--preemptive", *defines,
                     "-I", str(ROOT / "sdk"), "-I", str(compiler.parent), "-o", str(binary)], check=True)
-    machine = Machine(args.count, args.first_back, None if args.no_sound_bank else SOUND_BANK)
+    machine = Machine(args.count, args.first_back)
     cpus = []
 
     def setup(cpu, ctx):
@@ -320,13 +318,17 @@ def main():
                 f"masks {f['mask']:5d} bytes ({f['again']} again)")
         print(line)
     if args.count:
-        # The profiled frame (F3, --stats) reads micros 7 times: t0..t6.
+        # The normal world path also times the bins built inside cs_render.
+        world = not any(d.split("=")[0] in ("CS_NO_OCCLUSION", "CS_MODEL_VIEW") for d in args.define)
+        stride = 9 if world else 7
         log = machine.micros_log[1:]
         for i in range(args.frames):
-            t = log[i * 7:i * 7 + 7]
-            if len(t) < 7:
+            t = log[i * stride:i * stride + stride]
+            if len(t) < stride:
                 break
-            logic, build, bin_, bus = t[1] - t[0], t[2] - t[1], t[3] - t[2], t[4] - t[3]
+            prefix = t[3] - t[2] if world else 0
+            logic, build = t[1] - t[0], t[-5] - t[1] - prefix
+            bin_, bus = t[-4] - t[-5] + prefix, t[-3] - t[-4]
             print(f"frame {i}: Thumb instructions  logic {logic:9,d}  build {build:9,d}  "
                   f"bin {bin_:9,d}  bus calls {bus:7,d}")
     assert all(f["again"] == 0 for f in stats), "a glyph mask or HUD art uploaded again"
