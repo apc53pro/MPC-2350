@@ -48,7 +48,7 @@
 +            {"narm_gpu_back_target",      0x0100, 0, 0, 0},
 +            {"narm_gpu_encode_pass",      0x0101, 6, 1, 0},
 +            {"narm_gpu_encode_tile",      0x0102, 3, 1, 0},
-+            {"narm_gpu_encode_primitive", 0x0103, 2, 3, 0},
++            {"narm_gpu_write_heap_during_pass", 0x010B, 3, 2, 0},
 +            {"narm_gpu_link_status",      0x0104, 1, 1, 0},
 +            {"narm_gpu_abort",            0x0105, 0, 0, 0},
 +            {"narm_gpu_reset",            0x0106, 0, 0, 0},
@@ -313,8 +313,8 @@
 +    NType emitGpuSubmit(Expr* expression, unsigned depth, const GpuBuiltin* builtin = nullptr) {
 +        requireArity(expression, builtin ? builtin->argc : 3);
 +        capabilitiesLow_ |= kGpuCapability;
-+        apiMinor_ = std::max<uint16_t>(apiMinor_, builtin ? 19 : 18);
-+        imports_.insert({kGpuInterface, 1});
++        apiMinor_ = std::max<uint16_t>(apiMinor_, 22);
++        imports_.insert({kGpuInterface, 2}); // Interface 2.0: protocol 0.4 draw records.
 +        const uint32_t base = spillOffset(depth);
 +        const unsigned pointerMask = builtin ? builtin->pointerMask : 2u;
          for (size_t i = 0; i < expression->args.size(); ++i) {

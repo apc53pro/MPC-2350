@@ -33,15 +33,20 @@ completed byte. Address-select writes and all reads stay one transaction per
 CPU round trip. The pipelined path has not yet been run on the board.
 PS/2 remains on PIO1.
 `nano_gpu.cpp` checks
-the N20K-SYS-0.3 capabilities and replies, uploads the font once as a 64 KiB
+the N20K-SYS-0.4 capabilities and replies, uploads the font once as a 64 KiB
 RGB565 heap texture, and uses GPU `COPY_RECT`, `FENCE` and `PRESENT` commands.
 Startup keeps GPU_RESET_N LOW and data released for **1000 ms** before clocking
 the reset/release sequence, allowing for flash configuration. It then reads the
-immutable capability prefix `0 2 8 20`. While that prefix is wrong (an
+immutable capability prefix `0 4 8 20`. While that prefix is wrong (an
 unconfigured FPGA reads all `FF` or times out), it releases the bus, waits
 100 ms, pulses reset again and retries. It stops on success or **10 s** after
 startup began, then polls status. `gpu_display_begin()` runs in `setup()` after
 the final clock change, because the HCLK PIO divider comes from `clk_sys`.
+The main loop polls configuration, recovery and replies between scheduler
+slices. A reset uploads up to four font rows per poll and fences them before
+the display becomes ready. Terminal redraws send up to 32 changed glyphs per
+poll. Programs waiting for a synchronous GPU reply resume with the result
+after the reply is checked. Frame-ready probes can still return busy at once.
 The client remembers which characters each of the GPU's two colour buffers
 shows. For a changed frame it picks the cheapest way to bring the back buffer
 up to date. Either it draws only the glyphs that differ from what that buffer
@@ -63,8 +68,8 @@ the same GPU session and the current writable back buffer. Focus and mode
 notifications appear as terminal messages. NARM apps control their own
 graphics and can draw a pointer using PS/2 mouse input.
 
-[NARM GPU interface 1.1](NARM_GPU.md) exposes the GPU through named NARMCC
-built-ins for record encoding, drawing, readback, and recovery. Keep realtime
+[NARM GPU interface 2.0](NARM_GPU.md) exposes the GPU through named NARMCC
+built-ins for uploads, drawing, readback, and recovery. Keep realtime
 NARM loops running while the GPU works. Check `narm_gpu_frame_ready()` once
 per iteration and queue a completed frame with `narm_gpu_try_present()`.
 Application allocations start at `0x280000`. The firmware reserves the
@@ -250,14 +255,72 @@ either core.
 
 ## Build settings
 
-Use Arduino-Pico 5.6.1, **Generic RP2350 / RP2350B**, **16 MB flash (4 MB sketch,
-12 MB filesystem)**, **8 MB PSRAM**, **PSRAM CS GPIO47**, PSRAM maximum 104 MHz,
+Use Arduino-Pico 5.6.1, **Generic RP2350 / RP2350B**, **Flash Size: 16MB (Sketch: 12MB,
+FS: 4MB)**, **8 MB PSRAM**, **PSRAM CS GPIO47**, PSRAM maximum 104 MHz,
 CPU menu 300 MHz, and Optimize3. The sketch retains its existing startup clock
 override (`RP2350_TEST_CPU_MHZ`, currently 375). The runtime QMI divider
 keeps PSRAM at 93.75 MHz with that profile, within the selected 104 MHz
 maximum. The PIO divider is derived
 from the applied system clock.
-The existing project-specific FatFS/FatFSUSB libraries are still required.
+The sketch includes the revision 6 USB driver in `src/FatFSUSB`. The Arduino
+IDE uses this copy even if an older FatFSUSB library is installed. The flash
+backend still requires the project's revision 4 FatFS library. The parent
+directory's `build_firmware.ps1` selects it from `vendor-libraries/FatFS`.
+
+Flash is split into 1 MiB for the firmware (`build_firmware.ps1` fails
+above that), about 11 MiB for the NARM program store (the rest of the 12 MB
+"sketch" area), 4 MiB for FatFS and the EEPROM sector. The firmware does not
+compile with any other layout. Moving to this layout
+from the old 12 MB filesystem loses the filesystem's contents: copy them off
+first, then format the drive in USB storage mode.
+
+### NARM program store
+
+A NARM program's flash code, `__prefer_sram` code and `const` data are
+installed into the program store the first time it is launched and run
+from flash after that (`native_store.cpp`). A block is identified by the
+image's CRC, size and build ID; its own CRC is checked at every launch, so a
+damaged block is installed again. Each install step writes one 4 KiB sector.
+The final step commits the directory. The loader then reopens and validates
+the source before starting the program. A changed or missing file stops
+the launch. While a launch is pending, other launches and USB storage
+requests return busy. When the store is full,
+the least recently launched programs that are not running are removed.
+Launching an installed program writes no flash. Firmware uploads erase only
+the sectors they write, so installed programs survive them. `NARM DIAG`
+lists the store in its `NARM-STORE` lines. Host tests:
+`tests/native/native_store_tests.cpp`.
+
+The loader first tries to fit preferred code alongside required code and
+fast data. If they cannot fit together it releases the tentative allocations
+and retries with preferred code in flash. `TASKDIAG` and the serial trace
+show the largest MPU-aligned free range in each memory pool alongside the totals.
+
+### Firmware diagnostics
+
+* `TASKMEM ON` enables the two-second serial trace and retained fault capture.
+  The six-second stall watchdog has separate `WATCHDOG ON` and `WATCHDOG OFF`
+  commands. It starts disabled.
+* `MOUSE_RECONNECT` and `MOUSE_RECONNECT BASIC` start a Core 1 reconnect.
+  Serial reports completion or an eight-second timeout while the terminal
+  keeps accepting input.
+* Print Screen saves a 640×480 RGB565 BMP on SD. During capture, the firmware
+  holds the displayed frame steady and reads at most 512 bytes per step.
+  SD calls from programs wait for the writer to close. A failed capture
+  closes and removes its incomplete file.
+
+The terminal command `MEM` lists every running program with the memory it
+holds in each space, in KB: its flash store block (shared by two processes
+running the same image), its PSRAM allocations and its on-chip SRAM
+allocations (code, data, stack). Below them come the totals in use, free and
+total for each space. Flash free includes installed programs that are not
+running, since a launch evicts them when it needs room:
+
+```text
+=>NARM MEMORY (KB)       FLASH  PSRAM   SRAM
+   <pid> <name>           ....   ....   ....
+   IN USE / FREE / TOTAL  ....   ....   ....
+```
 Firmware compilation and flashing are left to the user for this milestone.
 If you edit the PIO program, regenerate the checked-in Arduino header with
 `pioasm -o c-sdk gpu_bus.pio gpu_bus.pio.h`.
@@ -312,7 +375,7 @@ readback`; they are not treated as an SDRAM initialization timeout.
    also runs automatically after a failed terminal frame); `GPU_RESET` performs a hard GPU reset,
    starts a fresh session, reuploads the font and redraws the terminal.
    `GPU_PROBE`, while offline, reads immutable capability registers 64..79
-   without submitting packets. Its expected hexadecimal prefix is `0 2 8 20`.
+   without submitting packets. Its expected hexadecimal prefix is `0 4 8 20`.
    `GPU ADDRESS` prints the last address byte driven and sensed at the RP data
    pads; mismatches identify a local data-drive problem. Matching echoes do not
    prove continuity across the inter-board wires.
@@ -384,8 +447,8 @@ address path without an FPGA change:
   GPU_RESET_N LOW, release, 64 idle edges) without the 1000 ms configuration
   wait or client startup. It then reads capability registers **`41 42 43 41`**,
   never `40` first, and prints
-  `GPU LATCHTEST: <4 HEX bytes>; edges=<4 decimal>; expected=3 8 20 3`.
-  `3 8 20 3` means these address writes reached the GPU. `3 3 3 3` means only
+  `GPU LATCHTEST: <4 HEX bytes>; edges=<4 decimal>; expected=4 8 20 4`.
+  `4 8 20 4` means these address writes reached the GPU. `4 4 4 4` means only
   the first address after reset was latched. `0 0 0 0` means the FPGA saw
   addresses other than those sent. These are host-model signatures, not unique
   diagnoses. A timeout names the register and releases the bus.

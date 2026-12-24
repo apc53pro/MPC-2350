@@ -10,7 +10,7 @@ In the staging tree, use `python run_tests.py` from the directory containing
 this README. No Python packages or Arduino tools are required. The runner finds
 `g++` on `PATH`, or uses `C:/msys64/mingw64/bin/g++.exe` on Windows. All C++ tests
 compile with `-O2 -Wall -Wextra -Werror`. Executables go into `.test-build/` beside
-the runner and can be deleted after the checks.
+the runner by default. Use `--build-dir PATH` to keep existing binaries intact.
 
 The scripts locate the project by walking upward until they find sibling
 `MPC-2350_Firmware/` and `vendor-libraries/` directories. The same sources run
@@ -19,7 +19,7 @@ in staging or after installation under `tests/ps2/`.
 | Check | What it verifies |
 | --- | --- |
 | PIO receive instruction model | Executes the actual assembled PIO words against all 256 byte values, successive frames, parity errors, truncated frames, and idle/noise input. |
-| Transport hardware mock | Exercises the actual PIO transport, host bit timing, open-drain writes, immediate ACK reception, absent-device and missing-ACK timeouts, IRQ state, and flash pause/resume hooks. |
+| Transport hardware mock | Checks the GPIO16–47 window, GPIO46/45, all 256 commands at 0, 1, 3 and 10 µs CLK rise delays, open-drain writes, immediate replies, six distinct transfer timeouts, IRQ state and flash pause/resume hooks. |
 | Flash handshake model | Reproduces the old stale-acknowledgement race and explores timeout/retry interleavings of the ticket handshake, including ticket wrap. Checks that the source contains the modeled ticket operations. |
 | Mouse packet decoder | Tests signed movement, Y direction, clipping, overflow flags, buttons, packet resynchronization, time wrap, and supported extended packet formats. |
 | Mouse initialization/runtime | Exercises the actual runtime with transport/time stubs: reset/defaults/stream/enable commands, ACK and early-report handling, missing-device retries, streaming state updates, and interrupt masking boundaries. |

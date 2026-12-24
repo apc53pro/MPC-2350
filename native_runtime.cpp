@@ -5,6 +5,7 @@
 #include "native_live_diagnostics.h"
 #include "native_fault_capture.h"
 #include "native_mpu.h"
+#include "native_store.h"
 
 #include "SDmgr.h"
 #include "globals.h"
@@ -13,6 +14,7 @@
 #include "audio_runtime.h"
 #include "file_io_runtime.h"
 #include "gpu_display.h"
+#include "screenshot.h"
 #include "native_gpu_records.h"
 #include "nano_gpu.h"
 #include "system_overlay.h"
@@ -22,6 +24,7 @@
 #include "usb_storage_mode.h"
 
 #include <FatFS.h>
+#include <FatFSFlash.h>
 #include <hardware/regs/addressmap.h>
 #include <hardware/irq.h>
 #include <hardware/clocks.h>
@@ -118,6 +121,7 @@ struct NativeProcess
   NativeSystemEvent focus_event;
   bool close_event_pending;
   bool focus_poll_deferred;
+  bool service_retry;
   bool has_used_gpu;
   bool started;
   bool focused;
@@ -126,12 +130,20 @@ struct NativeProcess
   int32_t exit_status;
   bool exit_requested;
   NarmImageHeader image;
-  NarmMemoryLayout layout;
-  NativeAllocation text;
+  // The program's block in the flash store: flash code, __prefer_sram code
+  // (used from here when it found no SRAM), then read-only data. It belongs
+  // to the store, not to an arena, and may be shared by two processes.
+  NativeAllocation flash_block;
+  NativeAllocation psram_code;
+  // __sram code, then __prefer_sram code when SRAM has room for it.
+  NativeAllocation sram_code;
+  // Data and bss, then the heap at heap_offset.
   NativeAllocation data;
-  NativeAllocation stack;
-  NativeAllocation fast_text;
   NativeAllocation fast_data;
+  NativeAllocation stack;
+  uint32_t heap_offset;
+  // Runtime address of each section, indexed by NarmSectionType.
+  uint8_t *section_base[NARM_SECTION_TYPE_COUNT];
   uintptr_t lowest_hardware_psp;
   NativeProcessShared *shared;
   // A voice table is registered in the mixer slot of this process (its index).
@@ -147,11 +159,14 @@ struct NativeProcess
   uint32_t launch_storage;
   bool launch_requested;
   bool spawn_requested;
+  // The pending spawn starts its child in background mode and leaves focus
+  // where it is (NARM_SERVICE_SPAWN_BACKGROUND).
+  bool spawn_background;
   int32_t spawn_result;
   char name[64];
 };
 
-static const uint32_t NARM_ARENA_MAX_ALLOCATIONS = NARM_MAX_PROCESSES * 5u;
+static const uint32_t NARM_ARENA_MAX_ALLOCATIONS = NARM_MAX_PROCESSES * 6u;
 
 struct NativeArenaAllocation
 {
@@ -305,6 +320,33 @@ uint32_t native_arena_free_bytes(const NativeArena &arena)
   return used <= arena.bytes ? arena.bytes - used : 0u;
 }
 
+// The allocator needs a free descriptor as well as one MPU-aligned hole.
+// Walk the unsorted records in address order without a scratch array.
+uint32_t native_arena_largest_free(const NativeArena &arena)
+{
+  const uintptr_t end = (uintptr_t)arena.base + arena.bytes;
+  uintptr_t cursor = align_up((uintptr_t)arena.base, NARM_MPU_GRANULE);
+  uint32_t largest = 0;
+  bool has_record = false;
+  while (cursor < end)
+  {
+    uintptr_t next = end, after = end;
+    for (const NativeArenaAllocation &record : arena.allocations)
+    {
+      if (!record.used) { has_record = true; continue; }
+      if (record.start >= cursor && record.start < next)
+      {
+        next = record.start;
+        after = record.start + record.bytes;
+      }
+    }
+    const uint32_t bytes = (uint32_t)(next - cursor) & ~(NARM_MPU_GRANULE - 1u);
+    if (bytes > largest) largest = bytes;
+    cursor = align_up(after, NARM_MPU_GRANULE);
+  }
+  return has_record ? largest : 0u;
+}
+
 uint32_t native_arena_total_free_bytes()
 {
   return native_arena_free_bytes(narm_psram_arena) +
@@ -413,9 +455,10 @@ void release_process(NativeProcess &process)
   mouse_input_release(process.pid);
   release_allocation(process.stack);
   release_allocation(process.data);
-  release_allocation(process.text);
   release_allocation(process.fast_data);
-  release_allocation(process.fast_text);
+  release_allocation(process.flash_block);
+  release_allocation(process.psram_code);
+  release_allocation(process.sram_code);
   __atomic_store_n(&process_control_flags[&process - processes], 0u,
                    __ATOMIC_RELEASE);
   // The scheduler unloads a process's MPU regions before it can be released,
@@ -428,10 +471,13 @@ void release_process(NativeProcess &process)
   process.state = NATIVE_PROCESS_EMPTY;
 }
 
+// Allocates from preferred_arena, or from PSRAM when it is null. With
+// psram_fallback, a full preferred arena falls back to PSRAM.
 bool aligned_native_allocate(uint32_t bytes,
                              uint32_t alignment,
                              NativeArena *preferred_arena,
-                             NativeAllocation &allocation)
+                             NativeAllocation &allocation,
+                             bool psram_fallback = true)
 {
   allocation = {};
 
@@ -457,6 +503,7 @@ bool aligned_native_allocate(uint32_t bytes,
   void *raw = arena ? native_arena_allocate(*arena, region_bytes, alignment) : nullptr;
   if (!raw)
   {
+    if (arena && !psram_fallback) return false;
     arena = &narm_psram_arena;
     raw = native_arena_allocate(*arena, region_bytes, alignment);
     if (!raw) return false;
@@ -473,15 +520,6 @@ bool aligned_native_allocate(uint32_t bytes,
 bool allocation_in_sram(const NativeAllocation &allocation)
 {
   return allocation.arena && allocation.arena != &narm_psram_arena;
-}
-
-uint32_t maximum_data_alignment(const NarmImageHeader &header)
-{
-  uint32_t result = 8u;
-  if (header.rodata_alignment > result) result = header.rodata_alignment;
-  if (header.data_alignment > result) result = header.data_alignment;
-  if (header.bss_alignment > result) result = header.bss_alignment;
-  return result;
 }
 
 void initialize_process_table()
@@ -592,6 +630,9 @@ bool service_supported(void *, uint32_t service_id, uint16_t minimum_version)
   // Images built for audio interface 1.x no longer load.
   if (service_id == NARM_INTERFACE_AUDIO)
     return minimum_version == NARM_AUDIO_INTERFACE_MAJOR;
+  // Nor do images that send the draw records of GPU interface 1.x.
+  if (service_id == NARM_INTERFACE_GPU)
+    return minimum_version == NARM_GPU_INTERFACE_MAJOR;
   if (minimum_version > 1)
   {
     return false;
@@ -612,6 +653,7 @@ bool service_supported(void *, uint32_t service_id, uint16_t minimum_version)
     case NARM_SERVICE_GET_EFFECTIVE_RUN_MODE:
     case NARM_SERVICE_POLL_SYSTEM_EVENT:
     case NARM_SERVICE_SPAWN_PROGRAM:
+    case NARM_SERVICE_SPAWN_BACKGROUND:
     case NARM_SERVICE_USB_STORAGE_ENABLE:
     case NARM_SERVICE_USB_STORAGE_DISABLE:
     case NARM_SERVICE_USB_STORAGE_STATUS:
@@ -620,7 +662,6 @@ bool service_supported(void *, uint32_t service_id, uint16_t minimum_version)
     case NARM_INTERFACE_KEYBOARD:
     case NARM_INTERFACE_MOUSE:
     case NARM_INTERFACE_FILE_IO:
-    case NARM_INTERFACE_GPU:
       return true;
     default:
       return false;
@@ -648,6 +689,9 @@ bool allocation_contains_bytes(const NativeAllocation &allocation,
 
 bool valid_native_context(NativeContextV1 *context);
 
+bool native_readable_valid(NativeContextV1 *context, const void *address,
+                           uint32_t bytes, uint32_t alignment);
+
 SRAM_HOT(narm_valid_service_arguments) bool valid_service_arguments(NativeContextV1 *context,
                              const uint32_t *args,
                              uint32_t arg_words)
@@ -662,10 +706,7 @@ SRAM_HOT(narm_valid_service_arguments) bool valid_service_arguments(NativeContex
   if (arg_words > UINT32_MAX / sizeof(uint32_t)) return false;
   NativeProcess *process = (NativeProcess *)context->process_handle;
   const uint32_t bytes = arg_words * sizeof(uint32_t);
-  return (allocation_contains_bytes(process->data, args, bytes, alignof(uint32_t)) ||
-          allocation_contains_bytes(process->fast_data, args, bytes, alignof(uint32_t)) ||
-          allocation_contains_bytes(process->stack, args, bytes, alignof(uint32_t))) &&
-         narm_mpu_user_access(args, bytes, false);
+  return native_readable_valid(context, args, bytes, alignof(uint32_t));
 }
 
 // Services run only from the SVC dispatcher, for the process that is
@@ -728,6 +769,22 @@ SRAM_HOT(narm_pointer_valid) bool native_pointer_valid(NativeContextV1 *context,
          narm_mpu_user_access(address, bytes, true);
 }
 
+// For memory the firmware only reads: also accepts the read-only block, so
+// const tables and string literals can be passed to services.
+SRAM_HOT(narm_readable_valid) bool native_readable_valid(NativeContextV1 *context,
+                                                         const void *address,
+                                                         uint32_t bytes,
+                                                         uint32_t alignment)
+{
+  if (!valid_native_context(context) || bytes == 0u) return false;
+  NativeProcess *process = (NativeProcess *)context->process_handle;
+  return (allocation_contains_bytes(process->data, address, bytes, alignment) ||
+          allocation_contains_bytes(process->fast_data, address, bytes, alignment) ||
+          allocation_contains_bytes(process->stack, address, bytes, alignment) ||
+          allocation_contains_bytes(process->flash_block, address, bytes, alignment)) &&
+         narm_mpu_user_access(address, bytes, false);
+}
+
 bool native_c_string_valid(NativeContextV1 *context,
                            const char *text,
                            uint32_t maximum_bytes)
@@ -735,7 +792,8 @@ bool native_c_string_valid(NativeContextV1 *context,
   if (!valid_native_context(context) || !text || maximum_bytes == 0u)
     return false;
   NativeProcess *process = (NativeProcess *)context->process_handle;
-  const NativeAllocation *allocations[] = {&process->data, &process->fast_data, &process->stack};
+  const NativeAllocation *allocations[] = {&process->data, &process->fast_data, &process->stack,
+                                          &process->flash_block};
   const uintptr_t address = (uintptr_t)text;
   for (const NativeAllocation *allocation : allocations)
   {
@@ -768,10 +826,18 @@ SRAM_HOT(narm_owns_gpu) bool native_owns_gpu(NativeContextV1 *context)
          __atomic_load_n(&focused_process, __ATOMIC_ACQUIRE) == process;
 }
 
+// A service which has not yet sent a command can park its SVC frame. The
+// next slice repeats all argument, MPU and focus checks before retrying.
+int32_t retry_service(NativeContextV1 *context)
+{
+  ((NativeProcess *)context->process_handle)->service_retry = true;
+  return NARM_SERVICE_ERR_BUSY; // Internal only, no result written until completion.
+}
+
 #include "native_gpu_api_impl.h"
 
 const NativeGpuApiV1 native_gpu_api = {
-  sizeof(NativeGpuApiV1), 1u, 1u, native_gpu_submit
+  sizeof(NativeGpuApiV1), NARM_GPU_INTERFACE_MAJOR, 0u, native_gpu_submit
 };
 
 SRAM_HOT(narm_api_invoke) int32_t api_invoke(NativeContextV1 *context,
@@ -811,6 +877,7 @@ SRAM_HOT(narm_api_invoke) int32_t api_invoke(NativeContextV1 *context,
       if (arg_words != 2u || args[1] > 1u ||
           !has_capability(context, NARM_CAP_FILE_IO))
         return NARM_SERVICE_ERR_ARGUMENTS;
+      if (usb_storage_active() || native_launch_pending() || screenshot_busy()) return NARM_SERVICE_ERR_BUSY;
       const char *path = (const char *)(uintptr_t)args[0];
       NativeProcess *process = (NativeProcess *)context->process_handle;
       if (!native_c_string_valid(context, path, sizeof(process->launch_path)))
@@ -825,11 +892,13 @@ SRAM_HOT(narm_api_invoke) int32_t api_invoke(NativeContextV1 *context,
       return NARM_SERVICE_OK;
     }
     case NARM_SERVICE_SPAWN_PROGRAM:
+    case NARM_SERVICE_SPAWN_BACKGROUND:
     {
       if (arg_words != 2u || args[1] > 1u)
         return NARM_SERVICE_ERR_ARGUMENTS;
       if (!has_capability(context, NARM_CAP_FILE_IO))
         return NARM_SERVICE_ERR_CAPABILITY;
+      if (usb_storage_active() || native_launch_pending() || screenshot_busy()) return NARM_SERVICE_ERR_BUSY;
       NativeProcess *process = (NativeProcess *)context->process_handle;
       const char *path = (const char *)(uintptr_t)args[0];
       if (!native_c_string_valid(context, path, sizeof(process->launch_path)))
@@ -840,6 +909,7 @@ SRAM_HOT(narm_api_invoke) int32_t api_invoke(NativeContextV1 *context,
       memcpy(process->launch_path, path, bytes + 1u);
       process->launch_storage = args[1];
       process->spawn_result = NARM_SERVICE_ERR_BUSY;
+      process->spawn_background = service_id == NARM_SERVICE_SPAWN_BACKGROUND;
       process->spawn_requested = true;
       // The dispatcher runs the loader once this service has returned, so no
       // service holds filesystem or graphics resources, and then returns the
@@ -1047,7 +1117,7 @@ int32_t native_audio_voices(NativeContextV1 *context, NativeAudioVoiceV2 *table,
     return NARM_SERVICE_ERR_ARGUMENTS;
   AudioMemoryRange ranges[AUDIO_TABLE_RANGES];
   uint32_t range_count = 0u;
-  const NativeAllocation *sources[AUDIO_TABLE_RANGES] = {&process.text, &process.data,
+  const NativeAllocation *sources[AUDIO_TABLE_RANGES] = {&process.flash_block, &process.data,
                                                          &process.fast_data};
   for (const NativeAllocation *allocation : sources)
   {
@@ -1088,6 +1158,12 @@ int32_t native_file_submit(NativeContextV1 *context,
   native_fault_checkpoint(NARM_PHASE_FILE | command);
   if (!has_capability(context, NARM_CAP_FILE_IO))
     return NARM_SERVICE_ERR_CAPABILITY;
+
+  // The screenshot owns an open SD writer. All file commands except SIZE
+  // put their storage selector last. Flash calls may proceed as usual.
+  if (screenshot_busy() && arg_words &&
+      args[command == NARM_FILE_SIZE && arg_words == 3u ? 1u : arg_words - 1u] == FILE_IO_SD)
+    return retry_service(context);
 
   auto path_argument = [&](uint32_t word) -> const char * {
     if (word >= arg_words) return nullptr;
@@ -1142,7 +1218,9 @@ int32_t native_file_submit(NativeContextV1 *context,
       const char *path = path_argument(0u);
       void *buffer = (void *)(uintptr_t)args[1];
       if (!path || (args[3] != 0u &&
-                    !native_pointer_valid(context, buffer, args[3], 1u)))
+                    !(command == NARM_FILE_READ_AT
+                        ? native_pointer_valid(context, buffer, args[3], 1u)
+                        : native_readable_valid(context, buffer, args[3], 1u))))
         return NARM_SERVICE_ERR_ARGUMENTS;
       if (command == NARM_FILE_READ_AT)
         return file_io_read_at(args[4], path, args[2], buffer, args[3]);
@@ -1290,36 +1368,14 @@ bool apply_relocations(const NarmReader &reader, NativeProcess &process)
     {
       return false;
     }
-
-    uint32_t value = 0;
-    switch (relocation.type)
-    {
-      case NARM_RELOC_NONE:
-        continue;
-      case NARM_RELOC_DATA_PTR32:
-        value = (uint32_t)(uintptr_t)(process.data.aligned + relocation.target_addend);
-        break;
-      case NARM_RELOC_FAST_DATA_PTR32:
-        value = (uint32_t)(uintptr_t)(process.fast_data.aligned + relocation.target_addend);
-        break;
-      case NARM_RELOC_TEXT_PTR32:
-        value = (uint32_t)(uintptr_t)(process.text.aligned + relocation.target_addend);
-        break;
-      case NARM_RELOC_THUMB_FUNC32:
-        value = (uint32_t)(uintptr_t)(process.text.aligned + relocation.target_addend) | 1u;
-        break;
-      case NARM_RELOC_FAST_THUMB_FUNC32:
-        value = (uint32_t)(uintptr_t)(process.fast_text.aligned + relocation.target_addend) | 1u;
-        break;
-      case NARM_RELOC_CONTEXT_PTR32:
-        value = (uint32_t)(uintptr_t)&process.shared->context;
-        break;
-      default:
-        return false;
-    }
-    const NativeAllocation &destination = (relocation.flags & NARM_RELOC_PATCH_FAST_DATA)
-                                             ? process.fast_data : process.data;
-    memcpy(destination.aligned + relocation.patch_data_offset, &value, sizeof(value));
+    // The store patched the read-only data when it installed the block.
+    if (relocation.patch_section == NARM_SECTION_RODATA) continue;
+    // narm_validate_image checked both sections and both offsets.
+    uint32_t value = (uint32_t)(uintptr_t)(process.section_base[relocation.target_section] +
+                                           relocation.target_addend);
+    if (relocation.kind == NARM_RELOC_THUMB_FUNC) value |= 1u;
+    memcpy(process.section_base[relocation.patch_section] + relocation.patch_offset,
+           &value, sizeof(value));
   }
   return true;
 }
@@ -1351,6 +1407,13 @@ bool synchronize_executable_text(const NativeAllocation &text)
   return true;
 }
 
+void print_largest_free_spans()
+{
+  Serial.print(" NATIVE_PSRAM_LARGEST="); Serial.print(native_arena_largest_free(narm_psram_arena));
+  Serial.print(" NATIVE_SRAM_LARGEST="); Serial.print(native_arena_largest_free(narm_sram_arena));
+  Serial.print(" FAST_SRAM_LARGEST="); Serial.println(native_arena_largest_free(narm_fast_sram_arena));
+}
+
 void print_failure(const char *stage,
                    NarmStatus status,
                    const NarmDiagnostic &diagnostic,
@@ -1371,7 +1434,9 @@ void print_failure(const char *stage,
   Serial.print(" FREE_NARM_PSRAM=");
   Serial.print(native_arena_free_bytes(narm_psram_arena));
   Serial.print(" FREE_NARM_SRAM=");
-  Serial.println(native_arena_free_bytes(narm_sram_arena));
+  Serial.print(native_arena_free_bytes(narm_sram_arena));
+  Serial.print(" FREE_FAST_SRAM="); Serial.print(native_arena_free_bytes(narm_fast_sram_arena));
+  print_largest_free_spans();
 }
 
 uintptr_t gate_address(uint32_t gate)
@@ -1439,12 +1504,12 @@ void populate_process_shared(NativeProcess &process)
   // Opaque to the process; the firmware reads it only after confirming the
   // context is the scheduled process's own read-only page.
   context.process_handle = &process;
-  context.text_base = process.text.aligned;
-  context.text_bytes = process.image.text_bytes;
+  context.text_base = process.flash_block.aligned;
+  context.text_bytes = process.flash_block.bytes;
   context.data_base = process.data.aligned;
-  context.data_bytes = process.layout.data_arena_bytes;
+  context.data_bytes = process.data.bytes;
   context.heap_base = process.data.aligned
-                        ? process.data.aligned + process.layout.heap_runtime_offset
+                        ? process.data.aligned + process.heap_offset
                         : nullptr;
   context.heap_bytes = process.image.heap_bytes;
   context.yield_requested = &shared.control_word;
@@ -1486,7 +1551,7 @@ bool initialize_process_context(NativeProcess &process)
 
   NativeArchContext &arch = arch_of(process);
   memset(&arch, 0, sizeof(arch));
-  arch.r4_r11[4] = (uint32_t)(uintptr_t)process.text.aligned;            // r8
+  arch.r4_r11[4] = (uint32_t)(uintptr_t)process.section_base[NARM_SECTION_RODATA]; // r8
   arch.r4_r11[5] = (uint32_t)(uintptr_t)process.data.aligned;            // r9
   arch.r4_r11[6] = (uint32_t)(uintptr_t)&process.shared->context;      // r10
   arch.r4_r11[7] = (uint32_t)(uintptr_t)process.fast_data.aligned;       // r11
@@ -1500,15 +1565,429 @@ bool initialize_process_context(NativeProcess &process)
   return true;
 }
 
+uint32_t process_memory_bytes(const NativeProcess &process)
+{
+  return process.psram_code.bytes + process.sram_code.bytes +
+         process.data.bytes + process.fast_data.bytes + process.stack.bytes;
+}
+
+// ---- Flash program store ----------------------------------------------------
+
+// The store lies between the first MiB (firmware) and the FatFS file system;
+// its two directory sectors are the last two before the file system. Arduino
+// boards define _FS_start; the stock 16MB (Sketch: 12MB, FS: 4MB) layout
+// leaves about 11 MiB for the store.
+extern "C" uint8_t _FS_start;
+extern "C" uint8_t __flash_binary_end;
+static const uint32_t NARM_STORE_FLASH_OFFSET = 0x100000u;
+static const uint32_t NARM_STORE_MIN_SECTORS = 256u;
+
+PSRAM __attribute__((aligned(4))) uint8_t store_scratch[NARM_STORE_SECTOR_BYTES];
+bool store_started = false;
+const char *store_problem = "not started";
+
+bool store_erase(void *, uint32_t offset)
+{
+  return fatfs_flash_modify(offset, nullptr, NARM_STORE_SECTOR_BYTES, true);
+}
+
+bool store_program(void *, uint32_t offset, const uint8_t *data)
+{
+  return fatfs_flash_modify(offset, data, NARM_STORE_SECTOR_BYTES, false);
+}
+
+bool store_begin()
+{
+  if (store_started) return narm_store_ready();
+  store_started = true;
+  const uintptr_t firmware_end = (uintptr_t)&__flash_binary_end - XIP_BASE;
+  const uintptr_t fs_start = (uintptr_t)&_FS_start - XIP_BASE;
+  if (firmware_end > NARM_STORE_FLASH_OFFSET)
+  {
+    store_problem = "the firmware is larger than 1 MiB";
+    return false;
+  }
+  if (fs_start < NARM_STORE_FLASH_OFFSET ||
+      (fs_start - NARM_STORE_FLASH_OFFSET) / NARM_STORE_SECTOR_BYTES < NARM_STORE_MIN_SECTORS + 2u)
+  {
+    store_problem = "no room before the file system: build with flash=16777216_4194304";
+    return false;
+  }
+  NarmStoreFlash flash = {};
+  flash.erase_sector = store_erase;
+  flash.program_sector = store_program;
+  flash.mapped = (const uint8_t *)XIP_BASE;
+  flash.scratch = store_scratch;
+  flash.store_offset = NARM_STORE_FLASH_OFFSET;
+  flash.store_sectors = (uint32_t)((fs_start - NARM_STORE_FLASH_OFFSET) / NARM_STORE_SECTOR_BYTES) - 2u;
+  if (!narm_store_begin(flash))
+  {
+    store_problem = "invalid store configuration";
+    return false;
+  }
+  store_problem = nullptr;
+  return true;
+}
+
+bool process_is_live(const NativeProcess &process);
+
+bool store_block_in_use(void *, const uint8_t *block_address, uint32_t)
+{
+  for (uint32_t i = 0; i < NARM_MAX_PROCESSES; ++i)
+  {
+    if (process_is_live(processes[i]) && processes[i].flash_block.aligned == block_address)
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+// The block's layout: flash code, __prefer_sram code (always included, so
+// the layout does not depend on whether SRAM had room), read-only data.
+struct FlashBlockLayout
+{
+  uint32_t prefer_offset;
+  uint32_t rodata_offset;
+  uint32_t bytes;
+};
+
+FlashBlockLayout flash_block_layout(const NarmImageHeader &image)
+{
+  FlashBlockLayout layout = {};
+  layout.prefer_offset =
+      (uint32_t)align_up(image.sections[NARM_SECTION_CODE_FLASH].memory_bytes, 16u);
+  layout.rodata_offset = (uint32_t)align_up(
+      layout.prefer_offset + image.sections[NARM_SECTION_CODE_SRAM_PREFER].memory_bytes, 8u);
+  layout.bytes = layout.rodata_offset + image.sections[NARM_SECTION_RODATA].memory_bytes;
+  return layout;
+}
+
+bool section_in_store(const NativeProcess &process, uint8_t type)
+{
+  return type == NARM_SECTION_CODE_FLASH || type == NARM_SECTION_RODATA ||
+         (type == NARM_SECTION_CODE_SRAM_PREFER &&
+          process.section_base[type] >= process.flash_block.aligned &&
+          process.section_base[type] < process.flash_block.aligned + process.flash_block.bytes);
+}
+
+// Builds a new block in a temporary PSRAM buffer, with the read-only data's
+// relocations applied for the block's flash address.
+struct FlashBlockSource
+{
+  const NarmReader *reader;
+  const NarmImageHeader *image;
+  FlashBlockLayout layout;
+  NativeAllocation buffer;
+};
+
+// One writer reserves a LOADING slot. Only the prepared PSRAM bytes survive
+// across polls. No filesystem handle or pointer to a stack reader escapes.
+struct PendingInstall
+{
+  NarmStoreInstall job;
+  FlashBlockSource source;
+  NativeProcess *process;
+  uint32_t started_ms;
+  uint32_t parent_pid;
+  bool background;
+};
+PendingInstall install = {};
+NativeProcess *gpu_caller = nullptr;
+
+bool flash_block_prepare(void *context, const uint8_t *block_address)
+{
+  FlashBlockSource &source = *(FlashBlockSource *)context;
+  const NarmImageHeader &image = *source.image;
+  if (!aligned_native_allocate(source.layout.bytes, 16u, nullptr, source.buffer)) return false;
+  uint8_t *buffer = source.buffer.aligned;
+  memset(buffer, 0, source.layout.bytes);
+  const uint32_t offsets[3] = {0u, source.layout.prefer_offset, source.layout.rodata_offset};
+  const uint8_t types[3] = {NARM_SECTION_CODE_FLASH, NARM_SECTION_CODE_SRAM_PREFER,
+                            NARM_SECTION_RODATA};
+  for (uint32_t i = 0; i < 3u; ++i)
+  {
+    const NarmSection &section = image.sections[types[i]];
+    if (section.file_bytes &&
+        !copy_from_reader(*source.reader, section.file_offset, buffer + offsets[i],
+                          section.file_bytes))
+    {
+      return false;
+    }
+  }
+  for (uint32_t i = 0; i < image.reloc_count; ++i)
+  {
+    NarmRelocation relocation = {};
+    if (narm_read_relocation(*source.reader, image, i, relocation) != NARM_OK) return false;
+    if (relocation.patch_section != NARM_SECTION_RODATA) continue;
+    // narm_validate_image allows only flash code and read-only targets here.
+    const uint32_t target = relocation.target_section == NARM_SECTION_CODE_FLASH
+                                ? 0u
+                                : source.layout.rodata_offset;
+    uint32_t value = (uint32_t)(uintptr_t)block_address + target + relocation.target_addend;
+    if (relocation.kind == NARM_RELOC_THUMB_FUNC) value |= 1u;
+    memcpy(buffer + source.layout.rodata_offset + relocation.patch_offset, &value, sizeof(value));
+  }
+  return true;
+}
+
+bool flash_block_read(void *context, uint32_t offset, uint8_t *out, uint32_t bytes)
+{
+  FlashBlockSource &source = *(FlashBlockSource *)context;
+  memcpy(out, source.buffer.aligned + offset, bytes);
+  return true;
+}
+
+uint32_t store_progress_shown = 0u;
+
+void store_progress(uint32_t done, uint32_t total)
+{
+  const uint32_t percent = done * 100u / total;
+  if (percent >= store_progress_shown + 25u || done == total)
+  {
+    store_progress_shown = percent;
+    Serial.print("NARM STORE: "); Serial.print(percent); Serial.println("%");
+  }
+}
+
+const char *store_status_string(NarmStoreStatus status)
+{
+  switch (status)
+  {
+    case NARM_STORE_NO_SPACE: return "no room in the program store";
+    case NARM_STORE_TOO_LARGE: return "larger than the program store";
+    case NARM_STORE_FLASH_ERROR: return "flash write failed";
+    case NARM_STORE_SOURCE_ERROR: return "could not read the program";
+    case NARM_STORE_DIRECTORY_FULL: return "program store directory full";
+    case NARM_STORE_UNAVAILABLE: return store_problem ? store_problem : "store unavailable";
+    default: return "store error";
+  }
+}
+
+// Finds the program's block in the store, installing it on first launch or
+// after the image changed, and sets the flash section addresses.
+NarmStatus install_flash_block(const NarmReader &reader, NativeProcess &process,
+                               NarmDiagnostic &diagnostic)
+{
+  const FlashBlockLayout layout = flash_block_layout(process.image);
+  NarmStoreKey key = {};
+  key.image_crc = process.image.crc32;
+  key.image_bytes = process.image.file_bytes;
+  memcpy(key.build_id, process.image.build_id, sizeof(key.build_id));
+
+  // The file was closed during the install. Never combine the installed
+  // code with data or relocation records from a replacement image.
+  const bool resuming = install.process == &process;
+  if (resuming && memcmp(&key, &install.job.entry.key, sizeof(key)) != 0)
+  {
+    diagnostic.code = NARM_ERR_CRC;
+    diagnostic.detail = key.image_crc;
+    return NARM_ERR_CRC;
+  }
+
+  const uint8_t *block = nullptr;
+  uint32_t block_bytes = 0u;
+  NarmStoreStatus status = store_begin() ? narm_store_find(key, &block, &block_bytes)
+                                         : NARM_STORE_UNAVAILABLE;
+  if (status == NARM_STORE_OK && block_bytes != layout.bytes) status = NARM_STORE_NOT_FOUND;
+  if (status == NARM_STORE_NOT_FOUND)
+  {
+    if (resuming) return NARM_ERR_CRC;
+    if (!process.program_path[0]) return NARM_ERR_SIZE;
+    char name[NARM_STORE_NAME_BYTES] = {};
+    uint32_t name_bytes = process.image.name_bytes;
+    if (name_bytes >= sizeof(name)) name_bytes = sizeof(name) - 1u;
+    if (name_bytes) narm_read_exact(reader, process.image.name_file_offset, name, name_bytes);
+    echo_message(String("=>Installing ") + (name[0] ? name : "program") + " in flash (" +
+                 String((layout.bytes + 1023u) / 1024u) + " KB)...");
+    install.started_ms = millis();
+    FlashBlockSource &source = install.source;
+    source = {&reader, &process.image, layout, {}};
+    const NarmStoreSource store_source = {&source, flash_block_prepare, flash_block_read};
+    store_progress_shown = 0u;
+    status = narm_store_install_start(install.job, key, name, layout.bytes, store_source,
+                                      store_block_in_use, nullptr);
+    source.reader = nullptr;
+    source.image = nullptr;
+    if (status == NARM_STORE_PENDING)
+    {
+      install.process = &process;
+      return NARM_INSTALL_PENDING;
+    }
+    release_allocation(source.buffer);
+  }
+  else if (status == NARM_STORE_OK && !resuming)
+  {
+    narm_store_touch(block);
+  }
+  if (status != NARM_STORE_OK)
+  {
+    diagnostic.code = NARM_ERR_NO_MEMORY;
+    diagnostic.field_offset = 0x100u + NARM_SECTION_CODE_FLASH;
+    diagnostic.detail = (uint32_t)(-(int32_t)status);
+    Serial.print("NARM STORE: "); Serial.println(store_status_string(status));
+    echo_message(String("=>NARM: ") + store_status_string(status));
+    return NARM_ERR_NO_MEMORY;
+  }
+
+  process.flash_block = {};
+  process.flash_block.aligned = (uint8_t *)block;
+  process.flash_block.bytes = layout.bytes;
+  process.flash_block.region_bytes = (uint32_t)align_up(layout.bytes, NARM_MPU_GRANULE);
+  uint8_t **base = process.section_base;
+  base[NARM_SECTION_CODE_FLASH] = process.flash_block.aligned;
+  base[NARM_SECTION_RODATA] = process.flash_block.aligned + layout.rodata_offset;
+  // allocate_process_memory() moves this to SRAM when it fits there.
+  base[NARM_SECTION_CODE_SRAM_PREFER] = process.flash_block.aligned + layout.prefer_offset;
+  return NARM_OK;
+}
+
+void print_store_diagnostics()
+{
+  if (!store_begin())
+  {
+    Serial.print("NARM-STORE UNAVAILABLE: "); Serial.println(store_problem);
+    return;
+  }
+  Serial.print("NARM-STORE ENTRIES="); Serial.print(narm_store_entry_count());
+  Serial.print(" FREE_KB="); Serial.print(narm_store_free_sectors() * 4u);
+  Serial.print(" LARGEST_RUN_KB="); Serial.print(narm_store_largest_free_run() * 4u);
+  Serial.print(" SEQUENCE="); Serial.println(narm_store_sequence());
+  for (uint32_t i = 0; i < narm_store_entry_count(); ++i)
+  {
+    const NarmStoreEntry &entry = *narm_store_entry(i);
+    Serial.print("NARM-STORE ");
+    Serial.print(entry.name[0] ? entry.name : "<unnamed>");
+    Serial.print(" AT=0x"); Serial.print(XIP_BASE + NARM_STORE_FLASH_OFFSET +
+                                         entry.first_sector * NARM_STORE_SECTOR_BYTES, HEX);
+    Serial.print(" BYTES="); Serial.print(entry.block_bytes);
+    Serial.print(" LAUNCH="); Serial.println(entry.last_launch);
+  }
+}
+
+// Gives every section the placement its image asks for. __sram sections get
+// SRAM or the launch fails; __prefer_sram sections fall back (code to the
+// store block, data to PSRAM); the rest goes to PSRAM. Flash sections go to the store.
+NarmStatus allocate_process_memory(NativeProcess &process, NarmDiagnostic &diagnostic)
+{
+  const NarmSection *sections = process.image.sections;
+  const uint32_t sram_code_bytes = sections[NARM_SECTION_CODE_SRAM].memory_bytes;
+  const uint32_t prefer_code_bytes = sections[NARM_SECTION_CODE_SRAM_PREFER].memory_bytes;
+  const NarmSection &fast = sections[NARM_SECTION_FAST_DATA];
+  const bool fast_prefer = (fast.flags & NARM_SECTION_FLAG_PREFER) != 0u;
+
+  auto no_sram = [&](uint32_t field, uint32_t requested) {
+    diagnostic.code = NARM_ERR_NO_SRAM;
+    diagnostic.field_offset = field;
+    diagnostic.detail = native_arena_free_bytes(narm_fast_sram_arena);
+    Serial.print("NARM SRAM: needs "); Serial.print(requested);
+    Serial.print(" bytes, "); Serial.print(diagnostic.detail); Serial.println(" free");
+    echo_message("NARM: needs " + String(requested) + " bytes of SRAM, " +
+                 String(diagnostic.detail) + " free");
+    return NARM_ERR_NO_SRAM;
+  };
+
+  // Code must occupy one MPU region. Try the combined placement only if
+  // the required data can coexist with it. Both attempts are transactional.
+  const uint32_t prefer_in_sram_offset = (uint32_t)align_up(sram_code_bytes, 16u);
+  uint32_t failed_section = 0;
+  const auto place = [&](uint32_t code_bytes) {
+    // Both allocations use the same MPU alignment. Put the larger mandatory
+    // range first so a small range cannot split the only hole large enough.
+    const bool data_first = !fast_prefer && fast.memory_bytes > code_bytes;
+    const auto code = [&]() {
+      failed_section = NARM_SECTION_CODE_SRAM;
+      return aligned_native_allocate(code_bytes, 16u, &narm_fast_sram_arena,
+                                     process.sram_code, false);
+    };
+    const auto data = [&]() {
+      failed_section = NARM_SECTION_FAST_DATA;
+      return aligned_native_allocate(fast.memory_bytes, 8u, &narm_fast_sram_arena,
+                                     process.fast_data, fast_prefer);
+    };
+    if (data_first ? (data() && code()) : (code() && data())) return true;
+    release_allocation(process.sram_code);
+    release_allocation(process.fast_data);
+    return false;
+  };
+  const bool prefer_in_sram = prefer_code_bytes && place(prefer_in_sram_offset + prefer_code_bytes);
+  if (!prefer_in_sram && !place(sram_code_bytes))
+  {
+    if (!fast_prefer || failed_section == NARM_SECTION_CODE_SRAM)
+      return no_sram(0x100u + failed_section,
+                     sram_code_bytes + (fast_prefer ? 0u : fast.memory_bytes));
+    diagnostic.code = NARM_ERR_NO_MEMORY;
+    diagnostic.field_offset = 0x100u + NARM_SECTION_FAST_DATA;
+    diagnostic.detail = native_arena_total_free_bytes();
+    return NARM_ERR_NO_MEMORY;
+  }
+
+  process.heap_offset = (uint32_t)align_up(sections[NARM_SECTION_DATA].memory_bytes, 8u);
+  if (!aligned_native_allocate(sections[NARM_SECTION_CODE_PSRAM].memory_bytes, 16u, nullptr,
+                               process.psram_code) ||
+      // The stack is the hottest region: generated calls and spills hit it
+      // continuously, so it takes the small SRAM arena when it fits.
+      !aligned_native_allocate(process.image.stack_bytes, 8u, &narm_sram_arena,
+                               process.stack) ||
+      !aligned_native_allocate(process.heap_offset + process.image.heap_bytes, 8u, nullptr,
+                               process.data))
+  {
+    diagnostic.code = NARM_ERR_NO_MEMORY;
+    diagnostic.field_offset = 0x14u;
+    diagnostic.detail = native_arena_total_free_bytes();
+    return NARM_ERR_NO_MEMORY;
+  }
+
+  // The flash sections are placed by install_flash_block().
+  uint8_t **base = process.section_base;
+  base[NARM_SECTION_CODE_PSRAM] = process.psram_code.aligned;
+  base[NARM_SECTION_CODE_SRAM] = process.sram_code.aligned;
+  // Otherwise the preferred code runs from the store block, as
+  // install_flash_block() already set.
+  if (prefer_in_sram)
+  {
+    base[NARM_SECTION_CODE_SRAM_PREFER] = process.sram_code.aligned + prefer_in_sram_offset;
+  }
+  base[NARM_SECTION_DATA] = process.data.aligned;
+  base[NARM_SECTION_FAST_DATA] = process.fast_data.aligned;
+  return NARM_OK;
+}
+
+// Copies each section's file bytes to its place; the rest of every block,
+// bss and heap included, starts zeroed.
+bool copy_sections(const NarmReader &reader, NativeProcess &process)
+{
+  const NativeAllocation *blocks[] = {&process.psram_code, &process.sram_code, &process.data,
+                                      &process.fast_data};
+  for (const NativeAllocation *block : blocks)
+  {
+    if (block->bytes) memset(block->aligned, 0, block->bytes);
+  }
+  memset(process.stack.aligned, NARM_STACK_FILL_BYTE, process.image.stack_bytes);
+  for (uint8_t type = 1; type < NARM_SECTION_TYPE_COUNT; ++type)
+  {
+    const NarmSection &section = process.image.sections[type];
+    // The store block holds these already.
+    if (section_in_store(process, type)) continue;
+    if (section.file_bytes &&
+        !copy_from_reader(reader, section.file_offset, process.section_base[type],
+                          section.file_bytes))
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
 NarmStatus load_process(const NarmReader &reader,
                         const String &source_path,
                         FileIoStorage source_storage,
-                        NativeProcess *&loaded_process)
+                        NativeProcess *&loaded_process, NativeProcess *reserved)
 {
   loaded_process = nullptr;
   native_scheduler_begin();
   if (!scheduler_selftest_passed) return NARM_ERR_FAULT;
-  NativeProcess *process = claim_process();
+  NativeProcess *process = reserved ? reserved : claim_process();
   if (!process)
   {
     return NARM_ERR_NO_PROCESS_SLOT;
@@ -1523,7 +2002,6 @@ NarmStatus load_process(const NarmReader &reader,
   NarmStatus status = narm_validate_image(reader,
                                           policy,
                                           process->image,
-                                          process->layout,
                                           &diagnostic);
   if (status != NARM_OK)
   {
@@ -1537,89 +2015,41 @@ NarmStatus load_process(const NarmReader &reader,
         ? NARM_RUN_MODE_BACKGROUND
         : NARM_RUN_MODE_FOREGROUND;
 
-  const uint32_t free_native_memory = native_arena_total_free_bytes();
-  if (process->layout.total_allocation_bytes > free_native_memory)
+  const size_t source_bytes = source_path.length();
+  const size_t prefix_bytes = source_path.startsWith("/") ? 0u : 1u;
+  process->program_path[0] = '\0';
+  if (source_bytes != 0u && source_bytes < sizeof(process->program_path) - prefix_bytes)
   {
-    diagnostic.code = NARM_ERR_NO_MEMORY;
-    diagnostic.field_offset = 0x14u;
-    diagnostic.detail = free_native_memory;
-    print_failure("ALLOCATION", NARM_ERR_NO_MEMORY, diagnostic,
-                  process->layout.total_allocation_bytes);
+    if (prefix_bytes) process->program_path[0] = '/';
+    memcpy(process->program_path + prefix_bytes, source_path.c_str(), source_bytes + 1u);
+  }
+  process->program_storage = source_storage;
+
+  // The store block first: installing it needs a temporary PSRAM buffer the
+  // size of the block, freed before the process's own memory is allocated,
+  // so a launch needs the larger of the two, not their sum.
+  status = install_flash_block(reader, *process, diagnostic);
+  if (status == NARM_INSTALL_PENDING) return status;
+  if (status != NARM_OK)
+  {
+    print_failure("STORE", status, diagnostic, process->flash_block.bytes);
     release_process(*process);
-    return NARM_ERR_NO_MEMORY;
+    return status;
   }
-
-  if (!aligned_native_allocate(process->image.text_bytes,
-                               process->image.text_alignment,
-                               nullptr,
-                               process->text) ||
-      // Allocate the hottest region first. Generated calls and any remaining
-      // expression spills hit the native stack continuously.
-      !aligned_native_allocate(process->image.stack_bytes,
-                               8u,
-                               &narm_sram_arena,
-                               process->stack) ||
-      !aligned_native_allocate(process->layout.data_arena_bytes,
-                               maximum_data_alignment(process->image),
-                               &narm_sram_arena,
-                               process->data) ||
-      !aligned_native_allocate(process->image.fast_text_bytes, 16u,
-                               &narm_fast_sram_arena, process->fast_text) ||
-      !aligned_native_allocate(process->layout.fast_data_arena_bytes, 8u,
-                               &narm_fast_sram_arena, process->fast_data))
+  status = allocate_process_memory(*process, diagnostic);
+  if (status != NARM_OK)
   {
-    diagnostic.code = NARM_ERR_NO_MEMORY;
-    diagnostic.field_offset = 0x14u;
-    diagnostic.detail = native_arena_total_free_bytes();
-    print_failure("ALLOCATION", NARM_ERR_NO_MEMORY, diagnostic,
-                  process->layout.total_allocation_bytes);
+    print_failure("ALLOCATION", status, diagnostic, process_memory_bytes(*process));
     release_process(*process);
-    return NARM_ERR_NO_MEMORY;
+    return status;
   }
 
-  if (process->layout.data_arena_bytes)
-  {
-    memset(process->data.aligned, 0, process->layout.data_arena_bytes);
-  }
-  if (process->fast_data.bytes)
-  {
-    memset(process->fast_data.aligned, 0, process->fast_data.bytes);
-  }
-  memset(process->stack.aligned, NARM_STACK_FILL_BYTE, process->image.stack_bytes);
-
-  uint8_t *rodata_destination = process->data.aligned
-                                  ? process->data.aligned + process->layout.rodata_runtime_offset
-                                  : nullptr;
-  uint8_t *data_destination = process->data.aligned
-                                ? process->data.aligned + process->layout.data_runtime_offset
-                                : nullptr;
-
-  if (!copy_from_reader(reader,
-                        process->image.text_file_offset,
-                        process->text.aligned,
-                        process->image.text_bytes) ||
-      !copy_from_reader(reader,
-                        process->image.rodata_file_offset,
-                        rodata_destination,
-                        process->image.rodata_bytes) ||
-      !copy_from_reader(reader,
-                        process->image.data_file_offset,
-                        data_destination,
-                        process->image.data_bytes) ||
-      !copy_from_reader(reader,
-                        process->image.fast_text_file_offset,
-                        process->fast_text.aligned,
-                        process->image.fast_text_bytes) ||
-      !copy_from_reader(reader,
-                        process->image.fast_data_file_offset,
-                        process->fast_data.aligned,
-                        process->image.fast_data_bytes))
+  if (!copy_sections(reader, *process))
   {
     diagnostic.code = NARM_ERR_IO;
-    diagnostic.field_offset = 0x1cu;
+    diagnostic.field_offset = 0x24u;
     diagnostic.detail = 0;
-    print_failure("COPY", NARM_ERR_IO, diagnostic,
-                  process->layout.total_allocation_bytes);
+    print_failure("COPY", NARM_ERR_IO, diagnostic, process_memory_bytes(*process));
     release_process(*process);
     return NARM_ERR_IO;
   }
@@ -1645,46 +2075,43 @@ NarmStatus load_process(const NarmReader &reader,
   if (!apply_relocations(reader, *process))
   {
     diagnostic.code = NARM_ERR_RELOCATION;
-    diagnostic.field_offset = 0x50u;
+    diagnostic.field_offset = 0x2cu;
     diagnostic.detail = 0;
     print_failure("RELOCATION", NARM_ERR_RELOCATION, diagnostic,
-                  process->layout.total_allocation_bytes);
+                  process_memory_bytes(*process));
     release_process(*process);
     return NARM_ERR_RELOCATION;
   }
-  if (!synchronize_executable_text(process->text) ||
-      !synchronize_executable_text(process->fast_text))
+  // The store's flash writes already flushed the XIP cache.
+  if (!synchronize_executable_text(process->psram_code) ||
+      !synchronize_executable_text(process->sram_code))
   {
     diagnostic.code = NARM_ERR_CACHE;
-    diagnostic.field_offset = 0x1cu;
-    diagnostic.detail = (uint32_t)(uintptr_t)process->text.aligned;
-    print_failure("CACHE", NARM_ERR_CACHE, diagnostic,
-                  process->layout.total_allocation_bytes);
+    diagnostic.field_offset = 0x24u;
+    diagnostic.detail = (uint32_t)(uintptr_t)process->flash_block.aligned;
+    print_failure("CACHE", NARM_ERR_CACHE, diagnostic, process_memory_bytes(*process));
     release_process(*process);
     return NARM_ERR_CACHE;
   }
 
-  process->entry = (uintptr_t)(process->text.aligned + process->image.entry_text_offset) | 1u;
+  process->entry = (uintptr_t)(process->section_base[NARM_SECTION_CODE_FLASH] +
+                               process->image.entry_offset) | 1u;
   if (!initialize_process_context(*process))
   {
     release_process(*process);
     return NARM_ERR_LAYOUT;
   }
-  const size_t source_bytes = source_path.length();
-  const size_t prefix_bytes = source_path.startsWith("/") ? 0u : 1u;
-  process->program_path[0] = '\0';
-  if (source_bytes != 0u && source_bytes < sizeof(process->program_path) - prefix_bytes)
-  {
-    if (prefix_bytes) process->program_path[0] = '/';
-    memcpy(process->program_path + prefix_bytes, source_path.c_str(), source_bytes + 1u);
-  }
-  process->program_storage = source_storage;
   process->state = NATIVE_PROCESS_READY;
 
   Serial.print("\nNARM START: ");
   Serial.print(process->name[0] ? process->name : "<unnamed>");
-  Serial.print(" TEXT=0x");
-  Serial.print((uint32_t)(uintptr_t)process->text.aligned, HEX);
+  Serial.print(" FLASH=0x");
+  Serial.print((uint32_t)(uintptr_t)process->flash_block.aligned, HEX);
+  if (process->sram_code.bytes)
+  {
+    Serial.print(" SRAM_CODE=0x");
+    Serial.print((uint32_t)(uintptr_t)process->sram_code.aligned, HEX);
+  }
   Serial.print(allocation_in_sram(process->data) ? " DATA(SRAM)=0x" : " DATA(PSRAM)=0x");
   Serial.print((uint32_t)(uintptr_t)process->data.aligned, HEX);
   Serial.print(allocation_in_sram(process->stack) ? " STACK(SRAM)=0x" : " STACK(PSRAM)=0x");
@@ -1697,14 +2124,11 @@ NarmStatus load_process(const NarmReader &reader,
 bool sd_read_at(void *user, uint32_t offset, void *destination, uint32_t bytes)
 {
   native_fault_checkpoint(NARM_PHASE_LOADER);
-  // The NARM file remains open while the native process runs, but the SD bus
-  // must only be owned while a loader read is actually in progress.  Holding
-  // the bus for the lifetime of load_and_run() would block the program's own
-  // file I/O.
+  // Hold the bus only for this loader read. A pending install owns no file.
   SdBusGuard sdBusGuard;
   FirmwareFile *file = (FirmwareFile *)user;
   const bool result = file->seekSet(offset) && file->read(destination, bytes) == (int)bytes;
-  native_fault_heartbeat();
+  if (result) native_fault_heartbeat();
   return result;
 }
 
@@ -1713,7 +2137,7 @@ bool fs_read_at(void *user, uint32_t offset, void *destination, uint32_t bytes)
   native_fault_checkpoint(NARM_PHASE_LOADER);
   File *file = (File *)user;
   const bool result = file->seek(offset) && file->read((uint8_t *)destination, bytes) == (int)bytes;
-  native_fault_heartbeat();
+  if (result) native_fault_heartbeat();
   return result;
 }
 
@@ -1874,6 +2298,10 @@ bool scheduler_preemption_selftest()
 
 bool process_runnable(NativeProcess &process)
 {
+  if (&process == gpu_caller) return false;
+  if (install.parent_pid && process.pid == install.parent_pid) return false;
+  if (process.service_retry && !process.close_requested &&
+      (screenshot_busy() || gpu_display_busy())) return false;
   if (process.close_requested)
   {
     if (process.state == NATIVE_PROCESS_SUSPENDED ||
@@ -1916,6 +2344,7 @@ NativeProcess *next_live_process(const NativeProcess *current)
 
 void finish_process(NativeProcess &process, int32_t status)
 {
+  usb_storage_owner_exited(process.pid);
   process.exit_status = status;
   process.state = NATIVE_PROCESS_EXITED;
   last_exit_status = status;
@@ -1959,7 +2388,8 @@ void print_native_memory_diagnostics(bool to_terminal)
   Serial.print(" FW_STACK_FREE="); Serial.print(firmware_stack_free);
   Serial.print(" NATIVE_SRAM_FREE="); Serial.print(native_sram_free);
   Serial.print(" NATIVE_PSRAM_FREE="); Serial.print(native_psram_free);
-  Serial.print(" FAST_SRAM_FREE="); Serial.println(native_arena_free_bytes(narm_fast_sram_arena));
+  Serial.print(" FAST_SRAM_FREE="); Serial.print(native_arena_free_bytes(narm_fast_sram_arena));
+  print_largest_free_spans();
   const uint32_t psram_timing = qmi_hw->m[1].timing;
   Serial.print("NARM-QMI R5 SYS_HZ="); Serial.print(clock_get_hz(clk_sys));
   Serial.print(" FLASH_DIV=");
@@ -2104,14 +2534,14 @@ void print_native_memory_diagnostics(bool to_terminal)
     Serial.print(" FLAGS=0x"); Serial.print(__atomic_load_n(&process_control_flags[i], __ATOMIC_ACQUIRE), HEX);
     Serial.print(" PC_VALID="); Serial.print(pc_valid ? 1u : 0u);
     Serial.print(" PC=0x"); Serial.print(pc, HEX);
-    Serial.print(" TEXT_BASE=0x"); Serial.print((uintptr_t)process.text.aligned, HEX);
-    Serial.print(" TEXT_BYTES="); Serial.println(process.text.bytes);
-    if (process.fast_text.bytes || process.fast_data.bytes)
+    Serial.print(" FLASH_BASE=0x"); Serial.print((uintptr_t)process.flash_block.aligned, HEX);
+    Serial.print(" FLASH_BYTES="); Serial.println(process.flash_block.bytes);
+    if (process.psram_code.bytes || process.sram_code.bytes || process.fast_data.bytes)
     {
-      Serial.print("NARM-FAST PID="); Serial.print(process.pid);
-      Serial.print(" TEXT="); Serial.print(process.fast_text.bytes);
-      Serial.print(process.fast_text.bytes ? (allocation_in_sram(process.fast_text) ? " SRAM" : " PSRAM") : "");
-      Serial.print(" DATA="); Serial.print(process.fast_data.bytes);
+      Serial.print("NARM-PLACE PID="); Serial.print(process.pid);
+      Serial.print(" PSRAM_CODE="); Serial.print(process.psram_code.bytes);
+      Serial.print(" SRAM_CODE="); Serial.print(process.sram_code.bytes);
+      Serial.print(" FAST_DATA="); Serial.print(process.fast_data.bytes);
       Serial.println(process.fast_data.bytes ? (allocation_in_sram(process.fast_data) ? " SRAM" : " PSRAM") : "");
     }
     if (to_terminal)
@@ -2133,11 +2563,12 @@ void process_regions(const NativeProcess &process,
 {
   regions[0] = {(uintptr_t)process.shared, (uint32_t)sizeof(NativeProcessShared),
                 NARM_MPU_READ_ONLY};
-  regions[1] = allocation_region(process.text, NARM_MPU_CODE);
-  regions[2] = allocation_region(process.fast_text, NARM_MPU_CODE);
-  regions[3] = allocation_region(process.data, NARM_MPU_DATA);
-  regions[4] = allocation_region(process.fast_data, NARM_MPU_DATA);
-  regions[5] = allocation_region(process.stack, NARM_MPU_DATA);
+  regions[1] = allocation_region(process.flash_block, NARM_MPU_CODE);
+  regions[2] = allocation_region(process.psram_code, NARM_MPU_CODE);
+  regions[3] = allocation_region(process.sram_code, NARM_MPU_CODE);
+  regions[4] = allocation_region(process.data, NARM_MPU_DATA);
+  regions[5] = allocation_region(process.fast_data, NARM_MPU_DATA);
+  regions[6] = allocation_region(process.stack, NARM_MPU_DATA);
 }
 
 enum DispatchOutcome : uint8_t
@@ -2259,11 +2690,26 @@ SRAM_HOT(narm_dispatch_service) DispatchOutcome dispatch_service(NativeProcess &
       result = native_audio_voices(context, (NativeAudioVoiceV2 *)a1, a2);
       break;
     case NARM_GATE_AUDIO_UNDERRUNS: result = (int32_t)native_audio_underruns(context); break;
-    case NARM_GATE_FILE_SUBMIT: result = native_file_submit(context, a1, words2, a3); break;
-    case NARM_GATE_GPU_SUBMIT:
-      result = native_gpu_submit(context, a1, words2, a3);
-      if (result >= 0) process.has_used_gpu = true;
+    case NARM_GATE_FILE_SUBMIT:
+      result = native_file_submit(context, a1, words2, a3);
+      if (process.service_retry) return DISPATCH_YIELD;
       break;
+    case NARM_GATE_GPU_SUBMIT:
+    {
+      const bool was_busy = gpu_display_busy();
+      result = native_gpu_submit(context, a1, words2, a3);
+      if (process.service_retry) return DISPATCH_YIELD;
+      if (result >= 0) process.has_used_gpu = true;
+      if (!was_busy && result == NARM_SERVICE_OK && gpu_display_busy())
+      {
+
+        // This slot and any validated output range remain owned by the
+        // sleeping caller until the checked reply or timeout arrives.
+        gpu_caller = &process;
+        return DISPATCH_YIELD;
+      }
+      break;
+    }
     default:
       fault = "UNKNOWN SERVICE GATE";
       return DISPATCH_FAULT;
@@ -2294,6 +2740,12 @@ SRAM_HOT(narm_run_slice) DispatchOutcome run_slice(NativeProcess &process,
                                                    bool &cpu_fault)
 {
   NativeArchContext &arch = arch_of(process);
+  if (process.service_retry)
+  {
+    process.service_retry = false;
+    const DispatchOutcome outcome = dispatch_service(process, exit_status, fault);
+    if (outcome != DISPATCH_CONTINUE) return outcome;
+  }
   if (process.focus_poll_deferred)
   {
     // The dispatcher checked this frame before parking the SVC. The app
@@ -2376,7 +2828,7 @@ void report_process_fault(NativeProcess &process, const char *what, bool cpu_fau
     if (info.cfsr & (1u << 15)) { Serial.print(" BFAR=0x"); Serial.print(info.bfar, HEX); }
     Serial.print(" PSP=0x"); Serial.print(info.psp, HEX);
   }
-  Serial.print(" TEXT=0x"); Serial.println((uint32_t)(uintptr_t)process.text.aligned, HEX);
+  Serial.print(" FLASH=0x"); Serial.println((uint32_t)(uintptr_t)process.flash_block.aligned, HEX);
   echo_message(String("=>PID ") + String(process.pid) + " " +
                (process.name[0] ? process.name : "PROGRAM") + " CRASHED: " + what);
 }
@@ -2388,7 +2840,11 @@ bool native_serial_dispatch(const char *line)
   const NativeSerialCommand command = narm_serial_command(line);
   if (command == NARM_SERIAL_NONE) return false;
   native_fault_checkpoint(NARM_PHASE_SERIAL);
-  if (command == NARM_SERIAL_DIAG) print_native_memory_diagnostics(false);
+  if (command == NARM_SERIAL_DIAG)
+  {
+    print_native_memory_diagnostics(false);
+    print_store_diagnostics();
+  }
   else if (command == NARM_SERIAL_CAPTURE_TEST) native_fault_selftest();
   else if (command == NARM_SERIAL_FOCUS)
     Serial.println(native_request_focus_next() ? "NARM-SERIAL FOCUS queued" : "NARM-SERIAL FOCUS unavailable");
@@ -2426,8 +2882,13 @@ bool native_audio_set_program_volume(uint32_t pid, uint32_t percent)
   return false;
 }
 
-NarmStatus native_run_sd(const String &path)
+// Loads an image as a new process. With `focus` the new process takes screen
+// and keyboard focus; without it focus stays where it is.
+NarmStatus run_sd_image(const String &path, bool focus, NativeProcess *&loaded,
+                        NativeProcess *reserved = nullptr)
 {
+  loaded = nullptr;
+  if (usb_storage_active() || screenshot_busy() || install.process != reserved) return last_status = NARM_ERR_BUSY;
   FirmwareFile file;
   uint64_t size = 0;
   {
@@ -2455,18 +2916,21 @@ NarmStatus native_run_sd(const String &path)
   }
 
   NarmReader reader = {&file, (uint32_t)size, sd_read_at};
-  NativeProcess *loaded = nullptr;
-  last_status = load_process(reader, path, FILE_IO_SD, loaded);
+  last_status = load_process(reader, path, FILE_IO_SD, loaded, reserved);
   {
     SdBusGuard sdBusGuard;
     file.close();
   }
-  if (last_status == NARM_OK && loaded) set_process_focus(loaded);
+  if (last_status != NARM_OK) loaded = nullptr;
+  if (focus && loaded) set_process_focus(loaded);
   return last_status;
 }
 
-NarmStatus native_run_fs(const String &path)
+NarmStatus run_fs_image(const String &path, bool focus, NativeProcess *&loaded,
+                        NativeProcess *reserved = nullptr)
 {
+  loaded = nullptr;
+  if (usb_storage_active() || screenshot_busy() || install.process != reserved) return last_status = NARM_ERR_BUSY;
   if (!flash_storage_begin())
   {
     last_status = NARM_ERR_IO;
@@ -2494,11 +2958,86 @@ NarmStatus native_run_fs(const String &path)
   }
 
   NarmReader reader = {&file, (uint32_t)size, fs_read_at};
-  NativeProcess *loaded = nullptr;
-  last_status = load_process(reader, normalized, FILE_IO_FLASH, loaded);
+  last_status = load_process(reader, normalized, FILE_IO_FLASH, loaded, reserved);
   file.close();
-  if (last_status == NARM_OK && loaded) set_process_focus(loaded);
+  if (last_status != NARM_OK) loaded = nullptr;
+  if (focus && loaded) set_process_focus(loaded);
   return last_status;
+}
+
+bool native_launch_pending() { return install.process != nullptr; }
+
+static void complete_spawn(NativeProcess &parent, NativeProcess *child,
+                           bool background, NarmStatus status)
+{
+  if (status == NARM_OK && child && child != &parent)
+  {
+    child->parent_pid = parent.pid;
+    if (background)
+    {
+      child->selected_mode = NARM_RUN_MODE_BACKGROUND;
+      update_process_audio_pause(*child);
+    }
+    parent.spawn_result = (int32_t)child->pid;
+  }
+  else parent.spawn_result = status == NARM_OK ? NARM_SERVICE_ERR_BUSY : (int32_t)status;
+  // The parent has not run since its spawn call. Its saved service frame
+  // was checked against its MPU regions when the call was dispatched.
+  arch_of(parent).saved_psp[0] = (uint32_t)parent.spawn_result;
+}
+
+void native_install_poll()
+{
+  NativeProcess *reserved = install.process;
+  if (!reserved) return;
+  NativeProcess *parent = find_process_by_pid(install.parent_pid);
+  const bool cancel = install.parent_pid && (!parent || parent->close_requested);
+  const NarmStoreStatus step = cancel ? NARM_STORE_SOURCE_ERROR
+                                     : narm_store_install_step(install.job, nullptr);
+  // Reserve the final progress step for the directory commit.
+  const uint32_t total = install.job.entry.sector_count + 1u;
+  if (step == NARM_STORE_PENDING)
+  {
+    store_progress(install.job.done, total);
+    return;
+  }
+
+  release_allocation(install.source.buffer);
+  NativeProcess *child = nullptr;
+  NarmStatus status = cancel ? NARM_ERR_BUSY : NARM_ERR_IO;
+  if (step == NARM_STORE_OK)
+  {
+    store_progress(total, total);
+    echo_message("=>Installed in " + String(millis() - install.started_ms) + " ms");
+    const String path(reserved->program_path);
+    const bool focus = !install.background && (!parent || parent->focused);
+    status = reserved->program_storage == FILE_IO_SD
+        ? run_sd_image(path, focus, child, reserved)
+        : run_fs_image(path, focus, child, reserved);
+  }
+  else if (!cancel) echo_message(String("=>NARM: ") + store_status_string(step));
+
+  if (reserved->state == NATIVE_PROCESS_LOADING) release_process(*reserved);
+  if (parent) complete_spawn(*parent, child, install.background, status);
+  else if (!cancel)
+  {
+    if (child) echo_message("=>NARM PROGRAM STARTED AS PID " + String(child->pid) + ".");
+    else echo_message(String("=>NARM ERROR: ") + narm_status_string(status));
+  }
+  last_status = status;
+  install = {};
+}
+
+NarmStatus native_run_sd(const String &path)
+{
+  NativeProcess *loaded = nullptr;
+  return run_sd_image(path, true, loaded);
+}
+
+NarmStatus native_run_fs(const String &path)
+{
+  NativeProcess *loaded = nullptr;
+  return run_fs_image(path, true, loaded);
 }
 
 NarmStatus native_last_status()
@@ -2663,6 +3202,17 @@ void poll_focus_switch()
     apply_pending_focus_switch();
 }
 
+void native_gpu_poll()
+{
+  gpu_display_poll();
+  if (gpu_caller && !gpu_display_busy())
+  {
+    arch_of(*gpu_caller).saved_psp[0] = gpu_display_succeeded()
+        ? NARM_SERVICE_OK : NARM_SERVICE_ERR_DEVICE;
+    gpu_caller = nullptr;
+  }
+}
+
 void native_scheduler_poll()
 {
   native_scheduler_begin();
@@ -2728,11 +3278,12 @@ void native_scheduler_poll()
   // The previous owner's swap can still have an unread reply. Keep polling
   // it while letting the terminal and background work continue; the newly
   // focused app starts only after the GPU reply stream is ready.
+  const bool display_reserved = gpu_display_busy() || screenshot_busy();
   const bool display_handoff_busy = gpu.handoff_pending() &&
-                                    gpu.frame_ready() == NanoGpu::FrameBusy;
+                                   (display_reserved || gpu.frame_ready() == NanoGpu::FrameBusy);
   // When the banner leaves, programs that redraw only changed areas would
   // otherwise keep its pixels. Ask the focused program for a full repaint.
-  if (system_overlay_poll())
+  if (!display_reserved && system_overlay_poll())
   {
     NativeProcess *repaint = __atomic_load_n(&focused_process, __ATOMIC_ACQUIRE);
     if (repaint) push_system_event(*repaint, NARM_EVENT_REDRAW_REQUESTED);
@@ -2849,7 +3400,7 @@ void native_scheduler_poll()
     }
     return;
   }
-  if (selected->close_requested &&
+  if (selected != gpu_caller && selected->close_requested &&
       (int32_t)(millis() - selected->close_deadline_ms) >= 0)
   {
     finish_process(*selected, NARM_EXIT_USER_TERMINATED);
@@ -2859,20 +3410,18 @@ void native_scheduler_poll()
   if (selected->spawn_requested)
   {
     selected->spawn_requested = false;
+    const bool background = selected->spawn_background;
+    selected->spawn_background = false;
+    NativeProcess *child = nullptr;
     const NarmStatus status = selected->launch_storage == 1u
-        ? native_run_sd(String(selected->launch_path))
-        : native_run_fs(String(selected->launch_path));
-    NativeProcess *child = __atomic_load_n(&focused_process, __ATOMIC_ACQUIRE);
-    if (status == NARM_OK && child && child != selected)
+        ? run_sd_image(String(selected->launch_path), !background, child)
+        : run_fs_image(String(selected->launch_path), !background, child);
+    if (status == NARM_INSTALL_PENDING)
     {
-      child->parent_pid = selected->pid;
-      selected->spawn_result = (int32_t)child->pid;
+      install.parent_pid = selected->pid;
+      install.background = background;
     }
-    else selected->spawn_result = status == NARM_OK
-        ? NARM_SERVICE_ERR_BUSY : (int32_t)status;
-    // The parent is suspended inside its spawn call. Its frame was checked
-    // against its MPU regions when the call was dispatched.
-    arch.saved_psp[0] = (uint32_t)selected->spawn_result;
+    else complete_spawn(*selected, child, background, status);
   }
   if (selected->state == NATIVE_PROCESS_RUNNING)
     selected->state = (!selected->focused &&
@@ -2984,13 +3533,44 @@ bool native_task_info(uint32_t index, NativeTaskInfo &info)
     info.selected_mode = process.selected_mode;
     info.effective_mode = effective_mode(process);
     info.focused = process.focused;
-    info.memory_bytes = process.text.bytes + process.data.bytes + process.stack.bytes +
-                        process.fast_text.bytes + process.fast_data.bytes;
+    info.flash_bytes = process.flash_block.bytes;
+    info.psram_bytes = info.sram_bytes = 0u;
+    const NativeAllocation *allocations[] = {&process.psram_code, &process.sram_code,
+                                             &process.data, &process.fast_data, &process.stack};
+    for (const NativeAllocation *allocation : allocations)
+      (allocation_in_sram(*allocation) ? info.sram_bytes : info.psram_bytes) +=
+          allocation->region_bytes;
     info.cpu_slices = process.cpu_slices;
     memcpy(info.name, process.name, sizeof(info.name));
     return true;
   }
   return false;
+}
+
+void native_memory_totals(NativeMemoryTotals &totals)
+{
+  totals = {};
+  totals.psram_bytes = narm_psram_arena.bytes;
+  totals.psram_free = native_arena_free_bytes(narm_psram_arena);
+  totals.psram_used = totals.psram_bytes - totals.psram_free;
+  totals.sram_bytes = narm_sram_arena.bytes + narm_fast_sram_arena.bytes;
+  totals.sram_free = native_arena_free_bytes(narm_sram_arena) +
+                     native_arena_free_bytes(narm_fast_sram_arena);
+  totals.sram_used = totals.sram_bytes - totals.sram_free;
+  totals.store_ready = store_begin();
+  if (!totals.store_ready) return;
+  const uint32_t sector = NARM_STORE_SECTOR_BYTES;
+  const uint8_t *store = (const uint8_t *)(XIP_BASE + NARM_STORE_FLASH_OFFSET);
+  totals.flash_unused = narm_store_free_sectors() * sector;
+  for (uint32_t i = 0; i < narm_store_entry_count(); ++i)
+  {
+    const NarmStoreEntry &entry = *narm_store_entry(i);
+    const uint32_t bytes = (entry.block_bytes + sector - 1u) / sector * sector;
+    totals.flash_bytes += bytes;
+    (store_block_in_use(nullptr, store + entry.first_sector * sector, entry.block_bytes)
+         ? totals.flash_used : totals.flash_idle) += bytes;
+  }
+  totals.flash_bytes += totals.flash_unused;
 }
 
 bool native_task_set_mode(uint32_t pid, NativeRunMode mode)

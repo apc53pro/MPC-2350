@@ -277,8 +277,7 @@ void setup()
   memset(gridBuffer_char, ' ', sizeof(gridBuffer_char));
   // Start the GPU only after the final clock change: the PIO divider for HCLK
   // is derived from clk_sys. Core 1 already services the keyboard meanwhile.
-  // gpu_display_begin() waits for the FPGA to finish configuring after a
-  // cold power-up, within a bounded deadline.
+  // The loop checks the FPGA's configuration while input and audio run.
   gpu_display_begin();
 
   // Startup terminal message.
@@ -288,7 +287,6 @@ void setup()
   // Release Core 1 to initialize I2S only after Core 0 has finished all
   // startup allocations and constructed the terminal banner. Until this
   // point setup1() continues servicing the keyboard while it waits.
-  gpu_display_present();
   audio_runtime_init();
   
 }
@@ -311,6 +309,9 @@ void setup1()
 void loop()
 {
   usb_storage_poll();
+  native_gpu_poll();
+  terminal_diagnostics_poll();
+  screenshot_poll();
   static String serial_line;
   unsigned serial_budget = 64;
   
@@ -326,7 +327,7 @@ void loop()
     if (--serial_budget == 0) break;
   }
   native_scheduler_poll();
-  screenshot_poll();
+  native_install_poll();
   if (native_terminal_has_focus()) terminal(true, true, true);
 }
 

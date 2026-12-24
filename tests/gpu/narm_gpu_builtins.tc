@@ -1,8 +1,7 @@
 #include "narm.tch"
 
-unsigned char bytes[320];
+unsigned char bytes[64];
 struct NarmGpuCopy copy;
-struct NarmGpuPrimitive primitive;
 unsigned raw_words[2];
 unsigned calls;
 
@@ -27,9 +26,7 @@ int main(void) {
     narm_gpu_encode_pass(bytes, next(1), next(7), next(0x1234), next(0xffffff),
                          next(NARM_GPU_USER_HEAP + 32));
     narm_gpu_encode_tile(bytes, NARM_GPU_USER_HEAP + 2432, 5);
-    primitive.edges[3] = 1;
-    primitive.planes[41] = 0xdeadbeef;
-    narm_gpu_encode_primitive(bytes, &primitive);
+    narm_gpu_write_heap_during_pass(NARM_GPU_USER_HEAP, bytes, 32);
     narm_gpu_link_status(bytes);
     narm_gpu_abort();
     narm_gpu_reset();

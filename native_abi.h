@@ -8,10 +8,14 @@
 static const uint16_t NARM_ABI_MAJOR = 1;
 static const uint16_t NARM_ABI_MINOR = 0;
 static const uint16_t NARM_API_MAJOR = 1;
-static const uint16_t NARM_API_MINOR = 20;
+static const uint16_t NARM_API_MINOR = 22;
 // Audio interface 2.0 (API 1.20): program-owned voice tables. Interface 1.x
 // (firmware voices, SD streaming) was removed; images importing it no longer load.
 static const uint16_t NARM_AUDIO_INTERFACE_MAJOR = 2;
+// GPU interface 2.0 (API 1.22): protocol 0.4 draw records, sent by the program
+// as they are. Images importing 1.x send records this GPU rejects, so they no
+// longer load.
+static const uint16_t NARM_GPU_INTERFACE_MAJOR = 2;
 
 enum NativeControlFlag : uint32_t
 {
@@ -81,7 +85,11 @@ enum NativeServiceId : uint32_t
   NARM_SERVICE_GET_PROGRAM_PATH = 0x0011,
   // args: operation, pointer to six words [a_lo,a_hi,b_lo,b_hi,out_lo,out_hi].
   // Generic binary64 math/conversions and 64-bit integer divide/remainder.
-  NARM_SERVICE_NUMERIC = 0x0012
+  NARM_SERVICE_NUMERIC = 0x0012,
+  // API 1.21. args: path, storage (0 flash, 1 SD). Like SPAWN_PROGRAM, but
+  // the child starts in background run mode and focus stays where it is.
+  // Returns the child's PID or a negative error.
+  NARM_SERVICE_SPAWN_BACKGROUND = 0x0013
 };
 
 enum NativeUsbStorageStatus : uint32_t
@@ -176,7 +184,7 @@ enum NativeServiceResult : int32_t
   NARM_SERVICE_ERR_DEVICE = -5
 };
 
-// Commands 1 through 8 follow N20K-SYS-0.3. Arguments use native words;
+// Commands 1 through 8 follow N20K-SYS-0.4. Arguments use native words;
 // the driver builds wire packets and owns sequence numbers and replies.
 enum NativeGpuCommandV1 : uint32_t
 {
@@ -191,7 +199,6 @@ enum NativeGpuCommandV1 : uint32_t
   NARM_GPU_BACK_TARGET = 0x0100,
   NARM_GPU_ENCODE_PASS = 0x0101,
   NARM_GPU_ENCODE_TILE = 0x0102,
-  NARM_GPU_ENCODE_PRIMITIVE = 0x0103,
   NARM_GPU_LINK_STATUS = 0x0104,
   NARM_GPU_ABORT = 0x0105,
   NARM_GPU_RESET = 0x0106,
@@ -202,7 +209,10 @@ enum NativeGpuCommandV1 : uint32_t
   // reach the GPU during the swap wait. END reads the reply (blocking); any
   // other command ends the present first. END with none open does nothing.
   NARM_GPU_PRESENT_BEGIN = 0x0109,
-  NARM_GPU_PRESENT_END = 0x010A
+  NARM_GPU_PRESENT_END = 0x010A,
+  // WRITE_HEAP that the GPU runs while a pass draws. The program promises
+  // that no submitted, unfinished pass reads the bytes.
+  NARM_GPU_WRITE_HEAP_DURING_PASS = 0x010B
 };
 
 struct NativeContextV1;

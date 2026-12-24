@@ -32,7 +32,7 @@ struct NarmMpuRegion
   NarmMpuAccess access;
 };
 
-static const uint32_t NARM_MPU_PROCESS_REGIONS = 6u;
+static const uint32_t NARM_MPU_PROCESS_REGIONS = 7u;
 static const uint32_t NARM_MPU_GRANULE = 32u;
 
 // Core 0 only. Enables the MPU with the gate region and restricts the GPIO,

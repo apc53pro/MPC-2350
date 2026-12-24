@@ -6,14 +6,46 @@
 
 #include "native_abi.h"
 
+// NARM image format 2.
+//
+// An image is a header, a section table, relocation and import tables, the
+// program name and the section contents. Each section has a fixed placement
+// chosen by the compiler; the loader puts it exactly there.
+//
+// Header (little endian, NARM_HEADER_BYTES):
+//   0x00 magic 'NARM'          0x04 u16 header bytes   0x06 u8 major, u8 minor
+//   0x08 u16 ABI major, minor  0x0c machine            0x10 flags
+//   0x14 file bytes            0x18 entry offset in NARM_SECTION_CODE_FLASH
+//   0x1c stack bytes           0x20 heap bytes
+//   0x24 section table offset  0x28 section count
+//   0x2c relocation offset     0x30 relocation count
+//   0x34 import offset         0x38 import count
+//   0x3c u16 API major, minor  0x40 capabilities low   0x44 capabilities high
+//   0x48 CRC32 (of the file with these four bytes zero)
+//   0x4c name offset           0x50 name bytes         0x54 build ID[16]
+//
+// Section entry (NARM_SECTION_BYTES): u8 type, u8 flags, u16 zero,
+//   file offset, file bytes, memory bytes (file bytes plus zero fill).
+//
+// Relocation (NARM_RELOCATION_BYTES): patch offset, target addend,
+//   u8 patch section, u8 target section, u8 kind, u8 zero.
+//   The word at patch offset in the patch section becomes the runtime
+//   address of the target section plus the addend (plus 1 for
+//   NARM_RELOC_THUMB_FUNC). Only data sections are patched, and the read-only
+//   section may point only at flash sections, so it can live in flash.
+//
+// Registers at entry: r8 read-only data base, r9 data base, r10 context,
+// r11 fast data base.
+
 static const uint32_t NARM_MAGIC = 0x4d52414eu;
-static const uint16_t NARM_HEADER_BYTES_V1 = 0x00a0u;
-static const uint8_t NARM_FORMAT_MAJOR = 1;
-static const uint8_t NARM_FORMAT_MINOR = 1;
+static const uint16_t NARM_HEADER_BYTES = 0x0064u;
+static const uint8_t NARM_FORMAT_MAJOR = 2;
+static const uint8_t NARM_FORMAT_MINOR = 0;
 static const uint32_t NARM_MACHINE_ARMV8M_MAIN_THUMB2 = 0x00080001u;
+static const uint32_t NARM_SECTION_BYTES = 16u;
 static const uint32_t NARM_RELOCATION_BYTES = 12u;
 static const uint32_t NARM_IMPORT_BYTES = 8u;
-static const uint32_t NARM_CRC32_OFFSET = 0x6cu;
+static const uint32_t NARM_CRC32_OFFSET = 0x48u;
 
 enum NarmImageFlag : uint32_t
 {
@@ -23,26 +55,36 @@ enum NarmImageFlag : uint32_t
   NARM_FLAG_HAS_CRC32 = 1u << 3,
   NARM_FLAG_TRUSTED_PRIVILEGED = 1u << 4,
   NARM_FLAG_BACKGROUND_DEFAULT = 1u << 5,
-  NARM_FLAG_FAST_SECTIONS = 1u << 6,
-  NARM_FLAG_V1_MASK = 0x7fu
+  NARM_FLAG_MASK = 0x3fu
 };
 
-enum NarmRelocationType : uint16_t
+// Each type appears at most once. Code sections are position independent.
+enum NarmSectionType : uint8_t
 {
-  NARM_RELOC_NONE = 0,
-  NARM_RELOC_DATA_PTR32 = 1,
-  NARM_RELOC_TEXT_PTR32 = 2,
-  NARM_RELOC_THUMB_FUNC32 = 3,
-  NARM_RELOC_CONTEXT_PTR32 = 4,
-  NARM_RELOC_FAST_DATA_PTR32 = 5,
-  NARM_RELOC_FAST_THUMB_FUNC32 = 6
+  NARM_SECTION_CODE_FLASH = 1,        // default functions; holds the entry
+  NARM_SECTION_CODE_PSRAM = 2,        // __psram functions
+  NARM_SECTION_CODE_SRAM = 3,         // __sram functions; SRAM or no launch
+  NARM_SECTION_CODE_SRAM_PREFER = 4,  // __prefer_sram functions; SRAM, else flash
+  NARM_SECTION_RODATA = 5,            // const data and strings, r8
+  NARM_SECTION_DATA = 6,              // PSRAM data and bss, r9; heap follows
+  NARM_SECTION_FAST_DATA = 7,         // SRAM data and bss, r11
+  NARM_SECTION_TYPE_COUNT = 8
 };
 
-static const uint16_t NARM_RELOC_PATCH_FAST_DATA = 1u;
+// NARM_SECTION_FAST_DATA only: every variable in it is __prefer_sram, so the
+// whole section may fall back to PSRAM. Without it the section needs SRAM.
+static const uint8_t NARM_SECTION_FLAG_PREFER = 1u;
+
+enum NarmRelocationKind : uint8_t
+{
+  NARM_RELOC_ADDRESS = 1,
+  NARM_RELOC_THUMB_FUNC = 2
+};
 
 enum NarmStatus : int32_t
 {
   NARM_OK = 0,
+  NARM_INSTALL_PENDING = 1,  // Firmware only. Spawn returns the final PID or error.
   NARM_ERR_IO = -1,
   NARM_ERR_TRUNCATED = -2,
   NARM_ERR_MAGIC = -3,
@@ -62,7 +104,8 @@ enum NarmStatus : int32_t
   NARM_ERR_NO_MEMORY = -17,
   NARM_ERR_CACHE = -18,
   NARM_ERR_FAULT = -19,
-  NARM_ERR_BUSY = -20
+  NARM_ERR_BUSY = -20,
+  NARM_ERR_NO_SRAM = -21
 };
 
 struct NarmDiagnostic
@@ -97,16 +140,23 @@ struct NarmValidationPolicy
   uint32_t capabilities_low;
   uint32_t capabilities_high;
   uint32_t max_file_bytes;
-  uint32_t max_text_bytes;
-  uint32_t max_data_arena_bytes; // 0 = no policy cap; allocator/overflow checks remain.
+  uint32_t max_code_bytes;      // all code sections together
   uint32_t max_stack_bytes;
   uint32_t max_heap_bytes;
-  uint32_t max_alignment;
   uint32_t max_relocations;
   uint32_t max_imports;
   uint32_t max_name_bytes;
   void *service_user;
   NarmServiceSupportedFn service_supported;
+};
+
+struct NarmSection
+{
+  uint8_t type;
+  uint8_t flags;
+  uint32_t file_offset;
+  uint32_t file_bytes;
+  uint32_t memory_bytes;
 };
 
 struct NarmImageHeader
@@ -120,20 +170,11 @@ struct NarmImageHeader
   uint32_t machine;
   uint32_t flags;
   uint32_t file_bytes;
-  uint32_t entry_text_offset;
-  uint32_t text_file_offset;
-  uint32_t text_bytes;
-  uint32_t text_alignment;
-  uint32_t rodata_file_offset;
-  uint32_t rodata_bytes;
-  uint32_t rodata_alignment;
-  uint32_t data_file_offset;
-  uint32_t data_bytes;
-  uint32_t data_alignment;
-  uint32_t bss_bytes;
-  uint32_t bss_alignment;
+  uint32_t entry_offset;
   uint32_t stack_bytes;
   uint32_t heap_bytes;
+  uint32_t section_file_offset;
+  uint32_t section_count;
   uint32_t reloc_file_offset;
   uint32_t reloc_count;
   uint32_t import_file_offset;
@@ -143,33 +184,21 @@ struct NarmImageHeader
   uint32_t capabilities_low;
   uint32_t capabilities_high;
   uint32_t crc32;
-  uint8_t build_id[16];
   uint32_t name_file_offset;
   uint32_t name_bytes;
-  uint32_t fast_text_file_offset;
-  uint32_t fast_text_bytes;
-  uint32_t fast_data_file_offset;
-  uint32_t fast_data_bytes;
-  uint32_t fast_bss_bytes;
-};
-
-struct NarmMemoryLayout
-{
-  uint32_t rodata_runtime_offset;
-  uint32_t data_runtime_offset;
-  uint32_t bss_runtime_offset;
-  uint32_t heap_runtime_offset;
-  uint32_t data_arena_bytes;
-  uint32_t fast_data_arena_bytes;
-  uint32_t total_allocation_bytes;
+  uint8_t build_id[16];
+  // Filled from the section table; a missing section is all zero. Indexed
+  // by NarmSectionType.
+  NarmSection sections[NARM_SECTION_TYPE_COUNT];
 };
 
 struct NarmRelocation
 {
-  uint32_t patch_data_offset;
+  uint32_t patch_offset;
   uint32_t target_addend;
-  uint16_t type;
-  uint16_t flags;
+  uint8_t patch_section;
+  uint8_t target_section;
+  uint8_t kind;
 };
 
 struct NarmImport
@@ -191,10 +220,10 @@ NarmStatus narm_decode_header(const NarmReader &reader,
                               NarmImageHeader &header,
                               NarmDiagnostic *diagnostic);
 
+// Decodes and checks the header, sections, imports, relocations and CRC.
 NarmStatus narm_validate_image(const NarmReader &reader,
                                const NarmValidationPolicy &policy,
                                NarmImageHeader &header,
-                               NarmMemoryLayout &layout,
                                NarmDiagnostic *diagnostic);
 
 NarmStatus narm_read_relocation(const NarmReader &reader,
@@ -208,5 +237,10 @@ NarmStatus narm_read_import(const NarmReader &reader,
                             NarmImport &import_entry);
 
 uint32_t narm_calculate_crc32(const NarmReader &reader, bool *read_ok);
+
+static inline bool narm_section_is_code(uint8_t type)
+{
+  return type >= NARM_SECTION_CODE_FLASH && type <= NARM_SECTION_CODE_SRAM_PREFER;
+}
 
 #endif

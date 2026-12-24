@@ -297,6 +297,92 @@ static bool ps2_handle_system_shortcut(uint8_t scan_code,
   return true;
 }
 
+// While a Windows key is held the keyboard is a virtual mouse, for when the
+// PS/2 mouse does not work: the arrows move the pointer, Delete is the left
+// button, Page Down the right button, Home scrolls up and End down (one step
+// per press and per key repeat). The mouse runtime publishes all of it as
+// mouse input. A key pressed while Windows is held belongs to the virtual
+// mouse until it is released: neither its press, repeats nor release reach
+// programs. A key already held for a program stays the program's. The Windows
+// keys themselves still reach programs.
+static const uint8_t PS2_POINTER_LEFT_BUTTON = 0x10u;   // Delete, E0 71
+static const uint8_t PS2_POINTER_RIGHT_BUTTON = 0x20u;  // Page Down, E0 7A
+static const uint8_t PS2_POINTER_WHEEL_UP = 0x40u;      // Home, E0 6C
+static const uint8_t PS2_POINTER_WHEEL_DOWN = 0x80u;    // End, E0 69
+static uint8_t ps2_gui_mask = 0u;         // 1 left (E0 1F), 2 right (E0 27)
+static uint8_t ps2_pointer_keys = 0u;     // keys owned by the virtual mouse
+static uint8_t ps2_program_keys = 0u;     // the same keys passed to programs
+
+static uint8_t ps2_pointer_key(uint8_t scan_code)
+{
+  switch (scan_code)
+  {
+    case 0x75u: return MOUSE_KEY_UP;
+    case 0x72u: return MOUSE_KEY_DOWN;
+    case 0x6bu: return MOUSE_KEY_LEFT;
+    case 0x74u: return MOUSE_KEY_RIGHT;
+    case 0x71u: return PS2_POINTER_LEFT_BUTTON;
+    case 0x7au: return PS2_POINTER_RIGHT_BUTTON;
+    case 0x6cu: return PS2_POINTER_WHEEL_UP;
+    case 0x69u: return PS2_POINTER_WHEEL_DOWN;
+    default: return 0u;
+  }
+}
+
+// Motion and buttons follow the owned keys only while Windows is held.
+static void ps2_pointer_update()
+{
+  const uint8_t active = ps2_gui_mask ? ps2_pointer_keys : 0u;
+  mouse_runtime_set_key_motion((uint8_t)(active & 0x0fu));
+  mouse_runtime_set_key_buttons(((active & PS2_POINTER_LEFT_BUTTON) ? MOUSE_BUTTON_LEFT : 0u) |
+                                ((active & PS2_POINTER_RIGHT_BUTTON) ? MOUSE_BUTTON_RIGHT : 0u));
+}
+
+static void ps2_pointer_wheel(uint8_t bit)
+{
+  if (bit == PS2_POINTER_WHEEL_UP) mouse_runtime_key_wheel(-1);
+  else if (bit == PS2_POINTER_WHEEL_DOWN) mouse_runtime_key_wheel(1);
+}
+
+static bool ps2_keyboard_pointer(uint8_t scan_code, bool extended, bool released)
+{
+  if (!extended) return false;
+  if (scan_code == 0x1fu || scan_code == 0x27u)
+  {
+    const uint8_t side = scan_code == 0x1fu ? 1u : 2u;
+    if (released) ps2_gui_mask &= (uint8_t)~side;
+    else ps2_gui_mask |= side;
+    ps2_pointer_update();
+    return false;
+  }
+  const uint8_t bit = ps2_pointer_key(scan_code);
+  if (!bit) return false;
+  if (released)
+  {
+    if (!(ps2_pointer_keys & bit))
+    {
+      ps2_program_keys &= (uint8_t)~bit;
+      return false;
+    }
+    ps2_pointer_keys &= (uint8_t)~bit;
+    ps2_pointer_update();
+    return true;
+  }
+  if (!(ps2_pointer_keys & bit))
+  {
+    if ((ps2_program_keys & bit) || !ps2_gui_mask)
+    {
+      ps2_program_keys |= bit;
+      return false;
+    }
+    ps2_pointer_keys |= bit;
+    ps2_pointer_update();
+  }
+  // The first press and each key repeat scroll one step.
+  if (ps2_gui_mask) ps2_pointer_wheel(bit);
+  return true;
+}
+
 static void ps2_publish_decoded_event()
 {
 
@@ -321,6 +407,11 @@ static void ps2_publish_decoded_event()
   __atomic_store_n(&ps2_last_transition,
                    (uint32_t)scan_code | (ext_key ? 0x100u : 0u) |
                    (releasing ? 0x200u : 0u), __ATOMIC_RELEASE);
+  if (ps2_keyboard_pointer(scan_code, ext_key, releasing))
+  {
+    is_printable = true;
+    return;
+  }
   const KeyboardTransition transition = keyboard_update_ps2_state(scan_code,
                                                                    ext_key,
                                                                    releasing);
@@ -392,6 +483,8 @@ static void ps2_reset_make_break_state(bool clear_pressed_keys)
     numLock = (modifiers & KEYBOARD_MOD_NUM_LOCK) != 0;
     ps2_system_alt_mask = 0u;
     ps2_system_shortcut_latch = 0u;
+    ps2_gui_mask = ps2_pointer_keys = ps2_program_keys = 0u;
+    ps2_pointer_update();
   }
 }
 

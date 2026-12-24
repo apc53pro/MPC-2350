@@ -30,6 +30,7 @@ uint32_t get32(const uint8_t *p) {
 }
 
 bool NanoGpu::fail(const char *message) {
+  work_ = Idle; output_ = nullptr;
   online_ = false; error_ = message; return false;
 }
 
@@ -61,32 +62,89 @@ SRAM_HOT(gpu_send) bool NanoGpu::send(uint16_t opcode, const uint8_t *payload,
   return true;
 }
 
-SRAM_HOT(gpu_await_reply) bool NanoGpu::await_reply() {
-  // A reply exists only after every earlier command retires, so its first
-  // byte may lag far behind a 250 ms byte transfer. Poll sideband status:
-  // bit 4 = reply available; bit 3 = core fault, bit 7 = transport fault (the
-  // RTL emits no reply after a fault, so stop instead of waiting it out).
-  const uint32_t start = bus_.now_ms(bus_.user);
-  for (;;) {
-    uint8_t flags;
-    if (!bus_.read_register(bus_.user, 1, &flags)) return fail("status read timeout");
-    const uint32_t waited = bus_.now_ms(bus_.user) - start;
-    if (flags & 0x10) {
-      last_wait_ms_ = waited;
-      if (waited > max_wait_ms_) max_wait_ms_ = waited;
-      return true;
+void NanoGpu::expect(Work work, uint16_t opcode, uint32_t sequence, uint32_t token) {
+  work_ = work;
+  awaited_opcode_ = opcode;
+  awaited_sequence_ = sequence;
+  token_ = token;
+  started_ms_ = bus_.now_ms(bus_.user);
+}
+
+bool NanoGpu::drive() {
+  if (cooperative_) return true;
+  while (busy()) poll();
+  return online_;
+}
+
+// One status snapshot or one reply per pass. A timeout is measured from the
+// original command, never restarted by an idle poll.
+void NanoGpu::poll() {
+  if (!busy()) return;
+  if (work_ == Boot || work_ == Abort || work_ == Font) { poll_startup(); return; }
+  if (work_ == Glyphs) { poll_glyphs(); return; }
+
+  uint8_t flags;
+  if (!bus_.read_register(bus_.user, 1, &flags)) { fail("status read timeout"); return; }
+  const uint32_t waited = bus_.now_ms(bus_.user) - started_ms_;
+  if (!(flags & 0x10)) {
+    if (flags & 0x88) fail("GPU fault while awaiting reply");
+    else if (waited > kReplyDeadlineMs) fail("reply wait timeout");
+    return;
+  }
+  last_wait_ms_ = waited;
+  if (waited > max_wait_ms_) max_wait_ms_ = waited;
+  const Work done = work_;
+  const uint32_t bytes = done == Read ? 8 + read_length_ :
+                         done == Caps || done == Query ? 64u : 0u;
+  if (!consume_reply(awaited_opcode_, awaited_sequence_, token_, readback_, bytes)) return;
+  work_ = Idle;
+  switch (done) {
+    case Caps: {
+      const uint8_t *caps = readback_;
+      if (caps[0] != kProtocolMajor || caps[1] != kProtocolMinor ||
+          caps[2] != 8 || caps[3] != 32 ||
+          get32(caps + 4) != kMemory || get32(caps + 8) != kHeap ||
+          get32(caps + 12) != 1024 || get32(caps + 16) != 100 ||
+          get32(caps + 52) != 640 || get32(caps + 56) != 480) {
+        fail("unsupported GPU capabilities");
+        return;
+      }
+      work_ = Font;
+      row_index_ = 0;
+      break;
     }
-    if (flags & 0x88) return fail("GPU fault while awaiting reply");
-    if (waited > kReplyDeadlineMs) return fail("reply wait timeout");
+    case FontFence:
+      font_ready_ = true;
+      fps_sample_ms_ = bus_.now_ms(bus_.user);
+      online_ = true;
+      error_ = "none";
+      break;
+    case Query:
+      memcpy(output_, readback_, 64);
+      output_ = nullptr;
+      break;
+    case Read:
+      if (get32(readback_) != read_address_ || get32(readback_ + 4) != read_length_) {
+        fail("invalid readback range");
+        return;
+      }
+      memcpy(output_, readback_ + 8, read_length_);
+      output_ = nullptr;
+      break;
+    case TerminalFence:
+      send_swap(back_target(), sequence_, badge_only_);
+      break;
+    case Swap:
+      front_ ^= 1u;
+      restore_terminal_back_ = false;
+      ++presents_;
+      if (badge_only_) ++badge_only_presents_;
+      frames_per_second();
+      break;
+    default: break;
   }
 }
 
-SRAM_HOT(gpu_reply) bool NanoGpu::reply(uint16_t opcode, uint32_t sequence, uint32_t token,
-                    uint8_t *extra, uint32_t count) {
-  awaited_opcode_ = opcode; awaited_sequence_ = sequence;
-  if (!await_reply()) return false;
-  return consume_reply(opcode, sequence, token, extra, count);
-}
 
 SRAM_HOT(gpu_consume_reply) bool NanoGpu::consume_reply(uint16_t opcode, uint32_t sequence, uint32_t token,
                             uint8_t *extra, uint32_t count) {
@@ -104,31 +162,37 @@ SRAM_HOT(gpu_consume_reply) bool NanoGpu::consume_reply(uint16_t opcode, uint32_
   return read_bytes(extra, count);
 }
 
-SRAM_HOT(gpu_upload) bool NanoGpu::upload(uint32_t address, const uint8_t *data, uint32_t count) {
+SRAM_HOT(gpu_upload) bool NanoGpu::upload(uint32_t address, const uint8_t *data, uint32_t count,
+                                          bool during_pass) {
   if (address < kHeap || (uint64_t)address + count > kMemory)
     return fail("heap range");
   while (count) {
     const uint32_t chunk = count > 956 ? 956 : count;
     uint8_t *payload = packet_;
-    put32(payload, address); put32(payload + 4, chunk);
-    uint32_t source = 0, size = 8;
-    while (source < chunk) {
-      const uint32_t descriptor = size++;
-      payload[descriptor] = 0;
-      for (unsigned slot = 0; slot < 4 && source < chunk; ++slot) {
+    put32(payload, address); put32(payload + 4, chunk | (during_pass ? 0x80000000u : 0u));
+    // Each word is loaded and stored whole, then the output advances by the
+    // bytes its code keeps. A store never passes the packet's end: the word
+    // starts where its longest encoding would still fit.
+    static_assert(8 + 60 + 956 <= sizeof(packet_), "A full chunk must fit in the packet");
+    const uint8_t *from = data;
+    uint8_t *to = payload + 8;
+    for (uint32_t left = chunk; left;) {
+      uint8_t *const descriptor = to++;
+      uint32_t codes = 0;
+      for (unsigned shift = 0; shift < 8 && left; shift += 2) {
         uint32_t word = 0;
-        for (unsigned b = 0; b < 4 && source < chunk; ++b)
-          word |= (uint32_t)data[source++] << (8 * b);
-        unsigned code;
-        if (!word) code = 0;
-        else if ((word & 0xffffff80u) == 0 || (word & 0xffffff80u) == 0xffffff80u) code = 1;
-        else if ((word & 0xffff8000u) == 0 || (word & 0xffff8000u) == 0xffff8000u) code = 2;
-        else code = 3;
-        payload[descriptor] |= (uint8_t)(code << (2 * slot));
-        const unsigned bytes = code == 3 ? 4 : code;
-        for (unsigned b = 0; b < bytes; ++b) payload[size++] = (uint8_t)(word >> (8 * b));
+        if (left >= 4) { memcpy(&word, from, 4); from += 4; left -= 4; }
+        else for (unsigned b = 0; left; ++b, --left) word |= (uint32_t)*from++ << (8 * b);
+        if (!word) continue;
+        memcpy(to, &word, 4);
+        // A signed byte, a signed halfword or the whole word.
+        if (word + 0x80u < 0x100u) { codes |= 1u << shift; to += 1; }
+        else if (word + 0x8000u < 0x10000u) { codes |= 2u << shift; to += 2; }
+        else { codes |= 3u << shift; to += 4; }
       }
+      *descriptor = (uint8_t)codes;
     }
+    const uint32_t size = (uint32_t)(to - payload);
     uint32_t sequence;
     if (!send(3, payload, size, sequence)) return false;
     address += chunk; data += chunk; count -= chunk;
@@ -137,6 +201,7 @@ SRAM_HOT(gpu_upload) bool NanoGpu::upload(uint32_t address, const uint8_t *data,
 }
 
 bool NanoGpu::begin(NanoGpuTransport transport, const uint16_t font[128][16]) {
+  if (busy()) return false;
   bus_ = transport; online_ = false; known_[0] = known_[1] = false;
   font_ready_ = false;
   restore_terminal_back_ = false;
@@ -153,8 +218,7 @@ bool NanoGpu::begin(NanoGpuTransport transport, const uint16_t font[128][16]) {
   if (!bus_.write || !bus_.read || !bus_.read_register || !bus_.now_ms || !font)
     return fail("missing transport/font");
   memset(boot_status_, 0, sizeof(boot_status_));
-  uint8_t *status = boot_status_;
-  uint8_t caps[64];
+
   // These immutable sideband bytes do not depend on SDRAM initialization.
   // Check the bus fingerprint before interpreting any startup/fault status.
   const uint8_t prefix[4] = {kProtocolMajor, kProtocolMinor, 8, 32};
@@ -164,76 +228,85 @@ bool NanoGpu::begin(NanoGpuTransport transport, const uint16_t font[128][16]) {
       return fail("capability read timeout");
     if (byte != prefix[i]) return fail("invalid capability readback");
   }
-  for (unsigned poll = 0; poll < 2048; ++poll) {
-    for (unsigned i = 1; i < 64; ++i)
-      if (!bus_.read_register(bus_.user, (uint8_t)i, status + i))
-        return fail("status read timeout");
-    bool all_ones = true;
-    for (unsigned i = 1; i < 64; ++i) all_ones &= status[i] == 0xff;
-    if (all_ones) return fail("all-ones startup readback");
-    if ((status[1] & 0x88) || get32(status + 32) || status[56])
-      return fail("GPU startup fault");
-    if (!(status[1] & 1)) continue;
-    epoch_ = get32(status + 2); front_ = status[14];
-    if (!epoch_ || front_ > 1) return fail("invalid boot state");
-    uint32_t sequence;
-    if (!send(1, nullptr, 0, sequence) || !reply(1, sequence, 0, caps, 64)) return false;
-    if (caps[0] != kProtocolMajor || caps[1] != kProtocolMinor ||
-        caps[2] != 8 || caps[3] != 32 ||
-        get32(caps + 4) != kMemory || get32(caps + 8) != kHeap ||
-        get32(caps + 12) != 1024 || get32(caps + 16) != 320 ||
-        get32(caps + 52) != 640 || get32(caps + 56) != 480)
-      return fail("unsupported GPU capabilities");
-    // Decode the immutable bitmap font into a 256x128 RGB565 texture. This
-    // prepares an asset once; the GPU copies its glyphs into its own buffers.
-    uint8_t *row = row_;
-    for (unsigned y = 0; y < 128; ++y) {
-      for (unsigned x = 0; x < 256; ++x) {
-        const uint16_t bits = font[(y / 16) * 16 + x / 16][y % 16];
-        put16(row + 2 * x, (bits & (0x8000u >> (x % 16))) ? 0 : 0xffffu);
-      }
-      if (!upload(kHeap + y * 512, row, sizeof(row_))) return false;
-    }
-    if (!wait_fence(sequence_)) return false;
-    font_ready_ = true;
-    fps_sample_ms_ = bus_.now_ms(bus_.user);
-    online_ = true; error_ = "none"; return true;
-  }
-  return fail("GPU initialization timeout");
+  work_ = Boot;
+  row_index_ = 0;
+  started_ms_ = bus_.now_ms(bus_.user);
+  return drive();
 }
 
 bool NanoGpu::resume_after_abort() {
-  if (!font_ready_) return false;
+  if (!font_ready_ || busy()) return false;
   online_ = false;
-  const uint32_t start = bus_.now_ms(bus_.user);
-  uint8_t status[64] = {};
-  do {
-    for (unsigned i = 1; i < 64; ++i)
-      if (!bus_.read_register(bus_.user, (uint8_t)i, status + i))
-        return fail("GPU abort status timeout");
-    const uint32_t epoch = get32(status + 2);
-    if (epoch && epoch != epoch_ && (status[1] & 0x99u) == 1u &&
-        !get32(status + 32) && !status[56] && status[14] <= 1) {
-      sequence_ = 1;
-      epoch_ = epoch;
-      front_ = status[14];
-      restore_terminal_back_ = (status[15] & (1u << back_target())) == 0;
-      known_[0] = known_[1] = false;
-      pointer_uploaded_ = false;
-      overlay_uploaded_ = false;
-      awaited_opcode_ = 0;
-      awaited_sequence_ = 0;
-      pending_present_ = {};
-      handoff_pending_ = false;
-      app_frame_open_ = false;
-      idle_flipped_ = false;
-      online_ = true;
-      error_ = "none";
-      return true;
-    }
-  } while ((uint32_t)(bus_.now_ms(bus_.user) - start) < kReplyDeadlineMs);
-  return fail("GPU abort recovery timeout");
+  work_ = Abort;
+  started_ms_ = bus_.now_ms(bus_.user);
+  return drive();
 }
+
+void NanoGpu::poll_startup() {
+  if (work_ == Font) {
+    // Upload the immutable font just once per reset, at most four rows per poll.
+    const uint32_t start = bus_.now_ms(bus_.user);
+    for (unsigned n = 0; n < 4 && row_index_ < 128; ++n) {
+      const unsigned y = row_index_;
+      for (unsigned x = 0; x < 256; ++x) {
+        const uint16_t bits = font_[(y / 16) * 16 + x / 16][y % 16];
+        put16(row_ + 2 * x, (bits & (0x8000u >> (x % 16))) ? 0 : 0xffffu);
+      }
+      if (!upload(kHeap + y * 512, row_, sizeof(row_))) return;
+      ++row_index_;
+      if (bus_.now_ms(bus_.user) - start >= 2u) break;
+    }
+    if (row_index_ == 128) send_fence(sequence_, FontFence);
+    return;
+  }
+
+  uint8_t *status = work_ == Boot ? boot_status_ : readback_;
+  for (unsigned i = 1; i < 64; ++i) {
+    if (!bus_.read_register(bus_.user, (uint8_t)i, status + i)) {
+      fail(work_ == Boot ? "status read timeout" : "GPU abort status timeout");
+      return;
+    }
+  }
+  const uint32_t elapsed = bus_.now_ms(bus_.user) - started_ms_;
+  const uint32_t epoch = get32(status + 2);
+  if (work_ == Abort) {
+    if (!epoch || epoch == epoch_ || (status[1] & 0x99u) != 1u ||
+        get32(status + 32) || status[56] || status[14] > 1) {
+      if (elapsed >= kReplyDeadlineMs) fail("GPU abort recovery timeout");
+      return;
+    }
+    sequence_ = 1;
+    epoch_ = epoch;
+    front_ = status[14];
+    restore_terminal_back_ = (status[15] & (1u << back_target())) == 0;
+    known_[0] = known_[1] = false;
+    pointer_uploaded_ = overlay_uploaded_ = false;
+    awaited_opcode_ = awaited_sequence_ = 0;
+    pending_present_ = {};
+    handoff_pending_ = app_frame_open_ = idle_flipped_ = false;
+    online_ = true;
+    error_ = "none";
+    work_ = Idle;
+    return;
+  }
+  bool all_ones = true;
+  for (unsigned i = 1; i < 64; ++i) all_ones &= status[i] == 0xff;
+  if (all_ones) { fail("all-ones startup readback"); return; }
+  if ((status[1] & 0x88) || get32(status + 32) || status[56]) {
+    fail("GPU startup fault");
+    return;
+  }
+  if (!(status[1] & 1)) {
+    if (++row_index_ >= 2048 || elapsed >= kReplyDeadlineMs) fail("GPU initialization timeout");
+    return;
+  }
+  epoch_ = epoch;
+  front_ = status[14];
+  if (!epoch_ || front_ > 1) { fail("invalid boot state"); return; }
+  uint32_t sequence;
+  if (send(1, nullptr, 0, sequence)) expect(Caps, 1, sequence, 0);
+}
+
 
 bool NanoGpu::copy(uint32_t target, uint32_t source_x, uint32_t source_y,
                    uint32_t x, uint32_t y, uint32_t width, uint32_t height, bool font) {
@@ -274,25 +347,36 @@ SRAM_HOT(gpu_send_copy) bool NanoGpu::send_copy(const uint32_t in[14]) {
   return send(5, payload, sizeof(payload), sequence);
 }
 
-SRAM_HOT(gpu_wait_fence) bool NanoGpu::wait_fence(uint32_t token) {
+bool NanoGpu::send_fence(uint32_t token, Work work) {
   uint8_t payload[4]; uint32_t sequence;
   put32(payload, token);
-  return send(6, payload, sizeof(payload), sequence) && reply(6, sequence, token, nullptr, 0);
+  if (!send(6, payload, sizeof(payload), sequence)) return false;
+  expect(work, 6, sequence, token);
+  return true;
 }
+
+bool NanoGpu::wait_fence(uint32_t token) {
+  return !busy() && send_fence(token, Fence) && drive();
+}
+
 
 bool NanoGpu::query(uint16_t opcode, uint8_t *out) {
   if (!online_ || !out) return false;
   uint32_t sequence;
-  return send(opcode, nullptr, 0, sequence) && reply(opcode, sequence, 0, out, 64);
+  if (busy() || !send(opcode, nullptr, 0, sequence)) return false;
+  output_ = out;
+  expect(Query, opcode, sequence, 0);
+  return drive();
 }
 
 bool NanoGpu::get_caps(uint8_t *out) { return query(1, out); }
 bool NanoGpu::get_status(uint8_t *out) { return query(2, out); }
 
-SRAM_HOT(gpu_write_heap) bool NanoGpu::write_heap(uint32_t address, const uint8_t *data, uint32_t count) {
+SRAM_HOT(gpu_write_heap) bool NanoGpu::write_heap(uint32_t address, const uint8_t *data, uint32_t count,
+                                             bool during_pass) {
   if (!online_ || !data || !count || address < kUserHeap ||
       (uint64_t)address + count > kMemory) return false;
-  return upload(address, data, count);
+  return upload(address, data, count, during_pass);
 }
 
 SRAM_HOT(gpu_submit_pass) bool NanoGpu::submit_pass(uint32_t address) {
@@ -337,6 +421,7 @@ void NanoGpu::change_display_owner() {
 }
 
 SRAM_HOT(gpu_frame_ready) NanoGpu::FrameResult NanoGpu::frame_ready() {
+  if (busy()) return FrameBusy;
   if (!online_) return FrameDeviceError;
   uint8_t flags;
   if (!bus_.read_register(bus_.user, 1, &flags)) {
@@ -347,10 +432,8 @@ SRAM_HOT(gpu_frame_ready) NanoGpu::FrameResult NanoGpu::frame_ready() {
     fail("GPU fault while checking frame");
     return FrameDeviceError;
   }
-  // The active owner can finish its overlapped frame synchronously. On a
-  // focus change let the scheduler poll for the inherited reply instead.
-  if (present_overlapped() && !handoff_pending_)
-    return present_finish() ? FrameReady : FrameDeviceError;
+  // Never wait for vertical blank here, including an overlapped frame.
+
   if (present_pending()) {
     // PRESENT owns the reply stream. Use the same register-1-to-stream read
     // order as blocking present. The checked reply identifies the swap and
@@ -423,13 +506,14 @@ void NanoGpu::set_overlay(const char *text) {
 }
 
 bool NanoGpu::overlay_present_idle() {
-  if (!online_ || handoff_pending_ || present_pending() || app_frame_open_ || !overlay_active_)
+  if (!online_ || busy() || handoff_pending_ || present_pending() || app_frame_open_ || !overlay_active_)
     return true;
   // A previous idle banner is in the front: bring the clean frame back first,
   // so the copy below never captures an old banner.
   if (idle_flipped_) {
     if (!present_frame(back_target(), sequence_, true)) return false;
     idle_flipped_ = false;
+    if (busy()) return true; // Retry the new banner after restoring the clean frame.
   }
   const uint32_t back = back_target();
   known_[back] = false;
@@ -528,34 +612,29 @@ SRAM_HOT(gpu_present_begin) bool NanoGpu::present_begin(uint32_t target, uint32_
   return true;
 }
 
-// The same blocking reply read as present(), only later.
+// Firmware parks the calling service while frame_ready() reports busy.
 SRAM_HOT(gpu_present_finish) bool NanoGpu::present_finish() {
   if (!present_overlapped()) return online_;
-  const PendingPresent pending = pending_present_;
-  if (!reply(7, pending.sequence, pending.token, nullptr, 0)) return false;
-  if (pending.sequence == last_sequence()) handoff_pending_ = false;
-  pending_present_ = {};
-  front_ = pending.target;
-  restore_terminal_back_ = false;
-  ++presents_;
-  frames_per_second();
-  return true;
+  FrameResult result;
+  do { result = frame_ready(); } while (!cooperative_ && result == FrameBusy);
+  return result == FrameReady;
 }
 
-SRAM_HOT(gpu_present_frame) bool NanoGpu::present_frame(uint32_t target, uint32_t token, bool badge_only) {
+bool NanoGpu::send_swap(uint32_t target, uint32_t token, bool badge_only) {
   if (!online_ || target != back_target()) return false;
   uint8_t payload[8];
   uint32_t sequence;
   put32(payload, target); put32(payload + 4, token);
-  if (!send(7, payload, sizeof(payload), sequence) ||
-      !reply(7, sequence, token, nullptr, 0)) return false;
-  front_ = target;
-  restore_terminal_back_ = false;
-  ++presents_;
-  if (badge_only) ++badge_only_presents_;
-  frames_per_second();
+  if (!send(7, payload, sizeof(payload), sequence)) return false;
+  badge_only_ = badge_only;
+  expect(Swap, 7, sequence, token);
   return true;
 }
+
+SRAM_HOT(gpu_present_frame) bool NanoGpu::present_frame(uint32_t target, uint32_t token, bool badge_only) {
+  return !busy() && send_swap(target, token, badge_only) && drive();
+}
+
 
 bool NanoGpu::Pointer::covers(unsigned cell) const {
   const int left = (int)(cell % 40) * 16, top = (int)(cell / 40) * 16;
@@ -592,7 +671,7 @@ bool NanoGpu::draw_pointer(uint32_t target) {
 }
 
 bool NanoGpu::terminal_present(const char grid[40][60], int scroll, bool show_fps) {
-  if (!online_) return false;
+  if (!online_ || busy() || present_pending()) return false;
   if (!grid || scroll < 0 || scroll > 30) return fail("terminal scroll range");
   char *next = next_;
   for (unsigned y = 0; y < 30; ++y) for (unsigned x = 0; x < 40; ++x) {
@@ -650,28 +729,49 @@ bool NanoGpu::terminal_present(const char grid[40][60], int scroll, bool show_fp
   } else if (plan >= 0 &&
              !copy(back, 0, (uint32_t)plan * 16, 0, 0, 640, (30u - (uint32_t)plan) * 16, false))
     return false;
-  for (unsigned i = 0; i < 1200; ++i) {
-    if (matches(i, plan)) continue;
-    const unsigned glyph = (uint8_t)next[i] - 32u;
-    if (!copy(back, (glyph % 16) * 16, (glyph / 16) * 16,
-              (i % 40) * 16, (i / 40) * 16, 16, 16, true)) return false;
-  }
-  if (!draw_pointer(back)) return false;
-  drawn_pointer_[back] = pointer_;
-  memcpy(contents_[back], next, sizeof(next_)); known_[back] = true;
-  return fence(sequence_) && present_frame(back, sequence_, badge_only);
+  scroll_plan_ = plan;
+  back_known_ = back_known;
+  badge_only_ = badge_only;
+  row_index_ = 0;
+  work_ = Glyphs;
+  return drive();
 }
+
+void NanoGpu::poll_glyphs() {
+  const uint32_t back = back_target();
+  const uint32_t start = bus_.now_ms(bus_.user);
+  unsigned copies = 0;
+  while (row_index_ < 1200) {
+    const unsigned i = row_index_++;
+    const bool shifted = scroll_plan_ >= 0 && i / 40 + (unsigned)scroll_plan_ < 30;
+    const unsigned src = shifted ? i + (unsigned)scroll_plan_ * 40 : i;
+    const unsigned buffer = shifted ? front_ : back;
+    if ((shifted || back_known_) && contents_[buffer][src] == next_[i] &&
+        !drawn_pointer_[buffer].covers(src)) continue;
+    const unsigned glyph = (uint8_t)next_[i] - 32u;
+    if (!copy(back, (glyph % 16) * 16, (glyph / 16) * 16,
+              (i % 40) * 16, (i / 40) * 16, 16, 16, true)) return;
+    if (++copies >= 32 || bus_.now_ms(bus_.user) - start >= 2u) return;
+  }
+  if (!draw_pointer(back)) return;
+  drawn_pointer_[back] = pointer_;
+  memcpy(contents_[back], next_, sizeof(next_));
+  known_[back] = true;
+  send_fence(sequence_, TerminalFence);
+}
+
 
 SRAM_HOT(gpu_read_memory) bool NanoGpu::read_memory(uint32_t address, uint32_t length, uint8_t *out) {
   if (!online_) return false;
   if (!out || !length || length > 512 || (uint64_t)address + length > kMemory)
     return false;
-  uint8_t payload[12], *bytes = readback_; uint32_t sequence;
+  uint8_t payload[12]; uint32_t sequence;
   const uint32_t token = sequence_;
   put32(payload, address); put32(payload + 4, length); put32(payload + 8, token);
-  if (!send(8, payload, sizeof(payload), sequence) ||
-      !reply(8, sequence, token, bytes, 8 + length)) return false;
-  if (get32(bytes) != address || get32(bytes + 4) != length)
-    return fail("invalid readback range");
-  memcpy(out, bytes + 8, length); return true;
+  if (busy() || !send(8, payload, sizeof(payload), sequence)) return false;
+  read_address_ = address;
+  read_length_ = length;
+  output_ = out;
+  expect(Read, 8, sequence, token);
+  return drive();
 }

@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 
-// Serialized N20K-SYS-0.3 client. Call only from Core 0; callbacks are bounded
+// Serialized N20K-SYS-0.4 client. Call only from Core 0; callbacks are bounded
 // byte transfers on a freshly reset GPU. No CPU pixel framebuffer is used.
 struct NanoGpuTransport {
   void *user;
@@ -18,6 +18,12 @@ struct NanoGpuTransport {
 
 class NanoGpu {
 public:
+  // Firmware polls after accepting a command. Standalone clients can still
+  // drive the same transactions to completion inside a synchronous call.
+  // Until busy() clears the reply channel and any output buffer are reserved.
+  void set_cooperative() { cooperative_ = true; }
+  bool busy() const { return work_ != Idle; }
+  void poll();
   bool begin(NanoGpuTransport transport, const uint16_t font[128][16]);
   bool terminal_present(const char grid[40][60], int scroll, bool show_fps = false);
   void terminal_pointer(int32_t x, int32_t y, bool visible);
@@ -25,7 +31,9 @@ public:
   bool get_status(uint8_t *out);
   bool can_resume() const { return font_ready_; }
   bool resume_after_abort();
-  bool write_heap(uint32_t address, const uint8_t *data, uint32_t count);
+  // during_pass: run at once even while a pass draws. The caller promises that
+  // no submitted, unfinished pass reads these bytes.
+  bool write_heap(uint32_t address, const uint8_t *data, uint32_t count, bool during_pass = false);
   bool submit_pass(uint32_t address);
   bool copy_rect(const uint32_t words[14]);
   bool fence(uint32_t token);
@@ -35,10 +43,9 @@ public:
   FrameResult frame_ready();
   FrameResult try_present(uint32_t target, uint32_t token);
   bool present_pending() const { return pending_present_.sequence != 0; }
-  // Overlapped present: send PRESENT and return. Until present_finish()
-  // reads its reply, only write_heap() and submit_pass() may be called; the
-  // GPU runs the uploads while it waits for vertical blank and holds the pass
-  // until the swap. present_finish() is the blocking reply read of present().
+  // After an overlapped PRESENT, only uploads and pass submissions may
+  // precede its reply. frame_ready() polls the swap. A synchronous client
+  // can instead use present_finish() to wait for it.
   bool present_begin(uint32_t target, uint32_t token);
   bool present_finish();
   bool present_overlapped() const { return present_pending() && pending_present_.overlapped; }
@@ -51,7 +58,7 @@ public:
   // The buffer a pass submitted now draws: after a pending overlapped swap,
   // the current front.
   uint32_t next_back() const { return present_overlapped() ? pending_present_.target ^ 1u : back_target(); }
-  static constexpr uint8_t kProtocolMajor = 0, kProtocolMinor = 3;
+  static constexpr uint8_t kProtocolMajor = 0, kProtocolMinor = 4;
   static constexpr uint32_t kUserHeap = 0x280000u;
   // Firmware overlay banner: one row of text that present(), present_begin()
   // and try_present() copy into the application's frame just before sending
@@ -107,7 +114,21 @@ private:
   } pending_present_;
   bool handoff_pending_ = false;
   uint32_t handoff_started_ms_ = 0;
-  bool await_reply();
+  enum Work : uint8_t { Idle, Boot, Caps, Font, FontFence, Abort, Query,
+                        Fence, Read, Glyphs, TerminalFence, Swap };
+  Work work_ = Idle;
+  bool cooperative_ = false;
+  uint32_t started_ms_ = 0, token_ = 0, row_index_ = 0;
+  uint32_t read_address_ = 0, read_length_ = 0;
+  uint8_t *output_ = nullptr;
+  int scroll_plan_ = -1;
+  bool back_known_ = false, badge_only_ = false;
+  bool drive();
+  void expect(Work work, uint16_t opcode, uint32_t sequence, uint32_t token);
+  void poll_startup();
+  void poll_glyphs();
+  bool send_fence(uint32_t token, Work work);
+  bool send_swap(uint32_t target, uint32_t token, bool badge_only);
   bool online_ = false;
   bool font_ready_ = false;
   bool restore_terminal_back_ = false;
@@ -146,11 +167,9 @@ private:
   bool fail(const char *message);
   bool read_bytes(uint8_t *out, uint32_t count);
   bool send(uint16_t opcode, const uint8_t *payload, uint32_t count, uint32_t &sequence);
-  bool reply(uint16_t opcode, uint32_t sequence, uint32_t token,
-             uint8_t *extra, uint32_t count);
   bool consume_reply(uint16_t opcode, uint32_t sequence, uint32_t token,
                      uint8_t *extra, uint32_t count);
-  bool upload(uint32_t address, const uint8_t *data, uint32_t count);
+  bool upload(uint32_t address, const uint8_t *data, uint32_t count, bool during_pass = false);
   bool draw_pointer(uint32_t target);
   bool query(uint16_t opcode, uint8_t *out);
   bool send_copy(const uint32_t words[14]);

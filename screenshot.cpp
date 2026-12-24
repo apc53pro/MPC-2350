@@ -28,7 +28,7 @@ uint32_t requests = 0u;          // written by any core, consumed by Core 0
 bool waiting = false;            // Core 0: a request waits for the GPU
 uint32_t waiting_since_ms = 0u;
 uint32_t next_index = 1u;        // first number worth trying
-uint8_t row[kRowBytes];          // never on a 4 KiB core stack
+PSRAM uint8_t row[kRowBytes];    // never on a 4 KiB core stack
 
 void put16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 void put32(uint8_t *p, uint32_t v) { put16(p, v); put16(p + 2, v >> 16); }
@@ -52,77 +52,105 @@ void report(const char *status)
   echo_message(String("=>") + status);
 }
 
-// Writes the displayed buffer to path. Returns nullptr or what failed.
-const char *capture(NanoGpu &gpu, const char *path)
-{
-  const uint32_t base = (gpu.back_target() ^ 1u) * kColorBufferBytes;
-  SdBusGuard guard;
-  FirmwareFile file = SD.open(path, O_RDWR | O_CREAT | O_EXCL);
-  if (!file) return "CANNOT CREATE FILE";
-  uint8_t header[kScreenshotHeaderBytes];
-  screenshot_bmp_header(header);
-  const char *failure = nullptr;
-  if (file.write(header, sizeof(header)) != sizeof(header)) failure = "SD WRITE FAILED";
-  // BMP rows run bottom-up.
-  for (uint32_t y = kScreenshotHeight; y-- > 0u && !failure;)
-  {
-    const uint32_t address = base + y * kRowBytes;
-    for (uint32_t offset = 0; offset < kRowBytes && !failure; offset += kReadChunk)
-    {
-      const uint32_t length = kRowBytes - offset < kReadChunk ? kRowBytes - offset : kReadChunk;
-      if (!gpu.read_memory(address + offset, length, row + offset)) failure = "GPU READ FAILED";
-    }
-    if (!failure && file.write(row, kRowBytes) != kRowBytes) failure = "SD WRITE FAILED";
-    if ((y & 63u) == 0u) native_fault_heartbeat();
-  }
-  if (!file.close() && !failure) failure = "SD WRITE FAILED";
-  if (failure) SD.remove(path);
-  return failure;
-}
-
-void take(NanoGpu &gpu)
-{
-  if (usb_storage_active()) { report("SCREENSHOT: SD IS IN USB MODE"); return; }
-  if (sdEnsureReady() != 1) { report("SCREENSHOT: NO SD CARD"); return; }
+// Keep the same front buffer until the last read completes. The scheduler
+// reserves the GPU stream and SD handles for us, never the CPU or SPI lock.
+struct Capture {
+  bool active, opened, searching;
+  uint32_t base, index, started, remaining, offset, pending;
   char path[40];
+  FirmwareFile file;
+} shot;
+
+void finish(const char *failure)
+{
+  if (shot.opened)
   {
     SdBusGuard guard;
-    if (!SD.exists(kFolder) && !SD.mkdir(kFolder))
-    {
-      report("SCREENSHOT: NO SCREENSHOTS FOLDER");
-      return;
-    }
-    // printN.bmp, the first N not yet taken. Earlier numbers were taken
-    // when this session last looked, unless the card was changed: recheck
-    // from 1 whenever the remembered one is not free.
-    uint32_t index = next_index;
-    snprintf(path, sizeof(path), "%s/print%lu.bmp", kFolder, (unsigned long)index);
-    if (SD.exists(path))
-    {
-      for (index = 1u; index <= kMaxIndex; ++index)
-      {
-        snprintf(path, sizeof(path), "%s/print%lu.bmp", kFolder, (unsigned long)index);
-        if (!SD.exists(path)) break;
-      }
-      if (index > kMaxIndex) { report("SCREENSHOT: FOLDER FULL"); return; }
-    }
-    next_index = index + 1u;
+    if (!shot.file.close() && !failure) failure = "SD WRITE FAILED";
+    if (failure) SD.remove(shot.path);
+    shot.opened = false;
   }
-  const uint32_t started = millis();
-  const char *failure = capture(gpu, path);
+  shot.active = false;
+  // Coalesce any additional presses during this capture.
+  __atomic_exchange_n(&requests, 0u, __ATOMIC_ACQ_REL);
   char status[48];
   if (failure)
     snprintf(status, sizeof(status), "SCREENSHOT: %s", failure);
   else
   {
-    snprintf(status, sizeof(status), "SAVED %s", path + sizeof(kFolder));
+    snprintf(status, sizeof(status), "SAVED %s", shot.path + sizeof(kFolder));
     for (char *c = status; *c; ++c)
       if (*c >= 'a' && *c <= 'z') *c = (char)(*c - 'a' + 'A');
   }
-  Serial.printf("SCREENSHOT %s %s (%lu ms)\n", path, failure ? failure : "saved",
-                (unsigned long)(millis() - started));
+  Serial.printf("SCREENSHOT %s %s (%lu ms)\n", shot.path, failure ? failure : "saved",
+                (unsigned long)(millis() - shot.started));
   report(status);
 }
+
+void start_capture(NanoGpu &gpu)
+{
+  if (usb_storage_active()) { report("SCREENSHOT: USB MODE ACTIVE"); return; }
+  if (sdEnsureReady() != 1) { report("SCREENSHOT: NO SD CARD"); return; }
+  SdBusGuard guard;
+  if (!SD.exists(kFolder) && !SD.mkdir(kFolder))
+  {
+    report("SCREENSHOT: NO SCREENSHOTS FOLDER");
+    return;
+  }
+  shot.base = (gpu.back_target() ^ 1u) * kColorBufferBytes;
+  shot.started = millis();
+  shot.index = next_index <= kMaxIndex ? next_index : 1u;
+  shot.searching = shot.index == 1u;
+  shot.remaining = kScreenshotHeight;
+  shot.pending = shot.offset = 0;
+  shot.active = true;
+}
+
+void capture_step(NanoGpu &gpu)
+{
+  if (gpu_display_busy()) return;
+  if (!gpu.ready()) { finish("GPU READ FAILED"); return; }
+  if (!shot.opened)
+  {
+    SdBusGuard guard;
+    snprintf(shot.path, sizeof(shot.path), "%s/print%lu.bmp", kFolder, (unsigned long)shot.index);
+    if (SD.exists(shot.path))
+    {
+      shot.index = shot.searching ? shot.index + 1u : 1u;
+      shot.searching = true;
+      if (shot.index > kMaxIndex) finish("FOLDER FULL");
+      return;
+    }
+    shot.file = SD.open(shot.path, O_RDWR | O_CREAT | O_EXCL);
+    if (!shot.file) { finish("CANNOT CREATE FILE"); return; }
+    shot.opened = true;
+    uint8_t header[kScreenshotHeaderBytes];
+    screenshot_bmp_header(header);
+    if (shot.file.write(header, sizeof(header)) != sizeof(header)) finish("SD WRITE FAILED");
+    return;
+  }
+  // A successful reply has copied exactly pending bytes to the stable row.
+  shot.offset += shot.pending;
+  shot.pending = 0u;
+  if (shot.offset == kRowBytes)
+  {
+    SdBusGuard guard;
+    if (shot.file.write(row, kRowBytes) != kRowBytes) { finish("SD WRITE FAILED"); return; }
+    shot.offset = 0;
+    if (--shot.remaining == 0u)
+    {
+      next_index = shot.index + 1u;
+      finish(nullptr);
+    }
+    return;
+  }
+  // BMP rows run bottom-up. Only one readback packet may own the channel.
+  const uint32_t address = shot.base + (shot.remaining - 1u) * kRowBytes + shot.offset;
+  const uint32_t bytes = kRowBytes - shot.offset;
+  shot.pending = bytes < kReadChunk ? bytes : kReadChunk;
+  if (!gpu.read_memory(address, shot.pending, row + shot.offset)) finish("GPU READ FAILED");
+}
+
 } // namespace
 
 void screenshot_bmp_header(uint8_t out[kScreenshotHeaderBytes])
@@ -150,14 +178,18 @@ void screenshot_request()
   __atomic_fetch_add(&requests, 1u, __ATOMIC_RELEASE);
 }
 
+bool screenshot_busy() { return shot.active; }
+
 void screenshot_poll()
 {
+  if (shot.active) { capture_step(gpu_display_client()); return; }
   if (!waiting)
   {
     if (__atomic_exchange_n(&requests, 0u, __ATOMIC_ACQ_REL) == 0u) return;
     waiting = true;
     waiting_since_ms = millis();
   }
+  if (gpu_display_busy() || native_launch_pending()) return;
   NanoGpu &gpu = gpu_display_client();
   if (!gpu.ready())
   {
@@ -165,14 +197,8 @@ void screenshot_poll()
     report("SCREENSHOT: GPU OFFLINE");
     return;
   }
-  // A present whose reply is unread owns the reply stream, and until it is
-  // read the displayed buffer is not known. Programs that pipeline frames
-  // (gpu_draw_submit_frame) keep one open nearly all the time and read it
-  // only when they next need a reply, so read it here the same way any of
-  // their own GPU calls would: frame_ready() finishes an overlapped present
-  // (waiting for its swap) and consumes an asynchronous one once it has
-  // arrived. The program's later present-end or frame check then finds it
-  // done. A reply inherited across a focus change stays the scheduler's.
+  // Consume only an arrived swap. Handoffs stay with the scheduler.
+
   if (gpu.present_pending() && !gpu.handoff_pending())
   {
     const NanoGpu::FrameResult frame = gpu.frame_ready();
@@ -195,5 +221,5 @@ void screenshot_poll()
   waiting = false;
   // Presses made while this one was waiting or saving are one request.
   __atomic_store_n(&requests, 0u, __ATOMIC_RELEASE);
-  take(gpu);
+  start_capture(gpu);
 }

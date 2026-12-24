@@ -34,6 +34,48 @@ void mouse_runtime_receive(uint8_t byte, bool valid, bool after_idle);
 // Basic mode skips optional wheel negotiation.
 void mouse_runtime_reconnect(bool basic = false);
 
+// Keyboard pointer, a virtual mouse driven by keys held with the Windows key.
+// Called by the keyboard decoder on Core 1; every change is published exactly
+// as a mouse report would be (position, buttons, wheel, events, relative
+// motion). Once used, the pointer counts as connected even without a PS/2
+// mouse.
+// set_key_motion: the arrows held, as MOUSE_KEY_* bits (0 when none). The
+// pointer moves one pixel at once, then faster while they are held.
+enum MouseKeyDirection : uint8_t
+{
+  MOUSE_KEY_UP = 1u << 0,
+  MOUSE_KEY_DOWN = 1u << 1,
+  MOUSE_KEY_LEFT = 1u << 2,
+  MOUSE_KEY_RIGHT = 1u << 3
+};
+void mouse_runtime_set_key_motion(uint8_t directions);
+// The mouse buttons (MouseButton bits) the keys hold down.
+void mouse_runtime_set_key_buttons(uint32_t buttons);
+// One wheel step: -1 up (away from you), +1 down, as the wheel reports.
+void mouse_runtime_key_wheel(int32_t steps);
+
+// Why the last PS/2 mouse setup attempt stopped, for MOUSE_RECONNECT.
+enum MouseFailReason : uint8_t
+{
+  MOUSE_FAIL_NONE = 0,
+  MOUSE_FAIL_TX,          // host transfer failed before the protocol reply
+  MOUSE_FAIL_NO_REPLY,    // byte sent, no answer in time
+  MOUSE_FAIL_REFUSED,     // answered FE three times, FC or FD (reply byte)
+  MOUSE_FAIL_BAD_FRAME,   // a reply had a framing or parity error
+  MOUSE_FAIL_UNEXPECTED   // a reply that does not fit the step (reply byte)
+};
+struct MouseSetupStatus
+{
+  uint32_t reconnect_count; // Core 1 has reset the previous streaming state.
+  uint32_t failures;      // counts every failed attempt
+  uint8_t reason;         // MouseFailReason of the last failure
+  uint8_t command;        // byte being sent at that failure
+  uint8_t reply;          // Ps2TxResult for TX, reply byte for REFUSED and UNEXPECTED
+  bool streaming;         // the PS/2 mouse finished setup and sends reports
+  uint8_t device_id;      // 0 plain, 3 or 4 wheel
+};
+void mouse_runtime_get_setup_status(MouseSetupStatus &status);
+
 // Coherent snapshot for the cursor renderer or other Core 0 consumers.
 // Coordinates are physical 640x480 screen pixels; the cursor hotspot is (0,0).
 void mouse_runtime_get_state(MouseState &state);

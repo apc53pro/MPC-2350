@@ -24,6 +24,7 @@ enum NativeFaultPhase : uint32_t
 
 void native_fault_begin();
 void native_fault_trace_enable(bool enabled);
+void native_stall_watchdog_enable(bool enabled);
 void native_fault_heartbeat();
 void native_fault_checkpoint(uint32_t phase);
 void native_fault_process(uint32_t pid);

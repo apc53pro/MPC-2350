@@ -13,6 +13,10 @@ unsigned device_calls = 0;
 uint32_t last_token = 0;
 NanoGpu::FrameResult frame_result = NanoGpu::FrameBusy;
 bool recovery_requested = false;
+bool occupied = false, capturing = false, defer = false, stall = false;
+bool gpu_display_busy() { return occupied; }
+bool screenshot_busy() { return capturing; }
+int32_t retry_service(NativeContextV1 *) { defer = true; return NARM_SERVICE_ERR_BUSY; }
 
 bool valid_service_arguments(NativeContextV1 *context, const uint32_t *args,
                              uint32_t words)
@@ -32,6 +36,11 @@ bool native_pointer_valid(NativeContextV1 *, const void *pointer,
   return alignment == 1u && address >= 0x1000u && address < 0x1800u &&
          bytes <= 0x1800u - address;
 }
+bool native_readable_valid(NativeContextV1 *context, const void *p,
+                           uint32_t bytes, uint32_t alignment)
+{
+  return native_pointer_valid(context, p, bytes, alignment);
+}
 NanoGpu &gpu_display_client() { return gpu; }
 bool gpu_display_link_status(uint8_t *) { return true; }
 bool gpu_display_abort() { recovery_requested = true; return true; }
@@ -49,7 +58,13 @@ bool NanoGpu::begin(NanoGpuTransport, const uint16_t (*)[16])
 }
 bool NanoGpu::get_caps(uint8_t *) { ++device_calls; return true; }
 bool NanoGpu::get_status(uint8_t *) { ++device_calls; return true; }
-bool NanoGpu::write_heap(uint32_t, const uint8_t *, uint32_t) { ++device_calls; return true; }
+bool last_during_pass = false;
+bool NanoGpu::write_heap(uint32_t, const uint8_t *, uint32_t, bool during_pass)
+{
+  ++device_calls;
+  last_during_pass = during_pass;
+  return true;
+}
 bool NanoGpu::submit_pass(uint32_t) { ++device_calls; return true; }
 bool NanoGpu::copy_rect(const uint32_t *) { ++device_calls; return true; }
 bool NanoGpu::fence(uint32_t token)
@@ -77,6 +92,7 @@ bool NanoGpu::present_begin(uint32_t target, uint32_t token)
 }
 bool NanoGpu::present_finish()
 {
+  if (stall) return false;
   if (present_overlapped()) {
     front_ = pending_present_.target;
     pending_present_ = {};
@@ -94,7 +110,7 @@ NanoGpu::FrameResult NanoGpu::try_present(uint32_t, uint32_t token)
 void verify_records()
 {
   constexpr uint32_t heap = NanoGpu::kUserHeap;
-  uint8_t out[320];
+  uint8_t out[32];
   auto word = [&out](unsigned i) {
     const auto *p = out + 4 * i;
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
@@ -109,73 +125,6 @@ void verify_records()
   assert(native_gpu_encode_tile(out, heap + 2400, 4) && word(0) == heap + 2400 && word(1) == 4);
   assert(!native_gpu_encode_tile(out, heap, 0));
   assert(native_gpu_encode_tile(out, 0, 0) && word(0) == 0 && word(1) == 0);
-
-  constexpr uint32_t untouched = 0xa5a5a5a5u;
-  NativeGpuPrimitiveInput p{};
-  memset(out, 0xa5, sizeof(out));
-  p.kind = 2;
-  p.flags = 0x70000;
-  p.depth_function = 1;
-  p.rgb888 = 0x123456;
-  p.depth = 0xfedcba;
-  p.origin[0] = 5; p.origin[1] = 17;
-  p.line_end[0] = 639; p.line_end[1] = 479;
-  p.scissor[0] = -3; p.scissor[2] = 640; p.scissor[3] = 480;
-  p.bounds[2] = 639; // Ignored for lines.
-  assert(native_gpu_encode_primitive(out, sizeof(out), p));
-  assert(native_gpu_primitive_bytes(p.kind) == 88);
-  assert(word(0) == 0x70202 && word(1) == 0x100 && word(2) == 0x123456);
-  assert(word(4) == 0xfffffffdu && word(10) == 0 && word(16) == 0xfedcba);
-  assert(word(17) == 5 && word(18) == 17 && word(19) == 0 && word(20) == 639 && word(21) == 479);
-  for (unsigned i = 22; i < 80; ++i) assert(word(i) == untouched);
-  p.line_end[0] = 640;
-  assert(!native_gpu_encode_primitive(out, sizeof(out), p));
-
-  p.kind = 0;
-  p.flags |= 0x80000;
-  p.shade = 4;
-  p.addressing = 3;
-  p.key_rgb565 = 0xf81f;
-  p.texture_base = heap;
-  p.texture_width = 16; p.texture_height = 32; p.texture_pitch = 64;
-  p.vertices_q4[0] = -4;
-  p.edges[0] = -100; p.edges[3] = 1;
-  p.planes[0] = 0x01234567; p.planes[1] = 0xfedcba98; p.planes[41] = 0xdeadbeef;
-  assert(native_gpu_encode_primitive(out, sizeof(out), p));
-  assert(native_gpu_primitive_bytes(p.kind) == 320);
-  assert(word(0) == 0xf0200 && word(1) == 0x70104 && word(3) == 0xf81f);
-  assert(word(12) == heap && word(13) == 16 && word(14) == 32 && word(15) == 64 && word(16) == 0);
-  assert(word(20) == 0xfffffffcu && word(26) == 0xffffff9cu && word(29) == 1);
-  assert(word(38) == 0x01234567 && word(39) == 0xfedcba98 && word(79) == 0xdeadbeef);
-  assert(!native_gpu_encode_primitive(reinterpret_cast<uint8_t *>(&p), sizeof(out), p));
-  p.texture_pitch = 30;
-  assert(!native_gpu_encode_primitive(out, sizeof(out), p));
-
-  memset(out, 0xa5, sizeof(out));
-  p = {};
-  p.kind = 1;
-  p.flags = 0x10000u;
-  p.bounds[2] = 2; p.bounds[3] = 2;
-  assert(native_gpu_primitive_bytes(p.kind) == 80);
-  assert(native_gpu_encode_primitive(out, sizeof(out), p));
-  assert(word(0) == 0x10201 && word(10) == 2 && word(19) == 0);
-  for (unsigned i = 20; i < 80; ++i) assert(word(i) == untouched);
-
-  memset(out, 0xa5, sizeof(out));
-  p.kind = 3;
-  p.shade = 2;
-  p.texture_base = heap;
-  p.texture_width = 4; p.texture_height = 4; p.texture_pitch = 8;
-  p.origin[0] = 1; p.origin[1] = 2;
-  assert(native_gpu_primitive_bytes(p.kind) == 80);
-  assert(native_gpu_encode_primitive(out, sizeof(out), p));
-  assert(word(0) == 0x10203 && word(12) == heap);
-  assert(word(17) == 1 && word(18) == 2 && word(19) == 0);
-  assert(!native_gpu_encode_primitive(out, 79, p));
-  for (unsigned i = 20; i < 80; ++i) assert(word(i) == untouched);
-
-  p.kind = 4; // GPU-setup descriptors have a separate wire layout.
-  assert(!native_gpu_encode_primitive(out, sizeof(out), p));
 }
 
 int main()
@@ -219,6 +168,7 @@ int main()
   args[0] = NanoGpu::kUserHeap;
   args[2] = 957u;
   assert(native_gpu_submit(&owner, NARM_GPU_WRITE_HEAP, args, 3) == NARM_SERVICE_ERR_ARGUMENTS);
+  assert(native_gpu_submit(&owner, NARM_GPU_WRITE_HEAP_DURING_PASS, args, 3) == NARM_SERVICE_ERR_ARGUMENTS);
   args[0] += 1u;
   assert(native_gpu_submit(&owner, NARM_GPU_SUBMIT_PASS, args, 1) == NARM_SERVICE_ERR_ARGUMENTS);
   args[0] -= 1u;
@@ -253,6 +203,14 @@ int main()
   assert(device_calls == 9);
   assert(native_gpu_submit(&owner, NARM_GPU_FRAME_READY, nullptr, 0) == 0);
   frame_result = NanoGpu::FrameReady;
+  occupied = true;
+  assert(native_gpu_submit(&owner, NARM_GPU_FRAME_READY, nullptr, 0) == 0 && !defer);
+  assert(native_gpu_submit(&owner, NARM_GPU_TRY_PRESENT, args, 1) == NARM_SERVICE_ERR_ARGUMENTS);
+  assert(native_gpu_submit(&owner, NARM_GPU_FENCE, args, 1) == NARM_SERVICE_ERR_BUSY && defer);
+  occupied = defer = false;
+  capturing = true;
+  assert(native_gpu_submit(&owner, NARM_GPU_RESET, nullptr, 0) == NARM_SERVICE_ERR_BUSY && defer);
+  capturing = defer = false;
   assert(native_gpu_submit(&owner, NARM_GPU_FRAME_READY, nullptr, 0) == 1);
   args[0] = 1; args[1] = 42;
   assert(native_gpu_submit(&owner, NARM_GPU_TRY_PRESENT, args, 2) == 1 && last_token == 42);
@@ -272,9 +230,16 @@ int main()
   assert(gpu.present_overlapped() && last_token == 77);
   args[0] = NanoGpu::kUserHeap; args[1] = 0x1001u; args[2] = 16u;
   assert(native_gpu_submit(&owner, NARM_GPU_WRITE_HEAP, args, 3) == NARM_SERVICE_OK);
+  assert(!last_during_pass);
+  assert(native_gpu_submit(&owner, NARM_GPU_WRITE_HEAP_DURING_PASS, args, 3) == NARM_SERVICE_OK);
+  assert(last_during_pass);
   assert(native_gpu_submit(&owner, NARM_GPU_SUBMIT_PASS, args, 1) == NARM_SERVICE_OK);
   assert(gpu.present_overlapped() && present_finishes == 0);
   assert(native_gpu_submit(&owner, NARM_GPU_PRESENT_END, args, 1) == NARM_SERVICE_ERR_ARGUMENTS);
+  stall = true;
+  assert(native_gpu_submit(&owner, NARM_GPU_PRESENT_END, nullptr, 0) == NARM_SERVICE_ERR_BUSY && defer);
+  assert(gpu.present_overlapped() && present_finishes == 0);
+  stall = defer = false;
   assert(native_gpu_submit(&owner, NARM_GPU_PRESENT_END, nullptr, 0) == NARM_SERVICE_OK);
   assert(!gpu.present_pending() && present_finishes == 1 && gpu.back_target() == (back ^ 1u));
   // Ending with none open does nothing.

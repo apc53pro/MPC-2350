@@ -4,8 +4,8 @@
 
 | Signal | GPIO | PS/2 mini-DIN contact |
 | --- | ---: | ---: |
-| Mouse clock | 45 | 5 |
-| Mouse data | 46 | 1 |
+| Mouse clock | 46 | 5 |
+| Mouse data | 45 | 1 |
 | Mouse ground | GND | 3 |
 | Mouse supply | board 5 V | 4 |
 | Existing keyboard clock | 28 | 5 on keyboard connector |
@@ -55,6 +55,36 @@ If the cursor drifts or ignores movement:
 Use the connector's numbered contacts; front/rear views are mirrored. Clock
 and data are open-collector lines: use suitable pull-ups and the board's
 bidirectional voltage interface. Connect a PS/2-compatible mouse with power off.
+
+### When the mouse never connects
+
+Send `PS2_STATUS`, then `MOUSE_RECONNECT BASIC` over USB serial. Allow eight
+seconds for the result. BASIC sends reset (`FF`) and enable reporting (`F4`).
+The [EM84510EP specification, sections 6.1 and 8](https://dtsheet.com/doc/1305981/data-sheet)
+lists `FA AA 00` after reset and `FA` after enable. A failure at `F4` means the
+firmware has already accepted the self-test and mouse ID. The controller can
+answer `FE` for invalid input and `FC` after two consecutive invalid inputs.
+Once BASIC works, use `MOUSE_RECONNECT` to negotiate wheel support.
+
+The mouse supplies pull-ups on CLK and DATA. With 5.12 V at VDD, the specified
+rising threshold can be as high as 4.10 V on the **mouse side**. Check both
+sides of the bidirectional level shifter. The RP2350B end should idle near
+3.3 V. GPIO45 and GPIO46 are ADC-capable pins without 5 V tolerance. See the
+[RP2350 datasheet, section 14 and erratum RP2350-E9](https://datasheets.raspberrypi.com/rp2350/rp2350-datasheet.pdf).
+On A2, investigate E9 if a weak low drive leaves the RP input near 2.2 V.
+The bus needs pull-ups and an active low drive in each direction.
+
+On a logic analyzer, the host holds DATA low as it releases CLK. CLK must
+rise and then fall under mouse control before the host sets bit 0. Counting
+the host's lingering low level as that first falling edge can lose the
+request or shift the command one bit early. Reconnect diagnostics distinguish
+failure to rise, no first mouse clock, an interrupted transfer and wire ACK
+failures. All waits for one transmission share a 20 ms limit.
+
+In `PS2_STATUS`, `streaming=1` confirms physical mouse setup. The keyboard
+pointer can independently set `connected=1`. The wire counters exclude keyboard
+motion. The `invalid` counter and `BAD` trace markers also include forced
+receiver recovery after a command timeout or flash pause.
 
 ## Reception and coordinates
 
@@ -119,13 +149,39 @@ overflow flag, and reports with a delta of at least 128 counts on either
 axis. When there was a jump, it prints the last such packet and its device ID.
 Send `MOUSE_RECONNECT` to restart
 initialization, or `MOUSE_RECONNECT BASIC` to skip wheel negotiation. Both
-commands queue the request for Core 1.
+queue the request for Core 1 and then wait up to 8 s, printing each failed
+attempt (the byte being sent and why: the mouse never clocked it in, no
+answer, refused with FE/FC/FD, a garbled reply, or an unexpected reply),
+whether the mouse connected, and the bytes the mouse sent meanwhile.
 
 Bad/partial frames and FIFO stalls request recovery and a brief clock inhibit.
 Before a flash erase/program parks Core 1, both PS/2 clocks are inhibited.
 They are released only after external memory is usable again. Device-side
 buffering is finite, so this does not promise to preserve unlimited input
 generated during an arbitrarily long flash operation.
+
+## Keyboard virtual mouse
+
+While either Windows key is held, the keyboard works as a mouse, for when
+the PS/2 mouse is missing or not responding:
+
+| Keys (with Windows held) | Mouse action |
+| --- | --- |
+| Arrows | Move the pointer: 1 pixel at once, then after 250 ms 100 steps a second, from 2 pixels a step up to 12 (1200 pixels a second); two arrows move diagonally |
+| Delete | Left button, held while the key is held (drag works) |
+| Page Down | Right button, held while the key is held |
+| Home / End | Scroll up / down one wheel step per press and per key repeat |
+
+The mouse runtime publishes these exactly as mouse reports, so every
+program sees normal position, button, wheel and relative-motion input, and
+the terminal shows its cursor. Once used, the pointer counts as connected
+even without a PS/2 mouse. Keys from a real mouse and from the keyboard
+combine. A key pressed while Windows is held belongs to the virtual mouse
+until it is released, so programs see neither its press, repeats nor
+release. A key already held for a program stays the program's. The Windows
+keys themselves still reach programs. Releasing Windows stops the motion and
+lets go of the buttons. Code: `ps2_keyboard_pointer()` in
+`ps2_keyboard_driver.cpp`, `mouse_runtime_set_key_*` in `mouse_runtime.cpp`.
 
 ## Display and resources
 

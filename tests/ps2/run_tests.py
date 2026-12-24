@@ -1,4 +1,5 @@
 """Run the nine host checks for the MPC-2350 PS/2 input implementation."""
+import argparse
 from pathlib import Path
 import subprocess
 import sys
@@ -10,7 +11,9 @@ def main():
     tests_root = Path(__file__).resolve().parent
     firmware = find_project_root(tests_root) / "MPC-2350_Firmware"
     compiler = find_cpp_compiler()
-    build_dir = tests_root / ".test-build"
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--build-dir", type=Path, default=tests_root / ".test-build")
+    build_dir = parser.parse_args().build_dir.resolve()
     build_dir.mkdir(parents=True, exist_ok=True)
     flags = ["-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror"]
     runtime_tests = tests_root / "tests"

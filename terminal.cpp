@@ -1,5 +1,6 @@
 #include "terminal_grid.h"
 #include "gpu_display.h"
+#include "screenshot.h"
 #include "globals.h"
 #include "terminal.h"
 #include "terminal_funcs.h"
@@ -337,7 +338,7 @@ void terminal(bool show, bool show_line_pointer, bool show_cursor)
 
     userInput();
 
-    gpu_display_present();
+    if (!screenshot_busy()) gpu_display_present();
 
   }
 }

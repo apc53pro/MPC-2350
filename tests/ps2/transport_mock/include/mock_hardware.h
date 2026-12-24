@@ -4,6 +4,8 @@
 using uint = unsigned;
 #define PICO_NO_HARDWARE 0
 #define PICO_PIO_VERSION 1
+#define PICO_PIO_USE_GPIO_BASE 1
+#define NUM_BANK0_GPIOS 48
 #define __not_in_flash_func(name) name
 #define PIO_FDEBUG_RXSTALL_LSB 0
 #define PIO1_IRQ_0 17
@@ -18,6 +20,7 @@ struct W1C {
 };
 struct PioMock {
   uint32_t ctrl = 0;
+  uint gpio_base = 0;
   struct { uint32_t inte = 0, ints = 0; } irq_ctrl[2];
   struct { uint32_t pc = 0, clkdiv = 0, execctrl = 0, pinctrl = 0; } sm[4];
   W1C fdebug;
@@ -28,7 +31,7 @@ struct PioMock {
 using PIO = PioMock*;
 inline PioMock mock_pio;
 #define pio1 (&mock_pio)
-struct pio_sm_config {};
+struct pio_sm_config { uint data = 0, clock = 0; };
 struct pio_program {
   const uint16_t* instructions;
   uint8_t length;
@@ -39,8 +42,8 @@ struct pio_program {
 enum pio_interrupt_source_t { rx0, rx1, rx2, rx3 };
 inline pio_sm_config pio_get_default_sm_config() { return {}; }
 inline void sm_config_set_wrap(pio_sm_config*, uint, uint) {}
-inline void sm_config_set_in_pins(pio_sm_config*, uint) {}
-inline void sm_config_set_jmp_pin(pio_sm_config*, uint) {}
+inline void sm_config_set_in_pins(pio_sm_config* c, uint pin) { c->data = pin; }
+inline void sm_config_set_jmp_pin(pio_sm_config* c, uint pin) { c->clock = pin; }
 inline void sm_config_set_in_shift(pio_sm_config*, bool, bool, uint) {}
 inline void sm_config_set_fifo_join(pio_sm_config*, uint) {}
 inline void sm_config_set_clkdiv(pio_sm_config*, float) {}
@@ -68,7 +71,18 @@ inline int pio_claim_unused_sm(PIO p, bool) {
 }
 inline void pio_sm_unclaim(PIO p, uint sm) { p->claims &= ~(1u << sm); }
 inline uint pio_add_program(PIO, const pio_program*) { return 0; }
-inline void pio_sm_init(PIO, uint, uint, const pio_sm_config*) {}
+inline int pio_set_gpio_base(PIO p, uint base) {
+  if (base != 0 && base != 16) return -1;
+  p->gpio_base = base;
+  return 0;
+}
+inline int pio_sm_init(PIO p, uint sm, uint, const pio_sm_config* config) {
+  const uint clock = config->clock - p->gpio_base, data = config->data - p->gpio_base;
+  if (clock >= 32 || data >= 32) return -1;
+  p->sm[sm].execctrl = clock << 24;
+  p->sm[sm].pinctrl = data << 15;
+  return 0;
+}
 inline void pio_set_irq0_source_enabled(PIO p, pio_interrupt_source_t source, bool enabled) {
   if(enabled) p->irq_ctrl[0].inte |= 1u << source;
   else p->irq_ctrl[0].inte &= ~(1u << source);

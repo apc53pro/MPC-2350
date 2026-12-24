@@ -7,10 +7,9 @@
 
 static const uint32_t NARM_MAX_PROCESSES = 4u;
 // The target Waveshare board has 8 MiB PSRAM; GPU display storage no longer
-// occupies it. Static PSRAM is this arena, the 4 KiB process table and the
-// terminal grid (audio keeps no PSRAM buffers since audio interface 2.0). The arena takes all but 56 KiB
-// of the rest, which remains as slack for the (otherwise unused) pmalloc heap
-// and small future PSRAM globals. build_firmware.ps1 selects psram=8mb so the
+// occupies it. The remaining 64 KiB holds the process table, terminal grid,
+// store scratch sector, screenshot row, alignment gaps and pmalloc heap.
+// build_firmware.ps1 selects psram=8mb so the
 // linker rejects any layout that no longer fits the chip.
 static const uint32_t NARM_PSRAM_ARENA_BYTES = 8u * 1024u * 1024u - 64u * 1024u;
 // Keep this deliberately bounded: the audio and filesystem stacks still need
@@ -44,13 +43,20 @@ struct NativeTaskInfo
   NativeRunMode selected_mode;
   NativeRunMode effective_mode;
   bool focused;
-  uint32_t memory_bytes;
+  // Memory the process holds in each space: its block in the flash program
+  // store (shared with another process running the same image), and its
+  // PSRAM and on-chip SRAM allocations (whole MPU granules).
+  uint32_t flash_bytes;
+  uint32_t psram_bytes;
+  uint32_t sram_bytes;
   uint32_t cpu_slices;
   char name[64];
 };
 
 NarmStatus native_run_sd(const String &path);
 NarmStatus native_run_fs(const String &path);
+bool native_launch_pending();
+void native_install_poll();
 
 NarmStatus native_last_status();
 int32_t native_last_exit_status();
@@ -71,6 +77,7 @@ bool native_request_toggle_mode();
 bool native_request_volume_step(int direction);
 void native_scheduler_begin();
 void native_scheduler_poll();
+void native_gpu_poll();
 bool native_serial_dispatch(const char *line);
 void native_scheduler_print_diagnostics();
 void native_memory_trace_enable(bool enabled);
@@ -89,6 +96,18 @@ uint32_t native_focused_pid();
 bool native_terminal_has_focus();
 uint32_t native_task_count();
 bool native_task_info(uint32_t index, NativeTaskInfo &info);
+
+// NARM memory in each space. The flash store's free space is its unused
+// sectors plus the blocks of installed programs that are not running, which
+// are evicted when a launch needs room. In use counts a shared block once.
+struct NativeMemoryTotals
+{
+  bool store_ready;
+  uint32_t flash_bytes, flash_used, flash_unused, flash_idle;
+  uint32_t psram_bytes, psram_used, psram_free;
+  uint32_t sram_bytes, sram_used, sram_free;
+};
+void native_memory_totals(NativeMemoryTotals &totals);
 bool native_task_set_mode(uint32_t pid, NativeRunMode mode);
 bool native_task_focus(uint32_t pid);
 bool native_task_close(uint32_t pid);
