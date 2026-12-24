@@ -16,7 +16,7 @@ if not args.handoff_only and args.gpu is None:
 build = firmware / "build/gpu-client-tests"
 build.mkdir(parents=True, exist_ok=True)
 handoff_exe = build / ("gpu-handoff-tests.exe" if os.name == "nt" else "gpu-handoff-tests")
-subprocess.run([args.compiler, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+subprocess.run([args.compiler, "-static", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
                 "-I", str(firmware), str(firmware / "tests/gpu/gpu_handoff_test.cpp"),
                 str(firmware / "nano_gpu.cpp"), str(firmware / "font.cpp"),
                 "-o", str(handoff_exe)], check=True)
@@ -32,17 +32,17 @@ objects = ["setup", "renderer", "hw_mult18x18", "hw_bsram", "hw_tile_pipeline",
 exe = build / ("gpu-client-tests.exe" if os.name == "nt" else "gpu-client-tests")
 gpio_exe = build / ("gpio-fault-tests.exe" if os.name == "nt" else "gpio-fault-tests")
 native_exe = build / ("native-gpu-api-tests.exe" if os.name == "nt" else "native-gpu-api-tests")
-subprocess.run([args.compiler, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+subprocess.run([args.compiler, "-static", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
                 "-I", str(firmware), str(firmware / "tests/gpu/native_gpu_api_test.cpp"),
                 "-o", str(native_exe)], check=True)
 subprocess.run([str(native_exe)], check=True)
-subprocess.run([args.compiler, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+subprocess.run([args.compiler, "-static", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
                 "-I", str(firmware / "tests/gpu/mock"), "-I", str(firmware),
                 str(firmware / "tests/gpu/gpio_fault_test.cpp"),
                 str(firmware / "nano_gpu.cpp"), str(firmware / "font.cpp"),
                 "-o", str(gpio_exe)], check=True)
 subprocess.run([str(gpio_exe)], check=True)
-subprocess.run([args.compiler, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+subprocess.run([args.compiler, "-static", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
                 "-I", str(firmware), "-I", str(gpu / "reference/include"),
                 str(firmware / "tests/gpu/nano_gpu_test.cpp"),
                 str(firmware / "nano_gpu.cpp"), str(firmware / "font.cpp"),

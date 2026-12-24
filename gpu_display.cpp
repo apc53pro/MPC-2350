@@ -140,7 +140,7 @@ void release_bus() {
 }
 
 bool claim_pio() {
-  // PIO1 belongs to PS/2. Reserve PIO2's GPIO base before audio starts.
+  // PIO1 belongs to PS/2. start_reset() reserves PIO2 before audio starts.
   for (uint sm = 0; sm < NUM_PIO_STATE_MACHINES; ++sm) {
     if (pio_sm_is_claimed(kPio, sm)) return false;
   }
@@ -383,24 +383,30 @@ bool configured_fingerprint() {
   }
   return true;
 }
-// Reset the GPU logic and confirm the configured image, retrying while the
-// FPGA may still be loading its bitstream. Every attempt starts from a fresh
-// reset pulse, so a configuration that finishes mid-attempt is harmless.
-void await_configured_gpu(uint32_t start_ms) {
-  for (;;) {
-    pulse_gpu_reset();
-    if (configured_fingerprint()) return;
-    release_bus();
-    // No PIO: no transfer can ever succeed, so waiting longer cannot help.
-    if (pio_sm < 0) return;
-    if ((uint32_t)(millis() - start_ms) >= kConfigurationDeadlineMs) return;
-    usb_storage_poll();
-    delay(kConfigurationRetryMs);
-  }
-}
+enum class DisplayStep { Idle, Configure, Begin, Initialize, VerifySwap, Abort, Probe };
+DisplayStep step = DisplayStep::Idle;
+uint32_t reset_ms, retry_ms, previous_hz;
+bool restoring, last_success, terminal_recovery_attempted;
+bool recover_terminal_gpu();
+bool regs_pending;
+uint32_t regs_ms;
+uint8_t regs_first[64];
+void poll_regs();
+
+bool draw_terminal_frame() {
+  gpu_ui_prepare_terminal(gpu);
+  return gpu.terminal_present(gridBuffer_char, char_grid_buffer_V_draw_offset, true);
 }
 
-bool gpu_display_begin() {
+void start_reset() {
+  gpu.set_cooperative();
+  regs_pending = false;
+  // Reserve PIO2 now, not at the first transfer a second later: once setup()
+  // releases Core 1, the I2S driver takes the highest free PIO block. With
+  // PIO2's GPIO base already 16, that search skips it. If the claim fails,
+  // enable_pio() retries and reports it.
+  if (pio_sm < 0) claim_pio();
+
   // Assert reset first: pinMode(OUTPUT_12MA) initially drives LOW. Keep GPU
   // logic reset while the other control outputs are configured.
   if (pio_active || read_held || drive_held) release_bus();
@@ -418,81 +424,133 @@ bool gpu_display_begin() {
   // logic reset asserted and the bus released before attempting any transfer.
   // After this minimum allowance, poll the capability fingerprint: a cold
   // power-up can need longer than the allowance to finish configuring.
-  const uint32_t start_ms = millis();
-  delay(kConfigurationWaitMs);
-  await_configured_gpu(start_ms);
-  const bool ok = gpu.begin({nullptr, write_byte, read_byte, read_register, now_ms, write_block}, font);
-  if (!ok) release_bus();
-  gpu_display_diagnostics();
-  if (!ok) gpu_display_probe();
-  return ok;
+  reset_ms = millis();
+  retry_ms = reset_ms + kConfigurationWaitMs;
+  step = DisplayStep::Configure;
+}
 }
 
-namespace {
-bool terminal_recovery_attempted = false;
-bool recover_terminal_gpu();
+bool gpu_display_busy() { return step != DisplayStep::Idle || gpu.busy(); }
+bool gpu_display_succeeded() { return last_success; }
 
-bool draw_terminal_frame() {
-  gpu_ui_prepare_terminal(gpu);
-  return gpu.terminal_present(gridBuffer_char, char_grid_buffer_V_draw_offset, true);
-}
+bool gpu_display_begin() {
+  if (gpu_display_busy()) return false;
+  previous_hz = 0;
+  restoring = false;
+  terminal_recovery_attempted = false;
+  start_reset();
+  return true;
 }
 
 bool gpu_display_trial_clock(uint32_t requested_hz) {
+  if (gpu_display_busy()) return false;
+
   if (requested_hz < kMinTrialHostClockHz || requested_hz > kMaxHostClockHz ||
       !pio_divider_for_hclk(clock_get_hz(clk_sys), requested_hz)) {
     Serial.println("GPU CLOCK: enter a rate from 250000 to 25000000 Hz.");
     return false;
   }
-  if (requested_hz == active_host_clock_hz && gpu.ready()) return true;
-
-  const uint32_t previous_hz = active_host_clock_hz;
+  if (requested_hz == active_host_clock_hz && gpu.ready()) return last_success = true;
+  previous_hz = active_host_clock_hz;
+  restoring = false;
   release_bus();
   active_host_clock_hz = requested_hz;
-  // Initialization verifies capabilities and fences the font upload. Also
-  // require a complete terminal swap before accepting the new rate.
-  if (gpu_display_begin() && draw_terminal_frame()) {
-    Serial.println("GPU CLOCK: trial passed through the first terminal swap.");
-    return true;
-  }
+  start_reset();
+  return true;
+}
 
-  Serial.print("GPU CLOCK: trial failed (");
-  Serial.print(gpu.error());
-  Serial.print("); restoring ");
-  Serial.print(previous_hz);
-  Serial.println(" Hz.");
-  release_bus();
-  active_host_clock_hz = previous_hz;
-  if (gpu_display_begin() && draw_terminal_frame()) {
-    Serial.println("GPU CLOCK: previous rate restored.");
-  } else {
-    release_bus();
-    Serial.print("GPU CLOCK: previous rate also failed: ");
-    Serial.println(gpu.error());
+void gpu_display_poll() {
+  if (step == DisplayStep::Probe) {
+    // Complete the offline startup diagnostic before releasing the bus to
+    // later commands such as a manual register snapshot or a clock trial.
+    gpu_display_probe();
+    step = DisplayStep::Idle;
+    return;
   }
-  return false;
+  if (step == DisplayStep::Configure) {
+    if ((int32_t)(millis() - retry_ms) < 0) return;
+    pulse_gpu_reset();
+    if (!configured_fingerprint()) {
+      release_bus();
+      if (pio_sm >= 0 && millis() - reset_ms < kConfigurationDeadlineMs) {
+        retry_ms = millis() + kConfigurationRetryMs;
+        return;
+      }
+    }
+    step = DisplayStep::Begin;
+    return;
+  }
+  if (step == DisplayStep::Begin) {
+    step = DisplayStep::Initialize;
+    gpu.begin({nullptr, write_byte, read_byte, read_register, now_ms, write_block}, font);
+  } else if (gpu.busy()) {
+    gpu.poll();
+  } else if (step == DisplayStep::Idle) {
+    poll_regs();
+    return;
+  }
+  if (gpu.busy()) return;
+  last_success = gpu.ready();
+  if (!last_success) {
+    release_bus();
+    gpu_display_diagnostics();
+  }
+  if (step == DisplayStep::Idle) return;
+  if (step == DisplayStep::Abort) {
+    Serial.println(last_success ? "GPU: abort recovered the command link." :
+                                  "GPU: abort recovery failed.");
+    step = DisplayStep::Idle;
+    return;
+  }
+  if (step == DisplayStep::Initialize && last_success) {
+    gpu_display_diagnostics();
+    if (previous_hz) {
+      // A trial must pass both the upload fence and a complete terminal swap.
+      step = DisplayStep::VerifySwap;
+      last_success = draw_terminal_frame();
+      if (gpu.busy()) return;
+    }
+  }
+  step = step == DisplayStep::Initialize && !last_success ? DisplayStep::Probe : DisplayStep::Idle;
+  if (!previous_hz) return;
+  if (!restoring && !last_success) {
+    Serial.print("GPU CLOCK: trial failed ("); Serial.print(gpu.error());
+    Serial.print("); restoring "); Serial.print(previous_hz); Serial.println(" Hz.");
+    release_bus();
+    active_host_clock_hz = previous_hz;
+    restoring = true;
+    start_reset();
+    return;
+  }
+  if (restoring) {
+    Serial.println(last_success ? "GPU CLOCK: previous rate restored." :
+                                  "GPU CLOCK: previous rate also failed.");
+    last_success = false;
+  } else Serial.println("GPU CLOCK: trial passed through the first terminal swap.");
+  previous_hz = 0;
 }
 
 void gpu_display_present() {
-  if (!gpu.ready() && !recover_terminal_gpu()) return;
+  if (gpu_display_busy()) return;
+  if (!gpu.ready()) { recover_terminal_gpu(); return; }
   if ((gpu.present_pending() || gpu.handoff_pending()) &&
       gpu.frame_ready() != NanoGpu::FrameReady) return;
-  if (draw_terminal_frame()) {
-    terminal_recovery_attempted = false;
-  } else {
+  if (draw_terminal_frame()) terminal_recovery_attempted = false;
+  else {
     release_bus(); gpu_display_diagnostics(); gpu_display_regs();
   }
 }
 
+
 SRAM_HOT(bus_client) NanoGpu &gpu_display_client() { return gpu; }
 
 bool gpu_display_abort() {
-  if (!gpu.can_resume()) return false;
+  if (gpu_display_busy() || !gpu.can_resume()) return false;
   release_bus();
   digitalWrite(kAbort, HIGH);
   for (unsigned i = 0; i < 4; ++i) { high(); low(); }
   digitalWrite(kAbort, LOW);
-  if (gpu.resume_after_abort()) return true;
+  if (gpu.resume_after_abort()) { step = DisplayStep::Abort; return true; }
   release_bus();
   return false;
 }
@@ -539,10 +597,7 @@ bool recover_terminal_gpu() {
 
   // Preserve the live failure details before the abort clears the GPU latches.
   print_status_snapshot("before terminal recovery", status);
-  const bool recovered = gpu_display_abort();
-  Serial.println(recovered ? "GPU: terminal abort recovered the command link." :
-                             "GPU: terminal abort recovery failed.");
-  return recovered;
+  return gpu_display_abort();
 }
 }
 
@@ -557,16 +612,29 @@ void gpu_display_regs() {
   Serial.print("GPU CLIENT: last_sent="); Serial.print(gpu.last_sequence());
   Serial.print("; awaited_opcode="); Serial.print(gpu.awaited_opcode());
   Serial.print("; awaited_sequence="); Serial.println(gpu.awaited_sequence());
-  uint8_t first[64], second[64];
-  if (!read_status_snapshot(first)) return;
-  print_status_snapshot("t0", first);
-  delay(500); // A second snapshot shows whether the core is still progressing.
+  if (!read_status_snapshot(regs_first)) return;
+  print_status_snapshot("t0", regs_first);
+  regs_ms = millis();
+  regs_pending = true;
+  release_bus();
+}
+
+namespace {
+void poll_regs() {
+  if (!regs_pending || millis() - regs_ms < 500u) return;
+  regs_pending = false;
+  if (read_held || drive_held) return;
+  const uint8_t *first = regs_first;
+  uint8_t second[64];
+
   if (!read_status_snapshot(second)) return;
   print_status_snapshot("t+500ms", second);
   Serial.print("GPU REGS delta: cycles=+"); Serial.print(le32(second + 16) - le32(first + 16));
   Serial.print("; completed=+"); Serial.println(le32(second + 6) - le32(first + 6));
   release_bus();
 }
+
+} // namespace
 
 void gpu_display_diagnostics() {
   if (read_held || drive_held) data_pins = read_data_pins();

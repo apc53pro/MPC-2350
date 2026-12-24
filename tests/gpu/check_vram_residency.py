@@ -86,7 +86,7 @@ class Capture:
                     result = args[3]
                 elif cmd == 0x100:
                     result = self.back
-                elif cmd == 3:
+                elif cmd in (3, 0x10B):
                     dest, src, length = args
                     self.heap[dest:dest+length] = uc.mem_read(src, length)
                     if 0x2f0000 <= dest < 0x600000:

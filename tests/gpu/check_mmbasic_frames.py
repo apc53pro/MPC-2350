@@ -128,7 +128,7 @@ class Gpu:
                         self.render_polls = 0
                     elif cmd == 0x100:
                         result = self.back
-                    elif cmd == 3:
+                    elif cmd in (3, 0x10B):
                         dest, src, length = args
                         self.heap[dest:dest + length] = uc.mem_read(src, length)
                         if 0x400000 <= dest < 0x7c0000:

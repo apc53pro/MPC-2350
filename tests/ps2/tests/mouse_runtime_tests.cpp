@@ -12,12 +12,12 @@ static std::vector<uint8_t> sent;
 uint32_t time_us_32() { return fake_now; }
 uint32_t save_and_disable_interrupts() { return irq_depth++; }
 void restore_interrupts(uint32_t state) { assert(irq_depth == state + 1); irq_depth = state; }
-bool ps2_pio_send_byte(Ps2Port port, uint8_t byte)
+Ps2TxResult ps2_pio_send_byte(Ps2Port port, uint8_t byte)
 {
   assert(port == Ps2Port::Mouse);
   assert(irq_depth == 0); // Command waits must never mask Core 1's interrupts.
   sent.push_back(byte);
-  return wire_ok;
+  return wire_ok ? Ps2TxResult::Ok : Ps2TxResult::NoDeviceClock;
 }
 static MouseState snapshot()
 {
@@ -404,6 +404,70 @@ int main()
   assert(sent.empty());
   poll_at((uint32_t)(0xfff90000u + 500000u));
   assert(sent.size() == 1 && sent.back() == 0xff);
+
+  // Setup failures are recorded for MOUSE_RECONNECT.
+  reset_runtime(500000);
+  MouseSetupStatus setup;
+  mouse_runtime_get_setup_status(setup);
+  const uint32_t failures = setup.failures;
+  wire_ok = false;
+  poll_at(1000000);                       // sends FF; the mouse never clocks
+  mouse_runtime_get_setup_status(setup);
+  assert(setup.failures == failures + 1 && setup.reason == MOUSE_FAIL_TX);
+  assert(setup.reply == (uint8_t)Ps2TxResult::NoDeviceClock);
+  assert(setup.command == 0xff && !setup.streaming);
+  wire_ok = true;
+  poll_at(3000000);                       // retry: FF sent, then FE three times
+  for (int i = 0; i < 3; ++i) { receive(0xfe); poll_at(fake_now + 1000); }
+  mouse_runtime_get_setup_status(setup);
+  assert(setup.failures == failures + 2 && setup.reason == MOUSE_FAIL_REFUSED);
+  assert(setup.command == 0xff && setup.reply == 0xfe);
+  poll_at(5100000);                       // retry: FF sent, no answer
+  poll_at(5100000 + 500000);
+  mouse_runtime_get_setup_status(setup);
+  assert(setup.failures == failures + 3 && setup.reason == MOUSE_FAIL_NO_REPLY);
+
+  // Keyboard virtual mouse, with no PS/2 mouse answering.
+  reset_runtime(1000000);
+  mouse_runtime_set_key_motion(MOUSE_KEY_RIGHT);
+  MouseState key = snapshot();
+  assert(key.connected && key.x == 321 && key.y == 240 && key.reports == 1);
+  poll_at(1000000 + 249999);              // held: nothing until the delay
+  assert(snapshot().x == 321);
+  poll_at(1000000 + 250000);              // then 2 pixels per 10 ms step
+  assert(snapshot().x == 323);
+  poll_at(1000000 + 255000);              // not before the next step
+  assert(snapshot().x == 323);
+  poll_at(1000000 + 260000);
+  assert(snapshot().x == 325);
+  poll_at(1000000 + 350000);              // 100 ms later: 4 pixels per step
+  assert(snapshot().x == 329);
+  int32_t key_x = snapshot().x;
+  for (uint32_t t = 1000000 + 360000; t < 1000000 + 2000000; t += 10000)
+  {
+    poll_at(t);
+    assert(snapshot().x - key_x <= 12);   // never faster than 12 per step
+    key_x = snapshot().x;
+  }
+  assert(key_x == 639);                   // clipped at the screen edge
+  mouse_runtime_set_key_motion(MOUSE_KEY_UP | MOUSE_KEY_LEFT);  // diagonal
+  key = snapshot();
+  assert(key.x == 638 && key.y == 239);   // the newly pressed keys step one pixel
+  mouse_runtime_set_key_motion(0);
+  poll_at(1000000 + 3000000);
+  assert(snapshot().x == 638 && snapshot().y == 239);
+  mouse_runtime_set_key_buttons(MOUSE_BUTTON_LEFT);
+  assert(snapshot().buttons == MOUSE_BUTTON_LEFT);
+  mouse_runtime_set_key_buttons(MOUSE_BUTTON_LEFT | MOUSE_BUTTON_RIGHT);
+  assert(snapshot().buttons == 3u);
+  mouse_runtime_set_key_buttons(0);
+  assert(snapshot().buttons == 0);
+  mouse_runtime_key_wheel(-1);
+  mouse_runtime_key_wheel(-1);
+  assert(snapshot().wheel == -2);
+  // The PS/2 mouse failing its resets does not disconnect the virtual one.
+  for (uint32_t t = 1000000 + 3000000; t < 1000000 + 12000000; t += 100000) poll_at(t);
+  assert(snapshot().connected);
   puts("mouse_runtime_tests: all tests passed");
   return 0;
 }

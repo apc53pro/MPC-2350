@@ -2,6 +2,7 @@
 #include <SPI.h>
 #include <pico/mutex.h>
 #include "SDmgr.h"
+#include "screenshot.h"
 #include "globals.h"
 
 bool sdInitialized = false;
@@ -74,6 +75,8 @@ static int8_t sdBeginFresh()
 int8_t sdEnsureReady()
 {
   SdBusGuard busGuard;
+  // Never invalidate the screenshot's open writer by probing/remounting.
+  if (screenshot_busy()) return -1;
 
   if(sdProbeMounted() == true)
   {

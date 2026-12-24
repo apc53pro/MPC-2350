@@ -1,7 +1,9 @@
 # Nano GPU services for NARM
 
-Firmware API 1.19 exposes Nano GPU interface 1.1 at `0x0500` with capability
-bit 6. NARMCC records the firmware and capability requirements automatically.
+Firmware API 1.22 exposes Nano GPU interface 2.0 at `0x0500` with capability
+bit 6. It speaks GPU protocol 0.4, whose draw records take 12 to 100 bytes.
+Programs built for interface 1.x send records this GPU rejects, so they no
+longer load: rebuild them. NARMCC records the firmware and capability requirements automatically.
 Include `narm.tch` with the updated compiler for the [GPU declarations](sdk/narm_gpu.tch).
 
 `narm_gpu_submit(command, args, arg_words)` takes a four-byte-aligned array of
@@ -14,7 +16,8 @@ focused process with the GPU capability.
 | --- | --- | --- |
 | `narm_gpu_get_caps` | output pointer | Writes 64 capability bytes. |
 | `narm_gpu_get_status` | output pointer | Writes an ordered, coherent 64-byte core status snapshot. |
-| `narm_gpu_write_heap` | GPU address, source pointer, byte count | Queues 1–956 bytes of decoded upload data. |
+| `narm_gpu_write_heap` | GPU address, source pointer, byte count | Queues 1–956 bytes of decoded upload data. The GPU stores them when every earlier pass has finished. |
+| `narm_gpu_write_heap_during_pass` | GPU address, source pointer, byte count | The same, but the GPU stores them at once, even while a pass draws. The program promises that no submitted, unfinished pass reads those bytes. |
 | `narm_gpu_submit_pass` | GPU address of 32-byte pass descriptor | Queues a pass and its tile lists. |
 | `narm_gpu_copy_rect` | pointer to `NarmGpuCopy` | Queues a framebuffer or heap image copy to the writable back buffer. The firmware clips it to the source and the screen (the GPU no longer clips) and sends nothing when no pixel remains. |
 | `narm_gpu_fence` | caller token | Waits for earlier commands and their SDRAM writes. |
@@ -23,7 +26,6 @@ focused process with the GPU capability.
 | `narm_gpu_back_target` | none | Returns the writable physical color buffer ID, 0 or 1. |
 | `narm_gpu_encode_pass` | output pointer, target, flags, clear RGB565, clear D24, GPU table address | Encodes a 32-byte descriptor in CPU memory. |
 | `narm_gpu_encode_tile` | output pointer, GPU list address, reference count | Encodes an 8-byte tile entry in CPU memory. Use 0, 0 for an empty tile. |
-| `narm_gpu_encode_primitive` | output pointer, pointer to `NarmGpuPrimitive` | Encodes a prepared primitive in a separate CPU buffer of the size listed below. |
 | `narm_gpu_link_status` | output pointer | Reads the 64-byte sideband bank, including link flags and fault codes, even after a packet fault. |
 | `narm_gpu_abort` | none | Quiesces the link and resumes with a new epoch while preserving scanout. |
 | `narm_gpu_reset` | none | Hard-resets GPU state and restores firmware terminal assets. |
@@ -33,7 +35,7 @@ focused process with the GPU capability.
 Two commands have no named built-in; call them with `narm_gpu_submit()`.
 `NARM_GPU_PRESENT_BEGIN` (`0x0109`, arguments: writable back buffer ID and
 caller token) sends PRESENT without reading its reply. Until the reply is
-read, `WRITE_HEAP` and `SUBMIT_PASS` go out at once, and any other command
+read, both `WRITE_HEAP` commands and `SUBMIT_PASS` go out at once, and any other command
 reads the reply first. `NARM_GPU_PRESENT_END` (`0x010A`, no arguments) reads
 the reply, waiting for the swap; it does nothing when none is open. The draw
 SDK uses them in `gpu_draw_submit_frame()`.
@@ -52,49 +54,48 @@ and display attachments are shared among trusted foreground programs. On
 focus regain, query the current back target and restore any graphics data and
 attachment contents your program needs.
 
-The N20K-SYS-0.3 driver generates packet headers, sequence numbers and upload
+The N20K-SYS-0.4 driver generates packet headers, sequence numbers and upload
 encoding, and checks reply headers, epochs, status and tokens. Use
 [GPU_CONTROL.md](https://github.com/apc53pro/Nano-20K-GPU/blob/main/GPU_DOCUMENTATION/GPU_CONTROL.md)
-for capability and status layouts, pass and primitive records, tile lists,
-textures, and copy arguments. The firmware record builders serialize the pass,
-tile, and primitive fields in little-endian order, including reserved bytes.
-Use the SDK constants for triangle, rectangle, line and sprite kinds, color
-and depth enables, keying, all five shade modes, LESS/LEQUAL/ALWAYS, independent
-U/V CLAMP/REPEAT, and color/depth LOAD/CLEAR and depth DISCARD. Set a texture base
-to enable its RGB565 descriptor. For prepared triangles, supply Q4 vertices,
-three edges, and the seven signed 64-bit planes as low/high pairs. The
-application prepares geometry and bins it into ordered little-endian lists of
-GPU record addresses, then uploads its batches.
+for capability and status layouts, passes, draw records, tile lists,
+textures, and copy arguments. The firmware builders serialize pass and tile
+entries. Draw records are little-endian words the program writes itself, with
+the macros in `sdk/narm_gpu.tch`.
+The program prepares geometry in screen space, bins each record into ordered
+tile lists and uploads its batches. A tile-list entry is
+`NARM_GPU_REFERENCE(address, words)`: it carries the record's length, so
+records have no fixed size and pack one after the other.
 
-| Primitive kind | Bytes to allocate and upload |
-| --- | ---: |
-| 0, prepared triangle | `NARM_GPU_TRIANGLE_BYTES` (320) |
-| 1, rectangle | `NARM_GPU_RECTANGLE_BYTES` (80) |
-| 2, line | `NARM_GPU_LINE_BYTES` (88) |
-| 3, sprite | `NARM_GPU_SPRITE_BYTES` (80) |
-| 4, GPU-setup triangle | `NARM_GPU_VERTEX_TRIANGLE_BYTES` (64) |
+| Record | Words | Bytes |
+| --- | ---: | ---: |
+| Rectangle, line | 3 | 12 |
+| Sprite | 5 | 20 |
+| Flat triangle, without / with depth | 4 / 7 | 16 / 28 |
+| Two flat triangles in one strip, without / with depth | 5 / 9 | 20 / 36 |
+| Textured triangle with depth | 17 | 68 |
+| Two textured triangles in one strip, with depth | 18 | 72 |
 
-`NARM_GPU_PRIMITIVE_BYTES` is the maximum size of any record. The native
-`NarmGpuPrimitive` builder handles kinds 0–3 and returns 0 on success.
-Serialize kind 4 using its separate vertex layout in the GPU control guide.
-All five kinds use record version 2, in bits 15:8 of word 0. Rebuild the
-firmware and any application packages that serialize GPU records before
-pairing them with an N20K-SYS-0.3 image.
+A scissor adds 2 words, a color key or an unusual pitch 1, and corner colors
+one per corner; 25 words is the longest.
+
+**Uploading while the GPU draws.** Keep two copies of the per-frame area
+(pass, table, lists, records) and fill them in turn. The one the GPU is not
+reading takes `narm_gpu_write_heap_during_pass()` uploads for the next frame,
+so sending and drawing overlap. Use the ordinary upload for memory that a
+submitted pass may still read, such as changed texture rows.
 
 Use CLEAR to initialize a back buffer or LOAD to retain valid
 contents. Passes that never test depth should clear and DISCARD it (load
 flags bit2): the GPU then moves no depth through SDRAM, and a LOAD-color pass
 skips every tile without draws. Depth LOAD after a DISCARD requires a pass
-that clears and stores depth first. DISCARD requires the current FPGA image.
+that clears and stores depth first.
 Load flags bit3 (SKIP) leaves every tile without references untouched, even
-in a CLEAR pass, and requires valid target color. SKIP needs an FPGA image
-with SKIP support (see the GPU control guide); older images reject it with
-fault category 6.
+in a CLEAR pass, and requires valid target color.
 
 `sdk/narm_gpu_draw.tch` uses these flags itself. It tracks, per color buffer,
 the tiles that may differ from the clear color; after the first full clear of
 each buffer, a cleared frame is a SKIP pass over only the tiles drawn now or
-drawn there before (stale tiles get an empty-scissor marker record). A frame
+drawn there before (stale tiles get an empty-rectangle marker record). A frame
 split into several passes stores depth only between passes that need it, and
 the last pass discards it. Once a pass has stored depth, every later pass of
 the frame but the last stores it again, even without depth-tested records:
@@ -155,10 +156,11 @@ present. The display runs one frame behind the simulation.
 `NARM_GPU_PRESENT_BEGIN`: the PRESENT goes out without waiting for its reply,
 followed at once by this frame's uploads and pass. An FPGA image with
 overlapped PRESENT runs those uploads while it waits for vertical blank and
-starts the pass at the swap, so the uploads cost no render time. The reply is
-read by the next SDK call that needs one, or by `gpu_draw_present_end()`
-(both block until the swap). With older firmware the SDK uses the blocking
-PRESENT instead. Calling `gpu_draw_present_submitted()` before
+starts the pass at the swap, so the uploads cost no render time. The SDK
+alternates between two frame banks and marks these uploads, so they also run
+while the previous pass still draws. The reply is read by the next SDK call
+that needs one, or by `gpu_draw_present_end()` (both block until the swap).
+Calling `gpu_draw_present_submitted()` before
 `gpu_draw_submit_frame()`, the earlier loop, still works without overlap.
 
 A pass flushed mid-frame (a full record buffer), or a call to
@@ -183,12 +185,14 @@ more Thumb instructions of binning per frame. A triangle within one tile
 keeps its tile. `tests/gpu/check_draw_sdk_binning.py` checks that no
 reference is wasted and no covered tile is missed.
 
+Triangles of a fan, drawn one after the other as `(a, b, c)` and `(a, c, d)`
+in the same state, share one strip record when their outline is convex: a
+quad costs 20 bytes instead of 32 (36 instead of 56 with depth) and half the
+references. The pixels do not change. Draw quads that way.
+
 The SDK tests replay their commands through the GPU oracle, which must speak
-the firmware's protocol 0.3: pass `--gpu` the Nano-20K-GPU
-`codex/gpu-performance` worktree
-(`build/architecture-development/worktree`). Its `main` branch's C++ oracle
-still reports 0.2, and the client stops at `begin` with an invalid
-capability readback.
+the firmware's protocol 0.4: pass `--gpu` a Nano-20K-GPU checkout of that
+version with its oracle built.
 
 ## Draw SDK calls
 
@@ -206,7 +210,7 @@ queued.
 | `gpu_draw_line(x0, y0, x1, y1, rgb)` | A flat line, clipped to the screen. |
 | `gpu_draw_mask(x, y, w, h, mask, scale, rgb)` | A 1-bit mask such as a glyph, in one color, at an integer scale; cached in VRAM. |
 | `gpu_draw_vertex_triangle(...)` | A flat triangle the GPU sets up: Q4 vertices, D24×256 depths, optional culling. |
-| `gpu_draw_triangle(...)` | In `narm_gpu_triangle.tch`: flat, or Gouraud with depth, on whole-pixel vertices, exact setup. |
+| `gpu_draw_triangle(...)` | In `narm_gpu_triangle.tch`: flat, or Gouraud with depth, on whole-pixel vertices. |
 | `gpu_draw_triangle_ex(a, b, c, flags, shade, rgb, texture, addressing, key)` | Any triangle: flat, Gouraud, or textured (replace, × `rgb`, × vertex colors), with perspective, clamp/repeat, color key, depth and culling. Subpixel vertices may lie off screen; the SDK clips them. |
 | `gpu_draw_sprite(image, x, y, key)` | An image at 1:1. |
 | `gpu_draw_sprite_part(image, sx, sy, w, h, x, y, key)` | Part of an image (a sprite sheet cell) at 1:1. |
@@ -221,11 +225,12 @@ Gouraud modes, `u`, `v` in texels and the perspective weight `q` = 1/w
 (1.0 for 2D). `flags` combine `NARM_GPU_COLOR_WRITE`, `NARM_GPU_DEPTH_TEST`,
 `NARM_GPU_DEPTH_WRITE`, `NARM_GPU_COLOR_KEY` (textured shades only) and
 `GPU_DRAW_CULL` (drop counterclockwise triangles). Within one triangle the
-weights may differ by up to 64 times. A flat triangle on or right/below the
-screen becomes a `gpu_draw_vertex_triangle()`.
+weights may differ by up to 64 times. The GPU sets up untextured triangles
+from their corners; for textured ones the SDK sends the texture planes.
 
-Transformed sprites are two textured triangles: they cost two 320-byte
-records instead of one, and the GPU walks their bounding boxes per tile.
+Transformed sprites are two textured triangles, in one 60-byte strip when
+their corners snap to a parallelogram on screen and in two records otherwise.
+The GPU walks their bounding boxes per tile.
 Sampling is nearest-texel; there is no filtering. A transformed part of a
 sprite sheet can show its neighbors' edge texels, so leave one texel of
 border around each cell. The identity transform matches `gpu_draw_sprite()`
@@ -267,10 +272,9 @@ pass: those stay below the copy, and later draws go on top. Use them for a few
 large images per frame; draw many small images as sprites, which share one
 pass.
 
-The plane setup of these triangles is the one `demo_3d_engine9` uses: exact
-integer cross products, a binary32 division, and the exact rational setup
-for ill-conditioned slivers. Define `GD_EXACT_SETUP` for the exact setup
-always.
+The texture planes use exact integer cross products and binary32 arithmetic,
+with exact 64-bit gradients for slivers. Define `GD_EXACT_SETUP` for the
+exact gradients always.
 
 `programs/neon_drive/neon_drive.tc` (built as `programs/neon_drive.narm`) is a
 synthwave demo that uses every one of these calls in a single scene; its

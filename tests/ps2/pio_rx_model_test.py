@@ -91,7 +91,7 @@ assert run([(100, [1])], 1000) == []
 
 # Check the wire marker under the clock extremes and the measured mouse clock.
 # The quiet time between reports is independent of when the FIFO is read.
-for period, low in [(60, 30), (93, 46), (100, 50)]:
+for period, low in [(60, 30), (80, 40), (93, 46), (100, 50)]:
     wire = [(3400, packet(0x38)), (3400 + 11 * period, packet(0xff)),
             (13400, packet(0x08)), (13400 + 11 * period, packet(1)),
             (13400 + 22 * period, packet(2))]

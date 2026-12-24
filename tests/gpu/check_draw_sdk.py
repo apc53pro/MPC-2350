@@ -50,6 +50,7 @@ OBJECTS = ["setup", "renderer", "hw_mult18x18", "hw_bsram", "hw_tile_pipeline",
            "hw_perspective", "hw_texture", "hw_walker2d", "hw_blit", "hw_sdram",
            "hw_host_link", "hw_scanout", "hw_protocol", "hw_system_copy", "hw_system",
            "hw_reciprocal", "hw_fragment_pipeline"]
+WRITES = (3, 0x10B)
 
 
 def f32(value):
@@ -272,7 +273,7 @@ class Capture:
                 payload = struct.pack(f"<{words}I", *args)
                 if cmd == 0x100:
                     result = self.back
-                elif cmd == 3:
+                elif cmd in (3, 0x10B):  # WRITE_HEAP, WRITE_HEAP_DURING_PASS
                     dest, src, length = args
                     assert 0 < length <= 956 and 0x280000 <= dest < 0x800000, args
                     payload = struct.pack("<I", dest) + bytes(uc.mem_read(src, length))
@@ -296,7 +297,7 @@ class Capture:
 
 def build_replay(gpu, out):
     exe = out / ("replay_frames.exe" if os.name == "nt" else "replay_frames")
-    subprocess.run(["g++", "-std=c++17", "-O2", "-I", str(ROOT), "-I", str(gpu / "reference/include"),
+    subprocess.run(["g++", "-std=c++17", "-O2", "-static", "-I", str(ROOT), "-I", str(gpu / "reference/include"),
                     str(ROOT / "programs/filemgr/tools/replay_frames.cpp"), str(ROOT / "nano_gpu.cpp"),
                     str(ROOT / "font.cpp"), *(str(gpu / "build" / (o + ".o")) for o in OBJECTS),
                     "-o", str(exe)], check=True, capture_output=True)

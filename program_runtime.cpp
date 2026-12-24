@@ -4,6 +4,7 @@
 
 namespace {
 int8_t report_native_launch(NarmStatus status) {
+  if (status == NARM_INSTALL_PENDING) return 1;
   if (status != NARM_OK) {
     echo_message("=>NARM ERROR " + String((int32_t)status) + ": " +
                  String(narm_status_string(status)));

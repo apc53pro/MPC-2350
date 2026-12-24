@@ -1,4 +1,5 @@
 #include "gpu_display.h"
+#include "screenshot.h"
 #include "globals.h"
 #include "terminal.h"
 #include "terminal_funcs.h"
@@ -7,11 +8,107 @@
 #include <FatFS.h>
 #include "audio_runtime.h"
 #include "native_runtime.h"
+#include "native_fault_capture.h"
 #include "usb_storage_mode.h"
 #include "ps2_keyboard_driver.h"
 #include "ps2_pio_transport.h"
 #include "mouse_runtime.h"
 #include "keyboard_runtime.h"
+
+// Core 1 performs the reconnect. Core 0 only observes it, including while
+// an application has focus. Keep the large trace snapshot off the hot path.
+static struct {
+  bool active, traced;
+  uint32_t start, last_poll, failures, received_before, reconnect_count;
+} reconnect;
+
+static void mouse_reconnect_and_report(bool basic)
+{
+  if (reconnect.active) { Serial.println("PS2 MOUSE: reconnect in progress"); return; }
+  MouseSetupStatus status;
+  MouseTraceSnapshot trace = {};
+  mouse_runtime_get_setup_status(status);
+  reconnect.traced = mouse_runtime_get_trace(trace);
+  reconnect.received_before = trace.received;
+  reconnect.failures = status.failures;
+  reconnect.reconnect_count = status.reconnect_count;
+  reconnect.start = reconnect.last_poll = millis();
+  reconnect.active = true;
+  mouse_runtime_reconnect(basic);
+  Serial.println(basic ? "PS2 MOUSE: reconnecting without wheel..." : "PS2 MOUSE: reconnecting...");
+}
+
+static bool report_gpu_operation;
+
+static const char *mouse_failure_reason(const MouseSetupStatus &status)
+{
+  switch (status.reason) {
+    case MOUSE_FAIL_TX:
+      switch ((Ps2TxResult)status.reply) {
+        case Ps2TxResult::Unavailable: return "PS/2 receiver unavailable or busy";
+        case Ps2TxResult::ClockHeldLow: return "CLK stayed low after host release";
+        case Ps2TxResult::NoDeviceClock: return "CLK rose but mouse never started clocking";
+        case Ps2TxResult::ClockStopped: return "clock stopped during command";
+        case Ps2TxResult::NoAck: return "missing wire ACK on DATA";
+        case Ps2TxResult::AckClockHeldLow: return "CLK stayed low during wire ACK";
+        case Ps2TxResult::AckDataHeldLow: return "DATA stayed low after wire ACK";
+        default: return "command transfer failed";
+      }
+    case MOUSE_FAIL_NO_REPLY: return "no answer";
+    case MOUSE_FAIL_REFUSED: return "mouse refused it";
+    case MOUSE_FAIL_BAD_FRAME: return "garbled reply (framing/parity)";
+    case MOUSE_FAIL_UNEXPECTED: return "unexpected reply";
+    default: return "unknown failure";
+  }
+}
+
+void terminal_diagnostics_poll()
+{
+  if (report_gpu_operation && !gpu_display_busy())
+  {
+    report_gpu_operation = false;
+    echo_message(gpu_display_succeeded() ? "=>GPU READY" : "=>GPU COMMAND FAILED. CHECK USB SERIAL");
+  }
+  if (!reconnect.active) return;
+  const uint32_t now = millis();
+  if (now - reconnect.last_poll < 5u) return;
+  reconnect.last_poll = now;
+  MouseSetupStatus status;
+  mouse_runtime_get_setup_status(status);
+  const bool acknowledged = status.reconnect_count != reconnect.reconnect_count;
+  if (acknowledged && reconnect.failures != status.failures)
+  {
+    if(status.failures - reconnect.failures > 1u)
+      Serial.printf("  %lu attempts failed\n", (unsigned long)(status.failures - reconnect.failures - 1u));
+    reconnect.failures = status.failures;
+    Serial.printf("  attempt failed sending %02X: %s", status.command, mouse_failure_reason(status));
+    if(status.reason == MOUSE_FAIL_REFUSED || status.reason == MOUSE_FAIL_UNEXPECTED)
+      Serial.printf(" (%02X)", status.reply);
+    Serial.println();
+  }
+  const bool connected = acknowledged && status.streaming;
+  if (!connected && now - reconnect.start < 8000u) return;
+  reconnect.active = false;
+  if(connected)
+    Serial.printf("PS2 MOUSE: connected, %s\n", status.device_id ? "wheel mouse" : "no wheel");
+  else
+    Serial.println("PS2 MOUSE: not connected after 8 s (Win+arrows still move the pointer)");
+  MouseTraceSnapshot trace = {};
+  if(reconnect.traced && mouse_runtime_get_trace(trace))
+  {
+    const uint32_t total = trace.received - reconnect.received_before;
+    const uint32_t shown = total < trace.byte_count ? total : trace.byte_count;
+    Serial.printf("  bytes from mouse (%lu, last %lu shown):", (unsigned long)total,
+                  (unsigned long)shown);
+    for(uint32_t i = trace.byte_count - shown; i < trace.byte_count; ++i)
+    {
+      const MouseByteTrace &b = trace.bytes[i];
+      if(b.value & 256u) Serial.printf(" %02X", (unsigned)(b.value & 255u));
+      else Serial.print(" BAD");
+    }
+    Serial.println();
+  }
+}
 
 // Read-only PS/2 input snapshot over USB Serial: Core 1 decode progress,
 // received/invalid frames, queue overflows and the keyboard PIO port state.
@@ -45,6 +142,7 @@ static void print_ps2_status()
     Serial.print(" pc="); Serial.print(d.pc);
     Serial.print(" rx_level="); Serial.print(d.rx_level);
     Serial.print(" clk_pin="); Serial.print(d.clock_pin);
+    Serial.print(" data_pin="); Serial.print(d.data_pin);
     Serial.print(" clk_high="); Serial.print(d.clock_high);
     Serial.print(" data_high="); Serial.print(d.data_high);
     Serial.print(" clk_out="); Serial.print(d.clock_output);
@@ -56,7 +154,10 @@ static void print_ps2_status()
   }
   MouseState mouse;
   mouse_runtime_get_state(mouse);
+  MouseSetupStatus setup;
+  mouse_runtime_get_setup_status(setup);
   Serial.print("PS2 MOUSE: connected="); Serial.print(mouse.connected);
+  Serial.print(" streaming="); Serial.print(setup.streaming);
   Serial.print(" reports="); Serial.print(mouse.reports);
   Serial.print(" x="); Serial.print(mouse.x);
   Serial.print(" y="); Serial.print(mouse.y);
@@ -70,6 +171,9 @@ static void print_ps2_status()
   static MouseMotionTrace previous = {};
   static uint32_t previous_invalid = 0;
   const MouseMotionTrace &motion = trace.motion;
+  Serial.print("PS2 MOUSE WIRE: valid_bytes="); Serial.print(trace.received - trace.invalid);
+  Serial.print(" reports="); Serial.print(trace.reports);
+  Serial.print(" setup_failures="); Serial.println(setup.failures);
   const uint32_t jumps = motion.jumps - previous.jumps;
   Serial.print("PS2 MOUSE MOTION: right="); Serial.print(motion.right - previous.right);
   Serial.print(" left="); Serial.print(motion.left - previous.left);
@@ -212,9 +316,15 @@ int8_t terminal_funcs(String code)
     return 1;
   }
 
+  if(tokens[0].startsWith("GPU_") && tokens[0] != "GPU_STATUS" &&
+     (gpu_display_busy() || screenshot_busy()))
+  {
+    echo_message("=>GPU BUSY. TRY AGAIN.");
+    return 1;
+  }
   if(tokens[0] == "GPU_RESET" && tokenTreeSize == 1)
   {
-    echo_message(gpu_display_begin() ? "=>GPU READY" : "=>GPU OFFLINE; CHECK USB SERIAL");
+    report_gpu_operation = gpu_display_begin();
   }else if(tokens[0] == "GPU_STATUS" && tokenTreeSize == 1)
   {
     gpu_display_diagnostics();
@@ -229,9 +339,8 @@ int8_t terminal_funcs(String code)
     }
     if (!valid || requested_hz < 250000u || requested_hz > 25000000u)
       echo_message("=>USAGE: GPU_CLOCK <250000..25000000 HZ>");
-    else
-      echo_message(gpu_display_trial_clock(requested_hz)
-        ? "=>GPU CLOCK ACTIVE" : "=>GPU CLOCK TRIAL FAILED; CHECK USB SERIAL");
+    else if (!(report_gpu_operation = gpu_display_trial_clock(requested_hz)))
+      echo_message("=>GPU CLOCK TRIAL FAILED. CHECK USB SERIAL");
   }else if(tokens[0] == "GPU_PROBE" && tokenTreeSize == 1)
   {
     gpu_display_probe();
@@ -247,8 +356,7 @@ int8_t terminal_funcs(String code)
   }else if(tokens[0] == "MOUSE_RECONNECT" &&
            (tokenTreeSize == 1 || (tokenTreeSize == 2 && tokens[1] == "BASIC")))
   {
-    mouse_runtime_reconnect(tokenTreeSize == 2);
-    Serial.println("PS2 MOUSE: reconnect queued");
+    mouse_reconnect_and_report(tokenTreeSize == 2);
   }else if(tokens[0] == "GPU_REGS" && tokenTreeSize == 1)
   {
     gpu_display_regs();
@@ -446,6 +554,16 @@ int8_t terminal_funcs(String code)
 
   }else if(tokens[0] == "RUN" && tokenTreeSize == 1)
   {
+    if (screenshot_busy() || native_launch_pending())
+    {
+      echo_message("=>WAIT FOR THE SCREENSHOT OR LAUNCH TO FINISH");
+      return 1;
+    }
+    if(usb_storage_active())
+    {
+      echo_message("=>TURN USB STORAGE OFF BEFORE RUN");
+      return 1;
+    }
     if(program_selected == true)
     {
       if(sdprog == true)
@@ -488,13 +606,17 @@ int8_t terminal_funcs(String code)
     const int32_t result = usb_storage_enable(0u);
     if (result == USB_STORAGE_RESULT_OK)
     {
-      echo_message("=>USB STORAGE R5 ENABLED (FOREGROUND).");
+      echo_message("=>USB STORAGE R6 ENABLED (FOREGROUND).");
       echo_message("=>FLASH STORAGE IS AVAILABLE TO THE PC.");
       echo_message("=>IF PROMPTED, USE WINDOWS FAT QUICK FORMAT.");
       echo_message("=>EJECT THE DRIVE BEFORE USB_STORAGE OFF.");
     }
     else if (result == USB_STORAGE_RESULT_UNCHANGED)
       echo_message("=>USB STORAGE MODE IS ALREADY ON.");
+    else if (result == USB_STORAGE_RESULT_BUSY)
+      echo_message(screenshot_busy() ? "=>WAIT FOR THE SCREENSHOT TO FINISH" :
+                   native_launch_pending() ? "=>WAIT FOR THE LAUNCH TO FINISH" :
+                                             "=>RETURN TO TERMINAL BEFORE USB ON");
     else echo_message("=>FAILED TO ENABLE USB STORAGE MODE.");
 
   }else if(tokens[0] == "USB_STORAGE" && tokenTreeSize == 2 &&
@@ -507,12 +629,20 @@ int8_t terminal_funcs(String code)
       echo_message("=>USB STORAGE MODE IS ALREADY OFF.");
     else if (result == USB_STORAGE_RESULT_BUSY)
       echo_message("=>EJECT RP2350FS FROM THE PC BEFORE TURNING STORAGE MODE OFF.");
+    else if (result == USB_STORAGE_RESULT_USB)
+      echo_message("=>USB FLUSH FAILED. RETRY OFF.");
     else echo_message("=>FAILED TO DISABLE USB STORAGE MODE.");
 
   }else if(tokens[0] == "USB_STORAGE" && tokenTreeSize == 2 && tokens[1] == "STATUS")
   {
     usb_storage_print_diagnostics();
 
+  }else if(tokens[0] == "WATCHDOG" && tokenTreeSize == 2 &&
+           (tokens[1] == "ON" || tokens[1] == "OFF"))
+  {
+    const bool enabled = tokens[1] == "ON";
+    native_stall_watchdog_enable(enabled);
+    echo_message(enabled ? "=>STALL WATCHDOG ON (6000 MS)" : "=>STALL WATCHDOG OFF");
   }else if(tokens[0] == "TASKMEM" && tokenTreeSize == 2 &&
            (tokens[1] == "ON" || tokens[1] == "OFF"))
   {
@@ -548,6 +678,37 @@ int8_t terminal_funcs(String code)
                    " MODE=" + String(mode) +
                    (info.focused ? " FOCUSED" : ""));
     }
+
+  }else if(tokens[0] == "MEM" && tokenTreeSize == 1)
+  {
+    // Every running program's memory in each space, then the totals (KB).
+    auto row = [](const char *label, uint32_t flash, uint32_t psram, uint32_t sram) {
+      char line[64];
+      snprintf(line, sizeof(line), "   %-20.20s%7lu%7lu%7lu", label,
+               (unsigned long)((flash + 1023u) / 1024u), (unsigned long)((psram + 1023u) / 1024u),
+               (unsigned long)((sram + 1023u) / 1024u));
+      echo_message(String(line));
+    };
+    echo_message("=>NARM MEMORY (KB)       FLASH  PSRAM   SRAM");
+    const uint32_t count = native_task_count();
+    if (count == 0u) echo_message("   NO PROGRAMS RUNNING");
+    for (uint32_t i = 0; i < count; ++i)
+    {
+      NativeTaskInfo info = {};
+      if (!native_task_info(i, info)) continue;
+      char label[24];
+      snprintf(label, sizeof(label), "%lu %s", (unsigned long)info.pid, info.name);
+      row(label, info.flash_bytes, info.psram_bytes, info.sram_bytes);
+    }
+    NativeMemoryTotals totals = {};
+    native_memory_totals(totals);
+    row("IN USE", totals.flash_used, totals.psram_used, totals.sram_used);
+    row("FREE", totals.flash_unused + totals.flash_idle, totals.psram_free, totals.sram_free);
+    row("TOTAL", totals.flash_bytes, totals.psram_bytes, totals.sram_bytes);
+    if (!totals.store_ready) echo_message("   FLASH STORE UNAVAILABLE (SEE NARM DIAG)");
+    else if (totals.flash_idle)
+      echo_message("   FLASH FREE INCLUDES " + String((totals.flash_idle + 1023u) / 1024u) +
+                   " KB OF INSTALLED PROGRAMS NOT RUNNING");
 
   }else if(tokenTreeSize == 3 && tokens[0] == "TASK" && tokens[1] == "FOCUS")
   {

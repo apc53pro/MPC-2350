@@ -186,17 +186,18 @@ void __not_in_flash_func(ps2_pio_poll)() {
   restore_interrupts(irq_state);
 }
 
-bool ps2_pio_send_byte(Ps2Port which, uint8_t byte) {
+Ps2TxResult ps2_pio_send_byte(Ps2Port which, uint8_t byte) {
   const uint index = (uint)which;
-  if (!ready || flash_paused || index >= 2u || get_core_num() != 1u) return false;
+  if (!ready || flash_paused || index >= 2u || get_core_num() != 1u)
+    return Ps2TxResult::Unavailable;
   Port &port = ports[index];
-  if (port.transmitting || port.recovering) return false;
+  if (port.transmitting || port.recovering) return Ps2TxResult::Unavailable;
   const uint32_t deadline = time_us_32() + kCommandTimeoutUs;
   uint32_t irq_state = save_and_disable_interrupts();
   drain_port(port);
   if (port.recovering) {
     restore_interrupts(irq_state);
-    return false;
+    return Ps2TxResult::Unavailable;
   }
   __atomic_store_n(&port.transmitting, true, __ATOMIC_RELEASE);
   drive_low(port.clock);
@@ -207,41 +208,44 @@ bool ps2_pio_send_byte(Ps2Port which, uint8_t byte) {
   drive_low(port.data); // Start bit before releasing clock to the device.
   busy_wait_us_32(10u);
   release_line(port.clock);
-  bool ok = wait_line(port.clock, false, deadline);
+  // Keep the start bit low through the actual rising edge. A pull-up and
+  // level shifter can leave CLK reading low briefly after the host releases
+  // it. Counting that low as the first device clock shifts all bits early.
+  Ps2TxResult result = Ps2TxResult::Ok;
+  if (!wait_line(port.clock, true, deadline)) result = Ps2TxResult::ClockHeldLow;
+  else if (!wait_line(port.clock, false, deadline)) result = Ps2TxResult::NoDeviceClock;
   uint8_t parity = 1u;
-  for (uint bit = 0; ok && bit < 8u; ++bit) {
-    const bool high = (byte & (1u << bit)) != 0;
+  for (uint bit = 0; result == Ps2TxResult::Ok && bit < 9u; ++bit) {
+    const bool high = bit == 8u ? parity != 0 : (byte & (1u << bit)) != 0;
     if (high) release_line(port.data); else drive_low(port.data);
     parity ^= (uint8_t)high;
-    ok = wait_line(port.clock, true, deadline) &&
-         wait_line(port.clock, false, deadline);
-  }
-  if (ok) {
-    if (parity) release_line(port.data); else drive_low(port.data);
-    ok = wait_line(port.clock, true, deadline) &&
-         wait_line(port.clock, false, deadline);
+    if (!wait_line(port.clock, true, deadline) || !wait_line(port.clock, false, deadline))
+      result = Ps2TxResult::ClockStopped;
   }
   release_line(port.data); // Stop bit, then device's low ACK bit.
-  if (ok) ok = wait_line(port.clock, true, deadline) &&
-               wait_line(port.clock, false, deadline);
-  if (ok) ok = wait_line(port.data, false, deadline);
-  if (ok) ok = wait_line(port.clock, true, deadline);
+  if (result == Ps2TxResult::Ok) {
+    if (!wait_line(port.clock, true, deadline) || !wait_line(port.clock, false, deadline))
+      result = Ps2TxResult::ClockStopped;
+    else if (!wait_line(port.data, false, deadline)) result = Ps2TxResult::NoAck;
+    else if (!wait_line(port.clock, true, deadline)) result = Ps2TxResult::AckClockHeldLow;
+  }
   // Inhibit immediately after the ACK clock so the protocol response cannot
   // begin in the short interval before the receive SM is restarted.
   drive_low(port.clock);
-  if (ok) ok = wait_line(port.data, true, deadline);
+  if (result == Ps2TxResult::Ok && !wait_line(port.data, true, deadline))
+    result = Ps2TxResult::AckDataHeldLow;
 
   irq_state = save_and_disable_interrupts();
   release_line(port.data);
   reset_receiver(port);
   __atomic_store_n(&port.transmitting, false, __ATOMIC_RELEASE);
-  if (!ok) start_recovery(port);
+  if (result != Ps2TxResult::Ok) start_recovery(port);
   else {
     pio_sm_set_enabled(kPio, port.sm, true);
     release_line(port.clock);
   }
   restore_interrupts(irq_state);
-  return ok;
+  return result;
 }
 
 void ps2_pio_flash_pause() {

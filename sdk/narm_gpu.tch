@@ -13,7 +13,6 @@
 #define NARM_GPU_BACK_TARGET 0x0100
 #define NARM_GPU_ENCODE_PASS 0x0101
 #define NARM_GPU_ENCODE_TILE 0x0102
-#define NARM_GPU_ENCODE_PRIMITIVE 0x0103
 #define NARM_GPU_LINK_STATUS 0x0104
 #define NARM_GPU_ABORT 0x0105
 #define NARM_GPU_RESET 0x0106
@@ -24,10 +23,12 @@
 // end it first.
 #define NARM_GPU_PRESENT_BEGIN 0x0109
 #define NARM_GPU_PRESENT_END 0x010A
+// WRITE_HEAP that runs while a pass draws, instead of waiting for its end.
+// Only for bytes that no submitted, unfinished pass reads.
+#define NARM_GPU_WRITE_HEAP_DURING_PASS 0x010B
 
 #define NARM_GPU_PROTOCOL_MAJOR 0
-#define NARM_GPU_PROTOCOL_MINOR 3
-#define NARM_GPU_RECORD_VERSION 2
+#define NARM_GPU_PROTOCOL_MINOR 4
 #define NARM_GPU_USER_HEAP 0x280000
 #define NARM_GPU_SDRAM_BYTES 0x800000
 #define NARM_GPU_COLOR0_BASE 0x000000
@@ -50,28 +51,51 @@
 #define NARM_GPU_PASS_BYTES 32
 #define NARM_GPU_TILE_BYTES 8
 #define NARM_GPU_TABLE_BYTES 2400
-#define NARM_GPU_TRIANGLE_BYTES 320
-#define NARM_GPU_RECTANGLE_BYTES 80
-#define NARM_GPU_LINE_BYTES 88
-#define NARM_GPU_SPRITE_BYTES 80
-#define NARM_GPU_VERTEX_TRIANGLE_BYTES 64
-// Maximum record storage. Upload the byte count for the specific kind.
-#define NARM_GPU_PRIMITIVE_BYTES NARM_GPU_TRIANGLE_BYTES
+
+// Draw records (GPU_CONTROL.md section 6), in word order:
+//   header, [scissor x2], [texture], [key and pitch], points, [depth],
+//   [corner colors], [q, U and V planes].
+// A record is 3 to 25 words. Its header: RGB888 color in bits 23:0 (R low),
+// the kind, and one bit for every optional part.
+#define NARM_GPU_RECORD_BYTES 100
+#define NARM_GPU_RECORD_WORDS 25
+#define NARM_GPU_KIND_TRIANGLE 0u
+#define NARM_GPU_KIND_RECTANGLE 0x01000000u
+#define NARM_GPU_KIND_LINE 0x02000000u
+#define NARM_GPU_KIND_SPRITE 0x03000000u
+#define NARM_GPU_KIND_MASK 0x03000000u
+#define NARM_GPU_RECORD_STRIP 0x04000000u    // A fourth corner: 0,1,2 and 1,2,3
+#define NARM_GPU_RECORD_TEXTURE 0x08000000u
+#define NARM_GPU_RECORD_KEY 0x10000000u      // Key 15:0 and pitch / 4 in 31:16
+#define NARM_GPU_RECORD_SCISSOR 0x20000000u
+#define NARM_GPU_RECORD_COLORS 0x40000000u   // One RGB888 word per corner
+#define NARM_GPU_RECORD_DEPTH 0x80000000u
+// A point: X and Y in 1/16 pixel, 0..16375. State bits share the first two.
+#define NARM_GPU_POINT(x, y) ((uint)(x) | ((uint)(y) << 16))
+#define NARM_GPU_POINT_MAX 16375
+#define NARM_GPU_POINT_MASK 0x3fff3fffu
+// Second point: the depth function and back-face culling.
+#define NARM_GPU_POINT_FUNCTION(function) ((uint)(function) << 14)
+#define NARM_GPU_POINT_CULL 0x40000000u
+// Texture word: base address, log2 of the size, and the repeat bits below.
+#define NARM_GPU_TEXTURE(base, log2_width, log2_height) \
+    (((uint)(base) >> 2) | ((uint)(log2_width) << 21) | ((uint)(log2_height) << 25))
+#define NARM_GPU_TEXTURE_U_REPEAT 0x20000000u
+#define NARM_GPU_TEXTURE_V_REPEAT 0x40000000u
+// A tile-list entry: the record's address and its length in words.
+#define NARM_GPU_REFERENCE(address, words) ((uint)(address) | ((uint)(words) << 24))
 
 #define NARM_GPU_COLOR_LOAD 0
 #define NARM_GPU_DEPTH_LOAD 0
 #define NARM_GPU_COLOR_CLEAR 1
 #define NARM_GPU_DEPTH_CLEAR 2
 #define NARM_GPU_DEPTH_DISCARD 4
-#define NARM_GPU_KIND_TRIANGLE 0
-#define NARM_GPU_KIND_RECTANGLE 1
-#define NARM_GPU_KIND_LINE 2
-#define NARM_GPU_KIND_SPRITE 3
-#define NARM_GPU_KIND_VERTEX_TRIANGLE 4
-#define NARM_GPU_COLOR_WRITE 0x10000
-#define NARM_GPU_DEPTH_TEST 0x20000
-#define NARM_GPU_DEPTH_WRITE 0x40000
-#define NARM_GPU_COLOR_KEY 0x80000
+// Drawing flags. Their values are the state bits of a record's first point.
+#define NARM_GPU_COLOR_WRITE 0x00004000u
+#define NARM_GPU_DEPTH_TEST 0x00008000u
+#define NARM_GPU_DEPTH_WRITE 0x40000000u
+#define NARM_GPU_COLOR_KEY 0x80000000u
+// Shade modes of the draw SDK.
 #define NARM_GPU_SHADE_FLAT 0
 #define NARM_GPU_SHADE_GOURAUD 1
 #define NARM_GPU_SHADE_TEXTURE_REPLACE 2
@@ -94,7 +118,7 @@
 #define NARM_GPU_CAPS_SDRAM_BYTES 4
 #define NARM_GPU_CAPS_HEAP_BASE 8
 #define NARM_GPU_CAPS_MAX_PAYLOAD 12
-#define NARM_GPU_CAPS_PRIMITIVE_BYTES 16
+#define NARM_GPU_CAPS_RECORD_BYTES 16
 #define NARM_GPU_CAPS_MAX_REFERENCES 20
 #define NARM_GPU_CAPS_CORE_HZ 24
 #define NARM_GPU_CAPS_HOST_DIVIDER 28
@@ -146,30 +170,6 @@ struct NarmGpuCopy {
     unsigned reserved;
 };
 
-// CPU-side encoder input. Zero unused fields. RGB888 stores R in the low byte.
-struct NarmGpuPrimitive {
-    unsigned kind;
-    unsigned flags;
-    unsigned shade;
-    unsigned depth_function;
-    unsigned addressing;
-    unsigned rgb888;
-    unsigned key_rgb565;
-    int scissor[4];
-    int bounds[4];
-    unsigned texture_base;
-    unsigned texture_width;
-    unsigned texture_height;
-    unsigned texture_pitch;
-    unsigned depth;
-    int origin[2];
-    int line_end[2];
-    int vertices_q4[6];
-    int edges[12];
-    // z, r, g, b, q, U, V. Each seed, step_x and step_y is a low/high pair.
-    unsigned planes[42];
-};
-
 int narm_gpu_get_caps(void *out);
 int narm_gpu_get_status(void *out);
 int narm_gpu_write_heap(unsigned destination, const void *source, unsigned bytes);
@@ -182,7 +182,6 @@ int narm_gpu_back_target(void);
 int narm_gpu_encode_pass(void *out, unsigned target, unsigned flags,
                          unsigned clear_color, unsigned clear_depth, unsigned table);
 int narm_gpu_encode_tile(void *out, unsigned list, unsigned count);
-int narm_gpu_encode_primitive(void *out, const struct NarmGpuPrimitive *input);
 int narm_gpu_link_status(void *out);
 int narm_gpu_abort(void);
 int narm_gpu_reset(void);

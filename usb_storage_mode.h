@@ -35,6 +35,7 @@ int32_t usb_storage_disable(uint32_t requester_pid);
 bool usb_storage_active();
 uint32_t usb_storage_status();
 uint32_t usb_storage_owner_pid();
+void usb_storage_owner_exited(uint32_t pid);
 const char *usb_storage_status_string();
 void usb_storage_poll();
 void usb_storage_print_diagnostics();

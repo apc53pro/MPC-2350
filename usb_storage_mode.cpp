@@ -2,13 +2,18 @@
 
 #include <Arduino.h>
 #include <FatFS.h>
-#include <FatFSUSB.h>
 #include <FatFSFlash.h>
+#include "src/FatFSUSB/FatFSUSB.h"
 #include "terminal.h"
+#include "native_runtime.h"
+#include "screenshot.h"
 #include <string.h>
 
-#if RP2350_FATFS_FLASH_BACKEND_REVISION != 4 || RP2350_FATFSUSB_FOREGROUND_REVISION != 5
-#error Build with Firmware/vendor-libraries; the stock flash/USB backends cannot be used.
+#if RP2350_FATFS_FLASH_BACKEND_REVISION != 4
+#error MPC-2350 requires FatFS flash backend revision 4. Use vendor-libraries/FatFS or build_firmware.ps1.
+#endif
+#if RP2350_FATFSUSB_FOREGROUND_REVISION != 6
+#error MPC-2350 requires the bundled revision 6 driver in src/FatFSUSB.
 #endif
 
 #ifndef PICO_FLASH_SIZE_BYTES
@@ -23,8 +28,8 @@
 
 static_assert(PICO_FLASH_SIZE_BYTES == 16u * 1024u * 1024u,
               "Select a 16 MB flash layout for this firmware.");
-static_assert((FS_END - FS_START) == 12u * 1024u * 1024u,
-              "Select the 16 MB (Sketch: 4 MB, FS: 12 MB) flash layout.");
+static_assert((FS_END - FS_START) == 4u * 1024u * 1024u,
+              "Select the 16MB (Sketch: 12MB, FS: 4MB) flash layout.");
 
 namespace
 {
@@ -109,6 +114,10 @@ bool flash_storage_ready()
 
 int32_t usb_storage_enable(uint32_t owner_pid)
 {
+  // Serial commands can arrive with an application focused. Never suspend
+  // the keyboard's only route to OFF, or race a pending launch into focus.
+  if (owner_pid != native_focused_pid() || native_launch_pending() || screenshot_busy())
+    return USB_STORAGE_RESULT_BUSY;
   const uint32_t status = usb_storage_status();
   if (status == USB_STORAGE_ENABLED || status == USB_STORAGE_HOST_OWNED ||
       status == USB_STORAGE_EJECTED)
@@ -147,9 +156,9 @@ int32_t usb_storage_enable(uint32_t owner_pid)
     else set_status(USB_STORAGE_ERROR);
     return USB_STORAGE_RESULT_USB;
   }
-  // Finish the control endpoint handshake before returning to the terminal.
-  // No host is also valid: ON then remains explicitly enabled and waiting.
-  FatFSUSB.waitForConfiguration(3000u);
+  // The foreground loop and GPU bus service points continue enumeration.
+  // A missing host must not hold the command loop for three seconds.
+  FatFSUSB.poll();
   return USB_STORAGE_RESULT_OK;
 }
 
@@ -164,8 +173,10 @@ int32_t usb_storage_disable(uint32_t requester_pid)
   if (requester_pid != 0u && owner != requester_pid)
     return USB_STORAGE_RESULT_NOT_OWNER;
 
+  // Keep the previous state and owner on failure. The host interface and
+  // dirty sector are still live, and a later OFF can retry the flush.
+  if (!FatFSUSB.end()) return USB_STORAGE_RESULT_USB;
   set_status(USB_STORAGE_ERROR);
-  FatFSUSB.end();
   __atomic_store_n(&storage_owner_pid, 0u, __ATOMIC_RELEASE);
   if (!FatFS.begin())
   {
@@ -194,6 +205,13 @@ uint32_t usb_storage_owner_pid()
   return __atomic_load_n(&storage_owner_pid, __ATOMIC_ACQUIRE);
 }
 
+void usb_storage_owner_exited(uint32_t pid)
+{
+  // The terminal inherits control, never ownership of the mounted FAT media.
+  if (pid && pid == usb_storage_owner_pid())
+    __atomic_store_n(&storage_owner_pid, 0u, __ATOMIC_RELEASE);
+}
+
 const char *usb_storage_status_string()
 {
   switch (usb_storage_status())
@@ -213,7 +231,7 @@ void usb_storage_poll()
 
 void usb_storage_print_diagnostics()
 {
-  echo_message("=>USB STORAGE R5: " + String(usb_storage_status_string()));
+  echo_message("=>USB STORAGE R6: " + String(usb_storage_status_string()));
   echo_message("=>USB CONNECTED=" + String(FatFSUSB.connected() ? 1 : 0) +
                " CONFIGURED=" + String(FatFSUSB.configured() ? 1 : 0));
   echo_message("=>USB RESETS=" + String(FatFSUSB.resetCount()) +

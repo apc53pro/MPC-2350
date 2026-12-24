@@ -14,6 +14,7 @@ void screenshot_request();
 // Core 0, between scheduler slices. Takes the requested capture once the GPU
 // reply stream is free (no present still waiting for its reply).
 void screenshot_poll();
+bool screenshot_busy();
 
 // The 66-byte header of a 640x480 RGB565 BMP (BI_BITFIELDS, bottom-up rows).
 static constexpr uint32_t kScreenshotWidth = 640u, kScreenshotHeight = 480u;

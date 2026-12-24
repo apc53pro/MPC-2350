@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
-"""Check that the draw SDK bins GPU-setup triangles (kind 4) exactly.
+"""Check that the draw SDK bins triangles exactly and joins fans into strips.
 
 A triangle's bounding box can cover many tiles the triangle never touches:
 a long diagonal sliver's box is the whole screen. Each such reference costs
 the GPU a reference and record fetch and the start of its setup, only to be
-rejected there. The SDK must keep a kind-4 triangle only in the tiles the
-GPU's own tile test can pass (each edge evaluated at the window corner where
-it is largest), and must never drop a tile the triangle covers.
+rejected there. The SDK must keep a triangle only in the tiles the GPU's own
+tile test can pass (each edge evaluated at the window corner where it is
+largest), and must never drop a tile the triangle covers. Two triangles of a
+fan share one strip record, binned by the outline of both.
 
-The frame draws four flat kind-4 triangles on black: a thin sliver across
-the screen, a large right triangle, a triangle reaching past the right edge
-and a tiny one inside a tile. From the frame's uploads (tile table, lists,
+The frame draws flat triangles on black: a thin sliver across the screen, a
+large right triangle, a triangle reaching past the right edge, a tiny one
+inside a tile, and a pentagon as a fan of three. From the frame's uploads (tile table, lists,
 records) the test checks:
 
-  * every kind-4 reference passes the GPU's tile test (none is wasted);
+  * every reference passes the GPU's tile test (none is wasted);
   * every tile in which a triangle covers a pixel centre references it;
   * the oracle's pixels: each triangle's colour well inside it, black well
     outside.
@@ -33,7 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_draw_sdk as base  # noqa: E402
 
 ROOT = base.ROOT
-GD_TABLE, GD_LISTS, GD_RECORDS = 0x280020, 0x281000, 0x2a0000
+GD_TABLE = 0x280020
 
 # Q4 vertices (x, y) of each triangle and its 0xBBGGRR colour. Vertices sit
 # off pixel centres (+3/16) so no edge passes exactly through a centre.
@@ -43,6 +44,9 @@ TRIANGLES = [
     (((450 * 16 + 3, 40 * 16 + 3), (900 * 16 + 3, 90 * 16 + 3), (470 * 16 + 3, 190 * 16 + 3)), 0xff0000),
     (((500 * 16 + 3, 300 * 16 + 3), (509 * 16 + 3, 302 * 16 + 3), (503 * 16 + 3, 309 * 16 + 3)), 0xffff00),
 ]
+PENTAGON = [(p * 16 + 3, q * 16 + 3) for p, q in ((200, 40), (330, 30), (400, 120), (300, 190), (190, 150))]
+TRIANGLES += [((PENTAGON[0], PENTAGON[i], PENTAGON[i + 1]), 0xff00ff) for i in (1, 2, 3)]
+RECORDS = 6  # The pentagon takes a strip and a triangle.
 
 PROGRAM_HEAD = r"""
 #include "narm.tch"
@@ -66,12 +70,14 @@ def program():
 
 
 def edges(xs, ys):
-    """(a, b, c) per edge, positive inside, for E = a*x + b*y + c in Q4."""
+    """(a, b, c) per edge of a convex outline, positive inside, for
+    E = a*x + b*y + c in Q4."""
     area = (xs[1] - xs[0]) * (ys[2] - ys[0]) - (ys[1] - ys[0]) * (xs[2] - xs[0])
     s = 1 if area > 0 else -1
     out = []
-    for i in range(3):
-        ax, ay, bx, by = xs[i], ys[i], xs[(i + 1) % 3], ys[(i + 1) % 3]
+    n = len(xs)
+    for i in range(n):
+        ax, ay, bx, by = xs[i], ys[i], xs[(i + 1) % n], ys[(i + 1) % n]
         out.append((-(by - ay) * s, (bx - ax) * s, s * ((by - ay) * ax - (bx - ax) * ay)))
     return out
 
@@ -115,28 +121,33 @@ def main():
 
     mem = {}
     for cmd, payload in capture.commands:
-        if cmd == 3:
+        if cmd in base.WRITES:
             dest = struct.unpack_from("<I", payload)[0]
             for k in range(0, len(payload) - 4, 4):
                 mem[dest + k] = struct.unpack_from("<I", payload, 4 + k)[0]
     word = lambda a: mem.get(a, 0)
     failures = []
-    refs = {}            # record address -> set of tiles
+    refs = {}            # tile-list entry -> set of tiles
     for t in range(300):
         lst, count = word(GD_TABLE + t * 8), word(GD_TABLE + t * 8 + 4)
         for k in range(count):
             rec = word(lst + 4 * k)
-            if GD_RECORDS <= rec < GD_RECORDS + 0x50000 and word(rec) & 0xff == 4:
+            if word(rec & 0x7fffff) >> 24 & 3 == 0:
                 refs.setdefault(rec, set()).add(t)
-    if len(refs) != len(TRIANGLES):
-        failures.append(f"{len(refs)} kind-4 records referenced, expected {len(TRIANGLES)}")
+    if len(refs) != RECORDS:
+        failures.append(f"{len(refs)} triangle records referenced, expected {RECORDS}")
     wasted = missing = total = 0
     for rec, tiles in refs.items():
-        v = [word(rec + 12 + 4 * i) for i in range(3)]
-        xs, ys = [p & 0xffff for p in v], [p >> 16 for p in v]
+        strip = word(rec & 0x7fffff) >> 26 & 1
+        words = rec >> 24
+        if words != 4 + strip:
+            failures.append(f"a flat triangle record has {words} words")
+        # A strip's triangles are (0, 1, 2) and (1, 2, 3): its outline is 0, 1, 3, 2.
+        v = [word((rec & 0x7fffff) + 4 + 4 * i) for i in ((0, 1, 3, 2) if strip else range(3))]
+        xs, ys = [p & 0x3fff for p in v], [p >> 16 & 0x3fff for p in v]
         es = edges(xs, ys)
-        lr, tb = word(rec + 36), word(rec + 40)
-        left, right, top, bottom = lr & 0xffff, lr >> 16, tb & 0xffff, tb >> 16
+        left, right = max(0, min(xs) + 7 >> 4), min(640, max(xs) + 8 >> 4)
+        top, bottom = max(0, min(ys) + 7 >> 4), min(480, max(ys) + 8 >> 4)
         for t in range(300):
             tx, ty = t % 20, t // 20
             x0, x1 = max(left, tx * 32), min(right, tx * 32 + 32)
@@ -149,7 +160,7 @@ def main():
             elif nonempty and coverage(es, x0, y0, x1, y1).any():
                 missing += 1
     if wasted:
-        failures.append(f"{wasted} of {total} kind-4 references fail the GPU's tile test (wasted)")
+        failures.append(f"{wasted} of {total} references fail the GPU's tile test (wasted)")
     if missing:
         failures.append(f"{missing} tiles covered by a triangle have no reference to it (lost pixels)")
 
@@ -184,7 +195,7 @@ def main():
     if failures:
         print("FAIL: " + "; ".join(failures))
         sys.exit(1)
-    print(f"PASS draw SDK binning: {total} kind-4 references, none wasted, no covered tile missed; "
+    print(f"PASS draw SDK binning: {total} references, none wasted, no covered tile missed; "
           f"{int(decided.sum())} pixels match")
 
 

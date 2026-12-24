@@ -28,6 +28,7 @@ uint32_t last_compact[NARM_COMPACT_WORDS] = {};
 bool last_compact_valid = false;
 bool initialized = false;
 volatile bool watchdog_armed = false;
+bool fault_trace_enabled = false;
 exception_handler_t previous_fault_handler = nullptr;
 uint32_t active_phase = 0u;
 uint32_t active_pid = 0u;
@@ -203,10 +204,21 @@ void native_fault_begin()
 void native_fault_trace_enable(bool enabled)
 {
   native_fault_begin();
-  if (enabled && !watchdog_armed)
+  if (fault_trace_enabled == enabled) return;
+  fault_trace_enabled = enabled;
+  if (enabled)
   {
     previous_fault_handler = narm_arch_chained_hardfault;
     narm_arch_chained_hardfault = narm_fault_vector;
+  }
+  else narm_arch_chained_hardfault = previous_fault_handler;
+}
+
+void native_stall_watchdog_enable(bool enabled)
+{
+  native_fault_begin();
+  if (enabled && !watchdog_armed)
+  {
     watchdog_hw->scratch[0] = 0u;
     watchdog_hw->scratch[1] = 0u;
     store_stall_context();
@@ -219,7 +231,6 @@ void native_fault_trace_enable(bool enabled)
   {
     watchdog_disable();
     watchdog_armed = false;
-    narm_arch_chained_hardfault = previous_fault_handler;
     watchdog_hw->scratch[0] = 0u;
     Serial.println("NARM FAULT-R7: stall watchdog OFF");
   }
@@ -339,6 +350,7 @@ void __attribute__((noreturn)) __no_inline_not_in_flash_func(capture_test_trap)(
 void native_fault_selftest()
 {
   native_fault_trace_enable(true);
+  native_stall_watchdog_enable(true);
   native_fault_checkpoint(NARM_PHASE_CAPTURE_TEST);
   native_fault_process(0u);
   Serial.println("NARM CAPTURE TEST: intentional reboot; read NARM DIAG after reconnecting");

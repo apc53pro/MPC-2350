@@ -7,6 +7,7 @@
 #include <deque>
 
 struct Bus {
+  uint32_t epoch = 1;
   uint32_t now = 0, completed = 0, front = 0;
   uint32_t sequence = 0, present_sequence = 0, target = 0, token = 0;
   unsigned packets = 0;
@@ -29,23 +30,23 @@ struct Bus {
   void reply(uint16_t response_opcode, uint32_t response_sequence, uint32_t response_token) {
     uint8_t bytes[28 + 64] = {};
     store(bytes, 0x5550474e);
-    bytes[5] = 3;
+    bytes[5] = 4;
     bytes[6] = uint8_t(response_opcode);
     bytes[7] = 0x80;
     const unsigned extra = response_opcode == 1 ? 64 : 0;
     store(bytes + 8, 12 + extra);
     store(bytes + 12, response_sequence);
-    store(bytes + 16, 1); // Epoch.
+    store(bytes + 16, epoch);
     store(bytes + 24, response_token);
     if (extra) {
       uint8_t *caps = bytes + 28;
-      caps[1] = 3;
+      caps[1] = 4;
       caps[2] = 8;
       caps[3] = 32;
       store(caps + 4, 0x800000);
       store(caps + 8, 0x258000);
       store(caps + 12, 1024);
-      store(caps + 16, 320);
+      store(caps + 16, 100);
       store(caps + 52, 640);
       store(caps + 56, 480);
     }
@@ -91,10 +92,10 @@ struct Bus {
     }
     *value = 0;
     if (address == 1) *value = replies.empty() ? 1 : 0x11;
-    if (address == 2) *value = 1;
+    if (address == 2) *value = uint8_t(epoch);
     if (address >= 6 && address <= 9) *value = uint8_t(completed >> ((address - 6) * 8));
     if (address == 14) *value = uint8_t(front);
-    constexpr uint8_t fingerprint[] = {0, 3, 8, 32};
+    constexpr uint8_t fingerprint[] = {0, 4, 8, 32};
     if (address >= 64 && address <= 67) *value = fingerprint[address - 64];
     return true;
   }
@@ -115,7 +116,66 @@ struct Bus {
   }
 };
 
+void test_cooperative_client() {
+  Bus bus;
+  NanoGpu client;
+  client.set_cooperative();
+  assert(client.begin(bus.transport(), font));
+  assert(client.busy() && !client.ready() && bus.packets == 0);
+  unsigned polls = 0;
+  while (client.busy()) {
+    const unsigned before = bus.packets;
+    client.poll();
+    assert(bus.packets - before <= 5 && ++polls < 200);
+  }
+  assert(client.ready() && polls >= 32 && bus.packets == 130);
+  uint8_t capabilities[64] = {};
+  assert(client.get_caps(capabilities) && client.busy() && !capabilities[1]);
+  client.poll();
+  assert(!client.busy() && capabilities[1] == 4);
+
+  char grid[40][60];
+  memset(grid, ' ', sizeof(grid));
+  assert(client.terminal_present(grid, 0));
+  for (unsigned n = 0; !bus.present_pending; ++n) {
+    const unsigned before = bus.packets;
+    assert(n < 100 && client.busy());
+    client.poll();
+    assert(bus.packets - before <= 32);
+  }
+  const unsigned packets = bus.packets;
+  for (unsigned i = 0; i < 20; ++i) {
+    client.poll();
+    assert(client.busy() && !client.presents() && bus.packets == packets);
+  }
+  bus.allow_swap = true;
+  client.poll();
+  assert(!client.busy() && client.presents() == 1);
+  assert(client.terminal_present(grid, 0) && !client.busy() && bus.packets == packets);
+  assert(client.resume_after_abort());
+  client.poll();
+  assert(client.busy() && !client.ready());
+  ++bus.epoch;
+  client.poll();
+  assert(!client.busy() && client.ready() && bus.packets == packets);
+  bus.allow_swap = false;
+  assert(client.present_begin(client.back_target(), 123));
+  assert(client.frame_ready() == NanoGpu::FrameBusy && client.present_overlapped());
+  bus.allow_swap = true;
+  assert(client.frame_ready() == NanoGpu::FrameReady);
+  bus.now = UINT32_MAX - 50;
+  assert(client.fence(123));
+  bus.replies.clear();
+  client.poll();
+  assert(client.busy());
+  bus.now += NanoGpu::kReplyDeadlineMs + 1;
+  client.poll();
+  assert(!client.busy() && !client.ready() && !strcmp(client.error(), "reply wait timeout"));
+  puts("PASS cooperative GPU startup, bounded terminal batches, delayed swap, abort and timeout");
+}
+
 int main() {
+  test_cooperative_client();
   for (bool overlapped : {false, true}) {
     Bus bus;
     NanoGpu client;

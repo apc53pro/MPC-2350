@@ -32,7 +32,11 @@ void ps2_pio_get_diagnostics(Ps2PioDiagnostics &out);
 // Sends one host command, including its wire-level ACK. Interrupts remain
 // enabled while waiting, and all waits share a 20 ms deadline. The separate
 // protocol ACK byte (FA) is received normally through the callback.
-bool ps2_pio_send_byte(Ps2Port port, uint8_t byte);
+enum class Ps2TxResult : uint8_t {
+  Ok, Unavailable, ClockHeldLow, NoDeviceClock, ClockStopped, NoAck,
+  AckClockHeldLow, AckDataHeldLow
+};
+Ps2TxResult ps2_pio_send_byte(Ps2Port port, uint8_t byte);
 
 // Core-1 hooks around a flash operation that will park the CPU with IRQs off.
 // Pause must run before parking; resume must run after flash is readable again.
