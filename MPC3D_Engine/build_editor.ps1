@@ -8,7 +8,10 @@
 param([switch]$Debug)
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
-$imgui = (Resolve-Path (Join-Path $root '..\vendor-libraries\imgui')).Path
+$imgui = '..\vendor-libraries\imgui', '..\..\vendor-libraries\imgui' | ForEach-Object { Join-Path $root $_ } |
+    Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if (-not $imgui) { throw 'Dear ImGui not found in ..\vendor-libraries\imgui' }
+$imgui = (Resolve-Path -LiteralPath $imgui).Path
 
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath

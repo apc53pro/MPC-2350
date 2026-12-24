@@ -43,6 +43,8 @@ COMPILER = ROOT / "Compiler_For_NARM" / "narmcc.exe"
 sys.path.insert(0, str(ROOT / "Compiler_For_NARM" / "tools"))
 import narm_image  # noqa: E402
 DEFAULT_GPU = ROOT.parent / "Tang_Nano_20K_GPU" / "Nano-20K-GPU"
+if not DEFAULT_GPU.is_dir():
+    DEFAULT_GPU = ROOT.parents[1] / "Tang_Nano_20K_GPU" / "Nano-20K-GPU"
 sys.path.insert(0, str(FIRMWARE / "build/mmbasic-gpu/python"))
 sys.path.insert(0, str(FIRMWARE / "programs/mc10_narm/tests"))
 
