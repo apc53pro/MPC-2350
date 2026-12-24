@@ -1,0 +1,573 @@
+#ifndef CS_WEAPON_TCH
+#define CS_WEAPON_TCH
+
+// Included by cs_human.tch. The hands, breech and muzzle form a braced
+// linkage. Only the pose targets follow the mouse. Rendering and shots both
+// use the constrained positions, including after contact or a fall.
+#define CS_PISTOL 1
+#define CS_CARBINE 2
+#define CS_PISTOL_MAG 3
+#define CS_CARBINE_MAG 4
+#define CS_CASE 5
+#define CS_PISTOL_MAG_B 6
+#define CS_CARBINE_MAG_B 7
+#define CS_ITEMS 7
+#define CS_BELT_SLOTS 5
+#define CS_GRIP_DROP 0.092f
+#define CS_SHOT_RANGE 180.0f
+#define CS_HIT_NONE -3
+#define CS_HIT_GROUND -2
+#define CS_HIT_WALL -1
+
+// Each item ID identifies one object, regardless of its slot, hand or
+// position in the world. Either hand can operate a gun. With two guns
+// the right hand has the trigger and swapping hands selects the other.
+int csMainItem, csOffItem, csOffBase, csGripCount;
+int csWeapon, csGunLeft, csGunBase = CS_BREECH, csSupportItem;
+int csPalmJoint; // wrist sliding along the fore-end, zero if unsupported
+float csHeldMass, csBarrel, csForeGrip;
+float csPalmSide, csPalmDrop, csPalmRadius, csGripMin, csGripMax;
+float csItemMass[CS_ITEMS+1] = {0.0f,0.90f,2.95f,0.35f,0.65f,4.5f,0.35f,0.65f};
+float csItemLength[CS_ITEMS+1] = {0.0f,0.184f,0.656f,0.085f,0.11f,0.28f,0.085f,0.11f};
+// Only magazines own ammunition. A gun owns either a magazine ID or 0.
+int csInserted[3] = {0,CS_PISTOL_MAG_B,CS_CARBINE_MAG_B};
+int csMagazine[CS_ITEMS+1] = {0,0,0,12,24,0,12,24};
+int csThrowItem;
+float csThrowTime;
+int csAimHeld, csFireHeld, csFireQueued, csFireBlocked;
+float csAim, csCooldown, csReload, csDrawTime, csReloadHint;
+float csAimRate, csSlide, csSlideRate;
+int csShots, csShotHit;
+float csShotAge, csShotFrom[3], csShotTo[3];
+
+int cs_is_gun(int id) { return id == CS_PISTOL || id == CS_CARBINE; }
+int cs_mag_for(int id) {
+    if (id == CS_PISTOL_MAG || id == CS_PISTOL_MAG_B) return CS_PISTOL;
+    if (id == CS_CARBINE_MAG || id == CS_CARBINE_MAG_B) return CS_CARBINE;
+    return 0;
+}
+int cs_rounds(int id) { return csMagazine[cs_is_gun(id) ? csInserted[id] : id]; }
+float cs_item_mass(int id) {
+    return csItemMass[id] + (cs_is_gun(id) ? csItemMass[csInserted[id]] : 0.0f);
+}
+float cs_reload_duration() { return csWeapon == CS_PISTOL ? 0.35f : 0.48f; }
+void cs_finish_mag();
+
+// Require a fresh trigger press after focus changes, switching weapons,
+// leaving a car, getting up, or reloading.
+void cs_weapon_cancel() {
+    csAimHeld = 0; csFireHeld = 0; csFireQueued = 0; csFireBlocked = 1;
+    csThrowItem = 0; csThrowTime = 0.0f;
+}
+
+void cs_grip_link(int a, int b, float length) {
+    int i = CS_LINKS + csGripCount++;
+    csEnds[2*i] = (unsigned char)a;
+    csEnds[2*i+1] = (unsigned char)b;
+    csLengths[i] = length;
+}
+
+// The case hangs below its handle. A gun's bore sits above the palm.
+float cs_handle_height(int id) {
+    if (cs_mag_for(id)) return 0.116f;
+    return id == CS_CASE ? -0.145f : CS_GRIP_DROP;
+}
+
+void cs_item_grip(int id, int hand, int base) {
+    float length = csItemLength[id], h = cs_handle_height(id);
+    float mass = cs_item_mass(id);
+    csHeldMass += mass;
+    csBodyCount += 2;
+    // Approximate the inertia of a 1.02 kg distributed front assembly
+    // about the receiver (I = mL^2/3). The magazine sits at the receiver.
+    float tipMass = id == CS_CARBINE ? 0.34f : mass*0.38f;
+    csBody[base].mass = mass-tipMass;
+    csBody[base+1].mass = tipMass;
+    csBody[base].radius = id == CS_CASE ? 0.106f : 0.045f;
+    csBody[base+1].radius = id == CS_CASE ? 0.106f : 0.033f;
+    cs_grip_link(hand,base,cs_absf(h));
+    cs_grip_link(hand,base+1,sqrtf(h*h + length*length));
+    cs_grip_link(base,base+1,length);
+}
+
+// The support hand wraps around the fore-end. Resolve its radial contact
+// at the nearest point along the barrel, allowing the rifle to slide in
+// the palm as it recoils. Distribute the reaction at that contact using
+// the inverse masses and the two endpoint weights of the contact point.
+CS_HOT void cs_fore_end(struct CsJoint *body) {
+    struct CsJoint *a = &body[csGunBase], *b = &body[csGunBase+1];
+    struct CsJoint *h = &body[csPalmJoint];
+    float axis[3], delta[3];
+    for (int d = 0; d < 3; ++d) {
+        axis[d] = b->p[d]-a->p[d];
+        delta[d] = h->p[d]-a->p[d];
+    }
+    float span = cs_dot3(axis,axis);
+    if (span < 0.000001f) return;
+    float t = cs_clampf(cs_dot3(axis,delta)/span,csGripMin,csGripMax);
+    float s = 1.0f-t;
+    for (int d = 0; d < 3; ++d) delta[d] -= axis[d]*t;
+    float distance = sqrtf(cs_dot3(delta,delta));
+    if (distance < 0.00001f) return;
+    float wa = s/a->mass, wb = t/b->mass, wh = 1.0f/h->mass;
+    float correction = (1.0f-csPalmRadius/distance)/(s*wa+t*wb+wh);
+    if (csDrawTime > 0.0f) correction *= cs_clampf(1.0f-csDrawTime*10.0f,0.0f,1.0f);
+    for (int d = 0; d < 3; ++d) {
+        float change = correction*delta[d];
+        a->p[d] += wa*change;
+        b->p[d] += wb*change;
+        h->p[d] -= wh*change;
+    }
+}
+
+void cs_weapon_reset() {
+    cs_weapon_cancel();
+    csAim = 0.0f; csReload = 0.0f; csCooldown = 0.0f; csDrawTime = 0.0f; csReloadHint = 0.0f;
+    csAimRate = 0.0f; csSlide = 0.0f; csSlideRate = 0.0f;
+    csShotAge = 1.0f; csShotHit = CS_HIT_NONE;
+    csGunLeft = !cs_is_gun(csMainItem) && cs_is_gun(csOffItem);
+    csWeapon = csGunLeft ? csOffItem : cs_is_gun(csMainItem) ? csMainItem : 0;
+    csSupportItem = csGunLeft ? csMainItem : csOffItem;
+    csPalmJoint = csWeapon && !csSupportItem ? CS_HAND+csGunLeft : 0;
+    csBodyCount = CS_JOINTS; csHeldMass = 0.0f; csGripCount = 0;
+    csBarrel = csItemLength[csWeapon];
+    // The support palm cups the pistol grip. The rifle is supported
+    // further forward, under the handguard.
+    csForeGrip = csWeapon == CS_CARBINE ? 0.217f : 0.055f;
+    csPalmSide = csWeapon == CS_CARBINE ? 0.045f : 0.072f;
+    csPalmDrop = csWeapon == CS_CARBINE ? 0.088f : 0.112f;
+    if (csPalmJoint) {
+        csPalmRadius = sqrtf(csPalmDrop*csPalmDrop+csPalmSide*csPalmSide);
+        csGripMin = csWeapon == CS_CARBINE ? 0.18f/csBarrel : 0.0f;
+        csGripMax = (csWeapon == CS_CARBINE ? 0.45f : 0.095f)/csBarrel;
+    }
+    csLengths[CS_PALM_LINK] = csWeapon == CS_PISTOL && !csSupportItem ? 0.092f : 0.155f;
+    if (csMainItem) cs_item_grip(csMainItem,CS_HAND+1,CS_BREECH);
+    csOffBase = csBodyCount;
+    csGunBase = csGunLeft ? csOffBase : CS_BREECH;
+    if (csOffItem) cs_item_grip(csOffItem,CS_HAND,csOffBase);
+}
+
+// Move the support hand from the fore-end to the magazine well. Both
+// distances are updated together so the barrel stays a rigid link.
+void cs_reach_mag() {
+    int rifle = csWeapon == CS_CARBINE;
+    float t = cs_clampf((1.0f-csReload/cs_reload_duration())*1.6f,0.0f,1.0f);
+    csForeGrip = rifle ? 0.217f-0.115f*t : 0.055f-0.069f*t;
+    csPalmDrop = rifle ? 0.088f+0.119f*t : 0.112f+0.084f*t;
+    csPalmSide = (rifle ? 0.045f : 0.072f)*(1.0f-0.68f*t);
+    float h2 = csPalmDrop*csPalmDrop + csPalmSide*csPalmSide;
+    float end = csBarrel-csForeGrip;
+    // At the start of extraction replace the sliding contact with two
+    // distances to locate the wrist along the gun as well as below it.
+    float rear = sqrtf(h2 + csForeGrip*csForeGrip), front = sqrtf(h2 + end*end);
+    if (csPalmJoint) {
+        cs_grip_link(csPalmJoint,csGunBase,rear);
+        cs_grip_link(csPalmJoint,csGunBase+1,front);
+        csPalmJoint = 0;
+    } else {
+        csLengths[CS_LINKS+csGripCount-2] = rear;
+        csLengths[CS_LINKS+csGripCount-1] = front;
+    }
+}
+
+// The elbow bends down and out, perpendicular to the shoulder-hand line.
+// The actual joints remain free to deviate from this two-link target.
+CS_HOT void cs_weapon_elbow(int k) {
+    float *s = &csBody[CS_SHOULDER+k].goal[0], *h = &csBody[CS_HAND+k].goal[0];
+    float side = k ? 0.5f : -0.5f;
+    float bend[3], arm[3];
+    bend[0] = csHumanFz*side; bend[1] = -1.0f; bend[2] = -csHumanFx*side;
+    for (int d = 0; d < 3; ++d) arm[d] = h[d]-s[d];
+    float span2 = cs_maxf(0.01f,cs_dot3(arm,arm));
+    float t = 0.5f + (0.315f*0.315f - 0.35f*0.35f)*0.5f/span2;
+    float along = cs_dot3(arm,bend)/span2;
+    for (int d = 0; d < 3; ++d) bend[d] -= arm[d]*along;
+    float r = sqrtf(cs_maxf(0.0f,0.315f*0.315f - t*t*span2)/cs_maxf(0.001f,cs_dot3(bend,bend)));
+    for (int d = 0; d < 3; ++d) csBody[CS_ELBOW+k].goal[d] = s[d] + arm[d]*t + bend[d]*r;
+}
+
+// Keep a lowered grip in front of the jacket. Project a penetrating
+// wrist target onto the chest plane, tilted with the simulated stance.
+// This is a reach limit. The hand still moves through the joint solver.
+void cs_clear_grip(float *goal, float dropY, float dropZ) {
+    const float *chest = &csBody[CS_CHEST].goal[0];
+    const float *head = &csBody[CS_HEAD].goal[0];
+    float nz = (chest[1]-csBody[CS_PELVIS].goal[1])/0.51f;
+    float ny = -(chest[0]*csHumanFx+chest[2]*csHumanFz)/0.51f;
+    float z = (head[0]+goal[0]-chest[0])*csHumanFx + (head[2]+goal[2]-chest[2])*csHumanFz - dropZ;
+    float y = head[1]+goal[1]-chest[1]-dropY;
+    float depth = 0.133f+csJointRadius[CS_HAND] - (z*nz+y*ny);
+    if (depth <= 0.0f) return;
+    goal[0] += csHumanFx*nz*depth;
+    goal[1] += ny*depth;
+    goal[2] += csHumanFz*nz*depth;
+}
+
+CS_HOT void cs_weapon_pose() {
+    int rifle = csWeapon == CS_CARBINE;
+    int k = 1-csGunLeft, base = csGunBase;
+    float sign = k ? 1.0f : -1.0f;
+    float hip = 1.0f - csAim;
+    float sp = cs_sin_slow(csHumanPitch), cp = cs_sin_slow(1.5707963f - cs_absf(csHumanPitch));
+    float side = 0.009f + hip*(rifle ? 0.153f : 0.150f);
+    // Reach is measured from the head joint along the body's aim axis.
+    // The extended pistol grip sits farther out than the rifle grip.
+    float down = (rifle ? 0.0645f : 0.0265f) + hip*(rifle ? 0.096f : 0.081f);
+    float reach = rifle ? 0.36f-hip*0.045f : 0.45f-hip*0.026f;
+    // Pull the grip in as the arms lift overhead. Otherwise the support
+    // arm reaches full extension and pulls the muzzle sideways.
+    if (!csSupportItem) reach -= 0.17f*cs_maxf(0.0f,-sp);
+    // Converge slightly from the hip. The sights are parallel to the view
+    // when shouldered. Lift the receiver to meet the spare during a reload.
+    float tilt = 0.022f*hip + (rifle ? 0.002f : 0.009f)*csAim;
+    float yaw = -0.02f*hip + (rifle ? 0.001f : 0.010f)*csAim;
+    if (csReload > 0.0f) {
+        if (!csSupportItem) cs_reach_mag();
+        side = 0.103f; down = 0.08f; reach = rifle ? 0.37f : 0.415f;
+        tilt = 0.14f; yaw = 0.18f;
+    }
+    yaw *= sign;
+    float inv = 1.0f/sqrtf(1.0f + tilt*tilt + yaw*yaw);
+    float forward = (cp + sp*tilt)*inv;
+    float bore[3], up[3];
+    bore[0] = csHumanFx*forward + csHumanFz*yaw*inv;
+    bore[1] = (cp*tilt - sp)*inv;
+    bore[2] = csHumanFz*forward - csHumanFx*yaw*inv;
+    float vertical = 1.0f/sqrtf(1.0f+tilt*tilt);
+    up[0] = csHumanFx*(sp-cp*tilt)*vertical;
+    up[1] = (cp+sp*tilt)*vertical;
+    up[2] = csHumanFz*(sp-cp*tilt)*vertical;
+    cs_human_goal(base,sign*side,-sp*reach-cp*down,cp*reach-sp*down);
+    if (sp > 0.0f)
+        cs_clear_grip(&csBody[base].goal[0],up[1]*CS_GRIP_DROP,(sp-cp*tilt)*vertical*CS_GRIP_DROP);
+    for (int d = 0; d < 3; ++d) {
+        float b = csBody[CS_HEAD].goal[d] + csBody[base].goal[d];
+        float right = d == 0 ? csHumanFz : d == 1 ? 0.0f : -csHumanFx;
+        float front = d == 0 ? csHumanFx : d == 1 ? 0.0f : csHumanFz;
+        csBody[CS_SHOULDER+csGunLeft].goal[d] += front*0.045f + sign*right*0.005f;
+        csBody[CS_SHOULDER+k].goal[d] -= front*0.045f + sign*right*0.005f;
+        csBody[base].goal[d] = b;
+        csBody[base+1].goal[d] = b + bore[d]*csBarrel;
+        csBody[CS_HAND+k].goal[d] = b - up[d]*CS_GRIP_DROP;
+        csBody[CS_HAND+csGunLeft].goal[d] = b - up[d]*csPalmDrop + bore[d]*csForeGrip - sign*right*csPalmSide;
+    }
+    if (!csSupportItem) cs_weapon_elbow(csGunLeft);
+    cs_weapon_elbow(k);
+}
+
+// Inactive items ride lower and to the outside, clear of the sight line.
+CS_HOT void cs_item_pose(int id, int k, int base) {
+    float sign = k ? 1.0f : -1.0f;
+    int mag = cs_mag_for(id);
+    float side = (mag ? 0.185f : 0.206f)*sign;
+    float sp = cs_sin_slow(csHumanPitch), cp = cs_sin_slow(1.5707963f - cs_absf(csHumanPitch));
+    // Hold a spare upright near the receiver. Its feed lips and body
+    // should stay in view above the belt, on either side of the gun.
+    float down = mag ? 0.134f : id == CS_CASE ? 0.088f : 0.24f;
+    float reach = mag ? 0.49f : 0.41f;
+    float turn = mag ? 0.81f : 0.0f;
+    if (csReload > 0.0f && k == csGunLeft) {
+        // The magazine stays in the hand until the insertion completes.
+        float t = 1.0f - csReload/cs_reload_duration();
+        float insert = cs_clampf(t*1.35f,0.0f,1.0f);
+        turn *= 1.0f-insert;
+        side = sign*(0.185f - 0.279f*insert);
+        down = 0.134f + 0.074f*insert;
+        reach = 0.49f - (csWeapon == CS_PISTOL ? 0.12f : 0.036f)*insert;
+    }
+    float height = cs_handle_height(id);
+    float forward = sqrtf(1.0f-turn*turn);
+    cs_human_goal(CS_HAND+k,side,-sp*reach-cp*down,cp*reach-sp*down);
+    if (sp > 0.0f) cs_clear_grip(&csBody[CS_HAND+k].goal[0],0.0f,0.0f);
+    for (int d = 0; d < 3; ++d) csBody[CS_HAND+k].goal[d] += csBody[CS_HEAD].goal[d];
+    for (int i = 0; i < 2; ++i) {
+        // Roll the spare inward to expose its side and straighten it
+        // as it approaches the magazine well.
+        float tail = i ? csItemLength[id] : 0.0f;
+        float z = tail*forward;
+        cs_human_goal(base+i,-sign*tail*turn,-sp*z+cp*height,cp*z+sp*height);
+        for (int d = 0; d < 3; ++d) csBody[base+i].goal[d] += csBody[CS_HAND+k].goal[d];
+    }
+    cs_weapon_elbow(k);
+}
+
+void cs_item_seed(int id, int k, int base) {
+    float sp = cs_sin_slow(csHumanPitch), cp = cs_sin_slow(1.5707963f - cs_absf(csHumanPitch));
+    struct CsJoint *hand = &csBody[CS_HAND+k];
+    float height = cs_handle_height(id);
+    for (int i = base; i <= base+1; ++i) {
+        struct CsJoint *j = &csBody[i];
+        float length = i == base ? 0.0f : csItemLength[id];
+        float front = sp*height + cp*length;
+        j->p[0] = hand->p[0] + csHumanFx*front;
+        j->p[1] = hand->p[1] + cp*height - sp*length;
+        j->p[2] = hand->p[2] + csHumanFz*front;
+        for (int d = 0; d < 3; ++d) { j->old[d] = j->p[d]; j->v[d] = hand->v[d]; }
+    }
+}
+
+void cs_weapon_input(int aim, int fire, int reload) {
+    if (csLimp || csGetUp > 0.0f) { cs_weapon_cancel(); return; }
+    if (!csWeapon) return;
+    if (reload && csReload <= 0.0f && !csThrowItem) {
+        if (csInserted[csWeapon] ? !csSupportItem : cs_mag_for(csSupportItem) == csWeapon)
+            csReload = cs_reload_duration();
+        else csReloadHint = 1.6f;
+    }
+    if (csReload > 0.0f || csDrawTime > 0.0f || csThrowItem) {
+        csAimHeld = 0; csFireHeld = 0; csFireQueued = 0; csFireBlocked = fire;
+        return;
+    }
+    csAimHeld = aim;
+    if (fire && !cs_rounds(csWeapon)) csReloadHint = 1.6f;
+    if (!fire) csFireBlocked = 0;
+    if (csFireBlocked) return;
+    if (fire && !csFireHeld && csCooldown < 0.065f) csFireQueued = 1;
+    csFireHeld = fire;
+}
+
+// Right, up and forward in world space. Derive roll from the physical
+// grip. The fallback also covers the first few steps of drawing a weapon.
+CS_HOT void cs_item_axes(int id, const float *a, const float *b, const float *grip,
+                  float *right, float *up, float *forward) {
+    for (int d = 0; d < 3; ++d) {
+        forward[d] = b[d] - a[d];
+        up[d] = id == CS_CASE ? grip[d]-a[d] : a[d]-grip[d];
+    }
+    float len = sqrtf(cs_dot3(forward,forward));
+    if (len > 0.001f) for (int d = 0; d < 3; ++d) forward[d] /= len;
+    else { forward[0] = csHumanFx; forward[1] = 0.0f; forward[2] = csHumanFz; }
+    cs_cross3(right,up,forward);
+    if (cs_dot3(right,right) < 0.000001f) {
+        up[0] = 0.0f; up[1] = 0.0f; up[2] = 0.0f;
+        up[cs_absf(forward[1]) > 0.9f ? 2 : 1] = 1.0f;
+        cs_cross3(right,up,forward);
+    }
+    len = sqrtf(cs_dot3(right,right));
+    for (int d = 0; d < 3; ++d) right[d] /= len;
+    cs_cross3(up,forward,right);
+}
+
+// Clip the ray against the three slabs of an oriented car or wall.
+CS_HOT float cs_shot_box(const float *p, const float *v, const struct CsObstacle *o, float limit) {
+    float a = 0.0f, b = limit, delta[3];
+    for (int d = 0; d < 3; ++d) delta[d] = p[d] - o->centre[d];
+    const float *r = o->rot;
+    for (int d = 0; d < 3; ++d) {
+        float x = delta[0]*r[d] + delta[1]*r[3+d] + delta[2]*r[6+d];
+        float s = v[0]*r[d] + v[1]*r[3+d] + v[2]*r[6+d];
+        float h = o->half[d];
+        if (cs_absf(s) < 0.000001f) {
+            if (cs_absf(x) > h) return limit;
+        } else {
+            float mid = -x/s, span = h/cs_absf(s);
+            a = cs_maxf(a,mid-span); b = cs_minf(b,mid+span);
+            if (a > b) return limit;
+        }
+    }
+    return a;
+}
+
+// Only visit the blocks spanned by the ray. Also used to keep external
+// cameras on the same side of the architecture as their subject.
+int csRayWall;
+float cs_city_ray(const float *p, const float *v, float length) {
+    csRayWall=-1;
+    // A long diagonal ray's bounding box can span most of downtown.
+    // Query short spans in order and stop once we reach the nearest hit.
+    // Intersections still use the original ray, including at a span seam.
+    for (float start=0; start<length; start+=24) {
+        float stop=cs_minf(length,start+24);
+        float mid=(start+stop)*0.5f, half=(stop-start)*0.5f;
+        float y=p[1]+v[1]*mid, ry=cs_absf(v[1])*half+0.0001f;
+        int count=cs_city_query(p[0]+v[0]*mid,p[2]+v[2]*mid,
+                                cs_absf(v[0])*half+0.0001f,cs_absf(v[2])*half+0.0001f,y-ry,y+ry);
+        for (int i=0; i<count; ++i) {
+            struct CsObstacle o;
+            cs_human_obstacle(&o,CS_CARS+csCityNear[i]);
+            float t=cs_shot_box(p,v,&o,length);
+            if (t<length) { length=t; csRayWall=csCityNear[i]; }
+        }
+    }
+    return length;
+}
+
+// A valley triangle ends on an X, Z or X-Z grid line. Height along a
+// ray is linear between those events, so a single interpolation is exact.
+float cs_valley_ray(const float *p, const float *v, float limit) {
+    // The whole segment lies on the flat plain. cs_shot_ground has
+    // already shortened a downward ray to its intersection with y=0.
+    if (p[1]>0 && cs_absf(p[0])<=CS_PLAIN && cs_absf(p[2])<=CS_PLAIN &&
+        cs_absf(p[0]+v[0]*limit)<=CS_PLAIN && cs_absf(p[2]+v[2]*limit)<=CS_PLAIN)
+        return limit;
+    float next[3], step[3], normal[3];
+    for (int i=0; i<3; ++i) {
+        float x = i==1 ? p[0]-p[2] : p[i], dx = i==1 ? v[0]-v[2] : v[i];
+        if (cs_absf(dx)<0.000001f) { next[i]=1e9f; step[i]=1e9f; continue; }
+        if (dx<0) { dx=-dx; x=-x; }
+        next[i]=((cs_floor(x/CS_VALLEY_STEP)+1)*CS_VALLEY_STEP-x)/dx;
+        step[i]=CS_VALLEY_STEP/dx;
+    }
+    float start=0, h=p[1]-cs_ground(p[0],p[2],normal);
+    if (h<=0) return 0;
+    while (start<limit) {
+        float t=cs_minf(limit,cs_minf(next[0],cs_minf(next[1],next[2])));
+        float y=p[1]+v[1]*t-cs_ground(p[0]+v[0]*t,p[2]+v[2]*t,normal);
+        if (y<=0) return start+(t-start)*h/(h-y);
+        for (int i=0; i<3; ++i) if (next[i]<=t) next[i]+=step[i];
+        start=t; h=y;
+    }
+    return limit;
+}
+
+// Test full-detail terrain triangles only in patches crossed by the shot.
+float cs_shot_ground(const float *p, const float *v, float limit) {
+    if (v[1] < -0.000001f) limit = cs_minf(limit,-p[1]/v[1]);
+    if (csCity) return cs_valley_ray(p,v,limit);
+    for (int i = 0; i < csPatchCount; ++i) {
+        float delta[3];
+        const float *sphere = &csPatchSphere[4*i];
+        for (int d = 0; d < 3; ++d) delta[d] = sphere[d] - p[d];
+        float along = cs_clampf(cs_dot3(delta,v),0.0f,limit);
+        for (int d = 0; d < 3; ++d) delta[d] -= v[d]*along;
+        if (cs_dot3(delta,delta) > sphere[3]*sphere[3]) continue;
+        int start = csPatchT0[i*CS_LODS], end = start + csPatchTn[i*CS_LODS];
+        for (int t = start; t < end; ++t) {
+            const float *plane = &csTPlane[t*4];
+            float speed = cs_dot3(plane,v);
+            if (speed >= -0.000001f) continue;
+            float distance = (plane[3] - cs_dot3(plane,p))/speed;
+            if (distance < 0.0f || distance >= limit) continue;
+            // Both triangles run counterclockwise in the x/z grid.
+            float x = p[0]+v[0]*distance, z = p[2]+v[2]*distance;
+            int inside = 1;
+            for (int k = 0; k < 3; ++k) {
+                const float *a = &csTV[csTTri[t*3+k]*3], *b = &csTV[csTTri[t*3+(k+1)%3]*3];
+                if ((x-a[0])*(b[2]-a[2]) > (z-a[2])*(b[0]-a[0])+0.00001f) inside = 0;
+            }
+            if (inside) limit = distance;
+        }
+    }
+    return limit;
+}
+
+CS_HOT int cs_trace_shot(const float *p, const float *v, float *end, int *joint) {
+    float distance = CS_SHOT_RANGE;
+    int hit = CS_HIT_NONE;
+    int count = csCity ? CS_CARS : CS_CARS + csWallCount;
+    for (int i = 0; i < count; ++i) {
+        struct CsObstacle o;
+        cs_human_obstacle(&o,i);
+        float t = cs_shot_box(p,v,&o,distance);
+        if (t < distance) { distance = t; hit = i < CS_CARS ? i : CS_HIT_WALL; }
+    }
+    float floorHit = cs_shot_ground(p,v,distance);
+    if (floorHit < distance) { distance = floorHit; hit = CS_HIT_GROUND; }
+    if (csCity) {
+        float t = cs_city_ray(p,v,distance);
+        if (t < distance) { distance = t; hit = CS_HIT_WALL; }
+    }
+    distance = cs_npc_ray(p,v,distance,&hit,joint);
+    for (int d = 0; d < 3; ++d) end[d] = p[d] + v[d]*distance;
+    return hit;
+}
+
+int cs_shot_ray(const float *p, const float *v, float *end) {
+    int joint;
+    return cs_trace_shot(p,v,end,&joint);
+}
+
+// Only a fired round can fracture glass. Camera, pickup and reticle
+// queries are read-only. Re-trace after each pane so the shot still
+// reaches whatever is actually behind it, within the original range.
+int cs_live_shot(const float *p, const float *v, float *end, int *joint) {
+    int hit=cs_trace_shot(p,v,end,joint);
+    int panes=0;
+    while (csCity && hit==CS_HIT_WALL && csRayWall>=0 && csCityKind[csRayWall]==CS_GLASS) {
+        int axis=cs_glass_axis(csRayWall);
+        // Prioritise the nearest fragments when several buildings line up.
+        float speed=panes*CS_PIECES_PER_PANE<CS_SHARDS ? 5.5f : 0;
+        cs_shatter(csRayWall,end,v[axis]<0 ? -speed : speed);
+        ++panes;
+        hit=cs_trace_shot(p,v,end,joint);
+    }
+    return hit;
+}
+
+void cs_weapon_fire() {
+    if (!csWeapon || !cs_rounds(csWeapon)) return;
+    int k = 1-csGunLeft, base = csGunBase;
+    float right[3], up[3], bore[3];
+    cs_item_axes(csWeapon,&csBody[base].p[0],&csBody[base+1].p[0],&csBody[CS_HAND+k].p[0],right,up,bore);
+    for (int d = 0; d < 3; ++d) csShotFrom[d] = csBody[base+1].p[d];
+    int joint;
+    csShotHit = cs_live_shot(csShotFrom,bore,csShotTo,&joint);
+    csShotAge = 0.0f;
+    ++csShots;
+    --csMagazine[csInserted[csWeapon]];
+    int rifle = csWeapon == CS_CARBINE;
+    csCooldown += rifle ? 0.112f : 0.215f;
+    // Both mass points lie on the bore. A single axial impulse through
+    // their centre of mass changes their velocity equally. The grip
+    // constraints transmit the reaction to whichever hands are attached.
+    float kick = rifle ? 9.0f : 6.5f;
+    if (csCity && csShotHit==CS_HIT_WALL && csRayWall>=0 && csCityKind[csRayWall]==CS_DOOR) {
+        struct CsBuilding *a=&csBuilding[csDoorBlock[csRayWall]];
+        cs_door_kick(a,kick*cs_door_arm(a,csShotTo,bore));
+    }
+    float dv = kick/(csBody[base].mass + csBody[base+1].mass);
+    for (int d = 0; d < 3; ++d) {
+        csBody[base].v[d] -= dv*bore[d];
+        csBody[base+1].v[d] -= dv*bore[d];
+    }
+    if (!rifle) csSlideRate += 2.7f;
+    if (csShotHit >= CS_CARS) {
+        // Character hit response is tuned independently of gun recoil.
+        cs_npc_shot(csShotHit-CS_CARS,joint,bore,rifle ? 26.0f : 18.0f,rifle ? 50 : 34);
+    } else if (csShotHit >= 0) {
+        struct CsCar *c = &csCars[csShotHit];
+        float offset[3], impulse[3];
+        for (int d = 0; d < 3; ++d) {
+            offset[d] = csShotTo[d]-c->pos[d]; impulse[d] = kick*bore[d];
+        }
+        cs_car_impulse(c,offset,impulse);
+        c->restTime = 0.0f; c->sleeping = 0;
+    }
+}
+
+CS_HOT void cs_weapon_step(float dt) {
+    if (csSlideRate != 0.0f || csSlide > 0.0f) {
+        csSlideRate -= (csSlide*2100.0f + csSlideRate*24.0f)*dt;
+        csSlide += csSlideRate*dt;
+        if (csSlide >= 0.037f) { csSlide = 0.037f; csSlideRate = 0.0f; }
+        if (csSlide <= 0.0f) { csSlide = 0.0f; csSlideRate = 0.0f; }
+    }
+    csShotAge = cs_minf(1.0f,csShotAge+dt);
+    csReloadHint = cs_maxf(0.0f,csReloadHint-dt);
+    csDrawTime = cs_maxf(0.0f,csDrawTime-dt);
+    csCooldown -= dt;
+    if (csReload > 0.0f) {
+        csReload = cs_maxf(0.0f,csReload-dt);
+        if (csReload == 0.0f) cs_finish_mag();
+    }
+    float target = csAimHeld ? 1.0f : 0.0f;
+    float rate = csWeapon == CS_PISTOL ? 23.0f : 18.0f;
+    csAimRate += ((target-csAim)*rate - 1.55f*csAimRate)*rate*dt;
+    csAim += csAimRate*dt;
+    if (csAim >= 1.0f || csAim <= 0.0f) {
+        csAim = cs_clampf(csAim,0.0f,1.0f);
+        csAimRate = 0.0f;
+    }
+}
+
+CS_HOT void cs_weapon_trigger() {
+    if (csCooldown > 0.0f) return;
+    if (!csLimp && csGetUp <= 0.0f && csReload <= 0.0f && csDrawTime <= 0.0f &&
+        cs_rounds(csWeapon) > 0 && (csFireQueued || (csWeapon == CS_CARBINE && csFireHeld)))
+        cs_weapon_fire();
+    else csCooldown = 0.0f;
+    csFireQueued = 0;
+}
+
+#endif

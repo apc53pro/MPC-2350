@@ -1,5 +1,155 @@
 # MC10 NARM compatibility project
 
+## Build 75 compact GPU records
+
+Needs a GPU image with protocol 0.4, the firmware with NARM GPU interface 2.0
+and NARMCC of the same date. The pictures equal Build 74's except for a few
+pixels per frame on texel borders.
+- `mc10_gpu.tc` writes the GPU's 12-to-76-byte records
+  (`docs/hardware/compact-records.md` in Nano-20K-GPU). Two neighboring
+  triangles of a clipped face share one record and one set of planes. A turning
+  view sends about 50 KB per frame instead of 152 KB, with 15% fewer CPU
+  instructions.
+- Two banks of pass, table, lists and records take turns
+  (`MC_GPU_BANK`, 0x280000 and 0x2D9000). The next frame's records are sent
+  while the GPU still draws the previous frame. Texture uploads still wait in
+  the CPU's log until that frame is done.
+- One pass holds 4,096 records and 12,288 tile references in both asset
+  formats.
+- Tests: `tests/gpu_records.py` decodes the records for `test_nano_gpu.py`,
+  `test_nano_gpu_planes.py` and `test_greedy_mesh.py`. The runners in
+  `tools/play_profile` stop if a record is written into a pass that may still
+  be drawing.
+
+## Build 74 living blocks
+
+See `mc10_narm_build74_living_blocks/README.md`. Random block ticks, farming,
+bone meal, doors, trapdoors, fence gates and cake.
+- `mc10_ticks.tc`: `mc_tick_world` ticks 20 random blocks per resident chunk
+  after each game tick. `mc_edit_by_tick` marks changes the world makes
+  itself: `mc_edit_modified` 2, saved after 600 ticks. A block at the edge of
+  the resident window ignores neighbor changes while the next chunk is absent.
+- `mc_pop_notify`: the generator's tree code also grows saplings, drawing from
+  `World.rand` like the drops it causes.
+- `mc_block_look` strips metadata that never shows (decay flags, ages), so
+  such changes rebuild no mesh.
+- Double constants need an `L` suffix (`0.3L`): the build passes
+  `--legacy-float-literals`, which makes unsuffixed ones `float`. NARMCC
+  accepts `L` since 2026-12-23. The tall oak code was affected.
+- Tests: `tests/test_ticks.py` (oracle: the real 1.0 classes),
+  `tools/play_profile/run_farm.py` (through the game's own clicks).
+
+## Build 73 game data in flash
+
+See `mc10_narm_build73_flash_assets/README.md`. The SD card needs only the
+`.narm`, `saves` and `options.txt`. PSRAM free 0.21 → 1.41 MB; world load 83 →
+17 SD calls. GPU traces are byte-identical to Build 72.
+- `tools/mc10_flash_pack.py` writes `MC10/flash565.mc10` (UI panels, tile
+  sheets, atlas, item and armor textures, all with masks) and
+  `MC10/blocksflash.dat` (block shapes as lists of shared quads: 0.29 MB for
+  the 2.79 MB of `blocks10.dat`). `build_mc10.ps1 -NanoGpu` runs it.
+- `#embed` puts them, `blocktint565.dat`, `biomecolor10.dat` and `sky10.dat`
+  in rodata. `mc_asset_image` returns pointers into flash; the pack is one GPU
+  static region, so nothing is hashed or uploaded twice. Host fixtures fill
+  the arrays (`mc_sky_file`...) from the files.
+- Stack 32 → 16 KB, so that it fits in SRAM beside FILEMGR's.
+  `mc_biome_evaluate` recurses about 20 layers: its loops are in
+  `mc_biome_cells`, `mc_biome_recall` and `mc_biome_remember` so that only a
+  small frame repeats. The runners in `tools/play_profile` print the stack used.
+- `run_shapes.py` draws every special block shape, held item, armor and
+  container screen, for trace comparison between builds.
+
+## Build 72 smooth frames
+
+See `mc10_narm_build72_smooth_frames/README.md`. Slowest frame (emulator, 10 ms
+per SD call): saved chunks 310 → 66.5 ms, new terrain 1,907 → 38.9 ms.
+- `mc10_surface.tc`: the surface cache has one segment per chunk slot, built
+  and updated by columns within a time budget. `mc_surface_skip` counts only
+  outside the window (a slot can receive a new chunk); a chunk rebuilt after
+  an overflow does not mark its neighbors again (`mc_surface_known`), or two
+  chunks rebuild each other forever. `MC_RENDER_CACHE_GROUPS` 57344.
+- `mc10_stream.tc`: LOAD, GENERATE and POPULATE jobs run between frames.
+  `mc_pop_populate_step` decorates a few operations at a time; while
+  `mc_pop_active`, chunks are not saved and meshes wait for the end.
+- `mc10_save.tc`: records go to free sectors in 16 KB slices, the region
+  header last. Writes yield to surface work for up to 6 frames.
+- Tests: `test_edit_rebuild.py --groups N` shrinks the cache;
+  `run_evict.py`, `run_respawn.py` and `frame_times.py` in `tools/play_profile`.
+- PSRAM 8.11 of 8.32 MB: launch from the terminal. FILEMGR stays resident
+  (0.84 MB), so the game does not fit beside it (true since Build 71).
+
+## Build 71 no per-frame fallback
+
+See `mc10_narm_build71_no_fallback/README.md`. Looking straight down in a
+desert sent 9,625 triangles (board F3): lazy capture builds every
+frustum-visible group, caves included, so the 12,288-quad pool filled, and
+every later group went through `mc_render_cached_group_legacy` →
+`mc_render_block` every frame (no occlusion, CPU tinting).
+- `mc_render_block_hidden` tests a block cell against the occlusion buffer
+  (the quad test of `mc_gpu_world_quad`) before lazy capture and before the
+  uncached path; the render list is flushed first. Mesh-file blocks still
+  capture on first view (no SD reads mid-turn).
+- `MC_RENDER_GEOMETRY_OVERFLOW` marks groups that found no room; per-group
+  frame stamps (`mc_render_group_stamp`, SRAM) let `mc_render_evict_stale`
+  release ranges unused for 8 frames, once per frame, never during a rebuild.
+- `MC_RENDER_GEOMETRY_QUADS` 16384 (the 14-bit start index maximum) in its
+  own array, no longer overlaying `mc_world_workspace`; the workspace epoch
+  no longer blocks incremental rebuilds.
+- Greedy rectangles are counting-sorted near to far (`mc_greedy_build_order`)
+  and interleaved with the run order (`mc_render_order_peek`).
+- `mc_occ_add` clips occluders to a guard band instead of dropping any with
+  a vertex far off screen.
+
+Pixel-identical to the previous source on the 58.5 MHz RTL (looking down,
+ahead, 12 turning frames; greedy on and off). Greedy on, looking down:
+GPU records −52%. Greedy meshing is OFF by default: profile both.
+`run_play.py` gained `--pitch`, `--after`, `--start-shift`, and per-frame
+`gpu_last_triangles` with `--f3`; pool-pressure builds use
+`-DMC_RENDER_GEOMETRY_QUADS=2048`. `profile_all.py` reports PSRAM use
+against the firmware's arena (data, bss, heap; flash code and rodata are
+not in it).
+
+## Build 70 fewer GPU faces
+
+See `mc10_narm_build70_fewer_faces/README.md`. The board is GPU-bound in
+steady play, so this build sends fewer faces for the same image:
+- each fancy grass side is one face, sampling a resident composited tile
+  (`mc_render_gpu_grass_side`, tag `0x20000+recipe`) at the base face's
+  coordinates with REPEAT addressing;
+- held-item extrusion strips over fully transparent icon columns or rows
+  are skipped (`mc_vm_sprite`);
+- fence quads strictly inside the post are dropped
+  (`mc_block_mesh_inside_post`).
+
+All 13 turning gameplay frames are pixel-identical on the 58.5 MHz RTL
+(`tools/rtl_replay` now dumps framebuffers: `rtl-replay.exe trace.bin N
+frame.raw K`). GPU records −10%, wire bytes −10%, CPU −8%.
+
+`psram_wait.py --stream` models one chunk crossing: 488 ms, of which
+302 ms is PSRAM wait (`mc_world_workspace` copies ~100 ms,
+`mc_render_run_end` ~49 ms, `mc_stream_staging` ~28 ms).
+
+## Build 69 GPU log in fast SRAM
+
+See `mc10_narm_build69_sram_log/README.md`.
+
+The board ran at 233 ms per frame (F3, 2026-12-06), mostly waiting for
+PSRAM:
+- the deferred-send log (`mc_gpu_log`, 635 KB in PSRAM) cost 45–70 ms per
+  frame in the XIP-cache model (`tools/play_profile/psram_wait.py`, also the
+  `psram` scenario of `profile_all.py`);
+- with F3 it overflowed, forcing a mid-frame sync.
+
+Now:
+- the log is 32 KB of fast SRAM; when it fills, the rest of the frame is
+  sent directly;
+- the records and list commands are in SRAM too;
+- the sky canvas has its own array (`mc_gpu_sky_store`);
+- `MC_GPU_REF_LIMIT` is 24,576.
+
+The GPU command stream is identical. The model's turning frame went from
+108 ms to 48 ms.
+
 ## Build 67 performance pass 2
 
 See `mc10_narm_build67_perf_pass2/README.md`. GPU output is byte-identical
@@ -1160,7 +1310,6 @@ The deployable files are written to:
 ```text
 MC10/mc10_narm.narm
 MC10/assets.mc10
-MC10/math10.dat
 MC10/assets_manifest.json
 MC10/source_manifest.json
 ```
@@ -1180,8 +1329,9 @@ cannot be found in the JAR/resource tree.
 
 Every build also verifies the audited decompiled classes before compilation.
 Java/Javac and GCC are host build/test dependencies. `math10.dat` contains the
-original `MathHelper` sine table exported from the owned Java source; runtime
-loading validates its header and CRC. No Java or PNG decoder runs on NARM.
+original `MathHelper` sine table exported from the owned Java source. It is
+built into `mc10_narm.narm` with `#embed` (const data, read from flash), so it
+is not copied to the card; the build must generate it before compiling. No Java or PNG decoder runs on NARM.
 See `SOURCE_TRACEABILITY.md` for the exact implemented boundaries and declared
 placeholders. The resident block set is complete for the bundled 3x3 chunk
 window; unencountered block classes remain explicitly absent rather than being

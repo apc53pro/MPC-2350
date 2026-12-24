@@ -1,6 +1,9 @@
 import collections
 from pathlib import Path
 import struct
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "Compiler_For_NARM" / "tools"))
+import narm_image  # noqa: E402
 from unicorn import Uc, UC_ARCH_ARM, UC_MODE_THUMB, UC_HOOK_CODE
 from unicorn.arm_const import (
     UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3, UC_ARM_REG_R9,
@@ -20,33 +23,12 @@ def execute(path, scenario):
     text, arena, ctx, stack = 0x100000, 0x2000000, 0x3000000, 0x4000000
     stop, invoke, get, get_state, poll, motion, keys, video, exit_proc = range(ctx+0x1000, ctx+0x1048, 8)
     cpu = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
-    cpu.mem_map(text, align(u32(0x20), 4096))
     cpu.mem_map(arena, 0x800000)
     cpu.mem_map(ctx, 0x2000)
     cpu.mem_map(stack, 0x10000)
-    cpu.mem_write(text, image[u32(0x1c):u32(0x1c)+u32(0x20)])
-    ro_size = u32(0x2c)
-    data_off = align(ro_size, u32(0x3c))
-    if ro_size:
-        cpu.mem_write(arena, image[u32(0x28):u32(0x28)+ro_size])
-    if u32(0x38):
-        cpu.mem_write(arena+data_off, image[u32(0x34):u32(0x34)+u32(0x38)])
-
     def write_u32(address, value):
         cpu.mem_write(address, struct.pack("<I", value))
-
-    for i in range(u32(0x54)):
-        patch, target, kind, _ = struct.unpack_from("<IIHH", image, u32(0x50)+12*i)
-        if not kind:
-            continue
-        if kind == 1:
-            value = arena + target
-        elif kind in (2, 3):
-            value = (text + target) | (kind == 3)
-        else:
-            assert kind == 4
-            value = ctx
-        write_u32(arena+patch, value)
+    loaded = narm_image.load_unicorn(cpu, image, text=text, data=arena)
 
     api, mouse_api, key_api, video_api = (ctx+offset for offset in (0x100, 0x200, 0x300, 0x400))
     for address, value in (
@@ -159,7 +141,7 @@ def execute(path, scenario):
         uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
 
     cpu.hook_add(UC_HOOK_CODE, hook, begin=stop, end=exit_proc)
-    cpu.emu_start((text+u32(0x18))|1, stop, count=24_000_000)
+    cpu.emu_start(loaded.entry, stop, count=24_000_000)
     if scenario == 11:
         assert closed and system_polls == 1 and frame == 0, (closed, system_polls, frame)
         print("Scenario 11 PASS (close handled during compute-only loop)")

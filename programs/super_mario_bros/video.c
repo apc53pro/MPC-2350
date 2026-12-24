@@ -4,7 +4,7 @@
 
 enum {
     WIDTH = 640, HEIGHT = 480, LEFT = 64, RIGHT = 576, BINS_X = 20, BINS = 300,
-    MAX_DRAWS = 560, MAX_REFS = 4096, RECORD_BYTES = 320, RECORD_WORDS = 19,
+    MAX_DRAWS = 560, MAX_REFS = 4096, RECORD_WORDS = 6, RECORD_BYTES = 4 * RECORD_WORDS,
     PASS = 0x280000, RECORDS = 0x285000, BACKGROUNDS = 0x300000, SPRITES = 0x400000,
     STRIP_W = 32, STRIP_H = 512, BLOCK_H = 16, KEY = 0xf81f,
     GPU_WRITE = 3, GPU_PASS = 4, GPU_BACK = 0x100, GPU_READY = 0x107, GPU_PRESENT = 0x108
@@ -27,9 +27,7 @@ static const uint32_t nes_palette[64] = {
 
 static uint32_t bg_cache[32][30][2], sprite_cache[512][16];
 static uint32_t records[MAX_DRAWS][RECORD_WORDS];
-enum { RECORD_NEW, RECORD_CLEAN, RECORD_DIRTY };
-static uint8_t record_state[MAX_DRAWS];
-static uint32_t first_record[RECORD_BYTES / 4];
+static uint8_t record_dirty[MAX_DRAWS];
 static uint16_t starts[MAX_DRAWS][4], count[BINS], cursor[BINS];
 static uint32_t pass[8 + 2 * BINS + MAX_REFS];
 static uint32_t pass_sent[sizeof pass / sizeof *pass];
@@ -52,7 +50,7 @@ static void video_invalidate(void) {
     gpu_pending = 0;
     pass_words_sent = last_pass_words = 0;
     scene_dirty = 1;
-    for (unsigned i = 0; i < MAX_DRAWS; ++i) record_state[i] = RECORD_NEW;
+    for (unsigned i = 0; i < MAX_DRAWS; ++i) record_dirty[i] = 1;
     for (unsigned i = 0; i < 32; ++i)
         for (unsigned y = 0; y < 30; ++y)
             bg_cache[i][y][0] = bg_cache[i][y][1] = 0;
@@ -118,11 +116,14 @@ static int gpu_draw(uint32_t texture, unsigned tw, unsigned th, int x, int y,
         w <= 0 || h <= 0) { gpu_fault = -2; return 0; }
     unsigned id = draw_count++;
     uint32_t *r = records[id];
-    uint32_t fields[] = {texture ? 0x90103 : 0x10101, texture ? 0x40002 : 0,
-        rgb, texture ? KEY : 0, x, y, x+w, y+h, x, y, x+w, y+h,
-        texture, tw, th, tw * 2, 0, u, v};
+    /* A GPU record (N20K-SYS-0.4): 6 words for a keyed sprite, 3 for a rectangle. Points are in 1/16 pixel. */
+    uint32_t from = 16u * x | 16u * y << 16, to = 16u * (x+w) | 16u * (y+h) << 16;
+    uint32_t sprite[RECORD_WORDS] = {0x1bffffff, texture / 4 | __builtin_ctz(tw | 1024) << 21 | __builtin_ctz(th | 1024) << 25,
+        KEY | tw / 2 << 16, 0x80004000u | 16u * u | 16u * v << 16, from, to};
+    uint32_t box[RECORD_WORDS] = {0x01000000 | rgb, 0x4000 | from, to};
+    const uint32_t *fields = texture ? sprite : box;
     for (unsigned i = 0; i < RECORD_WORDS; ++i) {
-        if (r[i] != fields[i] && record_state[id] == RECORD_CLEAN) record_state[id] = RECORD_DIRTY;
+        if (r[i] != fields[i]) record_dirty[id] = 1;
         r[i] = fields[i];
     }
     unsigned bx0 = x / 32, by0 = y / 32, bx1 = (x+w-1) / 32, by1 = (y+h-1) / 32;
@@ -258,17 +259,15 @@ static int submit_frame(unsigned target) {
         index += count[i];
     }
     for (unsigned i = 0; i < draw_count; ++i) {
-        uint32_t addr = RECORDS + i * RECORD_BYTES;
-        if (record_state[i] == RECORD_NEW) {
-            // Reserved tail words stay zero after the first full upload.
-            for (unsigned j = 0; j < RECORD_WORDS; ++j) first_record[j] = records[i][j];
-            if (!video_upload(addr, first_record, sizeof first_record)) return 0;
-            scene_dirty = 1;
-        } else if (record_state[i] == RECORD_DIRTY) {
-            if (!video_upload(addr, records[i], sizeof records[i])) return 0;
+        if (record_dirty[i]) {
+            unsigned end = i + 1; // Neighbors go in one upload.
+            while (end < draw_count && record_dirty[end]) ++end;
+            if (!video_upload(RECORDS + i * RECORD_BYTES, records[i], (end - i) * RECORD_BYTES)) return 0;
+            for (unsigned j = i; j < end; ++j) record_dirty[j] = 0;
             scene_dirty = 1;
         }
-        record_state[i] = RECORD_CLEAN;
+        /* A tile lists the record's address and its length in words. */
+        uint32_t addr = (RECORDS + i * RECORD_BYTES) | (records[i][0] >> 24 == 1 ? 3u : 6u) << 24;
         for (unsigned y = starts[i][1]; y <= starts[i][3]; ++y)
             for (unsigned x = starts[i][0]; x <= starts[i][2]; ++x)
                 pass[cursor[y*BINS_X+x]++] = addr;

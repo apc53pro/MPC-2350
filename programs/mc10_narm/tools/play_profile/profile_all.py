@@ -6,9 +6,11 @@ in its own emulator process, in parallel, on its own copy of the game files:
   load     world select -> first gameplay frame            (one-shot, s)
   play     standing gameplay frames                         (per frame, ms)
   turn     gameplay frames while turning 15 degrees/frame   (per frame, ms)
-  stream   three chunk-window crossings (teleport)          (one-shot, s)
+  stream   flying over saved chunks while they load         (per frame, ms)
+  newland  the same over terrain that is generated          (per frame, ms)
   menus    title, options, worlds, pause, inventory redraws (per redraw, ms)
-  edit     break / place / torch, incremental rebuilds      (one-shot, s)
+  editing  a block broken every 6 frames                    (per frame, ms)
+  edit     break / place / torch: the results are right      (checks)
 
 Every SD call is charged --file-call-ms (the firmware opens, seeks and
 closes per call; ~10 ms measured on the board in Build 52) and data moves at
@@ -23,54 +25,67 @@ report shows the change of every metric against an earlier run.
 """
 import argparse, collections, concurrent.futures, json, os, re, shutil, subprocess, sys, time
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[5] / 'Compiler_For_NARM' / 'tools'))
+import narm_image
 
 HERE = Path(__file__).resolve().parent
 PROJECT = HERE.parents[1]
 COMPILER = PROJECT.parents[2] / 'Compiler_For_NARM' / 'narmcc.exe'
+# The firmware's fast-SRAM pool (NARM_FAST_SRAM_BYTES in native_runtime.h).
+_rt = (PROJECT.parents[1] / 'native_runtime.h').read_text(errors='replace')
+_m = re.search(r'define NARM_FAST_SRAM_BYTES \((\d+)u \* 1024u\)', _rt)
+FAST_SRAM = int(_m.group(1)) * 1024 if _m else 364 * 1024
+# PSRAM arena of the firmware loader: the data section (with bss), the heap
+# and PSRAM code come from it; flash code and rodata are installed in flash
+# and the stack takes SRAM (native_runtime.cpp).
+_a = re.search(r'NARM_PSRAM_ARENA_BYTES\s*=\s*(\d+)u\s*\*\s*1024u\s*\*\s*1024u\s*-\s*(\d+)u\s*\*\s*1024u', _rt)
+PSRAM_ARENA = int(_a.group(1)) * 1048576 - int(_a.group(2)) * 1024 if _a else 8 * 1048576 - 65536
+HEAP_BYTES = 4096
 FLAGS = ['-O3', '--legacy-float-literals', '-DMC10_INTERACTIVE=1', '-DMC10_PLAYER_FOUNDATION=1',
          '-DMC10_WORLD_SYSTEMS=1', '-DMC10_MOUSE=1', '-DMC10_TILE_PROFILE=1', '-DMC10_NANO_GPU=1',
-         '--default-mode', 'foreground', '--name', 'Minecraft 1.0 NARM', '--stack-bytes', '32768',
+         '--default-mode', 'foreground', '--name', 'Minecraft 1.0 NARM', '--stack-bytes', '16384',
          '--heap-bytes', '4096']
 
 SCENARIOS = collections.OrderedDict([
     ('load',   (['run_play.py', '--profile-load'], 'once')),
     ('play',   (['run_play.py', '--frames', '8', '--warm', '6'], 'frame')),
     ('turn',   (['run_play.py', '--frames', '8', '--warm', '6', '--yaw-step', '15'], 'frame')),
-    ('stream', (['run_play.py', '--walk', '90', '--teleport', '--crossings', '3'], 'once')),
+    ('stream', (['frame_times.py', '--frames', '96'], 'frame')),
+    ('newland', (['frame_times.py', '--frames', '96', '--forget'], 'frame')),
+    ('editing', (['frame_times.py', '--frames', '48', '--edit', '6', '--speed', '0', '--stay', '--pitch', '60'], 'frame')),
     ('menus',  (['menu_tour.py'], 'frame')),
     ('edit',   (['run_edit.py', '--creative'], 'once')),
+    # Board-closer CPU: turning frames with every PSRAM access replayed
+    # through the XIP-cache model (psram_wait.py). Slow (~2 minutes).
+    ('psram',  (['psram_wait.py', '--frames', '2', '--turn', '--report', '12'], 'frame')),
 ])
+
+FRAME_TIMES = ('stream', 'newland', 'editing')  # the reported change is that of the slowest frame
 
 
 def build(work):
     image, mapf = work / 'game.narm', work / 'game.map'
+    mapf.unlink(missing_ok=True)  # the compiler appends to it
     env = dict(os.environ, NARMCC_MAP=str(mapf))
     r = subprocess.run([str(COMPILER), 'mc10_narm.tc', '-I', '.', *FLAGS, '-o', str(image)],
                        cwd=PROJECT, env=env, capture_output=True, text=True)
     if r.returncode: raise SystemExit('compile failed:\n' + r.stdout + r.stderr)
-    size = re.search(r'\((\d+) bytes; text (\d+), data (\d+), bss (\d+)', r.stdout)
-    sizes = dict(zip(('image', 'text', 'data', 'bss'), map(int, size.groups()))) if size else {}
-    fast = re.search(r'SRAM preference: text (\d+), data (\d+), bss (\d+)', r.stdout)
-    if fast: sizes['sram_text'], sizes['sram_data'], sizes['sram_bss'] = map(int, fast.groups())
+    img = narm_image.NarmImage(image.read_bytes())
+    data, ro, fast = (img.section(k) for k in (narm_image.DATA, narm_image.RODATA, narm_image.FAST_DATA))
+    sizes = {'image': img.file_bytes,
+             'text': img.size(narm_image.CODE_FLASH) + img.size(narm_image.CODE_PSRAM),
+             'data': data.file_bytes + ro.file_bytes, 'bss': data.memory_bytes - data.file_bytes,
+             'psram_used': (data.memory_bytes + 7) // 8 * 8 + HEAP_BYTES + img.size(narm_image.CODE_PSRAM)}
+    if img.size(narm_image.CODE_SRAM) + img.size(narm_image.CODE_SRAM_PREFER) + fast.memory_bytes:
+        sizes['sram_text'] = img.size(narm_image.CODE_SRAM) + img.size(narm_image.CODE_SRAM_PREFER)
+        sizes['sram_data'], sizes['sram_bss'] = fast.file_bytes, fast.memory_bytes - fast.file_bytes
     return image, mapf, sizes
-
-
-def game_files():
-    """The newest packaged MC10 folder (assets match the current source)."""
-    builds = sorted((d for d in PROJECT.glob('mc10_narm_build*') if (d / 'MC10').is_dir()),
-                    key=lambda d: int(re.search(r'build(\d+)', d.name).group(1)))
-    return builds[-1] / 'MC10'
 
 
 def prepare_root(root, image, options):
     if root.exists(): shutil.rmtree(root)
     (root / 'MC10').mkdir(parents=True)
-    for f in game_files().iterdir():
-        if f.is_file() and f.suffix != '.narm': shutil.copy(f, root / 'MC10' / f.name)
     shutil.copy(image, root / 'MC10/mc10_narm.narm')
-    if not (root / 'MC10/blocks10.idx').exists():  # packaged since Build 67
-        subprocess.run([sys.executable, str(HERE.parent / 'mc10_mesh_index.py'), str(root / 'MC10/blocks10.dat')],
-                       capture_output=True)
     shutil.copytree(PROJECT / 'MC10/saves', root / 'MC10/saves')
     (root / 'MC10/options.txt').write_text(options)
 
@@ -80,8 +95,10 @@ def run_scenario(name, work, image, mapf, options, file_call_ms):
     d = work / name; d.mkdir(parents=True, exist_ok=True)
     root = d / 'root'; prepare_root(root, image, options)
     env = dict(os.environ, NOGUARD='1', MC10_FILE_CALL_US=str(file_call_ms * 1000))
+    if name == 'psram': env['NOFLUSH'] = '1'
     cmd = [sys.executable, str(HERE / script[0]), str(image), str(mapf), '--root', str(root), *script[1:]]
-    if script[0] != 'run_edit.py': cmd += ['--out', str(d / name)]
+    if script[0] == 'frame_times.py': cmd += ['--json', str(d / 'frames.json'), '--limit', '300']
+    elif script[0] not in ('run_edit.py', 'psram_wait.py'): cmd += ['--out', str(d / name)]
     t0 = time.time()
     r = subprocess.run(cmd, cwd=d, env=env, capture_output=True, text=True)
     (d / 'stdout.txt').write_text(r.stdout + '\n--- stderr\n' + r.stderr)
@@ -118,13 +135,13 @@ def parse(name, d, stdout):
         fj = d / f'{name}_frames.json'
         res.update(per_frame(json.loads(fj.read_text())) if fj.exists() else {})
         res['functions'] = {k: v // max(res.get('frames', 1), 1) for k, v in functions(d / f'{name}_funcs.txt').items()}
-    elif name == 'stream':
-        res['freezes'] = [float(x) for x in re.findall(r'STREAM done: ([\d.]+) s', stdout)]
-        prof = collections.Counter()
-        for p in sorted(d.glob('stream_stream*.txt')): prof.update(functions(p))
-        n = max(len(res['freezes']), 1)
-        res['seconds'] = round(sum(res['freezes']) / n, 3) if res['freezes'] else None
-        res['functions'] = {k: v // n for k, v in prof.items()}
+    elif name in FRAME_TIMES:
+        fj = d / 'frames.json'
+        if fj.exists():
+            res.update(json.loads(fj.read_text()))
+            res['functions'] = {k: int(v / max(res['frames'], 1)) for k, v in res['functions'].items()}
+        want = int(SCENARIOS[name][0][SCENARIOS[name][0].index('--frames') + 1])
+        if not re.search(rf'^{want} frames, ', stdout, re.M) or (not res.get('edits') if name == 'editing' else not res.get('chunks')): res['ok'] = False
     elif name == 'menus':
         sj = d / 'menus_summary.json'
         res['phases'] = json.loads(sj.read_text()) if sj.exists() else {}
@@ -133,11 +150,18 @@ def parse(name, d, stdout):
             prof.update(functions(d / f'menus_{phase}.txt')); redraws += st['redraws']
         res['cpu_ms'] = round(sum(st['cpu_ms_per_redraw'] for st in res['phases'].values()) / max(len(res['phases']), 1), 2)
         res['functions'] = {k: v // max(redraws, 1) for k, v in prof.items()}
-    elif name == 'edit':
-        res['freezes'] = [float(x) for x in re.findall(r'rebuild freeze ([\d.]+) s', stdout)]
-        res['seconds'] = round(max(res['freezes']), 3) if res['freezes'] else None
+    elif name == 'psram':
+        frames = [tuple(map(float, m)) for m in re.findall(r'frame \d+:\s+([\d.]+) ms modelled =\s+([\d.]+) ms instructions.*?\+\s+([\d.]+) ms PSRAM wait', stdout)]
+        res['frames_ms'] = [f[0] for f in frames]
+        res['cpu_ms'] = round(sum(f[0] for f in frames) / len(frames), 1) if frames else None
+        res['wait_ms'] = round(sum(f[2] for f in frames) / len(frames), 1) if frames else None
+        res['waits'] = re.findall(r'^\s+([\d.]+)\s+(\S+)$', stdout.split('by data variable')[-1].split('fetching code')[0], re.M)[:8] if 'by data variable' in stdout else []
         res['functions'] = {}
-        res['checks'] = re.findall(r'RESULT (\w+)', stdout)
+        if not frames: res['ok'] = False
+    elif name == 'edit':
+        res['functions'] = {}
+        res['checks'] = re.findall(r'^PASS ', stdout, re.M).__len__()
+        if 'RESULT PASS' not in stdout: res['ok'] = False
     if 'Traceback' in stdout or ('seconds' in res and res['seconds'] is None) or \
        (name in ('play', 'turn') and not res.get('frames')):
         res['ok'] = False
@@ -152,16 +176,22 @@ def headline(name, r):
                 f"{r['wire_kb']} KB to GPU/frame, {r['passes']} passes")
     if name == 'menus':
         return f"{r['cpu_ms']} ms CPU/redraw (mean of {len(r['phases'])} screens)"
+    if name == 'psram':
+        return (f"{r['cpu_ms']} ms per turning frame with PSRAM waits ({r['wait_ms']} ms waiting; top: " +
+                ', '.join(f'{n} {w}' for w, n in r['waits'][:3]) + ')')
     calls = sum(r.get('file_calls_by', {}).values())
     io = f", {calls} SD calls ({', '.join(f'{k}x{v}' for k, v in sorted(r['file_calls_by'].items(), key=lambda kv: -kv[1])[:4])})" if calls else ''
-    if name == 'stream': return f"{r['seconds']} s per crossing ({', '.join(map(str, r['freezes']))}){io}"
-    if name == 'edit': return f"{r['seconds']} s worst rebuild freeze ({', '.join(map(str, r['freezes']))})"
+    if name in FRAME_TIMES:
+        what = f"{r['edits']} edits" if name == 'editing' else f"{r['chunks']} chunks arrived"
+        return f"{r['median']:.1f} ms median, {r['p90']:.1f} p90, {r['max']:.1f} max ({r['frames']} frames, {what}; first frames after the view changed {r['first']:.1f})"
+    if name == 'edit': return f"{r['checks']} checks passed"
     return f"{r['seconds']} s{io}"
 
 
 def metric(name, r):
     if not r.get('ok'): return None
-    return r.get('cpu_ms') if name in ('play', 'turn', 'menus') else r.get('seconds')
+    if name in FRAME_TIMES: return r.get('max')
+    return r.get('cpu_ms') if name in ('play', 'turn', 'menus', 'psram') else r.get('seconds')
 
 
 def report(work, results, sizes, baseline, file_call_ms):
@@ -170,11 +200,12 @@ def report(work, results, sizes, baseline, file_call_ms):
              f'{file_call_ms} ms per SD call. Emulator estimates, not board timings.', '']
     if sizes:
         lines += [f"Image {sizes['image']:,} bytes: text {sizes['text']:,}, data {sizes['data']:,}, bss {sizes['bss']:,}. "
-                  f"PSRAM arena free: {7274496 - sizes['text'] - sizes['data'] - sizes['bss']:,} bytes.", '']
+                  f"PSRAM arena: {sizes.get('psram_used', 0):,} of {PSRAM_ARENA:,} bytes "
+                  f"({PSRAM_ARENA - sizes.get('psram_used', 0):,} free; flash code and rodata are not in it).", '']
         if 'sram_text' in sizes:
             used = sizes['sram_text'] + sizes['sram_data'] + sizes['sram_bss']
             # The firmware places ALL fast text and data in PSRAM when they do not fit.
-            lines += [f"Fast SRAM: {used:,} of 262,144 bytes" + (" -- OVER: everything falls back to PSRAM!" if used > 262144 - 1024 else '') + '.', '']
+            lines += [f"Fast SRAM: {used:,} of {FAST_SRAM:,} bytes" + (" -- OVER: everything falls back to PSRAM!" if used > FAST_SRAM - 1024 else '') + '.', '']
     if 'saves' in results:
         lines += ['Saved worlds after the runs: ' + ('every region record and level.dat decodes and parses.'
                   if results['saves']['ok'] else 'PROBLEMS: ' + str(results['saves']['by_scenario'])), '']
@@ -233,8 +264,8 @@ def verify(work, image, mapf, other_image, other_map, options):
         traces.append((d / 'trace.bin').read_bytes() if (d / 'trace.bin').exists() else b'')
     if traces[0] and traces[0] == traces[1]: return True, len(traces[0]), len(traces[1]), None
     # Not byte-identical: compare what the GPU renders. Replay each trace
-    # into an 8 MB heap and hash it at every pass submission and present,
-    # with the command's arguments; write order within a pass is free.
+    # into an 8 MB heap and hash it at every pass submission; presents are
+    # compared by order and arguments. Write order between passes is free.
     states = [gpu_states(t) for t in traces]
     same = bool(states[0]) and states[0] == states[1]
     first = next((i for i, (x, y) in enumerate(zip(*states)) if x != y), min(map(len, states)))
@@ -246,10 +277,13 @@ def gpu_states(trace):
     heap = bytearray(0x800000); out = []; i = 0
     while i < len(trace):
         kind, a, n = struct.unpack_from('<3I', trace, i); i += 12
-        if kind == 3:
+        if kind in (3, 0x10b):
             heap[a:a + n] = trace[i:i + n]; i += n
-        elif kind in (4, 0x108):
+        elif kind == 4:
+            # What a pass renders depends only on the heap when it is submitted.
             out.append((kind, a, n, hashlib.sha1(heap).hexdigest()))
+        elif kind == 0x108:
+            out.append((kind, a, n))  # which buffer is shown, in order
     return out
 
 

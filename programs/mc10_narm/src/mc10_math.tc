@@ -4,9 +4,18 @@
 #define __prefer_sram
 #endif
 #endif
-/* Original MathHelper SIN_TABLE, exported on the host from the owned source. */
+/* Original MathHelper SIN_TABLE, exported on the host from the owned source
+ * into MC10/math10.dat (16-byte header, then the table). On NARM the file is
+ * built into the program as const data, so the table is read from flash.
+ * Host fixtures copy the table into a writable array instead. */
+#ifdef __NARM__
+const unsigned char mc_math_file[] = {
+#embed "../MC10/math10.dat"
+};
+#define mc_math_sine ((const uint *)&mc_math_file[16])
+#else
 uint mc_math_sine[65536];
-int mc_math_ready;
+#endif
 /* Table-driven CRC-32 (IEEE, reflected): the same value as the bitwise
  * form, one table lookup per byte instead of eight shift/xor steps. */
 uint mc_crc32_table[256];
@@ -23,21 +32,17 @@ __prefer_sram uint mc_crc32_update(uint crc,const unsigned char *bytes,uint leng
     for(i=length;i;i=i-1){crc=mc_crc32_table[(crc^*bytes)&255]^(crc>>8);bytes=bytes+1;}
     return crc;
 }
-uint mc_math_crc32(void)
-{
-    return mc_crc32_update(0xffffffff,(const unsigned char *)&mc_math_sine[0],262144)^0xffffffff;
-}
+/* The embedded file's header. Damage is caught by the program store's
+ * CRC check at launch, so the table itself is not checked again here. */
 int mc_math_init(void)
 {
-    uint header[4];
-    /* The table is read-only once verified: entering another world keeps it. */
-    if(mc_math_ready)return 1;
-    mc_math_ready=0;
-    if(narm_file_read(mc_math_path,&header[0],0,16,mc_game_storage)!=16) return 0;
-    if(header[0]!=0x544d434d || header[1]!=1 || header[2]!=65536) return 0;
-    if(narm_file_read(mc_math_path,&mc_math_sine[0],16,262144,mc_game_storage)!=262144) return 0;
-    if(mc_math_crc32()!=header[3])return 0;
-    mc_math_ready=1;return 1;
+#ifdef __NARM__
+    const uint *header=(const uint *)&mc_math_file[0];
+    return sizeof(mc_math_file)==16+262144 && header[0]==0x544d434d &&
+           header[1]==1 && header[2]==65536;
+#else
+    return 1;
+#endif
 }
 float mc_math_sin(float value)
 {uint bits=mc_math_sine[(int)(value*10430.378f)&65535];return *((float *)&bits);}

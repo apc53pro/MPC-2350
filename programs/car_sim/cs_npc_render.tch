@@ -1,0 +1,40 @@
+#ifndef CS_NPC_RENDER_TCH
+#define CS_NPC_RENDER_TCH
+
+// Same joint frames and ground shadows as the player. Box-shaped limbs
+// leave space in the GPU pass for a second figure and both held items.
+CS_HOT void cs_draw_npcs() {
+    for (int id = 0; id < CS_NPCS; ++id) {
+        const struct CsJoint *b = &csNpcBody[id*CS_JOINTS];
+        if (!csNpc[id].present || !cs_sphere_visible(&b[CS_PELVIS].p[0],1.5f)) continue;
+        cs_body_frame(b);
+        uint coat = id ? 0x4956bfu : 0x99a12au;
+        uint skin = id ? 0x5278a8u : 0x82acdfu;
+        uint dark = 0x2a2420u, cloth = id ? 0x353344u : 0x594434u;
+        float h = cs_bone(b,CS_PELVIS,CS_CHEST);
+        cs_part(0.0f,-0.006f,0.0f,0.171f,0.092f,0.115f,cloth);
+        cs_part(0.0f,0.083f,0.0f,0.178f,0.029f,0.125f,dark);
+        cs_part(0.0f,h*0.5f+0.067f,0.0f,0.187f,h*0.5f-0.034f,0.13f,coat);
+        cs_part(0.0f,h-0.04f,0.132f,0.048f,0.073f,0.004f,0xcbdadfu);
+        cs_part(0.101f,h-0.125f,0.134f,0.046f,0.018f,0.005f,0x92dfffu);
+        h = cs_bone(b,CS_CHEST,CS_HEAD);
+        cs_part(0.0f,0.082f,0.0f,0.071f,0.077f,0.074f,skin);
+        cs_piece(h-0.128f,h+0.076f,0.086f,0.108f,0.108f,0.01f,skin);
+        cs_part(0.0f,h+0.079f,-0.008f,0.108f,0.048f,0.115f,id ? 0x263d52u : dark);
+        cs_part(0.0f,h+0.003f,0.108f,0.101f,0.021f,0.018f,0x2c221bu);
+        for (int k = 0; k < 2; ++k) {
+            h = cs_bone(b,CS_KNEE+k,CS_HIP+k);
+            cs_part(0.0f,h*0.5f,0.0f,0.087f,h*0.5f+0.031f,0.095f,cloth);
+            h = cs_bone(b,CS_FOOT+k,CS_KNEE+k);
+            cs_part(0.0f,h*0.5f,0.0f,0.076f,h*0.5f+0.018f,0.074f,cloth);
+            cs_part(0.0f,-0.013f,0.061f,0.083f,0.071f,0.144f,dark);
+            h = cs_bone(b,CS_ELBOW+k,CS_SHOULDER+k);
+            cs_part(0.0f,h*0.5f,0.0f,0.075f,h*0.5f+0.038f,0.084f,coat);
+            h = cs_bone(b,CS_HAND+k,CS_ELBOW+k);
+            cs_part(0.0f,h*0.5f+0.028f,0.0f,0.063f,h*0.5f-0.019f,0.064f,coat);
+            cs_part(0.0f,0.0f,0.0f,0.052f,0.076f,0.055f,skin);
+        }
+    }
+}
+
+#endif

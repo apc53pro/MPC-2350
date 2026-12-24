@@ -1,9 +1,10 @@
-/* Incremental edit rebuild == full rebuild.
+/* Incremental surface cache == full rebuild, for edits and window moves.
  *
  * A 3x3 resident window of synthetic terrain (no tinted blocks, so recipe
  * numbering cannot differ) is edited through the game's own setBlock path
  * (World.setBlockWithNotify with lighting). After each chain of edits and
- * incremental rebuilds, every group's key, post-greedy faces and captured
+ * incremental updates (and, in every other trial, after the window moved into
+ * a new row of chunks) every group's key, post-greedy faces and captured
  * geometry, and the multiset of greedy rectangles, must equal what a full
  * rebuild of the same world produces. */
 #define main mc10_unused_entry
@@ -16,29 +17,73 @@ uint *fixture_out;
 
 int fixture_rebuild(void)
 {
-    int pumps=0;
-    while(!mc_render_rebuild_step())
-        if(++pumps==200000)return 0;
-    return mc_render_cache_ready&&!mc_render_rebuild_block_error();
+    /* Like play: small steps, then whatever the window still needs. */
+    for(int i=0;i<3;++i)if(mc_surface_sync(0,1)<0)return 0;
+    return mc_surface_sync(1,0)==1&&mc_render_cache_ready&&!mc_render_rebuild_block_error();
+}
+/* A full build with the same render origin. */
+int fixture_full(void)
+{
+    int x=mc_runtime_center_x,z=mc_runtime_center_z;
+    mc_render_forget_cache();
+    mc_runtime_center_x=mc_render_origin_x/16;mc_runtime_center_z=mc_render_origin_z/16;
+    mc_surface_begin();
+    mc_runtime_center_x=x;mc_runtime_center_z=z;
+    return mc_surface_sync(1,0)==1;
 }
 /* Capture every group, as drawing would when each becomes visible. */
 void fixture_capture_all(void)
 {
-    for(int i=0;i<mc_render_cache_group_count;++i)
-        if(mc_render_geometry_range[i]==MC_RENDER_GEOMETRY_UNBUILT)
-            mc_render_rebuild_geometry_group(i);
+    for(int c=0;c<MC_RUNTIME_CHUNKS;++c)
+        if(mc_surface_in_window(c))
+            for(int i=mc_render_seg_start[c];i<mc_render_seg_end[c];++i)
+                if(mc_render_geometry_range[i]==MC_RENDER_GEOMETRY_UNBUILT)
+                    mc_render_rebuild_geometry_group(i);
 }
 uint fixture_mix(uint h,uint *w,int n)
 {for(int i=0;i<n;++i)h=(h^w[i])*16777619u;return h;}
 uint fixture_quad(int q){return fixture_mix(2166136261u,(uint *)&mc_render_geometry[q],21);}
 uint fixture_desc[5];
+/* A face at the edge of chunk c toward a chunk that is gone: a full build
+ * takes the missing chunk for solid and leaves the face out, the incremental
+ * cache keeps it from when the chunk was there. It faces away from the whole
+ * window, so nobody can see it: those columns and rectangles are not
+ * compared. */
+int fixture_gone(int c,int d)
+{
+    return !mc_runtime_chunk_exists(mc_runtime_chunks[c].chunk.x_position+(d==0?-1:d==1?1:0),
+                                    mc_runtime_chunks[c].chunk.z_position+(d==2?-1:d==3?1:0));
+}
+int fixture_edge_group(uint key)
+{
+    int c=(int)((key>>15)&15u),x=(int)((key>>11)&15u),z=(int)((key>>7)&15u);
+    return (x==0&&fixture_gone(c,0))||(x==15&&fixture_gone(c,1))||(z==0&&fixture_gone(c,2))||(z==15&&fixture_gone(c,3));
+}
+int fixture_edge_quad(int c,int q)
+{
+    float *v=&mc_render_geometry[q].vertex[0];int d;
+    for(d=0;d<4;++d)
+    {
+        int at=d<2?0:2;float edge=d<2?(float)(mc_runtime_chunks[c].chunk.x_position*16-mc_render_origin_x+(d==1?16:0)):
+                                      (float)(mc_runtime_chunks[c].chunk.z_position*16-mc_render_origin_z+(d==3?16:0));
+        if(v[at]==edge&&v[at+5]==edge&&v[at+10]==edge&&v[at+15]==edge&&fixture_gone(c,d))return 1;
+    }
+    return 0;
+}
 void fixture_describe(void)
 {
     uint h=2166136261u,sum=0,x=0,w[3];int legacy=0;
-    for(int i=0;i<mc_render_cache_group_count;++i)
+    int groups=0,rects=0;
+    for(int c=0;c<MC_RUNTIME_CHUNKS;++c)if(mc_surface_in_window(c))
+    for(int i=mc_render_seg_start[c];i<mc_render_seg_end[c];++i)
     {
+        if(fixture_edge_group(mc_render_cached_keys[i]))continue;
+        ++groups;
+        /* the runs partition the segment by section */
+        if(mc_render_run_end[i]&&((int)mc_render_run_end[i]>mc_render_seg_end[c]||
+           mc_render_section_id(mc_render_cached_keys[i])!=mc_render_section_id(mc_render_cached_keys[mc_render_run_end[i]-1])))h=h^0x5a5a5a5au;
         uint range=mc_render_geometry_range[i];
-        int count=(range&0x80000000u)?(int)((range>>14)&0x1ffffu):-1;
+        int count=(range&0x80000000u)?MC_RENDER_RANGE_COUNT(range):-1;
         if(count<0)++legacy;
         w[0]=mc_render_cached_keys[i];w[1]=mc_render_cached_style[i]>>24;w[2]=(uint)count;
         h=fixture_mix(h,w,3);
@@ -46,13 +91,27 @@ void fixture_describe(void)
         {
             int s=(int)(range&16383u);
             for(int q=0;q<count;++q){uint qh=fixture_quad(s+q);h=fixture_mix(h,&qh,1);}
-            h=fixture_mix(h,(uint *)&mc_render_geometry_center[s*3],3);
         }
     }
-    for(int i=0;i<mc_render_greedy_count;++i)
-    {uint qh=fixture_quad(mc_greedy_list[i]);sum=sum+qh;x=x^(qh*2654435761u);}
+    /* the packed run index of every segment lists exactly its runs */
+    for(int c=0;c<MC_RUNTIME_CHUNKS;++c)if(mc_surface_built[c])
+    {
+        int first=mc_render_seg_start[c],n=mc_render_seg_end[c]-first,covered=0;
+        for(int s=0;s<64;++s)
+            for(int k=(int)mc_render_section_runs[c*65+s];k<(int)mc_render_section_runs[c*65+s+1];++k)
+            {
+                uint word=mc_render_runs[first+k],key;int at=first+(int)(word&0x7fffu),size=(int)((word>>24)&7u)+1;
+                key=mc_render_cached_keys[at];covered=covered+size;
+                if(at+size>mc_render_seg_end[c]||(int)mc_render_run_end[at]!=at+size||mc_render_section_id(key)!=c*64+s||
+                   ((word>>15)&7u)!=((key>>11)&7u)||((word>>18)&7u)!=((key>>7)&7u)||((word>>21)&7u)!=(key&7u))h=h^0x33333333u;
+            }
+        if(covered!=n)h=h^0x77777777u;
+    }
+    for(int i=0;i<mc_render_greedy_count;++i)if(mc_surface_in_window((int)mc_greedy_owner[i])&&
+        !fixture_edge_quad((int)mc_greedy_owner[i],mc_greedy_list[i]))
+    {++rects;uint qh=fixture_quad(mc_greedy_list[i]);sum=sum+qh;x=x^(qh*2654435761u);}
     fixture_desc[0]=h;fixture_desc[1]=sum;fixture_desc[2]=x;
-    fixture_desc[3]=(uint)mc_render_greedy_count|((uint)mc_render_cache_group_count<<16);
+    fixture_desc[3]=(uint)rects|((uint)groups<<16);
     fixture_desc[4]=(uint)legacy;
 }
 
@@ -65,15 +124,18 @@ void fixture_bind(int slot,int cx,int cz)
     mc_chunk_bind(&r->chunk,&mc_runtime_blocks[slot*MC_CHUNK_BLOCK_COUNT],&mc_runtime_heightmap[slot*256],
                   &r->data,&r->skylight,&r->blocklight,cx,cz);
     r->state=1;
+    /* no biome data here: the untinted blocks never ask for a color */
+    mc_block_color_chunks[slot].x=cx*16;mc_block_color_chunks[slot].z=cz*16;mc_block_color_chunks[slot].valid=1;
 }
 /* Untinted ids the cache supports: stone, dirt, cobblestone, planks, sand,
  * gravel, glass, wool, flowers, slab, brick, torch, fence. */
 uint fixture_ids[13]={1,3,4,5,12,13,20,35,37,44,45,50,85};
-void fixture_world(void)
+/* Blocks whose metadata partly only counts time (mc_block_look); leaves
+ * are tinted, so they are left out here. */
+uint fixture_aging[4]={6,81,83,60};
+int fixture_aged;
+void fixture_chunk(int slot,int cx,int cz)
 {
-    int slot=0;
-    for(int cx=-1;cx<=1;++cx)for(int cz=-1;cz<=1;++cz)
-    {
         fixture_bind(slot,cx,cz);
         struct MCResidentChunk *r=&mc_runtime_chunks[slot];
         for(int lx=0;lx<16;++lx)for(int lz=0;lz<16;++lz)
@@ -82,6 +144,7 @@ void fixture_world(void)
              * window flat so the reference arena does not overflow. */
             int top=60+(mc_render_greedy_enabled?(int)(fixture_rand()%4):0),y;
             uint cover=fixture_ids[fixture_rand()%7];
+            if(fixture_rand()%6==0)cover=fixture_aging[fixture_rand()%4];
             for(y=0;y<top;++y)r->chunk.blocks[(lx<<11)|(lz<<7)|y]=(char)(y==top-1?cover:1);
             if(fixture_rand()%9==0)
             {
@@ -98,14 +161,54 @@ void fixture_world(void)
                 mc_nibble_array_set(&r->blocklight,lx,y,lz,(int)(fixture_rand()%3));
             }
         }
-        ++slot;
+}
+void fixture_world(void)
+{
+    int slot=0;
+    for(int cx=-1;cx<=1;++cx)for(int cz=-1;cz<=1;++cz)fixture_chunk(slot++,cx,cz);
+}
+/* Move the window one chunk; the new row arrives one chunk at a time, in
+ * free slots first, then in those farthest from the window. */
+int fixture_move(void)
+{
+    int side=(int)(fixture_rand()&3),x=mc_runtime_center_x+(side==0)-(side==1),z=mc_runtime_center_z+(side==2)-(side==3);
+    mc_runtime_center_x=x;mc_runtime_center_z=z;mc_surface_moved();
+    for(int cx=x-1;cx<=x+1;++cx)for(int cz=z-1;cz<=z+1;++cz)
+    {
+        if(mc_runtime_chunk_exists(cx,cz))continue;
+        int slot=-1,far=-1;
+        for(int i=0;i<MC_RUNTIME_CHUNKS&&far<1000;++i)
+        {
+            int dx=mc_runtime_chunks[i].chunk.x_position-x,dz=mc_runtime_chunks[i].chunk.z_position-z;
+            if(mc_runtime_chunks[i].state!=1){slot=i;far=1000;}
+            else if(!mc_surface_in_window(i)&&dx*dx+dz*dz>far){slot=i;far=dx*dx+dz*dz;}
+        }
+        if(slot<0)return 0;
+        mc_surface_collect(1);mc_runtime_chunks[slot].state=0;
+        memset(&mc_runtime_blocks[slot*MC_CHUNK_BLOCK_COUNT],0,MC_CHUNK_BLOCK_COUNT);
+        memset(&mc_runtime_metadata[slot*MC_CHUNK_NIBBLE_BYTES],0,MC_CHUNK_NIBBLE_BYTES);
+        fixture_chunk(slot,cx,cz);
+        if(mc_surface_sync(0,1)<0)return 0;
     }
+    return 1;
 }
 int fixture_edit(void)
 {
-    int x=-16+(int)(fixture_rand()%48),z=-16+(int)(fixture_rand()%48),y=58+(int)(fixture_rand()%8);
+    int x=mc_runtime_center_x*16-16+(int)(fixture_rand()%48),z=mc_runtime_center_z*16-16+(int)(fixture_rand()%48),y=58+(int)(fixture_rand()%8);
     uint id=fixture_rand()%3==0?0u:fixture_ids[fixture_rand()%13];
     if(id==50&&mc_edit_id(x,y-1,z)==0)id=1;
+    if(fixture_rand()%4==0)
+    {
+        /* one that ages, and any metadata for all of them nearby */
+        id=fixture_aging[fixture_rand()%4];
+        id=(uint)mc_edit_set(x,y,z,id,fixture_rand()&15,1);
+        for(int dx=-3;dx<=3;++dx)for(int dz=-3;dz<=3;++dz)for(int dy=-2;dy<=2;++dy)
+        {
+            uint at=mc_edit_id(x+dx,y+dy,z+dz);
+            for(int k=0;k<4;++k)if(at==fixture_aging[k])fixture_aged=fixture_aged+mc_edit_set_metadata(x+dx,y+dy,z+dz,fixture_rand()&15);
+        }
+        return (int)id;
+    }
     return mc_edit_set_notify(x,y,z,id);
 }
 
@@ -113,7 +216,7 @@ int main(void)
 {
     fixture_out=(uint *)0x5000000;
     int trials=(int)fixture_out[0];fixture_seed=fixture_out[1];
-    int greedy=(int)fixture_out[2];
+    int greedy=(int)fixture_out[2],looks=0;
     mc_options_defaults();
     mc_blocks_init();
     mc_blocks_set_graphics_level(mc_options.fancy_graphics);
@@ -121,11 +224,23 @@ int main(void)
     mc_runtime_center_x=0;mc_runtime_center_z=0;
     mc_render_greedy_enabled=greedy;
     fixture_world();
+    /* mc_block_look only drops what the drawing code ignores. */
+    for(int id=1;id<256;++id)if(mc_blocks[id].present)for(uint m=0;m<16;++m)
+    {
+        uint l=mc_block_look((uint)id,m);float p[6],q[6];
+        if(l==m)continue;
+        ++looks;
+        for(int side=0;side<6;++side)if(mc_block_texture((uint)id,side,m,8,70,8)!=mc_block_texture((uint)id,side,l,8,70,8))return 20;
+        mc_block_bounds_for_state((uint)id,m,&p[0],&p[1],&p[2],&p[3],&p[4],&p[5]);
+        mc_block_bounds_for_state((uint)id,l,&q[0],&q[1],&q[2],&q[3],&q[4],&q[5]);
+        for(int k=0;k<6;++k)if(p[k]!=q[k])return 21;
+        if(id==18&&((m^l)&3))return 22; /* the leaf color takes metadata&3 */
+    }
+    if(looks<50)return 23;
     mc_edit_reset();
-    mc_render_rebuild_begin();
     if(!fixture_rebuild())return 2;
     fixture_capture_all();
-    uint incremental=0,edits=0,kept=0;
+    uint incremental=0,edits=0,moves=0;
     if(!trials)
     {
         /* Cost bench (phases read by the runner): one block broken on the
@@ -133,10 +248,10 @@ int main(void)
          * rebuild with a recapture of every group that edits used to take. */
         int y=127;while(y>0&&mc_edit_id(8,y,8)==0)--y;
         fixture_out[3]=1;mc_edit_set_notify(8,y,8,0);
-        fixture_out[3]=2;mc_render_mark_slots_dirty(mc_edit_take_render());
-        mc_render_rebuild_begin_stream();if(!fixture_rebuild())return 5;fixture_capture_all();
-        fixture_out[4]=(uint)mc_render_last_incremental;fixture_out[6]=mc_render_inc_kept;
-        fixture_out[3]=3;mc_render_rebuild_begin();if(!fixture_rebuild())return 6;
+        fixture_out[3]=2;
+        if(!fixture_rebuild())return 5;fixture_capture_all();
+        fixture_out[4]=(uint)mc_render_last_incremental;fixture_out[6]=0;
+        fixture_out[3]=3;if(!fixture_full())return 6;
         fixture_out[3]=4;fixture_capture_all();
         fixture_out[3]=0;
         return 0;
@@ -148,17 +263,14 @@ int main(void)
         {
             int n=1+(int)(fixture_rand()%3);
             for(int e=0;e<n;++e)edits=edits+(uint)fixture_edit();
-            mc_render_mark_slots_dirty(mc_edit_take_render());
-            mc_render_rebuild_begin_stream();
+            if((t&1)&&c==0){if(!fixture_move())return 7;++moves;}
             if(!fixture_rebuild())return 3;
             if(mc_render_last_incremental)++incremental;
-            kept=kept+mc_render_inc_kept;
             fixture_capture_all();
         }
         fixture_describe();
         uint inc[5];for(int i=0;i<5;++i)inc[i]=fixture_desc[i];
-        mc_render_rebuild_begin(); /* full reference of the same world */
-        if(!fixture_rebuild())return 4;
+        if(!fixture_full())return 4; /* full reference of the same world */
         fixture_capture_all();
         fixture_describe();
         for(int i=0;i<5;++i)
@@ -168,7 +280,8 @@ int main(void)
                 return 10+i;
             }
     }
-    fixture_out[4]=incremental;fixture_out[5]=edits;fixture_out[6]=kept;
+    fixture_out[4]=incremental;fixture_out[5]=edits;fixture_out[6]=moves;
     fixture_out[7]=(uint)mc_render_geometry_count;
+    if(!fixture_aged)return 8;
     return 0;
 }

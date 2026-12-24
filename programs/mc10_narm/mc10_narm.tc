@@ -35,8 +35,6 @@ int mc_biome_yield(void){narm_yield();return 1;}
 #include "src/mc10_chunk.tc"
 #include "src/mc10_assets.tc"
 #include "src/mc10_block_render_extra.tc"
-#include "src/mc10_block_colors.tc"
-#include "src/mc10_biome_tint.tc"
 #include "src/mc10_math.tc"
 #include "src/mc10_menu.tc"
 #ifdef MC10_MOUSE
@@ -55,6 +53,10 @@ int mc_biome_yield(void){narm_yield();return 1;}
 #include "src/mc10_startup_trace.tc"
 #include "src/mc10_region.tc"
 #include "src/mc10_world.tc"
+#ifdef MC10_WORLD_SYSTEMS
+#include "src/mc10_block_colors.tc"
+#include "src/mc10_biome_tint.tc"
+#endif
 #ifdef MC10_WORLD_SYSTEMS
 #include "src/mc10_cos_celestial.tc"
 #include "src/mc10_world_clock.tc"
@@ -80,6 +82,7 @@ int mc_biome_yield(void){narm_yield();return 1;}
 #include "src/mc10_tiles.tc"
 #include "src/mc10_survival.tc"
 #include "src/mc10_populate.tc"
+#include "src/mc10_ticks.tc"
 #include "src/mc10_create_world.tc"
 #endif
 #endif

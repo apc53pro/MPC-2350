@@ -1,0 +1,243 @@
+#ifndef CS_HUMAN_RENDER_TCH
+#define CS_HUMAN_RENDER_TCH
+
+// Center of the eye strip in the head mesh's local coordinates.
+#define CS_EYE_Y 0.0095f
+#define CS_EYE_Z 0.107f
+
+// The first-person eye and the visible head share a frame. The pitch
+// follows the physical deflection of the spine from its current pose.
+// Neither head rotation feeds back into the arms or movement controls.
+CS_HOT void cs_head_frame(float *rot) {
+    float fx = csHumanFx, fz = csHumanFz;
+    if (csHeadYaw != 0.0f) {
+        float c = cos(csHeadYaw), s = sin(csHeadYaw);
+        fx = csHumanFx*c + csHumanFz*s;
+        fz = csHumanFz*c - csHumanFx*s;
+    }
+    float pitch = csHumanPitch + csHeadPitch;
+    if (!csLimp) {
+        struct CsJoint *h = &csBody[CS_HEAD], *p = &csBody[CS_PELVIS];
+        float dx = (h->p[0]-p->p[0]) - (h->goal[0]-p->goal[0]);
+        float dz = (h->p[2]-p->p[2]) - (h->goal[2]-p->goal[2]);
+        pitch += cs_clampf((fx*dx+fz*dz)/0.75f,-0.14f,0.14f);
+    }
+    pitch = cs_clampf(pitch,-1.49f,1.515f);
+    float cp = cos(pitch), sp = sin(pitch);
+    rot[0] = fz;   rot[1] = fx*sp; rot[2] = fx*cp;
+    rot[3] = 0.0f; rot[4] = cp;    rot[5] = -sp;
+    rot[6] = -fx;  rot[7] = fz*sp; rot[8] = fz*cp;
+}
+
+// Keep the inspection camera behind the torso to see the head turn.
+void cs_inspect_body() {
+    float eye[3], target[3], n[3];
+    const float *hip = &csBody[CS_PELVIS].p[0];
+    float angle = cs_clampf(csHumanPitch, -0.18f, 1.2f);
+    float distance = 3.8f*cos(angle);
+    target[0] = hip[0]; target[1] = hip[1] + 0.15f; target[2] = hip[2];
+    eye[0] = hip[0] - csHumanFx*distance + csHumanFz*1.1f;
+    eye[1] = target[1] + 3.8f*sin(angle) + 0.4f;
+    eye[2] = hip[2] - csHumanFz*distance - csHumanFx*1.1f;
+    eye[1] = cs_maxf(eye[1], cs_ground(eye[0], eye[2], n) + 0.25f);
+    cs_camera_look(eye, target);
+}
+
+// Ride the simulated head with a level horizon, even during a fall.
+CS_HOT void cs_human_view() {
+    if (csBodyView) { cs_inspect_body(); return; }
+    const float *head = &csBody[CS_HEAD].p[0];
+    float eye[3], rot[9];
+    cs_head_frame(rot);
+    // Both local axes rotate with the head. The eye stays inside its
+    // collision sphere even at full pitch and during free look.
+    for (int i = 0; i < 3; ++i)
+        eye[i] = head[i] + CS_EYE_Y*rot[3*i+1] + CS_EYE_Z*rot[3*i+2];
+    cs_camera_basis(eye,rot);
+}
+
+// Painted start bay. Draw after the baseplate and before depth-tested
+// geometry. The pad is flush with the baseplate and has no collision lip.
+void cs_paint(float x, float z, float w, float h, float skew, uint colour) {
+    ++csStamp;
+    int s = CS_SLOT_CHECK;
+    float p[3];
+    p[1] = 0.0f;
+    p[0] = x; p[2] = z; cs_vertex(s, p);
+    p[0] += w; p[2] += skew; cs_vertex(s+1, p);
+    p[2] += h; cs_vertex(s+2, p);
+    p[0] = x; p[2] = z+h; cs_vertex(s+3, p);
+    cs_triangle(s, s+1, s+2, colour, NARM_GPU_COLOR_WRITE);
+    cs_triangle(s, s+2, s+3, colour, NARM_GPU_COLOR_WRITE);
+}
+
+void cs_draw_bay() {
+    float origin[3] = {0.0f,0.0f,0.0f};
+    if (!cs_sphere_visible(origin, 8.0f)) return;
+    cs_set_object(0, origin);
+    uint white = 0xd9e5eau, amber = 0x31bdfau;
+    cs_paint(-4.6f,-4.4f, 9.2f,9.6f,0.0f,0x514840u);
+    cs_paint(-1.62f,-2.7f, 3.24f,5.55f,0.0f,0x63594fu);
+    cs_paint(-1.68f,-2.76f, 3.36f,0.10f,0.0f,white);
+    for (int i = 0; i < 2; ++i) {
+        float side = i ? 1.0f : -1.0f;
+        cs_paint(side*1.63f-0.05f,-2.76f, 0.10f,5.62f,0.0f,white);
+        cs_paint(side*4.25f-0.06f,-4.4f, 0.12f,9.6f,0.0f,amber);
+        cs_paint(side*1.41f-0.27f,2.74f, 0.54f,0.12f,0.0f,white);
+        for (int k = 0; k < 8; ++k)
+            cs_paint(side*3.66f-0.38f,-3.85f+(float)k, 0.76f,0.32f,side*0.55f,amber);
+        for (int k = 0; k < 2; ++k)
+            cs_paint(i ? 0.0f : -0.86f, (i ? 3.86f : 3.32f) + 0.8f*(float)k,
+                     0.86f,0.24f,-side*0.54f,amber);
+    }
+}
+
+// A bone's local Y points from joint a to joint b. Its transverse axis
+// comes from the simulated shoulder line, including during a tumble.
+float csAcross[3];
+CS_HOT float cs_bone(const struct CsJoint *body, int a, int b) {
+    const float *p = &body[a].p[0], *q = &body[b].p[0];
+    float up[3], right[3], forward[3], rot[9];
+    for (int d = 0; d < 3; ++d) up[d] = q[d] - p[d];
+    float len = sqrtf(cs_dot3(up, up));
+    if (len < 0.001f) { up[0] = 0.0f; up[1] = 1.0f; up[2] = 0.0f; }
+    else for (int d = 0; d < 3; ++d) up[d] /= len;
+    cs_cross3(forward, csAcross, up);
+    if (cs_dot3(forward, forward) < 0.0001f) {
+        float axis[3] = {0.0f,0.0f,0.0f};
+        axis[cs_absf(up[1]) < 0.8f ? 1 : 2] = 1.0f;
+        cs_cross3(forward, axis, up);
+    }
+    float scale = 1.0f/sqrtf(cs_dot3(forward, forward));
+    for (int d = 0; d < 3; ++d) forward[d] *= scale;
+    cs_cross3(right, up, forward);
+    for (int d = 0; d < 3; ++d) {
+        rot[d*3] = right[d]; rot[d*3+1] = up[d]; rot[d*3+2] = forward[d];
+    }
+    cs_set_object(rot, p);
+    return len;
+}
+
+// Chamfered, tapered solids with sun-lit facets. Reuse the checker slots
+// under a new transform stamp, leaving the clipper's scratch slots free.
+const float csRing[16] = {
+    1.0f,0.55f, 0.55f,1.0f, -0.55f,1.0f, -1.0f,0.55f,
+    -1.0f,-0.55f, -0.55f,-1.0f, 0.55f,-1.0f, 1.0f,-0.55f
+};
+CS_HOT void cs_piece(float lo, float hi, float lower, float upper, float deep, float front, uint colour) {
+    ++csStamp;
+    int s = CS_SLOT_CHECK;
+    float p[3], n[3];
+    float eyeX = csEyeLocal[0], eyeY = csEyeLocal[1], eyeZ = csEyeLocal[2]-front;
+    for (int i = 0; i < 8; ++i) {
+        p[0] = lower*csRing[i*2]; p[1] = lo; p[2] = front + deep*csRing[i*2+1];
+        cs_vertex(s+i, p);
+        p[0] = upper*csRing[i*2]; p[1] = hi;
+        cs_vertex(s+8+i, p);
+    }
+    for (int i = 0; i < 8; ++i) {
+        int j = (i+1)&7;
+        float x = csRing[i*2], z = csRing[i*2+1];
+        n[0] = (csRing[j*2+1]-z)*deep;
+        n[1] = (lower-upper)*x*n[0]/(hi-lo);
+        n[2] = (x-csRing[j*2])*lower;
+        if (n[0]*(eyeX-x*lower) + n[1]*(eyeY-lo) + n[2]*(eyeZ-z*deep) <= 0.0f) continue;
+        float k = 1.0f/sqrtf(cs_dot3(n,n));
+        n[0] *= k; n[1] *= k; n[2] *= k;
+        uint lit = cs_lit(colour, n);
+        cs_triangle(s+i,s+j,s+j+8,lit,CS_3D_FLAGS);
+        cs_triangle(s+i,s+j+8,s+i+8,lit,CS_3D_FLAGS);
+    }
+    if (eyeY >= lo && eyeY <= hi) return;
+    n[0] = 0.0f; n[1] = eyeY > hi ? 1.0f : -1.0f; n[2] = 0.0f;
+    uint cap = cs_lit(colour,n);
+    if (eyeY > hi) s += 8;
+    for (int i = 1; i < 7; ++i) cs_triangle(s,s+i,s+i+1,cap,CS_3D_FLAGS);
+}
+
+// Project a widened line along the sun for each major body segment.
+CS_HOT void cs_body_shadow(const struct CsJoint *body, int a, int b, float width) {
+    float p[3], q[3], n[3];
+    for (int k = 0; k < 2; ++k) {
+        const float *v = &body[k ? b : a].p[0];
+        float lift = v[1] - cs_ground(v[0],v[2],n);
+        float *dst = k ? q : p;
+        dst[0] = v[0] - lift*(CS_SUN_X/CS_SUN_Y);
+        dst[2] = v[2] - lift*(CS_SUN_Z/CS_SUN_Y);
+        dst[1] = cs_ground(dst[0],dst[2],n) + 0.018f;
+    }
+    float dx = q[0]-p[0], dz = q[2]-p[2];
+    float scale = width / sqrtf(dx*dx+dz*dz+0.0001f);
+    dx *= scale; dz *= scale;
+    ++csStamp;
+    int s = CS_SLOT_CHECK;
+    p[0] += dz; p[2] -= dx; cs_vertex(s,p);
+    q[0] += dz; q[2] -= dx; cs_vertex(s+1,q);
+    q[0] -= 2.0f*dz; q[2] += 2.0f*dx; cs_vertex(s+2,q);
+    p[0] -= 2.0f*dz; p[2] += 2.0f*dx; cs_vertex(s+3,p);
+    uint flags = NARM_GPU_COLOR_WRITE | NARM_GPU_DEPTH_TEST;
+    cs_triangle(s,s+1,s+2,CS_SHADOW_COLOUR,flags);
+    cs_triangle(s,s+2,s+3,CS_SHADOW_COLOUR,flags);
+}
+
+CS_HOT void cs_body_frame(const struct CsJoint *body) {
+    if (csGfxShadows) {
+        float origin[3] = {0.0f,0.0f,0.0f};
+        cs_set_object(0,origin);
+        cs_body_shadow(body,CS_PELVIS, CS_CHEST, 0.218f);
+        cs_body_shadow(body,CS_CHEST, CS_HEAD, 0.125f);
+        for (int k = 0; k < 2; ++k) {
+            cs_body_shadow(body,CS_HIP+k, CS_KNEE+k, 0.095f);
+            cs_body_shadow(body,CS_KNEE+k, CS_FOOT+k, 0.085f);
+            cs_body_shadow(body,CS_SHOULDER+k, CS_ELBOW+k, 0.073f);
+            cs_body_shadow(body,CS_ELBOW+k, CS_HAND+k, 0.065f);
+        }
+    }
+    for (int d = 0; d < 3; ++d)
+        csAcross[d] = body[CS_SHOULDER+1].p[d] - body[CS_SHOULDER].p[d];
+}
+
+CS_HOT void cs_draw_human() {
+    cs_body_frame(&csBody[0]);
+    // With the arms down everything is below the level view.
+    if (!csGripCount && !csBodyView && !csLimp && csGetUp <= 0.0f && csReach < 0.01f && csHumanPitch+csHeadPitch < 0.22f && csHeadYaw == 0.0f) return;
+    uint jacket = 0x2482efu, band = 0xcce7f3u, cloth = 0x594636u, rubber = 0x29221eu;
+    float h = cs_bone(&csBody[0],CS_PELVIS, CS_CHEST);
+    cs_piece(-0.08f,0.075f,0.165f,0.174f,0.122f,0.0f,cloth);
+    cs_piece(0.058f,0.11f,0.18f,0.18f,0.13f,0.0f,rubber);
+    cs_piece(0.105f,h+0.04f,0.175f,0.207f,0.133f,0.0f,jacket);
+    cs_piece(h-0.126f,h-0.066f,0.205f,0.208f,0.137f,0.0f,band);
+    if (csBodyView) {
+        h = cs_bone(&csBody[0],CS_CHEST, CS_HEAD);
+        cs_piece(0.0f,0.14f,0.098f,0.075f,0.082f,0.0f,cloth);
+        float rot[9];
+        cs_head_frame(rot);
+        cs_set_object(rot,&csBody[CS_HEAD].p[0]);
+        cs_piece(-0.13f,0.075f,0.082f,0.108f,0.116f,0.008f,0x6896cau);
+        cs_piece(0.028f,0.132f,0.115f,0.098f,0.124f,-0.01f,0x1c2633u);
+        cs_piece(CS_EYE_Y-0.0215f,CS_EYE_Y+0.0215f,0.099f,0.103f,0.032f,CS_EYE_Z,rubber);
+    }
+    for (int k = 0; k < 2; ++k) {
+        h = cs_bone(&csBody[0],CS_KNEE+k, CS_HIP+k);
+        cs_piece(-0.044f,h+0.03f,0.085f,0.105f,0.102f,0.0f,cloth);
+        h = cs_bone(&csBody[0],CS_FOOT+k, CS_KNEE+k);
+        cs_piece(0.045f,h+0.014f,0.066f,0.084f,0.08f,0.0f,cloth);
+        cs_piece(-0.076f,0.076f,0.082f,0.073f,0.157f,0.091f,rubber);
+        cs_piece(-0.089f,-0.062f,0.084f,0.084f,0.159f,0.091f,0x746b60u);
+        h = cs_bone(&csBody[0],CS_ELBOW+k, CS_SHOULDER+k);
+        cs_piece(-0.032f,h+0.045f,0.073f,0.092f,0.085f,0.0f,jacket);
+        cs_piece(h-0.112f,h-0.068f,0.093f,0.094f,0.089f,0.0f,band);
+        h = cs_bone(&csBody[0],CS_HAND+k, CS_ELBOW+k);
+        cs_piece(0.06f,h+0.03f,0.06f,0.076f,0.068f,0.0f,jacket);
+        cs_piece(0.07f,0.116f,0.065f,0.068f,0.071f,0.0f,cloth);
+        cs_piece(-0.074f,0.078f,0.048f,0.061f,0.063f,0.0f,rubber);
+        // A knuckle pad on the back and a thumb towards the other hand.
+        cs_piece(-0.043f,0.035f,0.041f,0.044f,0.014f,0.055f,cloth);
+        float thumb = k ? -0.054f : 0.054f;
+        for (int d = 0; d < 3; ++d) csM[d*4+3] += thumb*csM[d*4];
+        csEyeLocal[0] -= thumb;
+        cs_piece(-0.026f,0.049f,0.023f,0.023f,0.03f,-0.023f,rubber);
+    }
+}
+
+#endif

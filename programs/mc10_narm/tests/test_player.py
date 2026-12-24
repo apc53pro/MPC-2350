@@ -186,8 +186,6 @@ def run(arm_compiler=None):
   runtime=Runtime.in_dll(lib,'mc_runtime_player');physical=Physical.in_dll(lib,'mc_player');values=(Pair*16384).in_dll(lib,'mc_fp_values')
   blockmem=(ctypes.c_char*(48*48*128)).in_dll(lib,'fixture_blocks');metamem=(ctypes.c_char*len(blockmem)).in_dll(lib,'fixture_metadata')
   sine=(ctypes.c_uint32*65536).in_dll(lib,'mc_math_sine');ctypes.memmove(sine,(PROJECT/'MC10/math10.dat').read_bytes()[16:],262144)
-  lib.mc_math_crc32.restype=ctypes.c_uint32
-  assert lib.mc_math_crc32()==struct.unpack_from('<I',(PROJECT/'MC10/math10.dat').read_bytes(),12)[0]
   native_vectors=[];total=0
   for name in ['ground','jump','wall','stairs','fence','pane','door','ledge','ladder','water','lava','current','sprint','flight','diagonal','saved_rotation','pushout']:
    blocks,metadata,pos,yaw,controls=scenario(name);world=tmp/'world.bin';world.write_bytes(blocks+metadata)

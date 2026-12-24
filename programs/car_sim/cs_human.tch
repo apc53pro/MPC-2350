@@ -1,0 +1,637 @@
+#ifndef CS_HUMAN_TCH
+#define CS_HUMAN_TCH
+
+// Active ragdoll. A particle at each joint, in metres, seconds and kg.
+// Motors seek a pose, then distance constraints and contacts determine the
+// actual positions. Only spawning writes the pose directly to the body.
+// Plain C so the host can exercise the same solver as the NARM program.
+#define CS_PELVIS 0
+#define CS_CHEST 1
+#define CS_HEAD 2
+// Paired joints: left first, right second.
+#define CS_HIP 3
+#define CS_KNEE 5
+#define CS_FOOT 7
+#define CS_SHOULDER 9
+#define CS_ELBOW 11
+#define CS_HAND 13
+#define CS_JOINTS 15
+// Each item adds two particles. The wrist provides its third axis.
+#define CS_BREECH 15
+#define CS_MUZZLE 16
+
+struct CsJoint {
+    float p[3];
+    float old[3];
+    float v[3];
+    float goal[3];             // relative to the standing position on the floor
+    float mass;
+    float radius;
+};
+CS_HOT struct CsJoint csBody[CS_JOINTS + 4];
+const float csJointMass[CS_JOINTS] = {13,16,5, 5,5, 6,6, 3,3, 4,4, 2.5f,2.5f, 1.5f,1.5f};
+const float csJointRadius[CS_JOINTS] = {0.16f,0.166f,0.134f, 0.11f,0.11f, 0.092f,0.092f, 0.09f,0.09f,
+                                        0.088f,0.088f, 0.073f,0.073f, 0.078f,0.078f};
+int csBodyCount = CS_JOINTS;
+float csHumanMass;
+float csHumanFx, csHumanFz, csHumanPitch;  // horizontal facing, positive pitch looks down
+float csHeadYaw, csHeadPitch, csHeadReturn; // free look relative to the body
+float csWalkX, csWalkZ;                   // desired horizontal velocity
+float csStride, csCrouch, csReach;
+int csDuck, csHandsUp, csJump;
+int csGrounded, csLimp, csBodyView;
+float csGetUp;
+float csStumble;   // fraction of the available recovery step in use
+
+// Bone lengths and torso braces. Links from CS_BONES to CS_LINKS are lower bounds on
+// distances across joints, keeping the knees, elbows and neck from folding
+// completely over when the motors go slack.
+#define CS_BONES 22
+#define CS_LINKS 50
+#define CS_PALM_LINK 35   // minimum wrist separation, adjusted for a two-hand grip
+#define CS_GRIP_LINKS 6
+CS_HOT unsigned char csEnds[(CS_LINKS + CS_GRIP_LINKS) * 2] = {
+    0,1, 1,2, 0,3, 0,4, 3,4, 1,9, 1,10, 9,10, 3,9, 4,10, 3,10, 4,9,
+    2,9, 2,10, 3,5, 5,7, 4,6, 6,8, 9,11, 11,13, 10,12, 12,14,
+    0,2, 3,7, 4,8, 9,13, 10,14, 5,6, 7,8,
+    // Keep hands outside the head, chest and pelvis, and legs out of the torso.
+    13,2, 14,2, 13,1, 14,1, 13,0, 14,0, 13,14, 5,1, 6,1, 7,1, 8,1, 7,0, 8,0,
+    13,5, 13,6, 14,5, 14,6, 13,7, 13,8, 14,7, 14,8
+};
+CS_HOT float csLengths[CS_LINKS + CS_GRIP_LINKS] = {
+    0.51f,0.25f, 0.115f,0.115f,0.23f, 0.215f,0.215f,0.43f,
+    0.52f,0.52f,0.608f,0.608f, 0.33f,0.33f,
+    0.44f,0.44f,0.44f,0.44f, 0.315f,0.35f,0.315f,0.35f,
+    0.709f,0.36f,0.36f,0.22f,0.22f,0.18f,0.16f,
+    0.21f,0.21f,0.244f,0.244f,0.238f,0.238f,0.155f,0.55f,0.55f,0.79f,0.79f,0.35f,0.35f,
+    0.17f,0.17f,0.17f,0.17f,0.168f,0.168f,0.168f,0.168f
+};
+
+// Cache only obstacles in reach of the skeleton. Shots also use these same
+// rotated boxes, but must test obstacles beyond arm's reach.
+struct CsObstacle {
+    float centre[3];
+    const float *rot;
+    const float *half;
+    struct CsCar *car;
+    int id;
+};
+struct CsObstacle csNearby[CS_CARS + CS_MAX_WALLS];
+int csNearbyCount;
+
+CS_HOT void cs_human_obstacle(struct CsObstacle *o, int i) {
+    o->id = i;
+    if (i < CS_CARS) {
+        o->car = &csCars[i];
+        cs_car_box(o->car, &o->centre[0]);
+        o->rot = &o->car->rot[0]; o->half = csBoxHalf;
+    } else {
+        int w = i - CS_CARS;
+        o->car = 0;
+        for (int d = 0; d < 3; ++d) o->centre[d] = csWallCentre[w*3 + d];
+        o->rot = &csWallRot[w*9]; o->half = &csWallHalf[w*3];
+    }
+}
+
+CS_HOT void cs_human_goal(int i, float side, float y, float front) {
+    float *g = &csBody[i].goal[0];
+    g[0] = side*csHumanFz + front*csHumanFx;
+    g[1] = y;
+    g[2] = front*csHumanFz - side*csHumanFx;
+}
+
+// Contact owners are NPC indices or one of these two special cases.
+#define CS_PLAYER_BODY -1
+#define CS_LOOSE_BODY -2
+#define CS_NPCS 2
+float cs_npc_ray(const float *p, const float *v, float limit, int *hit, int *joint);
+void cs_npc_shot(int id, int joint, const float *bore, float kick, int damage);
+void cs_npc_impact(int id, int car, float speed, int tyre);
+
+#include "cs_weapon.tch"
+
+CS_HOT void cs_human_links(struct CsJoint *body, int grips) {
+    int links = CS_LINKS + grips;
+    for (int i = 0; i < links; ++i) {
+        struct CsJoint *a = &body[csEnds[i * 2]], *b = &body[csEnds[i * 2 + 1]];
+        float x = b->p[0] - a->p[0], y = b->p[1] - a->p[1], z = b->p[2] - a->p[2];
+        float d2 = x*x + y*y + z*z, len = csLengths[i];
+        if (i == CS_PALM_LINK && !grips) len = 0.155f;
+        if (d2 < 1e-10f || (i >= CS_BONES && i < CS_LINKS && d2 >= len*len)) continue;
+        float scale = (1.0f - len / sqrtf(d2)) / (a->mass + b->mass);
+        // Close the support hand progressively when drawing a new weapon.
+        if (i >= CS_LINKS && (csEnds[i*2] < CS_JOINTS) && csDrawTime > 0.0f)
+            scale *= 0.002f + 0.998f*cs_clampf(1.0f - csDrawTime*10.0f, 0.0f, 1.0f);
+        float sa = b->mass * scale, sb = a->mass * scale;
+        a->p[0] += sa*x; a->p[1] += sa*y; a->p[2] += sa*z;
+        b->p[0] -= sb*x; b->p[1] -= sb*y; b->p[2] -= sb*z;
+    }
+    if (grips && csPalmJoint) cs_fore_end(body);
+}
+
+// Flex the neck around the chest joint. The physical head moves on a
+// 25 cm arc as the chin tucks, keeping the face clear of the jacket.
+CS_HOT void cs_neck_goal(float pitch, float lean) {
+    float angle = 0.27f + 0.85f*cs_clampf(pitch-0.5f,0.0f,0.95f);
+    float z = 0.25f*cs_sin_slow(angle);
+    cs_human_goal(CS_HEAD,0.0f,csBody[CS_CHEST].goal[1]+sqrtf(0.0625f-z*z),lean+z);
+}
+
+// Alternating foot lift and opposite arm swing. Bend the knees to the
+// requested stance with a two-link solve, including when strafing.
+CS_HOT void cs_human_pose(float vx, float vz, float dt) {
+    float speed = sqrtf(vx*vx + vz*vz);
+    float gait = csGrounded ? cs_minf(speed * 0.5f, 1.0f) : 0.0f;
+    csStride += dt * cs_minf(speed * 4.1f, 15.0f);
+    if (csStride >= 6.2831853f) csStride -= 6.2831853f;
+    float swing = cs_sin_slow(csStride)*gait, lift = cs_sin_slow(csStride + 1.5707963f)*gait;
+    float inv = 1.0f / cs_maxf(0.1f, speed);
+    float forward = (vx*csHumanFx + vz*csHumanFz)*inv;
+    float side = (vx*csHumanFz - vz*csHumanFx)*inv;
+    float height = 0.94f - 0.36f*csCrouch - 0.045f*cs_absf(swing);
+    float lookDown = cs_clampf(csHumanPitch - 0.65f, 0.0f, 0.8f);
+    // Bend at the hips to let the forearms pass the torso at steep aim
+    // angles. Limit the bend when running or already crouched.
+    float lean = cs_minf(0.32f,0.12f*csCrouch + 0.06f*forward*gait + 0.34f*lookDown);
+    cs_human_goal(CS_PELVIS, 0.0f, height, 0.0f);
+    cs_human_goal(CS_CHEST, 0.0f, height + sqrtf(0.51f*0.51f-lean*lean), lean);
+    cs_neck_goal(csHumanPitch,lean);
+    float pitch = cs_clampf(csHumanPitch, -0.9f, 0.95f);
+    float reachY = -cs_sin_slow(pitch)*csReach;
+    float reachZ = cs_sin_slow(pitch + 1.5707963f)*csReach;
+    for (int k = 0; k < 2; ++k) {
+        float sign = k ? 1.0f : -1.0f;
+        float hip = sign*0.115f, step = sign*swing*0.29f;
+        float foot = 0.09f + cs_maxf(0.0f, sign*lift)*0.16f;
+        if (!csGrounded) foot += k ? 0.11f : 0.035f;
+        float dx = cs_clampf(side*step, -0.075f, 0.075f), dz = forward*step;
+        float dy = height - foot, span = sqrtf(dy*dy + dz*dz);
+        float bend = sqrtf(cs_maxf(0.0f, 0.44f*0.44f - 0.25f*(span*span + dx*dx))) / span;
+        cs_human_goal(CS_HIP + k, hip, height, 0.0f);
+        cs_human_goal(CS_KNEE + k, hip + dx*0.5f, height - dy*0.5f + dz*bend, dz*0.5f + dy*bend);
+        cs_human_goal(CS_FOOT + k, hip + dx, foot, dz);
+        float y = csBody[CS_CHEST].goal[1], low = 1.0f - csReach;
+        cs_human_goal(CS_SHOULDER + k, sign*0.215f, y, lean);
+        if (csWeapon || (k ? csMainItem : csOffItem)) continue;
+        cs_human_goal(CS_ELBOW + k, sign*0.29f, y - 0.29f*low + 0.29f*reachY - 0.09f*csReach,
+                      lean - (0.065f + step*0.48f)*low + 0.29f*reachZ);
+        cs_human_goal(CS_HAND + k, sign*(0.26f - 0.11f*csReach), y - 0.56f*low + 0.63f*reachY + 0.076f*csReach,
+                      lean + (0.16f - step*0.82f)*low + 0.63f*reachZ);
+    }
+    if (csWeapon) cs_weapon_pose();
+    if (csMainItem && csMainItem != csWeapon) cs_item_pose(csMainItem,1,CS_BREECH);
+    if (csOffItem && csOffItem != csWeapon) cs_item_pose(csOffItem,0,csOffBase);
+    // Free look can bend the neck without redirecting the arms.
+    if (csHeadPitch != 0.0f) cs_neck_goal(csHumanPitch+csHeadPitch,lean);
+}
+
+void cs_human_spawn(float x, float z, float fx, float fz) {
+    float n[3], floorY = cs_ground(x, z, n);
+    csOnFoot = 1;
+    csHumanFx = fx; csHumanFz = fz; csHumanPitch = 0.20f;
+    csHeadYaw = 0.0f; csHeadPitch = 0.0f; csHeadReturn = 0.0f;
+    csWalkX = 0.0f; csWalkZ = 0.0f;
+    csDuck = 0; csHandsUp = 0; csJump = 0; csGrounded = 1; csLimp = 0; csBodyView = 0;
+    csStride = 0.0f; csCrouch = 0.0f; csReach = 0.0f; csGetUp = 0.0f; csStumble = 0.0f;
+    cs_weapon_reset();
+    cs_human_pose(0.0f, 0.0f, 0.0f);
+    csHumanMass = 0.0f;
+    for (int i = 0; i < CS_JOINTS; ++i) {
+        struct CsJoint *j = &csBody[i];
+        j->mass = csJointMass[i]; j->radius = csJointRadius[i];
+        csHumanMass += j->mass;
+    }
+    for (int i = 0; i < csBodyCount; ++i) {
+        struct CsJoint *j = &csBody[i];
+        j->p[0] = x + j->goal[0]; j->p[1] = floorY + j->goal[1]; j->p[2] = z + j->goal[2];
+        for (int d = 0; d < 3; ++d) { j->old[d] = j->p[d]; j->v[d] = 0.0f; }
+    }
+}
+
+void cs_human_move(float forward, float side, int run) {
+    float scale = (csDuck ? 1.35f : run ? 5.4f : 2.65f) / cs_maxf(1.0f, sqrtf(forward*forward + side*side));
+    csWalkX = (csHumanFx*forward + csHumanFz*side)*scale;
+    csWalkZ = (csHumanFz*forward - csHumanFx*side)*scale;
+}
+
+void cs_human_drop() {
+    if (csReload > 0.0f) cs_weapon_reset();
+    csLimp = 1; csGrounded = 0; csJump = 0;
+    csGetUp = 0.0f; csReload = 0.0f;
+    cs_weapon_cancel();
+}
+
+void cs_human_rise() {
+    // Pull the knees under the torso before extending the legs.
+    csLimp = 0; csGetUp = 1.0f;
+    csCrouch = 1.0f; csStumble = 0.0f;
+}
+
+// Predict where the torso and mass centre will be relative to their
+// support in the time needed to plant a foot. Subtract the intended pose
+// so crouching, looking down and carrying an object don't count as slips.
+CS_HOT void cs_balance(float dt, const float *centre, const float *vel) {
+    struct CsJoint *a = &csBody[CS_FOOT], *b = &csBody[CS_FOOT+1];
+    struct CsJoint *hip = &csBody[CS_PELVIS], *chest = &csBody[CS_CHEST];
+    float step[3], travel = 0.0f, tilt = 0.0f;
+    for (int d = 0; d < 3; d += 2) {
+        float feet = (a->p[d]+b->p[d])*0.5f;
+        float slip = vel[d] - (a->v[d]+b->v[d])*0.5f;
+        step[d] = centre[d]-feet + 0.17f*slip;
+        travel += step[d]*step[d];
+        float lean = chest->p[d]-hip->p[d] - (chest->goal[d]-hip->goal[d]);
+        lean += 0.13f*(chest->v[d]-hip->v[d]);
+        tilt += lean*lean;
+    }
+    float reach = cs_maxf(sqrtf(travel),sqrtf(tilt));
+    // A brief jolt is recoverable. A trapped foot or sustained rotation
+    // can carry the upper body past the reach of the next step.
+    float need = cs_clampf((reach-0.12f)/0.32f,0.0f,2.0f);
+    float rate = need > csStumble ? 28.0f : 4.5f;
+    csStumble += (need-csStumble)*rate*dt;
+    if (csStumble >= 1.0f || chest->p[1]-hip->p[1] < 0.27f) {
+        cs_human_drop();
+        return;
+    }
+    if (csStumble < 0.01f) return;
+    // Move the unloaded foot towards the falling mass. Only the muscle
+    // target changes. Contacts may prevent the foot from getting there.
+    int foot = a->p[1] > b->p[1] ? CS_FOOT : CS_FOOT+1;
+    float scale = csStumble*cs_minf(1.0f,0.31f/cs_maxf(reach,0.01f));
+    csBody[foot].goal[0] += step[0]*scale;
+    csBody[foot].goal[2] += step[2]*scale;
+    csBody[foot].goal[1] += 0.10f*csStumble;
+}
+
+// Standing balance and gait act through the ground. In flight the internal
+// motors can move limbs, but their mass-weighted net force is zero.
+CS_HOT void cs_human_motors(float dt, float ground) {
+    float vel[3], centre[3];
+    float mass = csHumanMass + csHeldMass;
+    for (int d = 0; d < 3; ++d) { vel[d] = 0.0f; centre[d] = 0.0f; }
+    for (int i = 0; i < csBodyCount; ++i) {
+        struct CsJoint *j = &csBody[i];
+        for (int d = 0; d < 3; ++d) vel[d] += j->mass*j->v[d];
+    }
+    for (int d = 0; d < 3; ++d) vel[d] /= mass;
+    csCrouch += cs_clampf((csDuck || csGetUp > 0.48f ? 1.0f : 0.0f) - csCrouch, -dt*4.0f, dt*4.0f);
+    csReach += cs_clampf((csHandsUp ? 1.0f : 0.0f) - csReach, -dt*7.0f, dt*7.0f);
+    float gap = csBody[CS_PELVIS].p[1] - ground - (0.94f - 0.36f*csCrouch);
+    csGrounded = gap < 0.095f && (csGrounded || vel[1] <= 0.0f) && csGetUp < 0.5f;
+    if (gap < 0.14f && vel[1] < -7.0f) { cs_human_drop(); return; }
+    float jump = csJump && csGrounded && csGetUp <= 0.0f ? 4.4f : 0.0f;
+    csJump = 0;
+    if (jump > 0.0f) csGrounded = 0;
+    cs_human_pose(vel[0], vel[2], dt);
+    for (int i = 0; i < csBodyCount; ++i) {
+        struct CsJoint *j = &csBody[i];
+        for (int d = 0; d < 3; ++d) centre[d] += j->mass*(j->p[d] - j->goal[d]);
+    }
+    for (int d = 0; d < 3; ++d) centre[d] /= mass;
+    if (csGrounded && csGetUp <= 0.0f) {
+        cs_balance(dt,centre,vel);
+        if (csLimp) return;
+    }
+    float drive[3];
+    float accel = csGrounded ? 20.0f*(1.0f-csStumble) : 1.8f;
+    drive[0] = (csWalkX - vel[0])*13.0f;
+    drive[2] = (csWalkZ - vel[2])*13.0f;
+    float len = sqrtf(drive[0]*drive[0] + drive[2]*drive[2]);
+    if (len > accel) { drive[0] *= accel/len; drive[2] *= accel/len; }
+    // A spring between the support surface and the standing pose. Limit
+    // extension force to avoid launching the player on sharp terrain steps.
+    drive[1] = csGrounded ? CS_G + cs_clampf((ground - centre[1])*550.0f - vel[1]*41.0f, -13.0f, 32.0f) : 0.0f;
+    float strength = (1.0f-csGetUp)*(1.0f-csStumble);
+    drive[1] *= 1.0f-csStumble;
+    csGetUp = cs_maxf(0.0f, csGetUp - dt*1.35f);
+    // Horizontal acceleration enters at the hips and legs. The upper
+    // body, especially the arms and carried mass, has to catch up.
+    // 41 kg at pelvis and legs, 29 kg above the waist, 8 kg of forearms
+    // and hands. Conserve the requested net force even with extra mass.
+    float support = (mass - 29.0f*0.47f - 8.0f*0.35f) / 41.0f;
+    // Keep the balance controller firm at the feet. Aiming increases
+    // muscle tension in the arm(s) actually holding the active weapon.
+    float reaction[3] = {0.0f,0.0f,0.0f};
+    for (int i = 0; i < csBodyCount; ++i) {
+        struct CsJoint *j = &csBody[i];
+        float traction = (i == CS_PELVIS || (i >= CS_HIP && i < CS_SHOULDER)) ? support :
+                         i < CS_ELBOW ? 0.47f : i < CS_JOINTS ? 0.35f : 0.0f;
+        float spring = 590.0f, damping = 32.0f;
+        if (i >= CS_JOINTS) {
+            // Pose stiffness in N/m. The same force moves a lighter
+            // object faster. Support comes through the other arm's links.
+            int id = i >= csOffBase ? csOffItem : csMainItem;
+            float aim = id == csWeapon ? csAim : 0.0f;
+            spring = (255.0f + 195.0f*aim)/cs_item_mass(id);
+            damping = (1.22f + 0.16f*aim)*sqrtf(spring);
+        } else if (i >= CS_ELBOW) {
+            float aim = csSupportItem && (i&1) == (1-csGunLeft) ? 0.0f : csAim;
+            spring = (i >= CS_HAND ? 205.0f : 320.0f) + 165.0f*aim;
+            damping = (i >= CS_HAND ? 16.0f : 20.0f) + 8.0f*aim;
+        } else if (i >= CS_SHOULDER || i == CS_CHEST || i == CS_HEAD) {
+            spring = 205.0f;
+            damping = 17.0f;
+        }
+        for (int d = 0; d < 3; ++d) {
+            float error = centre[d] + j->goal[d] - j->p[d];
+            float motor = error*spring*strength - (j->v[d] - vel[d])*damping;
+            // Limit lateral balance effort. A large external impulse
+            // must be able to overcome the standing pose controller.
+            if (d != 1 && i < CS_ELBOW) motor = cs_clampf(motor,-32.0f,32.0f);
+            reaction[d] += j->mass*motor;
+            j->v[d] += (motor + drive[d]*(d == 1 ? 1.0f : traction))*dt;
+        }
+        j->v[1] += jump;
+    }
+    // Unequal muscle gains no longer cancel automatically. Return their
+    // net impulse to the body so turning in mid-air cannot propel it.
+    for (int d = 0; d < 3; ++d) reaction[d] *= dt/mass;
+    for (int i = 0; i < csBodyCount; ++i)
+        for (int d = 0; d < 3; ++d) csBody[i].v[d] -= reaction[d];
+}
+
+CS_HOT void cs_nearby_at(const float *p, float radius) {
+    csNearbyCount = 0;
+    int count = csCity ? cs_city_query(p[0],p[2],radius,radius,p[1]-radius,p[1]+radius) : csWallCount;
+    for (int k = 0; k < CS_CARS + count; ++k) {
+        int i = csCity && k >= CS_CARS ? CS_CARS + csCityNear[k-CS_CARS] : k;
+        struct CsObstacle *o = &csNearby[csNearbyCount];
+        cs_human_obstacle(o,i);
+        float grow[3], n[3];
+        for (int d = 0; d < 3; ++d) grow[d] = o->half[d] + radius;
+        if (cs_box_depth(p, &o->centre[0], o->rot, grow, n) > 0.0f) ++csNearbyCount;
+    }
+}
+
+// Recover or land on a roof or wall. Use the plane of the actual top face
+// under the pelvis, and only if the feet have cleared its edge.
+CS_HOT float cs_human_support(const float *p, float ground) {
+    for (int i = 0; i < csNearbyCount; ++i) {
+        struct CsObstacle *o = &csNearby[i];
+        const float *r = o->rot;
+        if (r[4] < 0.75f) continue;
+        float dx = p[0]-o->centre[0], dz = p[2]-o->centre[2];
+        float dy = (o->half[1] - dx*r[1] - dz*r[7])/r[4];
+        float top = o->centre[1]+dy;
+        int kind=csCity && !o->car ? csCityKind[o->id-CS_CARS] : 0;
+        float clearance=kind==CS_STAIR || kind==CS_FLOOR ? 0.37f : 0.12f;
+        if (top <= ground || p[1] < top || csBody[CS_FOOT].p[1] < top-clearance ||
+            csBody[CS_FOOT+1].p[1] < top-clearance) continue;
+        if (cs_absf(r[0]*dx + r[3]*dy + r[6]*dz) > o->half[0]) continue;
+        if (cs_absf(r[2]*dx + r[5]*dy + r[8]*dz) > o->half[2]) continue;
+        ground = top;
+    }
+    return ground;
+}
+
+// Exchange the normal impulse at the actual joint, including vehicle spin.
+// Do this once per step, before the positional iterations.
+void cs_human_hit(struct CsJoint *j, int car, const float *n, int owner) {
+    struct CsCar *c = &csCars[car];
+    float offset[3], v[3], impulse[3];
+    for (int d = 0; d < 3; ++d) offset[d] = j->p[d] - c->pos[d] - n[d]*j->radius;
+    cs_cross3(v, &c->ang[0], offset);
+    for (int d = 0; d < 3; ++d) v[d] += c->vel[d];
+    float normal = cs_dot3(v,n);
+    float speed = normal - cs_dot3(&j->v[0],n);
+    if (owner >= 0) cs_npc_impact(owner,car,cs_minf(normal,speed),0);
+    if (speed <= 0.0f) return;
+    if (owner == CS_PLAYER_BODY && speed > 6.5f && cs_dot3(&c->vel[0], &c->vel[0]) > 9.0f) cs_human_drop();
+    float push = speed / (1.0f/j->mass + 1.0f/c->mass + cs_car_angular_k(c, offset, n));
+    for (int d = 0; d < 3; ++d) {
+        impulse[d] = -n[d]*push;
+        j->v[d] -= impulse[d]/j->mass;
+    }
+    cs_car_impulse(c, offset, impulse);
+    c->restTime = 0.0f; c->sleeping = 0;
+    if (push/c->mass > c->soundImpact) c->soundImpact = push/c->mass;
+}
+
+// A pane is thinner than one step of a thrown object. Keep the incoming
+// face even on a full crossing. Only normal motion contributes to fracture.
+void cs_glass_contact(int w, struct CsJoint *j, int first) {
+    int axis=cs_glass_axis(w), u=2-axis;
+    const float *c=&csWallCentre[3*w], *h=&csWallHalf[3*w];
+    float sign=j->old[axis]<c[axis] ? -1 : 1;
+    float gap=h[axis]+j->radius;
+    float past=(j->old[axis]-c[axis])*sign, now=(j->p[axis]-c[axis])*sign;
+    if (now>=gap) return;
+    float t=past>gap ? (past-gap)/(past-now) : 1;
+    float x=j->old[u]+(j->p[u]-j->old[u])*t;
+    float y=j->old[1]+(j->p[1]-j->old[1])*t;
+    if (cs_absf(x-c[u])>h[u]+j->radius || cs_absf(y-c[1])>h[1]+j->radius) return;
+    float speed=-sign*j->v[axis];
+    if (first && speed>3.9f && 0.5f*j->mass*speed*speed>12.0f) {
+        float hit[3];
+        hit[axis]=c[axis]; hit[u]=x; hit[1]=y;
+        cs_shatter(w,hit,-sign*cs_clampf(speed*0.84f,3,9));
+    } else j->p[axis]=c[axis]+sign*gap;
+}
+
+CS_HOT void cs_human_contact(struct CsJoint *j, int first, float dt, int owner) {
+    float n[3], half[3];
+    for (int i = 0; i < csNearbyCount; ++i) {
+        struct CsObstacle *o = &csNearby[i];
+        if (csCity && !o->car) {
+            int w=o->id-CS_CARS;
+            // A previous joint or a shot can have broken a cached pane.
+            if (csCityKind[w]==CS_BROKEN) continue;
+            if (csCityKind[w]==CS_GLASS) { cs_glass_contact(w,j,first); continue; }
+        }
+        for (int d = 0; d < 3; ++d) half[d] = o->half[d] + j->radius;
+        float depth = cs_box_depth(&j->p[0], &o->centre[0], o->rot, half, n);
+        if (depth <= 0.0f) continue;
+        if (depth < j->radius) {
+            // A sphere against a corner needs a radial normal. Treating
+            // the entire expanded box as solid leaves knees hooked over
+            // edges, especially when getting up next to a car.
+            float delta[3], outside[3];
+            for (int d = 0; d < 3; ++d) delta[d] = j->p[d] - o->centre[d];
+            const float *r = o->rot;
+            for (int d = 0; d < 3; ++d) {
+                float local = r[d]*delta[0] + r[d+3]*delta[1] + r[d+6]*delta[2];
+                outside[d] = local - cs_clampf(local, -o->half[d], o->half[d]);
+            }
+            float distance = sqrtf(cs_dot3(outside, outside));
+            if (distance >= j->radius) continue;
+            if (distance > 0.00001f) {
+                depth = j->radius - distance;
+                for (int d = 0; d < 3; ++d)
+                    n[d] = cs_dot3(&r[3*d], outside)/distance;
+            }
+        } else if (first && o->car) {
+            // Choose the entry face even if a fast car travelled farther
+            // than a joint radius since the previous step.
+            float prev[3];
+            for (int d = 0; d < 3; ++d) prev[d] = j->old[d] + o->car->vel[d]*dt;
+            depth = cs_wall_depth(&j->p[0], prev, &o->centre[0], o->rot, half, n);
+        }
+        if (first && csCity && !o->car && csCityKind[o->id-CS_CARS]==CS_DOOR)
+            cs_door_contact(o->id-CS_CARS,&j->p[0],&j->v[0],n,j->mass);
+        if (first && o->car) {
+            cs_human_hit(j, o->id, n, owner);
+            // Velocity is reconstructed from displacement. Count the
+            // position correction towards the normal impulse only once.
+            float moved = 0.0f;
+            for (int d = 0; d < 3; ++d) moved += (j->p[d] - j->old[d])*n[d];
+            depth = cs_maxf(depth, cs_dot3(&j->v[0], n)*dt - moved);
+        }
+        for (int d = 0; d < 3; ++d) j->p[d] += depth*n[d];
+    }
+}
+
+// Skip the individual height queries entirely over the flat baseplate.
+CS_HOT int cs_human_on_patch(float x, float z) {
+    if (csCity) return cs_absf(x) > CS_PLAIN-2 || cs_absf(z) > CS_PLAIN-2;
+    for (int i = 0; i < csPatchCount; ++i) {
+        const float *b = &csPatchBox[i*4];
+        if (x > b[0]-1.7f && z > b[1]-1.7f && x < b[2]+1.7f && z < b[3]+1.7f) return 1;
+    }
+    return 0;
+}
+
+#include "cs_items.tch"
+
+// The player and each NPC use the same solver, with their own joint history.
+CS_HOT void cs_body_step(struct CsJoint *body, int count, int grips, int limp, int patch, float dt, int owner) {
+    float n[3];
+    for (int i = 0; i < count; ++i) {
+        struct CsJoint *j = &body[i];
+        j->v[1] -= CS_G*dt;
+        for (int d = 0; d < 3; ++d) {
+            j->old[d] = j->p[d];
+            j->p[d] += j->v[d]*dt;
+        }
+    }
+    int passes = limp ? 5 : 3;
+    for (int pass = 0; pass < passes; ++pass) {
+        cs_human_links(body,grips);
+        for (int i = 0; i < count; ++i) {
+            struct CsJoint *j = &body[i];
+            if (csNearbyCount) cs_human_contact(j, pass == 0, dt, owner);
+            float floorY = patch ? cs_ground(j->p[0], j->p[2], n) : 0.0f;
+            float depth = floorY + j->radius - j->p[1];
+            if (depth > 0.0f) {
+                if (patch && n[1] < 0.65f && depth > 0.04f) {
+                    // The steep sides of the jump and hill cannot catapult a foot.
+                    for (int d = 0; d < 3; ++d) j->p[d] += n[d]*depth*n[1];
+                } else j->p[1] += depth;
+                if (limp) {
+                    float drag = cs_minf(1.0f, 8.0f*dt);
+                    j->p[0] += (j->old[0] - j->p[0])*drag;
+                    j->p[2] += (j->old[2] - j->p[2])*drag;
+                }
+            }
+        }
+    }
+    for (int i = 0; i < count; ++i) {
+        struct CsJoint *j = &body[i];
+        for (int d = 0; d < 3; ++d)
+            j->v[d] = cs_clampf((j->p[d] - j->old[d])/dt, -35.0f, 35.0f);
+    }
+}
+
+CS_HOT void cs_human_step(float dt) {
+    float *p = &csBody[CS_PELVIS].p[0];
+    int patch = cs_human_on_patch(p[0], p[2]);
+    float n[3], ground = patch ? cs_ground(p[0], p[2], n) : 0.0f;
+    cs_nearby_at(p,1.6f);
+    if (csGripCount) cs_weapon_step(dt);
+    if (!csLimp) cs_human_motors(dt, cs_human_support(p, ground));
+    // Apply impulses after damping, so the first kick survives even at 120 Hz.
+    if (csWeapon) cs_weapon_trigger();
+    cs_body_step(&csBody[0],csBodyCount,csGripCount,csLimp,patch,dt,CS_PLAYER_BODY);
+}
+
+// Use a standing envelope for spawning and dismounting, including space for
+// shoulders and forearms. Test both cars and every wall in their own axes.
+int cs_human_clear(float x, float z) {
+    float n[3], p[3], half[3];
+    float ground = cs_ground(x, z, n);
+    if (n[1] < 0.75f) return 0;
+    p[0] = x; p[2] = z;
+    int count = csCity ? cs_city_near(x,z,0.45f) : csWallCount;
+    for (int j = 0; j < CS_CARS + count; ++j) {
+        int i = csCity && j >= CS_CARS ? CS_CARS + csCityNear[j-CS_CARS] : j;
+        struct CsObstacle o;
+        cs_human_obstacle(&o,i);
+        for (int d = 0; d < 3; ++d) half[d] = o.half[d] + 0.45f;
+        for (int k = 0; k < 3; ++k) {
+            p[1] = ground + 0.27f + 0.62f*(float)k;
+            if (cs_box_depth(p, &o.centre[0], o.rot, half, n) > 0.0f) return 0;
+        }
+    }
+    return 1;
+}
+
+#include "cs_npc.tch"
+
+// Line of sight to the door at waist level. A wall between the player and
+// the car must also block getting in from the other side.
+int cs_door_clear(float x, float y, float z, const struct CsCar *c) {
+    float p[3], n[3];
+    int count = csCity ? cs_city_near(x,z,5.0f) : csWallCount;
+    for (int i = 0; i < count; ++i) {
+        int w = csCity ? csCityNear[i] : i;
+        const float *mid = &csWallCentre[w*3];
+        float radius = csWallRadius[w] + 5.0f;
+        if (cs_absf(x - mid[0]) > radius || cs_absf(z - mid[2]) > radius) continue;
+        for (int k = 1; k < 10; ++k) {
+            float t = (float)k*0.1f;
+            p[0] = x + t*(c->pos[0] - x);
+            p[1] = y + t*(c->pos[1] + CS_BOX_Y - y);
+            p[2] = z + t*(c->pos[2] - z);
+            if (cs_box_depth(p, mid, &csWallRot[w*9], &csWallHalf[w*3], n) > 0.0f) return 0;
+        }
+    }
+    return 1;
+}
+
+int cs_car_stationary(const struct CsCar *c) {
+    return cs_dot3(&c->vel[0], &c->vel[0]) < 1.0f && cs_dot3(&c->ang[0], &c->ang[0]) < 0.25f;
+}
+
+CS_HOT int cs_human_car() {
+    if (csLimp || !csGrounded || csGetUp > 0.0f) return -1;
+    const float *p = &csBody[CS_PELVIS].p[0];
+    float best = 2.35f*2.35f;
+    int which = -1;
+    for (int i = 0; i < CS_CARS; ++i) {
+        const struct CsCar *c = &csCars[i];
+        if (!cs_car_stationary(c)) continue;
+        float mid[3], delta[3];
+        cs_car_box(c, mid);
+        for (int d = 0; d < 3; ++d) delta[d] = p[d] - mid[d];
+        float distance = 0.0f;
+        for (int d = 0; d < 3; ++d) {
+            float u = c->rot[d]*delta[0] + c->rot[3+d]*delta[1] + c->rot[6+d]*delta[2];
+            float gap = cs_maxf(0.0f, cs_absf(u) - csBoxHalf[d]);
+            distance += gap*gap;
+        }
+        if (distance < best && cs_door_clear(p[0], p[1], p[2], c)) {
+            best = distance; which = i;
+        }
+    }
+    return which;
+}
+
+int cs_human_exit() {
+    if (!cs_car_stationary(csC)) return 0;
+    float fx = csRot[2], fz = csRot[8], len = sqrtf(fx*fx + fz*fz);
+    if (len < 0.01f) { fx = 0.0f; fz = 1.0f; }
+    else { fx /= len; fz /= len; }
+    for (int k = 0; k < 2; ++k) {
+        float side = k ? 1.87f : -1.87f;
+        float x = csPos[0] + fz*side, z = csPos[2] - fx*side, n[3];
+        float g = cs_ground(x, z, n);
+        if (cs_absf(g + 0.5f - csPos[1]) > 1.25f || !cs_human_clear(x, z)) continue;
+        if (!cs_door_clear(x, g + 0.94f, z, csC)) continue;
+        cs_park(csC);
+        csInHandbrake = 1;
+        cs_human_spawn(x, z, fx, fz);
+        return 1;
+    }
+    return 0;
+}
+
+#endif

@@ -1,0 +1,390 @@
+#ifndef CS_NPC_TCH
+#define CS_NPC_TCH
+
+// Unarmed bystanders. Each owns a skeleton, a balance target on the
+// ground, and separate contact history for each car. A sleeping body
+// stays in the world and can still be hit by a ray or a moving vehicle.
+struct CsNpc {
+    int present;
+    int hp;
+    int awake;
+    float origin[3];
+    float down;
+    float stagger;
+    float quiet;
+    float contact[CS_CARS];
+    int peak[CS_CARS];
+};
+CS_HOT struct CsNpc csNpc[CS_NPCS];
+CS_HOT struct CsJoint csNpcBody[CS_NPCS*CS_JOINTS];
+int csNpcNotice = -1;
+int csNpcAim = -1;
+float csNpcNoticeTime;
+
+void cs_npc_spawn(int id, float x, float z, float fx, float fz) {
+    struct CsNpc *a = &csNpc[id];
+    float n[3];
+    a->present = 1; a->hp = 100; a->awake = 0;
+    a->origin[0] = x; a->origin[1] = cs_ground(x,z,n); a->origin[2] = z;
+    a->down = 0.0f; a->quiet = 0.0f; a->stagger = 0.0f;
+    for (int k = 0; k < CS_CARS; ++k) { a->contact[k] = 0.0f; a->peak[k] = 0; }
+    // Bind pose in local right, up, forward coordinates. Paired joints
+    // share the same offset on opposite sides of the body.
+    float pose[30] = {
+        0,0.94f,0,  0,1.45f,0,  0,1.69f,0.067f,
+        0.115f,0.94f,0,  0.115f,0.515f,0.114f,  0.115f,0.09f,0,
+        0.215f,1.45f,0,  0.29f,1.15f,-0.06f,  0.26f,0.88f,0.16f
+    };
+    for (int i = 0; i < CS_JOINTS; ++i) {
+        struct CsJoint *j = &csNpcBody[id*CS_JOINTS+i];
+        int k = 3*(i < CS_HIP ? i : CS_HIP+(i-CS_HIP)/2);
+        float side = pose[k]*(i&1 ? -1.0f : 1.0f);
+        j->goal[0] = side*fz + pose[k+2]*fx;
+        j->goal[1] = pose[k+1];
+        j->goal[2] = pose[k+2]*fz - side*fx;
+        j->mass = csJointMass[i]; j->radius = csJointRadius[i];
+        for (int d = 0; d < 3; ++d) {
+            j->p[d] = a->origin[d] + j->goal[d];
+            j->old[d] = j->p[d]; j->v[d] = 0.0f;
+        }
+    }
+}
+
+void cs_npc_reset() {
+    csNpcNotice = -1; csNpcAim = -1; csNpcNoticeTime = 0.0f;
+    for (int id = 0; id < CS_NPCS; ++id) {
+        // One beside the bay, one in the run-up ahead of car 1. On
+        // resupply, move clear of vehicles left across a spawn point.
+        float x = csCity ? (id ? -8.8f : 8.25f) : (id ? 0.62f : -1.76f);
+        float start = csCity ? (id ? 12.5f : -14.5f) : (id ? 14.0f : -0.48f);
+        csNpc[id].present = 0;
+        for (int k = 0; k < 9; ++k) {
+            float z = start + 1.45f*(float)k;
+            if (!cs_human_clear(x,z)) continue;
+            cs_npc_spawn(id,x,z,id ? 0.0f : -0.6f,id ? -1.0f : -0.8f);
+            break;
+        }
+    }
+}
+
+// Intersect the actual joint spheres and the cylindrical sections between
+// them. Ignore diagonal torque braces and minimum-distance constraints.
+// v is a unit vector. A shot stops at the closest surface, even on a
+// fallen body. The reticle runs the same query without applying damage.
+float cs_npc_trace(const struct CsJoint *body, const float *p, const float *v,
+                   float limit, int *joint) {
+    for (int i = 0; i < CS_JOINTS; ++i) {
+        float rel[3];
+        for (int d = 0; d < 3; ++d) rel[d] = body[i].p[d]-p[d];
+        float along = cs_dot3(rel,v);
+        float radius = body[i].radius;
+        if (along < -radius || along > limit+radius) continue;
+        for (int d = 0; d < 3; ++d) rel[d] -= along*v[d];
+        float h = radius*radius - cs_dot3(rel,rel);
+        if (h < 0.0f) continue;
+        float root = sqrtf(h);
+        if (along+root < 0.0f) continue;
+        float t = cs_maxf(0.0f,along-root);
+        if (t < limit) { limit = t; *joint = i; }
+    }
+    for (int i = 0; i < CS_BONES; ++i) {
+        if (i >= 2 && i < 14 && i != 4 && i != 7) continue;
+        int a = csEnds[i*2], b = csEnds[i*2+1];
+        float axis[3], rel[3], side[3];
+        for (int d = 0; d < 3; ++d) {
+            axis[d] = body[b].p[d]-body[a].p[d];
+            rel[d] = p[d]-body[a].p[d];
+        }
+        float span = cs_dot3(axis,axis);
+        if (span < 0.000001f) continue;
+        float start = cs_dot3(axis,rel)/span, rate = cs_dot3(axis,v)/span;
+        for (int d = 0; d < 3; ++d) {
+            rel[d] -= start*axis[d];
+            side[d] = v[d] - rate*axis[d];
+        }
+        float speed2 = cs_dot3(side,side);
+        float r = i == 0 ? 0.17f : i == 1 ? 0.081f : cs_minf(body[a].radius,body[b].radius);
+        float t = 0.0f;
+        if (cs_dot3(rel,rel) > r*r) {
+            if (speed2 < 0.000001f) continue;
+            float mid = -cs_dot3(side,rel)/speed2;
+            if (mid < 0.0f) continue;
+            for (int d = 0; d < 3; ++d) rel[d] += mid*side[d];
+            float h = r*r - cs_dot3(rel,rel);
+            if (h < 0.0f) continue;
+            t = mid - sqrtf(h/speed2);
+        }
+        float u = start+t*rate;
+        if (u >= 0.0f && u <= 1.0f && t >= 0.0f && t < limit) {
+            limit = t; *joint = u < 0.5f ? a : b;
+        }
+    }
+    return limit;
+}
+
+CS_HOT float cs_npc_ray(const float *p, const float *v, float limit, int *hit, int *joint) {
+    for (int id = 0; id < CS_NPCS; ++id) {
+        if (!csNpc[id].present) continue;
+        const struct CsJoint *body = &csNpcBody[id*CS_JOINTS];
+        float delta[3];
+        for (int d = 0; d < 3; ++d) delta[d] = body[CS_PELVIS].p[d]-p[d];
+        // A standing, resting NPC fits inside a narrow vertical column.
+        // Avoid testing every limb on every frame when aiming past it.
+        if (!csNpc[id].awake && csNpc[id].hp > 0) {
+            float planar = v[0]*v[0]+v[2]*v[2];
+            float t = cs_clampf((delta[0]*v[0]+delta[2]*v[2])/cs_maxf(planar,0.000001f),0.0f,limit);
+            float dx = delta[0]-v[0]*t, dz = delta[2]-v[2]*t;
+            if (dx*dx+dz*dz > 0.55f*0.55f) continue;
+        }
+        float along = cs_clampf(cs_dot3(delta,v),0.0f,limit);
+        for (int d = 0; d < 3; ++d) delta[d] -= along*v[d];
+        if (cs_dot3(delta,delta) > 1.45f*1.45f) continue;
+        float t = cs_npc_trace(body,p,v,limit,joint);
+        if (t < limit) { limit = t; *hit = CS_CARS+id; }
+    }
+    return limit;
+}
+
+void cs_npc_damage(int id, int amount) {
+    struct CsNpc *a = &csNpc[id];
+    a->awake = 1; a->quiet = 0.0f;
+    if (!a->hp || amount <= 0) return;
+    a->hp = amount < a->hp ? a->hp-amount : 0;
+    csNpcNotice = id; csNpcNoticeTime = 2.2f;
+}
+
+void cs_npc_shot(int id, int joint, const float *bore, float kick, int damage) {
+    struct CsNpc *a = &csNpc[id];
+    struct CsJoint *j = &csNpcBody[id*CS_JOINTS+joint];
+    // The hit acts on the struck mass. Let the skeleton carry it through
+    // the body before balance returns. A second hit can interrupt recovery.
+    for (int d = 0; d < 3; ++d) j->v[d] += bore[d]*kick/j->mass;
+    cs_npc_damage(id,damage);
+    if (!a->hp) return;
+    if (a->stagger > 0.08f || (joint >= CS_KNEE && joint < CS_SHOULDER))
+        a->down = 1.0f;
+    a->stagger = 0.26f;
+}
+
+// One car strike may span many joints and physics steps. Charge only
+// increases in peak severity until the vehicle has broken contact.
+void cs_npc_impact(int id, int car, float speed, int tyre) {
+    struct CsNpc *a = &csNpc[id];
+    a->contact[car] = 0.45f;
+    if (speed < 1.0f) return;
+    int damage = (int)((speed-0.9f)*11.0f) + (tyre ? 20 : 0);
+    if (damage <= a->peak[car]) return;
+    cs_npc_damage(id,damage-a->peak[car]);
+    a->peak[car] = damage;
+    if (tyre || speed >= 1.75f) a->down = 1.15f;
+}
+
+// Low joints can pass under the chassis. Check the rolling cylinders at
+// their individual suspension heights, including in ray suspension mode.
+void cs_npc_tyres(int id, int car, const struct CsJoint *body) {
+    const struct CsCar *c = &csCars[car];
+    float speed2 = cs_dot3(&c->vel[0],&c->vel[0]);
+    if (speed2 < 1.0f) return;
+    for (int w = 0; w < 4; ++w) {
+        float tyre[6];
+        cs_tyre_pose(c,w,tyre);
+        for (int i = 0; i < CS_JOINTS; ++i) {
+            float rel[3];
+            for (int d = 0; d < 3; ++d) rel[d] = body[i].p[d]-tyre[d];
+            float axial = cs_dot3(rel,&tyre[3]);
+            float gap = cs_maxf(0.0f,cs_absf(axial)-CS_TYRE_WIDTH*0.5f);
+            float r = body[i].radius;
+            if (gap >= r) continue;
+            float radial = sqrtf(cs_maxf(0.0f,cs_dot3(rel,rel)-axial*axial));
+            float edge = cs_maxf(0.0f,radial-CS_WHEEL_RADIUS);
+            if (gap*gap+edge*edge >= r*r) continue;
+            cs_npc_impact(id,car,sqrtf(speed2),1);
+            return;
+        }
+    }
+}
+
+void cs_npc_simulate(int id, float dt) {
+    struct CsNpc *a = &csNpc[id];
+    struct CsJoint *body = &csNpcBody[id*CS_JOINTS];
+    float *hip = &body[CS_PELVIS].p[0];
+    cs_nearby_at(hip,1.6f);
+    for (int i = 0; i < csNearbyCount; ++i)
+        if (csNearby[i].car) cs_npc_tyres(id,csNearby[i].id,body);
+    if (a->hp && a->down > 0.0f) {
+        a->down -= dt;
+        if (a->down <= 0.0f) {
+            // Get up where the fall ended, once the car has moved away.
+            if (!cs_human_clear(hip[0],hip[2])) a->down = 0.25f;
+            else {
+                float n[3];
+                a->origin[0] = hip[0]; a->origin[2] = hip[2];
+                a->origin[1] = cs_ground(hip[0],hip[2],n);
+                a->down = 0.0f;
+            }
+        }
+    }
+    a->stagger = cs_maxf(0.0f,a->stagger-dt);
+    int limp = !a->hp || a->down > 0.0f;
+    if (!limp) {
+        float tone = cs_clampf(1.0f-a->stagger*5.0f,0.0f,1.0f);
+        if (a->stagger > 0.08f) {
+            a->origin[0] = hip[0]; a->origin[2] = hip[2];
+        }
+        // Yield to a slow bumper instead of pulling back towards the
+        // spawn point and building up a spring force against the car.
+        for (int k = 0; k < CS_CARS; ++k) {
+            if (a->contact[k] <= 0.0f) continue;
+            a->origin[0] = hip[0]; a->origin[2] = hip[2];
+            break;
+        }
+        // Balance at the current stance. No motor acts after death.
+        for (int i = 0; i < CS_JOINTS; ++i) {
+            struct CsJoint *j = &body[i];
+            float stiffness = i < CS_ELBOW ? 225.0f : 130.0f;
+            for (int d = 0; d < 3; ++d) {
+                float error = a->origin[d] + j->goal[d] - j->p[d];
+                j->v[d] += (cs_clampf(error*stiffness,-60.0f,60.0f) - 18.0f*j->v[d])*dt*tone;
+            }
+            j->v[1] += CS_G*dt*tone;
+        }
+    }
+    cs_body_step(body,CS_JOINTS,0,limp,cs_human_on_patch(hip[0],hip[2]),dt,id);
+    float fastest = 0.0f;
+    for (int i = 0; i < CS_JOINTS; ++i)
+        fastest = cs_maxf(fastest,cs_dot3(&body[i].v[0],&body[i].v[0]));
+    a->quiet = fastest < 0.0025f ? a->quiet+dt : 0.0f;
+    if (a->quiet > 0.4f && (!a->hp || !a->down)) {
+        a->awake = 0;
+        for (int i = 0; i < CS_JOINTS; ++i)
+            for (int d = 0; d < 3; ++d) body[i].v[d] = 0.0f;
+    }
+}
+
+// A standing person's trunk fills the gaps between the individual joints.
+// Translate the skeleton together so a shove doesn't stretch the spine
+// or leave the grips behind. The position correction adds no kinetic energy.
+void cs_body_shift(struct CsJoint *body, int count, float dx, float dz, float vx, float vz, float share) {
+    for (int i = 0; i < count; ++i) {
+        struct CsJoint *j = &body[i];
+        j->p[0] += dx*share; j->old[0] += dx*share;
+        j->p[2] += dz*share; j->old[2] += dz*share;
+        // The contact impulse enters at the trunk. The limbs and any
+        // held masses keep moving until the links transmit that impulse.
+        if (i == CS_PELVIS || i == CS_CHEST) {
+            j->v[0] += vx*share; j->v[2] += vz*share;
+        }
+    }
+}
+
+int cs_trunk_bump(struct CsJoint *body, struct CsJoint *other, int count, float dist2) {
+    if (dist2 >= 0.52f*0.52f) return 0;
+    struct CsJoint *a = &body[CS_PELVIS], *b = &other[CS_PELVIS];
+    if (a->p[1] > other[CS_HEAD].p[1]+0.22f || b->p[1] > body[CS_HEAD].p[1]+0.22f) return 0;
+    float distance = sqrtf(dist2);
+    float nx = 1.0f, nz = 0.0f;
+    if (distance > 0.0001f) {
+        nx = (a->p[0]-b->p[0])/distance;
+        nz = (a->p[2]-b->p[2])/distance;
+    }
+    // A little friction keeps a head-on push from turning into a slide
+    // at the first step of a walking gait. Glancing contacts can slip.
+    float chest = body[CS_CHEST].mass/(a->mass+body[CS_CHEST].mass);
+    float vx = (b->v[0]-a->v[0])*(1.0f-chest) + (other[CS_CHEST].v[0]-body[CS_CHEST].v[0])*chest;
+    float vz = (b->v[2]-a->v[2])*(1.0f-chest) + (other[CS_CHEST].v[2]-body[CS_CHEST].v[2])*chest;
+    float closing = vx*nx + vz*nz;
+    float depth = cs_minf(0.10f,0.52f-distance);
+    float speed = cs_maxf(0.0f,closing + depth*2.0f);
+    float drag = cs_clampf(vz*nx-vx*nz,-0.23f*speed,0.23f*speed);
+    vx = nx*speed - nz*drag; vz = nz*speed + nx*drag;
+    cs_body_shift(body,CS_JOINTS,nx*depth,nz*depth,vx,vz,0.5f);
+    cs_body_shift(other,count,nx*depth,nz*depth,vx,vz,-0.5f);
+    return 1;
+}
+
+// Limbs, held objects and fallen bodies still collide in three dimensions.
+// Resolve penetration even at rest or when the joints already separate.
+int cs_npc_bump(struct CsJoint *body, struct CsJoint *other, int count, float dt) {
+    int touched = 0;
+    for (int i = 0; i < CS_JOINTS; ++i) {
+        struct CsJoint *a = &body[i];
+        for (int k = 0; k < count; ++k) {
+            struct CsJoint *b = &other[k];
+            float r = a->radius + b->radius;
+            float n[3];
+            n[0] = a->p[0]-b->p[0];
+            if (cs_absf(n[0]) >= r) continue;
+            n[1] = a->p[1]-b->p[1]; n[2] = a->p[2]-b->p[2];
+            float d2 = cs_dot3(n,n);
+            if (d2 >= r*r) continue;
+            float len = sqrtf(d2);
+            if (len < 0.0001f) { n[0] = 1.0f; n[1] = 0.0f; n[2] = 0.0f; }
+            else for (int d = 0; d < 3; ++d) n[d] /= len;
+            float speed = cs_dot3(&b->v[0],n)-cs_dot3(&a->v[0],n);
+            float depth = cs_minf(0.055f,r-len);
+            speed = cs_maxf(0.0f,speed + cs_minf(0.8f,0.08f*depth/dt));
+            touched = 1;
+            float share = b->mass/(a->mass+b->mass);
+            for (int d = 0; d < 3; ++d) {
+                a->p[d] += n[d]*depth*share;
+                b->p[d] -= n[d]*depth*(1.0f-share);
+                a->v[d] += n[d]*speed*share;
+                b->v[d] -= n[d]*speed*(1.0f-share);
+            }
+        }
+    }
+    return touched;
+}
+
+// The push can be against the floor, a wall or a parked car. Re-project
+// those contacts without counting a second vehicle strike.
+void cs_body_clip(struct CsJoint *body, int count, float dt) {
+    cs_nearby_at(&body[0].p[0],1.6f);
+    int patch = cs_human_on_patch(body[0].p[0],body[0].p[2]);
+    for (int i = 0; i < count; ++i) {
+        struct CsJoint *j = &body[i];
+        if (csNearbyCount) cs_human_contact(j,0,dt,CS_LOOSE_BODY);
+        float n[3], ground = patch ? cs_ground(j->p[0],j->p[2],n) : 0.0f;
+        j->p[1] = cs_maxf(j->p[1],ground+j->radius);
+    }
+}
+
+CS_HOT void cs_npc_step(float dt) {
+    csNpcNoticeTime = cs_maxf(0.0f,csNpcNoticeTime-dt);
+    for (int id = 0; id < CS_NPCS; ++id) {
+        struct CsNpc *a = &csNpc[id];
+        if (!a->present) continue;
+        const float *hip = &csNpcBody[id*CS_JOINTS].p[0];
+        for (int k = 0; k < CS_CARS; ++k) {
+            if (a->contact[k] > 0.0f) {
+                a->contact[k] -= dt;
+                if (a->contact[k] <= 0.0f) a->peak[k] = 0;
+            }
+            if (a->awake) continue;
+            const struct CsCar *c = &csCars[k];
+            if (c->sleeping || cs_absf(hip[0]-c->pos[0]) > 4.0f || cs_absf(hip[2]-c->pos[2]) > 4.0f) continue;
+            if (cs_dot3(&c->vel[0],&c->vel[0])+cs_dot3(&c->ang[0],&c->ang[0]) > 0.0001f) a->awake = 1;
+        }
+        if (a->awake) cs_npc_simulate(id,dt);
+        // Each unordered pair is checked only once, after both solvers.
+        for (int k = csOnFoot ? -1 : 0; k < id; ++k) {
+            if (k >= 0 && !csNpc[k].present) continue;
+            struct CsJoint *other = k < 0 ? &csBody[0] : &csNpcBody[k*CS_JOINTS];
+            float dx = hip[0]-other[CS_PELVIS].p[0], dz = hip[2]-other[CS_PELVIS].p[2];
+            float d2 = dx*dx+dz*dz;
+            if (d2 > 2.5f*2.5f) continue;
+            struct CsJoint *body = &csNpcBody[id*CS_JOINTS];
+            int count = k < 0 ? csBodyCount : CS_JOINTS;
+            int upright = k < 0 ? !csLimp && csGetUp <= 0.0f : csNpc[k].hp && csNpc[k].down <= 0.0f;
+            int pushed = upright && a->hp && a->down <= 0.0f && cs_trunk_bump(body,other,count,d2);
+            if (cs_npc_bump(body,other,count,dt) || pushed) {
+                cs_body_clip(body,CS_JOINTS,dt);
+                cs_body_clip(other,count,dt);
+                a->awake = 1; a->quiet = 0.0f;
+                if (k >= 0) { csNpc[k].awake = 1; csNpc[k].quiet = 0.0f; }
+            }
+        }
+    }
+}
+
+#endif

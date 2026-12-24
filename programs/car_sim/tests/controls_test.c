@@ -26,7 +26,8 @@ static void controls_defaults(void) {
     cs_bind_defaults();
     int refused = 0;
     for (int a = 0; a < CS_ACTIONS; ++a) if (!cs_bind_allowed(csBind[a])) ++refused;
-    check("controls_defaults: 18 actions", CS_ACTIONS, 18, 18);
+    check("controls_defaults: 25 actions", CS_ACTIONS, 25, 25);
+    check("controls_defaults: Q for items", csBind[CS_ACT_ITEM], 0x14, 0x14);
     check("controls_defaults: all different", distinct(), 1, 1);
     check("controls_defaults: all allowed", refused, 0, 0);
     check("controls_defaults: throttle is W", csBind[CS_ACT_THROTTLE], 0x1a, 0x1a);
@@ -34,6 +35,10 @@ static void controls_defaults(void) {
     check("controls_defaults: ignition is E", csBind[CS_ACT_IGNITION], 0x08, 0x08);
     check("controls_defaults: stick is the right button", csBind[CS_ACT_STICK], 0x102, 0x102);
     check("controls_defaults: lock is L", csBind[CS_ACT_LOCK30], 0x0f, 0x0f);
+    check("controls_defaults: enter/exit is F", csBind[CS_ACT_USE], 9, 9);
+    check("controls_defaults: run is left Shift", csBind[CS_ACT_RUN], 0xe1, 0xe1);
+    check("controls_defaults: crouch is left Ctrl", csBind[CS_ACT_CROUCH], 0xe0, 0xe0);
+    check("controls_defaults: ragdoll is G", csBind[CS_ACT_RAGDOLL], 10, 10);
 }
 
 static void controls_names(void) {

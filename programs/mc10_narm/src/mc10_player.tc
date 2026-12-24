@@ -23,6 +23,7 @@ void mc_sv_fall(float distance);
 void mc_sv_move_collisions(void);
 void mc_sv_exhaust(float amount);
 void mc_sv_movement_stat(int x,int y,int z);
+void mc_tick_walk(float distance);
 void mc_sv_tick_end(int ok);
 int mc_sv_using_item(void);
 #endif
@@ -397,6 +398,12 @@ int mc_player_tick(float strafe,float forward,int jump,int sneak)
         mc_player_heading(strafe*.98f,forward*.98f);
         if(mc_player.flying)mc_fp_store(4,mc_fp_mul(old_vertical,mc_fp_bits(0x33333333,0x3fe33333)));
         mc_sv_movement_stat(mc_fp_sub(0,start_x),mc_fp_sub(1,start_y),mc_fp_sub(2,start_z));
+        /* Entity.moveEntity: canTriggerWalking, and not sneaking on the ground. */
+        if(!mc_player.flying&&!(mc_player.grounded&&mc_player.sneak))
+        {
+            start_x=mc_fp_sub(0,start_x);start_z=mc_fp_sub(2,start_z);
+            mc_tick_walk(mc_fp_to_f32(mc_fp_sqrt(mc_fp_add(mc_fp_mul(start_x,start_x),mc_fp_mul(start_z,start_z)))));
+        }
     }
 #else
     mc_player_heading(strafe*.98f,forward*.98f);

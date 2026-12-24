@@ -29,8 +29,9 @@ int main(int argc, char **argv) {
             switch (command) {
             case 0x100: break;
             case 3:
+            case 0x10B:
                 if (words[0] == 0x7fff00u) { ok = true; break; }  // replaced by real patch
-                ok = gpu.write_heap(words[0], bytes + 4, size - 4); break;
+                ok = gpu.write_heap(words[0], bytes + 4, size - 4, command == 0x10B); break;
             case 4: ok = gpu.submit_pass(words[0]); break;
             case 5:
                 if (words[0] == 1 && words[9] == 0x7fff00u) {

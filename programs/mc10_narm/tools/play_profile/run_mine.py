@@ -22,7 +22,7 @@ ITEM_BYTES = 180   # sizeof(struct MCWorldItem)
 
 p = argparse.ArgumentParser()
 p.add_argument('image'); p.add_argument('map'); p.add_argument('--root', required=True)
-p.add_argument('--fresh', action='store_true'); p.add_argument('--layout', default='new')
+p.add_argument('--fresh', action='store_true')
 p.add_argument('--trace-dir', default=''); p.add_argument('--options')
 p.add_argument('--cpi-text', type=float, default=3.0); p.add_argument('--cpi-fast', type=float, default=1.3)
 p.add_argument('--trace'); p.add_argument('--profile-load', action='store_true'); p.add_argument('--f3', action='store_true')
@@ -33,7 +33,6 @@ root = Path(a.root)
 if a.fresh or not root.exists():
     if root.exists(): shutil.rmtree(root)
     (root/'MC10').mkdir(parents=True)
-    for f in (FW/'mc10_narm_build47_pipelined_frames/MC10').iterdir(): shutil.copy(f, root/'MC10'/f.name)
     shutil.copy(a.image, root/'MC10/mc10_narm.narm')
     shutil.copytree(FW/'MC10/saves', root/'MC10/saves')
 if a.options: shutil.copy(a.options, root/'MC10/options.txt')
@@ -46,7 +45,7 @@ failures = []; wall = time.time()
 
 def chunk_base(i): return g.gaddr('mc_runtime_chunks') + i*CHUNK_BYTES
 def slot_of(x, z):
-    for i in range(9):
+    for i in range(12):  # MC_RUNTIME_CHUNKS
         b = chunk_base(i)
         state = struct.unpack('<i', bytes(g.uc.mem_read(b+STATE_OFFSET, 4)))[0]
         px, pz = struct.unpack('<ii', bytes(g.uc.mem_read(b+20, 8)))
@@ -150,7 +149,7 @@ def on_frame(g_):
         elif now() - st['t0'] > 8:
             check(False, f'{st["label"]}: block did not break in 8 s (damage {dmg})'); g.keys.append((ENTER, 2)); st['step'] = 99
     elif step in (3, 13):
-        if count_of(st['want']) > st['have0'] - (0 if step == 3 else 0) and count_of(st['want']) >= 1 + (1 if step == 13 else 0):
+        if count_of(st['want']) > st['have0']:
             check(True, f'picked up item {st["want"]}: count {count_of(st["want"])} after {now()-st["t1"]:.2f} s')
             st['step'] = step + 1; st['wait'] = 2
         elif now() - st['t1'] > 5:

@@ -6,7 +6,7 @@
 //   - every PRESENT names the buffer the frame was rendered into;
 //   - frames are presented once each and in submission order.
 // Covers the pipelined loop (gpu_draw_submit_frame / gpu_draw_present_submitted),
-// the overlapped present with its fallback for older firmware,
+// the overlapped present, uploads during a pass that keep out of its bank,
 // a frame large enough to force a mid-frame flush while a frame is pending,
 // mixing in the blocking gpu_draw_present(), and asset invalidation.
 //
@@ -33,7 +33,12 @@ static unsigned passes = 0, presents = 0, back_queries = 0, commands = 0;
 // command reads the reply first, which completes the swap.
 static int open_present = -1;
 static unsigned overlapped_passes = 0;
-static int old_firmware = 0; // No PRESENT_BEGIN: returns unknown (-1).
+// Uploads marked WRITE_HEAP_DURING_PASS run while the last pass may still be
+// drawing: they must stay out of its bank (its descriptor, tile table, lists
+// and records).
+#define BANK_BYTES 229344u // GD_BANK_BYTES, checked below.
+static uint pass_address = 0;
+static unsigned during_pass = 0;
 static void finish_present(void) {
     if (open_present >= 0) { front = (unsigned)open_present; open_present = -1; }
 }
@@ -44,13 +49,17 @@ extern uint gdPass[8];
 
 int narm_gpu_submit(unsigned command, const unsigned *args, unsigned words) {
     ++commands;
-    if (old_firmware && (command == NARM_GPU_PRESENT_BEGIN || command == NARM_GPU_PRESENT_END)) return -1;
-    if (open_present >= 0 && command != NARM_GPU_WRITE_HEAP && command != NARM_GPU_SUBMIT_PASS)
+    if (open_present >= 0 && command != NARM_GPU_WRITE_HEAP &&
+        command != NARM_GPU_WRITE_HEAP_DURING_PASS && command != NARM_GPU_SUBMIT_PASS)
         finish_present();
     switch (command) {
     case NARM_GPU_BACK_TARGET:
         ++back_queries;
         return (int)(front ^ 1u);
+    case NARM_GPU_WRITE_HEAP_DURING_PASS:
+        assert(!pass_address || args[0] + args[2] <= pass_address ||
+               args[0] >= pass_address + BANK_BYTES);
+        ++during_pass;
     case NARM_GPU_WRITE_HEAP:
         assert(words == 3);
         return 0;
@@ -63,6 +72,8 @@ int narm_gpu_submit(unsigned command, const unsigned *args, unsigned words) {
         if (frame_target < 0) frame_target = target;
         assert(target == frame_target && "passes of one frame use different buffers");
         last_pass_target = target;
+        assert(args[0] != pass_address && "two passes in a row from one bank");
+        pass_address = args[0];
         ++passes;
         return 0;
     }
@@ -97,6 +108,7 @@ int narm_gpu_frame_ready(void) { return 1; }
 int narm_gpu_try_present(unsigned t, unsigned k) { (void)t; (void)k; return 1; }
 
 #include "narm_gpu_draw.tch"
+_Static_assert(BANK_BYTES == GD_BANK_BYTES, "bank size");
 
 static void draw_frame(unsigned rects) {
     gpu_draw_clear(0x203040u);
@@ -189,14 +201,8 @@ int main(void) {
     gpu_draw_rect(10, 10, 40, 40, 0x00ff00u);
     assert(gpu_draw_prepare_frame() && gpu_draw_submit_frame());
     assert(gpu_draw_present_submitted() && open_present < 0);
-    // 9. Firmware without PRESENT_BEGIN: the blocking PRESENT, no overlap.
-    old_firmware = 1;
-    before_presents = presents; before_overlaps = overlapped_passes;
-    for (unsigned frame = 0; frame < 4; ++frame) {
-        draw_frame(8);
-        assert(gpu_draw_prepare_frame() && gpu_draw_submit_frame());
-    }
-    assert(presents == before_presents + 3 && overlapped_passes == before_overlaps && !gdPresentOpen);
+    // 9. Every frame overlapped its uploads with the previous frame's pass.
+    assert(during_pass > 0);
     assert(gpu_draw_present_submitted());
 
     printf("PASS frame pipeline: %u passes, %u presents, %u back-buffer queries\n",

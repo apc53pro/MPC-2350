@@ -654,6 +654,15 @@ int mc_nbt_read_utf(struct MCNBTReader *r, int *off_out, int *len_out)
 
 int mc_nbt_parse_payload(struct MCNBTReader *r, int id, int depth);
 
+#ifdef MC10_WORLD_SYSTEMS
+/* While set (mc_region_load_chunk), byte arrays of 256+ bytes are not
+ * copied: data_off points back into the parsed buffer, which shares
+ * mc_world_workspace with mc_nbt_bytes (a negative offset). That saves an
+ * 82 KB PSRAM copy per chunk. Valid only until the buffer is reused; the
+ * chunk loader copies the arrays out and capture reads only small tags. */
+int mc_nbt_borrow_arrays;
+#endif
+
 /* Callers validate source and destination lengths before copying. */
 void mc_nbt_copy_bytes(unsigned char *out, unsigned char *data, uint count)
 {
@@ -712,12 +721,25 @@ int mc_nbt_parse_payload(struct MCNBTReader *r, int id, int depth)
     {
         count = (int)mc_nbt_read_u32(r);
         if (r->error < 0 || count < 0 || (uint)count > r->size - r->pos) return MC_NBT_ERR_FORMAT;
+#ifdef MC10_WORLD_SYSTEMS
+        if (mc_nbt_borrow_arrays && count >= 256)
+        {
+            tag->data_off = (int)(&r->data[r->pos] - mc_nbt_bytes);
+            tag->data_len = count;
+            r->pos = r->pos + (uint)count;
+        }
+        else
+        {
+#endif
         if (mc_nbt_byte_used + (count > 0 ? count : 1) > MC_NBT_MAX_BYTES) return MC_NBT_ERR_CAPACITY;
         tag->data_off = mc_nbt_byte_used;
         tag->data_len = count;
         mc_nbt_copy_bytes(&mc_nbt_bytes[mc_nbt_byte_used], &r->data[r->pos], (uint)count);
         r->pos = r->pos + (uint)count;
         mc_nbt_byte_used = mc_nbt_byte_used + (count > 0 ? count : 1);
+#ifdef MC10_WORLD_SYSTEMS
+        }
+#endif
     }
     else if (tag->type == MC_NBT_STRING)
     {
@@ -1131,6 +1153,7 @@ __prefer_sram int mc_nbt_inflate_codes(struct MCNBTBits *b, unsigned char *out, 
     uint pos = *out_pos;
     for (;;)
     {
+        if (pos - mc_nbt_adler_at >= 2048u && mc_nbt_adler_on) mc_nbt_adler_feed(out, pos);
         symbol = mc_nbt_huffman_fast(b, &mc_nbt_lit_huffman);
         if (symbol < 0) { *out_pos = pos; return MC_NBT_ERR_FORMAT; }
         if (symbol < 256)
@@ -1212,10 +1235,15 @@ uint mc_nbt_be32(unsigned char *data)
            ((uint)data[2] << 8) | (uint)data[3];
 }
 
-__prefer_sram uint mc_nbt_adler32(unsigned char *data, uint size)
+/* Running Adler-32 of the zlib inflate output, fed while the bytes just
+ * written are still in the XIP cache: a separate pass re-read the whole
+ * 82 KB chunk payload from PSRAM. */
+uint mc_nbt_adler_a, mc_nbt_adler_b, mc_nbt_adler_at;
+int mc_nbt_adler_on;
+__prefer_sram void mc_nbt_adler_sums(const unsigned char *data, uint size, uint *sum_a, uint *sum_b)
 {
-    uint a = 1;
-    uint b = 0;
+    uint a = *sum_a;
+    uint b = *sum_b;
     uint i = 0;
     uint end;
     while (i < size)
@@ -1223,7 +1251,6 @@ __prefer_sram uint mc_nbt_adler32(unsigned char *data, uint size)
         /* With reduced a and b, 4096 maximal bytes keep b below 2^32. */
         end = size - i > 4096 ? i + 4096 : size;
         {
-            /* Pointer walk, four bytes per step: same sums, fewer instructions. */
             const unsigned char *p = data + i;
             uint k = end - i;
             for (; k >= 4u; k = k - 4u)
@@ -1238,6 +1265,18 @@ __prefer_sram uint mc_nbt_adler32(unsigned char *data, uint size)
         a = a % 65521;
         b = b % 65521;
     }
+    *sum_a = a; *sum_b = b;
+}
+__prefer_sram void mc_nbt_adler_feed(const unsigned char *out, uint end)
+{
+    mc_nbt_adler_sums(out + mc_nbt_adler_at, end - mc_nbt_adler_at, &mc_nbt_adler_a, &mc_nbt_adler_b);
+    mc_nbt_adler_at = end;
+}
+
+uint mc_nbt_adler32(unsigned char *data, uint size)
+{
+    uint a = 1, b = 0;
+    mc_nbt_adler_sums(data, size, &a, &b);
     return (b << 16) | a;
 }
 
@@ -1257,10 +1296,13 @@ int mc_nbt_zlib_inflate(unsigned char *data, uint size, unsigned char *out,
     if ((cmf & 15) != 8 || (cmf >> 4) > 7 || header % 31 != 0)
         return MC_NBT_ERR_FORMAT;
     if (flg & 32) return MC_NBT_ERR_FORMAT;
+    mc_nbt_adler_a = 1; mc_nbt_adler_b = 0; mc_nbt_adler_at = 0; mc_nbt_adler_on = 1;
     result = mc_nbt_inflate_raw(&data[2], size - 6, out, capacity, size_out);
+    mc_nbt_adler_on = 0;
     if (result < 0) return result;
+    mc_nbt_adler_feed(out, *size_out);
     expected_adler = mc_nbt_be32(&data[size - 4]);
-    if (expected_adler != mc_nbt_adler32(out, *size_out)) return MC_NBT_ERR_CRC;
+    if (expected_adler != ((mc_nbt_adler_b << 16) | mc_nbt_adler_a)) return MC_NBT_ERR_CRC;
     return MC_NBT_OK;
 }
 

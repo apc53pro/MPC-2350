@@ -36,6 +36,8 @@ Stage stage;
 std::deque<Event> events;
 int csFocusChanged, csCloseRequested, driverCalls, gdFault, csStatTris, csProfFrames;
 int csLock30 = 1;
+int csProfile = 1, fences, waits;
+uint csWorldBinUs;
 uint clockUs, csLastSwap, gdStatRecords, gdStatRefs;
 
 int narm_poll_system_event() {
@@ -61,9 +63,9 @@ void cs_update_camera(float) {}
 void cs_audio_frame(float) {}
 void cs_render() {}
 void cs_prof_add(Metric, uint) {}
-void gd_fence() {}
+void gd_fence() { ++fences; }
 int gpu_draw_prepare_frame() { return 1; }
-int gpu_draw_present_end() { return 1; }
+int gpu_draw_present_end() { ++waits; return 1; }
 
 int narm_gpu_submit(uint command, const uint *, uint) {
     assert(command == NARM_GPU_SUBMIT_PASS);
@@ -82,6 +84,7 @@ void reset(Stage next) {
     stage = next;
     events.clear();
     csFocusChanged = csCloseRequested = driverCalls = csProfFrames = 0;
+    waits = fences = 0;
     csLastSwap = clockUs = 100000;
 }
 
@@ -106,6 +109,15 @@ int main() {
         assert(!frame(1.0f / 30.0f) && driverCalls == 1);
         assert(!cs_frame_interrupted());
     }
+    csProfile = 2;
+    reset(NoInterruption);
+    assert(cs_frame_profiled(1.0f / 30.0f) && driverCalls == 1 && fences == 0 && waits == 1);
+    csLock30 = 0;
+    reset(NoInterruption);
+    assert(cs_frame_profiled(1.0f / 30.0f) && driverCalls == 1 && fences == 0 && waits == 0);
+    csProfile = 1;
+    reset(NoInterruption);
+    assert(cs_frame_profiled(1.0f / 30.0f) && driverCalls == 1 && fences == 1 && waits == 1);
 }
 '''
 

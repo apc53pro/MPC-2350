@@ -20,8 +20,7 @@ float mc_vm_walk,mc_vm_previous_walk,mc_vm_camera_yaw,mc_vm_previous_camera_yaw;
 float mc_vm_camera_pitch,mc_vm_previous_camera_pitch;
 struct MCJDouble mc_vm_old_x,mc_vm_old_z;
 int mc_vm_old_grounded,mc_vm_tick_captured;
-uint mc_vm_skin[512*MC_PIXEL_BYTES],mc_vm_skin_mask[64];
-uint mc_vm_block_pixels[6*64*MC_PIXEL_BYTES],mc_vm_block_masks[6*8];
+uint *mc_vm_skin,*mc_vm_skin_mask; /* mob/char.png, in flash */
 #ifndef MC10_RGB565_ASSETS
 uint mc_vm_shaded[512];
 #endif
@@ -32,17 +31,8 @@ float mc_vm_frame_matrix[16],mc_vm_frame_lights[6],mc_vm_frame_light,mc_vm_frame
 struct MCItemStack mc_vm_frame_stack;
 int mc_vm_frame_captured;
 int mc_vm_skin_ready,mc_vm_depth_ready,mc_vm_block_ready,mc_vm_block_id,mc_vm_block_damage;
-/* Block face textures, cached by id/damage: the held block and a head-slot
- * block are drawn every frame (third person and the inventory). A miss reads
- * each face's 16-row atlas band and mask band in one read each. */
-#define MC_VM_BLOCK_CACHE 16
-uint mc_vm_block_cache_pixels[MC_VM_BLOCK_CACHE*6*64*MC_PIXEL_BYTES],mc_vm_block_cache_masks[MC_VM_BLOCK_CACHE*6*8];
-int mc_vm_block_cache_id[MC_VM_BLOCK_CACHE],mc_vm_block_cache_damage[MC_VM_BLOCK_CACHE],mc_vm_block_cache_next;
-/* Faces are drawn straight from their cache slot: switching between cached
- * blocks (held item, hotbar icons, dropped items) copies nothing and does
- * not re-register static images. */
-uint *mc_vm_face_pixels,*mc_vm_face_masks;
-uint mc_vm_band[1024*MC_PIXEL_BYTES],mc_vm_band_mask[128];
+/* The six face tiles of the current block, in flash. */
+uint *mc_vm_face_pixels[6],*mc_vm_face_masks[6];
 int mc_viewmodel_status,mc_viewmodel_faces;
 uint mc_vm_item_tint=0xffffff;
 #ifdef MC10_WORLD_SYSTEMS
@@ -92,7 +82,6 @@ void mc_vm_native_transform(void)
  * same ID/damage replacement remains the source's no-reequip fast path. */
 void mc_viewmodel_init(void)
 {
-    uint bytes=0;int i;
     mc_vm_equipped=0;mc_vm_previous_equipped=0;mc_vm_swing=0;mc_vm_previous_swing=0;
     mc_vm_swing_ticks=0;mc_vm_swinging=0;mc_vm_selected=-1;mc_vm_stack.count=0;
     mc_vm_arm_yaw=0;mc_vm_arm_pitch=0;mc_vm_previous_arm_yaw=0;mc_vm_previous_arm_pitch=0;
@@ -104,21 +93,10 @@ void mc_viewmodel_init(void)
 #else
     mc_vm_depth_ready=renderStat(76)==0x44430001;
 #endif
-    mc_vm_skin_ready=0;mc_vm_block_ready=0;
-    for(i=0;i<MC_VM_BLOCK_CACHE;i=i+1)mc_vm_block_cache_id[i]=-1;
+    mc_vm_block_ready=0;
     mc_viewmodel_status=mc_vm_depth_ready?0:1;mc_viewmodel_faces=0;
-    for(i=0;i<64;i=i+1)mc_vm_skin_mask[i]=0xffffffff;
-    if(mc_asset_read_payload("mob/char.png",&mc_vm_skin[0],2048*MC_PIXEL_BYTES,&bytes)&&bytes==2048*MC_PIXEL_BYTES)
-    {
-        mc_vm_skin_ready=1;bytes=0;
-        if(mc_asset_find("mob/char.png")&&mc_asset_read_u32(&mc_asset_record[0],32)!=0)
-            if(!mc_asset_read_mask("mob/char.png",&mc_vm_skin_mask[0],256,&bytes)||bytes!=256)mc_vm_skin_ready=0;
-    }
+    mc_vm_skin_ready=mc_asset_image("mob/char.png",64,32,&mc_vm_skin,&mc_vm_skin_mask);
     if(!mc_vm_skin_ready&&mc_viewmodel_status==0)mc_viewmodel_status=2;
-#ifdef MC10_NANO_GPU
-    /* The skin never changes once loaded: its texture is found by address. */
-    if(mc_vm_skin_ready){mc_gpu_static_region(mc_vm_skin,sizeof(mc_vm_skin));mc_gpu_static_region(mc_vm_skin_mask,sizeof(mc_vm_skin_mask));}
-#endif
 }
 void mc_viewmodel_begin_tick(void)
 {
@@ -333,7 +311,7 @@ void mc_vm_arm(void)
     {
         for(c=0;c<4;c=c+1)
         {index=corners[side*4+c]*3;u=(float)rectangles[side*4+((c==0||c==3)?2:0)];v=(float)rectangles[side*4+(c<2?1:3)];mc_vm_vertex(c,points[index],points[index+1],points[index+2],u,v);}
-        mc_vm_submit(&mc_vm_vertices[0],&mc_vm_skin[0],&mc_vm_skin_mask[0],64,32,normals[side*3],normals[side*3+1],normals[side*3+2],0xffffff);
+        mc_vm_submit(&mc_vm_vertices[0],mc_vm_skin,mc_vm_skin_mask,64,32,normals[side*3],normals[side*3+1],normals[side*3+2],0xffffff);
     }
 }
 
@@ -401,53 +379,15 @@ int mc_vm_block_texture(int id,int damage,int side)
 }
 int mc_vm_load_block(int id,int damage)
 {
-    int side,row,tile,slot,band=-1;uint data,mask,word,bits;char *pixels,*source;
+    int side,tile;uint *pixels,*masks;
     if(mc_vm_block_ready&&mc_vm_block_id==id&&mc_vm_block_damage==damage)return 1;
-    for(slot=0;slot<MC_VM_BLOCK_CACHE;slot=slot+1)
-        if(mc_vm_block_cache_id[slot]==id&&mc_vm_block_cache_damage[slot]==damage)
-        {
-            mc_vm_face_pixels=&mc_vm_block_cache_pixels[slot*6*64*MC_PIXEL_BYTES];
-            mc_vm_face_masks=&mc_vm_block_cache_masks[slot*6*8];
-            mc_vm_block_id=id;mc_vm_block_damage=damage;mc_vm_block_ready=1;
-            return 1;
-        }
     mc_vm_block_ready=0;
-    if(!mc_asset_find("terrain.png")||mc_asset_read_u32(&mc_asset_record[0],8)!=256||mc_asset_read_u32(&mc_asset_record[0],12)!=256)return 0;
-    data=mc_asset_read_u32(&mc_asset_record[0],20);mask=mc_asset_read_u32(&mc_asset_record[0],28);
+    if(!mc_asset_image("mc10/tiles/terrain",16,4096,&pixels,&masks))return 0;
     for(side=0;side<6;side=side+1)
     {
         tile=mc_vm_block_texture(id,damage,side);if(tile<0)return 0;
-        if((tile>>4)!=band)
-        {
-            /* Rows 16*(tile>>4) .. +15 of the 256-wide atlas and of its mask. */
-            band=tile>>4;
-            if(narm_file_read(&mc_asset_path[0],mc_vm_band,data+(uint)(band*4096)*MC_PIXEL_BYTES,4096*MC_PIXEL_BYTES,mc_game_storage)!=4096*MC_PIXEL_BYTES)return 0;
-            if(mask&&narm_file_read(&mc_asset_path[0],mc_vm_band_mask,mask+(uint)(band*512),512,mc_game_storage)!=512)return 0;
-        }
-        pixels=(char *)&mc_vm_block_pixels[side*64*MC_PIXEL_BYTES];source=(char *)mc_vm_band;
-        for(row=0;row<16;row=row+1)
-        {
-            memcpy(pixels+row*16*MC_PIXEL_BYTES,source+(uint)((tile&15)*16+row*256)*MC_PIXEL_BYTES,16*MC_PIXEL_BYTES);
-            bits=65535;
-            if(mask)
-            {
-                word=mc_vm_band_mask[(((tile&15)>>1)*4+row*32)>>2];
-                bits=(tile&1)?(word&65535):(word>>16);
-            }
-            if((row&1)==0)mc_vm_block_masks[side*8+row/2]=bits<<16;
-            else mc_vm_block_masks[side*8+row/2]=mc_vm_block_masks[side*8+row/2]|bits;
-        }
+        mc_vm_face_pixels[side]=pixels+tile*64*MC_PIXEL_BYTES;mc_vm_face_masks[side]=masks+tile*8;
     }
-    slot=mc_vm_block_cache_next;mc_vm_block_cache_next=(slot+1)%MC_VM_BLOCK_CACHE;
-    memcpy(&mc_vm_block_cache_pixels[slot*6*64*MC_PIXEL_BYTES],mc_vm_block_pixels,sizeof(mc_vm_block_pixels));
-    memcpy(&mc_vm_block_cache_masks[slot*6*8],mc_vm_block_masks,sizeof(mc_vm_block_masks));
-    mc_vm_block_cache_id[slot]=id;mc_vm_block_cache_damage[slot]=damage;
-    mc_vm_face_pixels=&mc_vm_block_cache_pixels[slot*6*64*MC_PIXEL_BYTES];
-    mc_vm_face_masks=&mc_vm_block_cache_masks[slot*6*8];
-#ifdef MC10_NANO_GPU
-    /* A cache slot's images change only here (re-registering forgets old lookups). */
-    mc_gpu_static_region(mc_vm_block_cache_pixels,sizeof(mc_vm_block_cache_pixels));mc_gpu_static_region(mc_vm_block_cache_masks,sizeof(mc_vm_block_cache_masks));
-#endif
     mc_vm_block_id=id;mc_vm_block_damage=damage;mc_vm_block_ready=1;return 1;
 }
 void mc_vm_box(int id,float x0,float y0,float z0,float x1,float y1,float z1)
@@ -497,7 +437,7 @@ void mc_vm_box(int id,float x0,float y0,float z0,float x1,float y1,float z1)
             tint=((color>>5)*255/7<<16)|(((color>>2)&7)*255/7<<8)|((color&3)*255/3);
 #endif
         }
-        mc_vm_submit(&mc_vm_vertices[0],&mc_vm_face_pixels[side*64*MC_PIXEL_BYTES],&mc_vm_face_masks[side*8],16,16,normals[side*3],normals[side*3+1],normals[side*3+2],tint);
+        mc_vm_submit(&mc_vm_vertices[0],mc_vm_face_pixels[side],mc_vm_face_masks[side],16,16,normals[side*3],normals[side*3+1],normals[side*3+2],tint);
     }
 }
 void mc_vm_block(int id,int damage,int type)
@@ -529,6 +469,21 @@ void mc_vm_block(int id,int damage,int type)
 void mc_vm_sprite(uint *pixels,uint *mask)
 {
     int edge,i;float t,coordinate,extent;float depth=1.0f/16.0f;
+    /* Ribbon i of edges 0/1 samples texel column 15-i, of edges 2/3 texel
+     * row 15-i. A column or row without one opaque texel draws no pixel and
+     * no depth, so its two ribbons are skipped: same image, fewer GPU
+     * triangles and tile references. */
+    uint columns=0xffffu,rows=0xffffu,bits;
+    if(mask)
+    {
+        columns=0;rows=0;
+        for(i=0;i<16;i=i+1)
+        {
+            bits=(i&1)?(mask[i>>1]&0xffffu):(mask[i>>1]>>16);
+            columns=columns|bits;
+            if(bits)rows=rows|(0x8000u>>i);
+        }
+    }
     mc_vm_translate(0,-.3f,0);mc_vm_scale(1.5f,1.5f,1.5f);mc_vm_rotate(1,50);mc_vm_rotate(2,335);mc_vm_translate(-15.0f/16.0f,-1.0f/16.0f,0);
     /* ItemRenderer.func_40686_a: front/back plus all16 ribbons per edge,
      * not a flat billboard or alpha-boundary heuristic. */
@@ -538,6 +493,7 @@ void mc_vm_sprite(uint *pixels,uint *mask)
     mc_vm_submit(&mc_vm_vertices[0],pixels,mask,16,16,0,0,-1,mc_vm_item_tint);
     for(edge=0;edge<4;edge=edge+1)for(i=0;i<16;i=i+1)
     {
+        if(!(((edge<2)?columns:rows)&(1u<<i)))continue;
         t=(float)i/16.0f;
         if(edge<2)
         {

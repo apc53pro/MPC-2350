@@ -12,6 +12,8 @@ $source = Join-Path $PSScriptRoot 'car_sim/car_sim.tc'
 $build = New-Item -ItemType Directory -Force (Join-Path $root 'build/car_sim')
 $output = Join-Path $build.FullName 'car_sim.narm'
 
-& $compilerPath $source -I (Join-Path $root 'sdk') -I $compilerInclude -O3 --name 'DRIVE LAB' -o $output
+# This game already targets API 1.20. Use its hardware preemption so the
+# inner loops do not need to check for a scheduler request on each tile.
+& $compilerPath $source -I (Join-Path $root 'sdk') -I $compilerInclude -O3 --preemptive --name 'DRIVE LAB' -o $output
 if ($LASTEXITCODE -ne 0) { throw 'NARMCC failed on car_sim' }
 Copy-Item -LiteralPath $output -Destination (Join-Path $PSScriptRoot 'car_sim.narm') -Force

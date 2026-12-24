@@ -1,0 +1,377 @@
+// ALPENGLOW: the scene. Height grids, sunlight on them, and what grows on them.
+
+#define AG_W 640
+#define AG_H 480
+#define AG_FOCAL 500.0f
+#define AG_HORIZON 232.0f
+#define AG_EYE_H 9.0f
+
+// Height grids (tools/make_terrain.c): h = value / 24 - 100 m. Both are wider
+// than the view, so the walk needs no edge checks.
+#define AG_NW 212
+#define AG_NH 176
+#define AG_NX0 (-1060.0f)
+#define AG_NZ0 (-40.0f)
+#define AG_NCELL 10.0f
+#define AG_FW 256
+#define AG_FH 202
+#define AG_FX0 (-4928.0f)
+#define AG_FZ0 (-100.0f)
+#define AG_FCELL 38.5f
+#define AG_NEAR_END 1600.0f       // depth where the walk changes grids
+#define AG_FAR_END 7600.0f
+
+// Scalars come first: the compiler reaches them with short offsets.
+HOTDATA float agSunX;             // unit vector towards the sun
+HOTDATA float agSunY;
+HOTDATA float agSunZ;
+HOTDATA float agR;                // result of the shading functions
+HOTDATA float agG;
+HOTDATA float agB;
+HOTDATA float agSh;               // results of ag_surface()
+HOTDATA float agSx;
+HOTDATA float agSz;
+HOTDATA float agSun;
+HOTDATA float agSky;
+HOTDATA float agTreeX;            // results of ag_tree()
+HOTDATA float agTreeZ;
+HOTDATA float agTreeFrac;
+HOTDATA unsigned agTreeHash;
+HOTDATA float agRockX;            // results of ag_rock()
+HOTDATA float agRockZ;
+HOTDATA float agRockY;
+HOTDATA float agRayX;             // current column: x per unit depth,
+HOTDATA float agSlant;            // ray length per unit depth,
+HOTDATA float agSine;             // sine of the view angle per row,
+HOTDATA float agHazeR;            // and the haze color towards it
+HOTDATA float agHazeG;
+HOTDATA float agHazeB;
+HOTDATA int agLayerX;             // near plants: left column of the strip
+HOTDATA int agLayerUsed;
+
+HOTDATA unsigned short agNear[AG_NW * AG_NH];
+HOTDATA unsigned short agFar[AG_FW * AG_FH];
+HOTDATA unsigned char agNearLight[AG_NW * AG_NH];   // sun << 4 | sky, 0..15 each
+HOTDATA unsigned char agFarLight[AG_FW * AG_FH];
+HOTDATA unsigned char agNoise[128 * 128];
+HOTDATA unsigned char agBlue[64 * 64];
+#define AG_NBW 27
+#define AG_NBH 22
+#define AG_FBW 32
+#define AG_FBH 26
+HOTDATA short agNearMax[AG_NBW * AG_NBH];
+HOTDATA short agFarMax[AG_FBW * AG_FBH];
+
+// ---- Small math ----
+
+INLINE float ag_clamp01(float x) { return x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x); }
+
+INLINE float ag_smooth(float a, float inv, float x) {
+    x = (x - a) * inv;
+    x = x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x);
+    return x * x * (3.0f - 2.0f * x);
+}
+
+// exp(-x) for x >= 0, within 0.02.
+INLINE float ag_expn(float x) {
+    float d = 1.0f + x * 0.5f + x * x * 0.15625f;
+    return 1.0f / (d * d);
+}
+
+INLINE unsigned ag_hash(int x, int y) {
+    unsigned h = (unsigned)x * 374761393u + (unsigned)y * 668265263u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    return h ^ (h >> 16);
+}
+
+// Tileable noise, bilinear, -1..1 (standard deviation about 0.35).
+// AG_TAPS fetches the four texels around a point given in 1/256 texels.
+// AG_VALUE is the noise there, AG_GX and AG_GY its slopes per texel * 32768.
+// Callers fold scale factors into their constants: NARMCC builds each float
+// constant anew wherever it is used, which costs more than the arithmetic.
+#define AG_TAP_VARS int fx; int fy; int pu; int pv; int na; int nb; int nc; int nd; const unsigned char *tile;
+#define AG_TAPS(X, Y) fx = (int)(X); fy = (int)(Y); pu = fx & 255; pv = fy & 255; fx = (fx >> 8) & 127; fy = fy >> 8; tile = agNoise + ((fy & 127) << 7); na = tile[fx]; nb = tile[(fx + 1) & 127] - na; tile = agNoise + (((fy + 1) & 127) << 7); nc = tile[fx]; nd = tile[(fx + 1) & 127] - nc; nc = nc - na; nd = nd - nb;
+#define AG_RAW (((((na << 8) + nb * pu) << 8) + ((nc << 8) + nd * pu) * pv) - 8388608)
+#define AG_UNIT (1.0f / 8388608.0f)
+#define AG_VALUE ((float)AG_RAW * AG_UNIT)
+#define AG_GX ((nb << 8) + nd * pv)
+#define AG_GY ((nc << 8) + nd * pu)
+// Optional, after AG_TAPS: rounder interpolation where a texel covers many pixels.
+#define AG_ROUND pu = (pu * pu * (768 - 2 * pu)) >> 16; pv = (pv * pv * (768 - 2 * pv)) >> 16;
+
+// Noise at a point given in 1/256 texels.
+HOT float ag_noise(float x, float y) {
+    AG_TAP_VARS
+    AG_TAPS(x, y)
+    return AG_VALUE;
+}
+
+// ---- Terrain ----
+
+// Bilinear height from a grid, in integers. gx and gz are cell coordinates
+// with 8 fraction bits.
+#define AG_HEIGHT_VARS int gx; int gz; int hu; int hv; int ha; int hb; int hc; int hd; const unsigned short *cell;
+#define AG_HEIGHT(H, GRID, WIDTH) hu = gx & 255; hv = gz & 255; cell = (GRID) + (gz >> 8) * (WIDTH) + (gx >> 8); ha = cell[0]; hb = cell[1]; cell = cell + (WIDTH); hc = cell[0]; hd = cell[1]; hb = hb - ha; hd = hd - hc; ha = (ha << 8) + hb * hu; hc = (hc << 8) + hd * hu; H = (float)(ha + ((((hc - ha) >> 4) * hv) >> 4)) * (1.0f / 6144.0f) - 100.0f;
+
+HOT float ag_near_h(float x, float z) {
+    AG_HEIGHT_VARS
+    float h;
+    gx = (int)(x * (256.0f / AG_NCELL) - AG_NX0 * (256.0f / AG_NCELL));
+    gz = (int)(z * (256.0f / AG_NCELL) - AG_NZ0 * (256.0f / AG_NCELL));
+    AG_HEIGHT(h, agNear, AG_NW)
+    return h;
+}
+
+// Height, slope and light at a point, for shading. With `smooth`, height and
+// slope are a quadratic B-spline over 3x3 cells, so that the slope has no
+// creases at cell edges; without, they are bilinear.
+HOT void ag_surface(float x, float z, int smooth) {
+    const unsigned short *p;
+    const unsigned char *q;
+    float inv;
+    int w;
+    int gx;
+    int gz;
+    if (z < AG_NEAR_END) {
+        gx = (int)(x * (256.0f / AG_NCELL) - AG_NX0 * (256.0f / AG_NCELL));
+        gz = (int)(z * (256.0f / AG_NCELL) - AG_NZ0 * (256.0f / AG_NCELL));
+        p = agNear;
+        q = agNearLight;
+        inv = 1.0f / (AG_NCELL * 24.0f);
+        w = AG_NW;
+    } else {
+        gx = (int)(x * (256.0f / AG_FCELL) - AG_FX0 * (256.0f / AG_FCELL));
+        gz = (int)(z * (256.0f / AG_FCELL) - AG_FZ0 * (256.0f / AG_FCELL));
+        p = agFar;
+        q = agFarLight;
+        inv = 1.0f / (AG_FCELL * 24.0f);
+        w = AG_FW;
+    }
+    // Light, bilinear.
+    int fu = gx & 255;
+    int fv = gz & 255;
+    q = q + (gz >> 8) * w + (gx >> 8);
+    int w3 = (fu * fv) >> 8;
+    int w1 = fu - w3;
+    int w2 = fv - w3;
+    int w0 = 256 - fu - w2;
+    int a = q[0];
+    int b = q[1];
+    q = q + w;
+    int c = q[0];
+    int d = q[1];
+    // Both values at once: sun in the high half, sky in the low half.
+    a = (((a << 12) | a) & 0xf000f) * w0 + (((b << 12) | b) & 0xf000f) * w1
+      + (((c << 12) | c) & 0xf000f) * w2 + (((d << 12) | d) & 0xf000f) * w3;
+    agSun = (float)(a >> 16) * (1.0f / 3840.0f);
+    agSky = (float)(a & 0xffff) * (1.0f / 3840.0f);
+
+    if (!smooth) {
+        p = p + (gz >> 8) * w + (gx >> 8);
+        a = p[0];
+        b = p[1] - a;
+        p = p + w;
+        c = p[0];
+        d = p[1] - c - b;
+        c = c - a;
+        inv = inv * (1.0f / 256.0f);
+        agSx = (float)((b << 8) + d * fv) * inv;
+        c = (c << 8) + d * fu;
+        agSz = (float)c * inv;
+        agSh = (float)((a << 8) + b * fu + ((c * fv) >> 8)) * (1.0f / 6144.0f) - 100.0f;
+        return;
+    }
+    gx = gx + 128;
+    gz = gz + 128;
+    p = p + ((gz >> 8) - 1) * w + (gx >> 8) - 1;
+    float u2 = (float)(gx & 255) * (1.0f / 256.0f);     // 0.5 + distance from the middle sample
+    float v2 = (float)(gz & 255) * (1.0f / 256.0f);
+    float u0 = 1.0f - u2;
+    float v0 = 1.0f - v2;
+    float k0 = 0.5f * u0 * u0;
+    float k2 = 0.5f * u2 * u2;
+    float k1 = 1.0f - k0 - k2;
+    // Row by row: height, slope along x, slope along z.
+    float k = 0.5f * v0 * v0;
+    float r = (float)(int)p[0];
+    float s = (float)(int)p[1];
+    float t = (float)(int)p[2];
+    p = p + w;
+    float h = r * k0 + s * k1 + t * k2;
+    float sh = h * k;
+    float sz = h * v0;
+    float sx = ((s - r) * u0 + (t - s) * u2) * k;
+    float m = 0.5f * v2 * v2;
+    k = 1.0f - k - m;
+    r = (float)(int)p[0];
+    s = (float)(int)p[1];
+    t = (float)(int)p[2];
+    p = p + w;
+    h = r * k0 + s * k1 + t * k2;
+    sh = sh + h * k;
+    sz = h * (v0 - v2) - sz;
+    sx = sx + ((s - r) * u0 + (t - s) * u2) * k;
+    r = (float)(int)p[0];
+    s = (float)(int)p[1];
+    t = (float)(int)p[2];
+    h = r * k0 + s * k1 + t * k2;
+    agSh = (sh + h * m) * (1.0f / 24.0f) - 100.0f;
+    agSz = (sz + h * v2) * inv;
+    agSx = (sx + ((s - r) * u0 + (t - s) * u2) * m) * inv;
+}
+
+// Highest ground in each block of 8x8 cells, edges included, in meters.
+HOT void ag_max_grid(const unsigned short *grid, short *out, int w, int rows, int bw, int bh) {
+    for (int b = 0; b < bh; ++b) {
+        for (int a = 0; a < bw; ++a) {
+            int top = 0;
+            int j1 = b * 8 + 8;
+            int i1 = a * 8 + 8;
+            if (j1 > rows - 1) j1 = rows - 1;
+            if (i1 > w - 1) i1 = w - 1;
+            for (int j = b * 8; j <= j1; ++j) {
+                const unsigned short *p = grid + j * w;
+                for (int i = a * 8; i <= i1; ++i) {
+                    int v = p[i];
+                    if (v > top) top = v;
+                }
+            }
+            out[b * bw + a] = (short)(top / 24 - 99);
+        }
+    }
+}
+
+// Sun shadows by sweeping each grid away from the sun: a cell's shadow height
+// is the higher of the ground and the shadow at the point one cell sunward,
+// lowered by the sun's slope. Sky openness compares the ground with the ground
+// around it.
+HOTDATA float agSweep[2][AG_FH];
+
+HOT void ag_light_grid(const unsigned short *grid, unsigned char *light, int w, int rows, float cell, int near) {
+    // The sweep advances along x, the sun's main axis (the sun is on the left).
+    // Column buffers hold the shadow height, in grid units, for each row.
+    float dz = agSunZ / agSunX;           // rows sunward per column, 0..1, towards the viewer
+    float drop = cell * 24.0f * agSunY / -agSunX;
+    float soft = near ? 1.0f / 90.0f : 1.0f / 500.0f;
+    int reach = near ? 5 : 4;
+    float open = near ? 1.0f / 420.0f : 1.0f / 2600.0f;
+    int cur = 0;
+    for (int j = 0; j < rows; ++j) agSweep[0][j] = (float)(int)grid[j * w];
+    for (int i = 0; i < w; ++i) {
+        float *prev = agSweep[cur];
+        float *next = agSweep[cur ^ 1];
+        const unsigned short *p = grid + i;
+        unsigned char *out = light + i;
+        int l = i >= reach ? -reach : -i;
+        int r = i + reach < w ? reach : w - 1 - i;
+        int fx = (int)((AG_NX0 - AG_FX0) * (256.0f / AG_FCELL)) + 128 + ((i * 17021) >> 8);
+        const unsigned char *shade = agFarLight + (fx >> 8);
+        // Cells outside the view only pass shadows on; to its right none matter.
+        float x = near ? AG_NX0 : AG_FX0;
+        x = x + (float)i * cell;
+        float side = x < 0.0f ? -x : x;
+        int seen = (int)((side * 1.52f - (near ? AG_NZ0 : AG_FZ0)) / cell) - 4;
+        if (seen < 0) seen = 0;
+        int j = 0;
+        if (x > 0.0f && seen < rows) {
+            for (; j < seen; ++j) {
+                next[j] = 0.0f;
+                p = p + w;
+                out = out + w;
+            }
+        }
+        for (; j < rows; ++j) {
+            float h = (float)(int)p[0];
+            float s = 0.0f;
+            if (i && j) s = prev[j] + (prev[j - 1] - prev[j]) * dz - drop;
+            if (j < seen || h < 2300.0f) {      // unseen, or lake bed
+                next[j] = s > h ? s : h;
+                p = p + w;
+                out = out + w;
+                continue;
+            }
+            if (near) {
+                // The mountains also shade the lake: take the far grid's shadow.
+                // (17021 is 65536 * 10 / 38.5, and 527 is 256 * 60 / 38.5 + 128.)
+                int far_light = shade[((527 + ((j * 17021) >> 8)) >> 8) * AG_FW] >> 4;
+                if (far_light < 8) s = s > h + 60.0f ? s : h + (8.0f - (float)far_light) * 8.0f;
+            }
+            float sun = ag_clamp01(0.5f + (h - s) * soft);
+            next[j] = s > h ? s : h;
+            int n = j >= reach ? -reach * w : -j * w;
+            int f = j + reach < rows ? reach * w : (rows - 1 - j) * w;
+            int around = p[l] + p[r] + p[n] + p[f];
+            float sky = ag_clamp01(0.72f + (h - 0.25f * (float)around) * open);
+            out[0] = (unsigned char)(((int)(sun * 15.0f + 0.5f) << 4) | (int)(sky * 15.0f + 0.5f));
+            p = p + w;
+            out = out + w;
+        }
+        cur ^= 1;
+    }
+}
+
+// ---- Plants and stones on the ground ----
+
+// The tree that stands in the ground cell under (x, z): returns the height of
+// its cone here, or 0 if there is none or it stays below `need`. Fills agTree*
+// for shading.
+#define AG_TREE_CELL 7.0f
+HOT float ag_tree(float x, float z, float density, float need) {
+    x = x * (1.0f / AG_TREE_CELL) + 1024.0f;      // positive, so (int) rounds down
+    z = z * (1.0f / AG_TREE_CELL) + 1024.0f;
+    int ix = (int)x;
+    int iz = (int)z;
+    unsigned h = ag_hash(ix - 1024, iz - 1024);
+    if ((int)(h & 255u) > (int)(density * 255.0f)) return 0.0f;
+    float tall = 8.0f + (float)(int)((h >> 25) & 63u) * (16.0f / 63.0f);
+    if (tall < need) return 0.0f;
+    float dx = x - (float)ix - 0.36f - (float)(int)((h >> 8) & 63u) * (0.28f / 63.0f);
+    float dz = z - (float)iz - 0.36f - (float)(int)((h >> 14) & 63u) * (0.28f / 63.0f);
+    float r = 0.24f + (float)(int)((h >> 20) & 31u) * (0.14f / 31.0f);
+    float d2 = dx * dx + dz * dz;
+    if (d2 >= r * r) return 0.0f;
+    float f = 1.0f - sqrtf(d2) / r;
+    agTreeX = dx;
+    agTreeZ = dz;
+    agTreeFrac = f;
+    agTreeHash = h;
+    return tall * f;
+}
+
+// How wooded the ground is: below the tree line, not on cliffs, in patches.
+HOT float ag_wood(float x, float z, float h, float slope2) {
+    float d = (470.0f - h) * (1.0f / 160.0f) + 0.9f * ag_noise(x * (0.021f * 256.0f), z * (0.021f * 256.0f));
+    if (d <= 0.0f || h < 2.2f) return 0.0f;
+    d = d > 1.0f ? 1.0f : d;
+    d = d * (1.35f + 1.3f * ag_noise(x * (0.045f * 256.0f) + 7936.0f, z * (0.045f * 256.0f))) - slope2 * 0.55f;
+    return d < 0.0f ? 0.0f : (d > 0.96f ? 0.96f : d);
+}
+
+// Boulders along the shore: returns the height of the one here above the
+// ground, or a negative value.
+#define AG_ROCK_CELL 3.4f
+HOT float ag_rock(float x, float z) {
+    x = x * (1.0f / AG_ROCK_CELL) + 1024.0f;
+    z = z * (1.0f / AG_ROCK_CELL) + 1024.0f;
+    int ix = (int)x;
+    int iz = (int)z;
+    unsigned h = ag_hash(ix - 47, iz - 1335);
+    if ((h & 255u) > 190u) return -9.0f;
+    float dx = x - (float)ix - 0.40f - (float)(int)((h >> 8) & 63u) * (0.20f / 63.0f);
+    float dz = z - (float)iz - 0.40f - (float)(int)((h >> 14) & 63u) * (0.20f / 63.0f);
+    float r = (float)(int)((h >> 20) & 31u) * (1.0f / 31.0f);
+    r = 0.09f + 0.30f * r * r * r;
+    float skew = (float)(int)((h >> 25) & 63u) * (1.2f / 63.0f) - 0.6f;
+    dx = dx + dz * skew;
+    dz = dz * (1.25f - skew * 0.5f);
+    float inv = 1.0f / r;
+    dx = dx * inv;
+    dz = dz * inv;
+    float q = 1.0f - dx * dx - dz * dz;
+    if (q <= 0.0f) return -9.0f;
+    q = sqrtf(q);
+    agRockX = dx;
+    agRockZ = dz;
+    agRockY = q;
+    return r * AG_ROCK_CELL * (q * 0.85f - 0.28f + 0.5f * ag_noise((x + z * 0.4f) * 1792.0f, z * 1792.0f));
+}

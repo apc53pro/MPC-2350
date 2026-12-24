@@ -19,109 +19,262 @@ int mc_gen_ravine_water(char *blocks,int x0,int x1,int y0,int y1,int z0,int z1)
     }
     return 0;
 }
-int mc_gen_ravine_node(struct MCU64 *seed,int cx,int cz,char *blocks,
-    struct MCJDouble *position,float width,float yaw,float pitch)
+/* Carving decisions in binary32 with safety margins.
+ *
+ * A cave or ravine is a walk of up to 112 steps, and only few of the walks
+ * around a chunk ever reach it. The walk itself runs on floats relative to
+ * the chunk's centre: every step adds one rounding of at most 2^-16, so the
+ * position is within 0.002 blocks of the source's binary64 one. The source's
+ * steps are kept and applied to the binary64 position (the same additions
+ * in the same order) only when a decision or a carved ellipsoid needs it.
+ * Inside the chunk the ellipsoid test uses floats taken from that exact
+ * position: their error is below 2e-5, and a value within 1e-4 of the
+ * threshold is recomputed with the source's binary64 sequence. */
+#define MC_CARVE_MARGIN 0.0001f
+float mc_carve_move[3*112]; /* the walk's steps; a fork ends its parent walk */
+/* position += steps from..to-1, as the source accumulates them. */
+void mc_carve_catch(struct MCJDouble *position,int from,int to)
 {
-    struct MCJavaRandom random;struct MCJDouble horizontal;struct MCJDouble vertical;
-    struct MCJDouble dx_value;struct MCJDouble dz_value;struct MCJDouble y_value;
-    int i;int step=0;int end;int x;int z;int y;int x0;int x1;int y0;int y1;int z0;int z1;
-    int h;int v;int px;int py;int pz;int dx;int dz;int distance;int reach;int rest;
-    int at;int id;int grass;int ny;int limit;int biome;
-    float yaw_drift=0.0f;float pitch_drift=0.0f;float factor=1.0f;float cp;float sp;
-    mc_java_random_seed_u64(&random,seed);end=112-mc_java_random_next_int_bound(&random,28);
-    for(i=0;i<128;i=i+1)
+    int i,k;uint lo,hi;float step;
+    for(k=0;k<3;k=k+1)
     {
-        if(i==0 || mc_java_random_next_int_bound(&random,3)==0)
-            factor=1.0f+mc_java_random_next_float(&random)*mc_java_random_next_float(&random)*1.0f;
-        mc_gen_ravine_width[i]=factor*factor;
-    }
-    for(step=0;step<end;step=step+1)
-    {
-        mc_fp_reset();
-        h=mc_fp_add(mc_fp_bits(0,0x3ff80000),mc_fp_f32(mc_math_sin((float)step*3.1415927410125732421875f/(float)end)*width*1.0f));
-        v=mc_fp_mul(h,mc_fp_i32(3));
-        h=mc_fp_mul(h,mc_fp_add(mc_fp_mul(mc_fp_f32(mc_java_random_next_float(&random)),mc_fp_bits(0,0x3fd00000)),mc_fp_bits(0,0x3fe80000)));
-        v=mc_fp_mul(v,mc_fp_add(mc_fp_mul(mc_fp_f32(mc_java_random_next_float(&random)),mc_fp_bits(0,0x3fd00000)),mc_fp_bits(0,0x3fe80000)));
-        mc_gen_store(&horizontal,h);mc_gen_store(&vertical,v);
-        cp=mc_math_cos(pitch);sp=mc_math_sin(pitch);
-        mc_gen_store(position,mc_fp_add(mc_gen_load(position),mc_fp_f32(mc_math_cos(yaw)*cp)));
-        mc_gen_store(position+1,mc_fp_add(mc_gen_load(position+1),mc_fp_f32(sp)));
-        mc_gen_store(position+2,mc_fp_add(mc_gen_load(position+2),mc_fp_f32(mc_math_sin(yaw)*cp)));
-        pitch=pitch*0.7f;pitch=pitch+pitch_drift*0.05f;yaw=yaw+yaw_drift*0.05f;
-        pitch_drift=pitch_drift*0.8f;yaw_drift=yaw_drift*0.5f;
-        pitch_drift=pitch_drift+(mc_java_random_next_float(&random)-mc_java_random_next_float(&random))*mc_java_random_next_float(&random)*2.0f;
-        yaw_drift=yaw_drift+(mc_java_random_next_float(&random)-mc_java_random_next_float(&random))*mc_java_random_next_float(&random)*4.0f;
-        if(mc_java_random_next_int_bound(&random,4)!=0)
+        lo=position[k].lo;hi=position[k].hi;
+        for(i=from;i<to;i=i+1)
         {
-            px=mc_gen_load(position);py=mc_gen_load(position+1);pz=mc_gen_load(position+2);
-            dx=mc_fp_sub(px,mc_fp_i32(cx*16+8));dz=mc_fp_sub(pz,mc_fp_i32(cz*16+8));rest=mc_fp_i32(end-step);
-            reach=mc_fp_f32(width+2.0f+16.0f);
-            distance=mc_fp_sub(mc_fp_add(mc_fp_mul(dx,dx),mc_fp_mul(dz,dz)),mc_fp_mul(rest,rest));
-            if(mc_fp_gt(distance,mc_fp_mul(reach,reach)))return 1;
-            reach=mc_fp_mul(h,mc_fp_i32(2));
-            if(mc_fp_ge(px,mc_fp_sub(mc_fp_sub(mc_fp_i32(cx*16+8),mc_fp_i32(16)),reach)) &&
-               mc_fp_ge(pz,mc_fp_sub(mc_fp_sub(mc_fp_i32(cz*16+8),mc_fp_i32(16)),reach)) &&
-               mc_fp_le(px,mc_fp_add(mc_fp_add(mc_fp_i32(cx*16+8),mc_fp_i32(16)),reach)) &&
-               mc_fp_le(pz,mc_fp_add(mc_fp_add(mc_fp_i32(cz*16+8),mc_fp_i32(16)),reach)))
+            step=mc_carve_move[i*3+k];mc_sd_from_f32(*((uint *)&step));
+            mc_sd_add(lo,hi,mc_sd_lo,mc_sd_hi);lo=mc_sd_lo;hi=mc_sd_hi;
+        }
+        position[k].lo=lo;position[k].hi=hi;
+    }
+}
+/* (float)(position - origin): one binary64 subtraction, then one rounding. */
+float mc_carve_relative(struct MCJDouble *position,int origin)
+{
+    uint bits;
+    if(origin)
+    {
+        mc_sd_from_i32(0-origin);mc_sd_add(position->lo,position->hi,mc_sd_lo,mc_sd_hi);
+        bits=mc_sd_to_f32(mc_sd_lo,mc_sd_hi);
+    }
+    else bits=mc_sd_to_f32(position->lo,position->hi);
+    return *((float *)&bits);
+}
+/* The source's "too far to ever come back" test: 1 = stop this walk. */
+int mc_carve_far(struct MCJDouble *position,int cx,int cz,int left,float width)
+{
+    int dx,dz,rest,reach,distance;
+    mc_fp_reset();
+    dx=mc_fp_sub(mc_gen_load(position),mc_fp_i32(cx*16+8));dz=mc_fp_sub(mc_gen_load(position+2),mc_fp_i32(cz*16+8));
+    rest=mc_fp_i32(left);reach=mc_fp_f32(width+2.0f+16.0f);
+    distance=mc_fp_sub(mc_fp_add(mc_fp_mul(dx,dx),mc_fp_mul(dz,dz)),mc_fp_mul(rest,rest));
+    return mc_fp_gt(distance,mc_fp_mul(reach,reach));
+}
+/* The source's "touches this chunk" test; rx, rz: the walk's float position. */
+int mc_carve_near(struct MCJDouble *position,struct MCJDouble *horizontal,int cx,int cz,float rx,float rz)
+{
+    int px,pz,reach;uint bits=mc_sd_to_f32(horizontal->lo,horizontal->hi);
+    float box=16.0f+2.0f*(*((float *)&bits));
+    if(rx<0)rx=0-rx;if(rz<0)rz=0-rz;if(rz>rx)rx=rz;
+    if(rx<box-0.01f)return 1;
+    if(rx>box+0.01f)return 0;
+    mc_fp_reset();px=mc_gen_load(position);pz=mc_gen_load(position+2);
+    reach=mc_fp_mul(mc_gen_load(horizontal),mc_fp_i32(2));
+    return mc_fp_ge(px,mc_fp_sub(mc_fp_sub(mc_fp_i32(cx*16+8),mc_fp_i32(16)),reach)) &&
+           mc_fp_ge(pz,mc_fp_sub(mc_fp_sub(mc_fp_i32(cz*16+8),mc_fp_i32(16)),reach)) &&
+           mc_fp_le(px,mc_fp_add(mc_fp_add(mc_fp_i32(cx*16+8),mc_fp_i32(16)),reach)) &&
+           mc_fp_le(pz,mc_fp_add(mc_fp_add(mc_fp_i32(cz*16+8),mc_fp_i32(16)),reach));
+}
+/* floor(position -/+ extent) - origin; at = the float value of that. */
+int mc_carve_floor(float at,struct MCJDouble *position,struct MCJDouble *extent,int plus,int origin)
+{
+    int n=(int)at,p;float f;
+    if((float)n>at)n=n-1;
+    f=at-(float)n;if(f>MC_CARVE_MARGIN&&f<1.0f-MC_CARVE_MARGIN)return n;
+    mc_fp_reset();p=mc_gen_load(position);n=mc_gen_load(extent);
+    return mc_fp_floor(plus?mc_fp_add(p,n):mc_fp_sub(p,n))-origin;
+}
+/* The source's binary64 ellipsoid test. y<0: the column test alone. */
+int mc_carve_exact(struct MCJDouble *position,struct MCJDouble *horizontal,struct MCJDouble *vertical,
+    int x,int y,int z,int ravine)
+{
+    int h,dx,dz,ny,limit;
+    mc_fp_reset();h=mc_gen_load(horizontal);
+    dx=mc_fp_div(mc_fp_sub(mc_fp_add(mc_fp_i32(x),D05),mc_gen_load(position)),h);dx=mc_fp_mul(dx,dx);
+    dz=mc_fp_div(mc_fp_sub(mc_fp_add(mc_fp_i32(z),D05),mc_gen_load(position+2)),h);dz=mc_fp_mul(dz,dz);
+    if(y<0)return mc_fp_lt(mc_fp_add(dx,dz),D1);
+    ny=mc_fp_div(mc_fp_sub(mc_fp_add(mc_fp_i32(y),D05),mc_gen_load(position+1)),mc_gen_load(vertical));
+    if(ravine)limit=mc_fp_add(mc_fp_mul(mc_fp_add(dx,dz),mc_fp_f32(mc_gen_ravine_width[y])),mc_fp_div(mc_fp_mul(ny,ny),mc_fp_i32(6)));
+    else
+    {
+        if(!mc_fp_gt(ny,mc_fp_bits(0x66666666,0xbfe66666)))return 0;
+        limit=mc_fp_add(mc_fp_add(dx,mc_fp_mul(ny,ny)),dz);
+    }
+    return mc_fp_lt(limit,D1);
+}
+float mc_carve_ny[128];
+/* Carve one ellipsoid at the exact position; 1 when it cut into the chunk's
+ * range without touching water (the source ends a room there). */
+int mc_carve_ellipsoid(char *blocks,int cx,int cz,struct MCJDouble *position,
+    struct MCJDouble *horizontal,struct MCJDouble *vertical,int ravine)
+{
+    float px,py,pz,h,v,ih,iv,dx,dz,d,ny,limit;uint bits;
+    int x0,x1,y0,y1,z0,z1,x,y,z,at,id,grass,inside,biome;
+    px=mc_carve_relative(position,cx*16);py=mc_carve_relative(position+1,0);pz=mc_carve_relative(position+2,cz*16);
+    bits=mc_sd_to_f32(horizontal->lo,horizontal->hi);h=*((float *)&bits);
+    bits=mc_sd_to_f32(vertical->lo,vertical->hi);v=*((float *)&bits);
+    x0=mc_carve_floor(px-h,position,horizontal,0,cx*16)-1;x1=mc_carve_floor(px+h,position,horizontal,1,cx*16)+1;
+    y0=mc_carve_floor(py-v,position+1,vertical,0,0)-1;y1=mc_carve_floor(py+v,position+1,vertical,1,0)+1;
+    z0=mc_carve_floor(pz-h,position+2,horizontal,0,cz*16)-1;z1=mc_carve_floor(pz+h,position+2,horizontal,1,cz*16)+1;
+    if(x0<0)x0=0;if(x1>16)x1=16;if(y0<1)y0=1;if(y1>120)y1=120;
+    if(z0<0)z0=0;if(z1>16)z1=16;
+    if(x1>x0&&y1>y0&&z1>z0)mc_gen_work=mc_gen_work+4+(((x1-x0)*(y1-y0)*(z1-z0))>>7);
+    if(mc_gen_ravine_water(blocks,x0,x1,y0,y1,z0,z1))return 0;
+    ih=1.0f/h;iv=1.0f/v;
+    for(y=y0;y<y1;y=y+1)mc_carve_ny[y]=((float)y+0.5f-py)*iv;
+    for(x=x0;x<x1;x=x+1)
+    {
+        dx=((float)x+0.5f-px)*ih;dx=dx*dx;
+        for(z=z0;z<z1;z=z+1)
+        {
+            dz=((float)z+0.5f-pz)*ih;d=dx+dz*dz;
+            if(d>1.0f+MC_CARVE_MARGIN)continue;
+            if(d>=1.0f-MC_CARVE_MARGIN&&!mc_carve_exact(position,horizontal,vertical,x+cx*16,-1,z+cz*16,ravine))continue;
+            /* Source order: the block index stays one above y. */
+            at=(x*16+z)*128+y1;grass=0;
+            for(y=y1-1;y>=y0;y=y-1)
             {
-                x0=mc_fp_floor(mc_fp_sub(px,h))-cx*16-1;x1=mc_fp_floor(mc_fp_add(px,h))-cx*16+1;
-                y0=mc_fp_floor(mc_fp_sub(py,v))-1;y1=mc_fp_floor(mc_fp_add(py,v))+1;
-                z0=mc_fp_floor(mc_fp_sub(pz,h))-cz*16-1;z1=mc_fp_floor(mc_fp_add(pz,h))-cz*16+1;
-                if(x0<0)x0=0;if(x1>16)x1=16;if(y0<1)y0=1;if(y1>120)y1=120;
-                if(z0<0)z0=0;if(z1>16)z1=16;
-                if(!mc_gen_ravine_water(blocks,x0,x1,y0,y1,z0,z1))
+                id=blocks[at]&255;
+                if(id==1||id==3||id==2)
                 {
-                    for(x=x0;x<x1;x=x+1)for(z=z0;z<z1;z=z+1)
+                    ny=mc_carve_ny[y];inside=0;
+                    if(ravine)limit=d*mc_gen_ravine_width[y]+ny*ny*0.16666667f;
+                    else
                     {
-                        mc_fp_reset();h=mc_gen_load(&horizontal);v=mc_gen_load(&vertical);
-                        dx=mc_fp_div(mc_fp_sub(mc_fp_add(mc_fp_i32(x+cx*16),D05),mc_gen_load(position)),h);
-                        dz=mc_fp_div(mc_fp_sub(mc_fp_add(mc_fp_i32(z+cz*16),D05),mc_gen_load(position+2)),h);
-                        distance=mc_fp_add(mc_fp_mul(dx,dx),mc_fp_mul(dz,dz));
-                        mc_gen_store(&dx_value,distance);
-                        if(mc_fp_lt(distance,D1))
+                        limit=d+ny*ny;
+                        if(ny<0.0f-0.7f-MC_CARVE_MARGIN)limit=2.0f;
+                        else if(ny<=0.0f-0.7f+MC_CARVE_MARGIN)limit=1.0f; /* exact */
+                    }
+                    if(limit<1.0f-MC_CARVE_MARGIN)inside=1;
+                    else if(limit<=1.0f+MC_CARVE_MARGIN)
+                        inside=mc_carve_exact(position,horizontal,vertical,x+cx*16,y,z+cz*16,ravine);
+                    if(inside)
+                    {
+                        if(id==2)grass=1;
+                        if(y<10)blocks[at]=10;
+                        else
                         {
-                            at=(x*16+z)*128+y1;grass=0;
-                            for(y=y1-1;y>=y0;y=y-1)
-                            {
-                                mc_fp_reset();distance=mc_gen_load(&dx_value);v=mc_gen_load(&vertical);
-                                ny=mc_fp_div(mc_fp_sub(mc_fp_add(mc_fp_i32(y),D05),mc_gen_load(position+1)),v);
-                                limit=mc_fp_add(mc_fp_mul(distance,mc_fp_f32(mc_gen_ravine_width[y])),mc_fp_div(mc_fp_mul(ny,ny),mc_fp_i32(6)));
-                                if(mc_fp_lt(limit,D1))
-                                {
-                                    id=blocks[at]&255;if(id==2)grass=1;
-                                    if(id==1 || id==3 || id==2)
-                                    {
-                                        if(y<10)blocks[at]=10;
-                                        else
-                                        {
-                                            blocks[at]=0;
-                                            if(grass && (blocks[at-1]&255)==3)
-                                            {biome=mc_gen_biomes[x+z*16];blocks[at-1]=(char)(biome==2?12:((biome==14 || biome==15)?110:2));}
-                                        }
-                                    }
-                                }
-                                at=at-1;
-                            }
+                            blocks[at]=0;
+                            if(grass && (blocks[at-1]&255)==3)
+                            {biome=mc_gen_biomes[x+z*16];blocks[at-1]=(char)(biome==2?12:((biome==14 || biome==15)?110:2));}
                         }
                     }
                 }
+                at=at-1;
             }
         }
-        if(!mc_biome_yield())return 0;
     }
     return 1;
 }
-int mc_gen_ravines(struct MCU64 *world_seed,int cx,int cz,char *blocks)
+/* The ravine being carved, resumable like the caves (mc_gen_cave_walk). */
+struct MCRavineNode
 {
-    struct MCJavaRandom random;struct MCU64 x_factor;struct MCU64 z_factor;
-    struct MCU64 x_part;struct MCU64 z_part;struct MCU64 seed;struct MCU64 node_seed;
-    struct MCJDouble position[3];int x;int z;int px;int py;int pz;float yaw;float pitch;float width;
-    if(!mc_biome_region(1,cx*16,cz*16,16,16,mc_gen_biomes,mc_biome_scratch,3072))return 0;
-    mc_java_random_seed_u64(&random,world_seed);mc_java_random_next_long(&random,&x_factor);mc_java_random_next_long(&random,&z_factor);
-    for(x=cx-8;x<=cx+8;x=x+1)for(z=cz-8;z<=cz+8;z=z+1)
+    struct MCJavaRandom random;struct MCJDouble position[3];int step;int end;int done;
+    float width;float yaw;float pitch;float yaw_drift;float pitch_drift;float rx;float rz;
+};
+struct MCRavineNode mc_ravine_node;
+int mc_ravine_walking,mc_ravine_z;
+struct MCU64 mc_ravine_x_factor;struct MCU64 mc_ravine_z_factor;
+void mc_gen_ravine_begin(struct MCU64 *seed,int cx,int cz,float width,float yaw,float pitch)
+{
+    struct MCRavineNode *q=&mc_ravine_node;int i;float factor=1.0f;
+    mc_java_random_seed_u64(&q->random,seed);q->end=112-mc_java_random_next_int_bound(&q->random,28);
+    for(i=0;i<128;i=i+1)
     {
-        mc_u64_from_i32(&x_part,x);mc_u64_multiply(&x_part,&x_part,&x_factor);
-        mc_u64_from_i32(&z_part,z);mc_u64_multiply(&z_part,&z_part,&z_factor);
+        if(i==0 || mc_java_random_next_int_bound(&q->random,3)==0)
+            factor=1.0f+mc_java_random_next_float(&q->random)*mc_java_random_next_float(&q->random)*1.0f;
+        mc_gen_ravine_width[i]=factor*factor;
+    }
+    q->rx=mc_carve_relative(q->position,cx*16+8);q->rz=mc_carve_relative(q->position+2,cz*16+8);
+    q->step=0;q->done=0;q->width=width;q->yaw=yaw;q->pitch=pitch;q->yaw_drift=0.0f;q->pitch_drift=0.0f;
+    mc_ravine_walking=1;
+}
+/* 1 the ravine ends, 0 the slice is used up, -1 stopped. */
+int mc_gen_ravine_walk(int cx,int cz,char *blocks)
+{
+    struct MCRavineNode *q=&mc_ravine_node;struct MCJavaRandom *random=&q->random;struct MCJDouble *position=q->position;
+    struct MCJDouble horizontal;struct MCJDouble vertical;int step=q->step,end=q->end,done=q->done,h,v;
+    float width=q->width,yaw=q->yaw,pitch=q->pitch,yaw_drift=q->yaw_drift,pitch_drift=q->pitch_drift,rx=q->rx,rz=q->rz;
+    float cp,sp,random_h,random_v,left,reach,distance,box;
+    reach=(width+18.0f)*(width+18.0f);box=16.0f+2.0f*(1.5f+(width>0.0f?width:0.0f))+0.01f;
+    for(;step<end;step=step+1)
+    {
+        if(mc_gen_work>=mc_gen_slice)
+        {
+            q->step=step;q->done=done;q->yaw=yaw;q->pitch=pitch;q->yaw_drift=yaw_drift;q->pitch_drift=pitch_drift;
+            q->rx=rx;q->rz=rz;return 0;
+        }
+        mc_gen_work=mc_gen_work+1;
+        random_h=mc_java_random_next_float(random);random_v=mc_java_random_next_float(random);
+        cp=mc_math_cos(pitch);sp=mc_math_sin(pitch);
+        mc_carve_move[step*3]=mc_math_cos(yaw)*cp;mc_carve_move[step*3+1]=sp;mc_carve_move[step*3+2]=mc_math_sin(yaw)*cp;
+        rx=rx+mc_carve_move[step*3];rz=rz+mc_carve_move[step*3+2];
+        pitch=pitch*0.7f;pitch=pitch+pitch_drift*0.05f;yaw=yaw+yaw_drift*0.05f;
+        pitch_drift=pitch_drift*0.8f;yaw_drift=yaw_drift*0.5f;
+        pitch_drift=pitch_drift+(mc_java_random_next_float(random)-mc_java_random_next_float(random))*mc_java_random_next_float(random)*2.0f;
+        yaw_drift=yaw_drift+(mc_java_random_next_float(random)-mc_java_random_next_float(random))*mc_java_random_next_float(random)*4.0f;
+        if(mc_java_random_next_int_bound(random,4)!=0)
+        {
+            left=(float)(end-step);distance=rx*rx+rz*rz-left*left-reach;
+            if(distance>4.0f)return 1;
+            if(distance> 0.0f-4.0f)
+            {
+                mc_carve_catch(position,done,step+1);done=step+1;
+                if(mc_carve_far(position,cx,cz,end-step,width))return 1;
+            }
+            if(rx>=0.0f-box&&rz>=0.0f-box&&rx<=box&&rz<=box)
+            {
+                mc_carve_catch(position,done,step+1);done=step+1;
+                mc_fp_reset();
+                h=mc_fp_add(mc_fp_bits(0,0x3ff80000),mc_fp_f32(mc_math_sin((float)step*3.1415927410125732421875f/(float)end)*width*1.0f));
+                v=mc_fp_mul(h,mc_fp_i32(3));
+                h=mc_fp_mul(h,mc_fp_add(mc_fp_mul(mc_fp_f32(random_h),mc_fp_bits(0,0x3fd00000)),mc_fp_bits(0,0x3fe80000)));
+                v=mc_fp_mul(v,mc_fp_add(mc_fp_mul(mc_fp_f32(random_v),mc_fp_bits(0,0x3fd00000)),mc_fp_bits(0,0x3fe80000)));
+                mc_gen_store(&horizontal,h);mc_gen_store(&vertical,v);
+                if(mc_carve_near(position,&horizontal,cx,cz,rx,rz))
+                    mc_carve_ellipsoid(blocks,cx,cz,position,&horizontal,&vertical,1);
+            }
+        }
+        if(!mc_biome_yield())return -1;
+    }
+    return 1;
+}
+/* The ravines that start in the chunk row x, cx-8 to cx+8. mc_gen_biomes holds
+ * the chunk's biomes. 1 the row is done, 0 call again to go on, -1 stopped. */
+int mc_gen_ravines_row(struct MCU64 *world_seed,int cx,int cz,char *blocks,int x)
+{
+    struct MCJavaRandom random;struct MCU64 x_part;struct MCU64 z_part;struct MCU64 seed;struct MCU64 node_seed;
+    struct MCJDouble *position=mc_ravine_node.position;int z;int px;int py;int pz;int result;float yaw;float pitch;float width;
+    if(!mc_ravine_active)
+    {
+        mc_java_random_seed_u64(&random,world_seed);
+        mc_java_random_next_long(&random,&mc_ravine_x_factor);mc_java_random_next_long(&random,&mc_ravine_z_factor);
+        mc_ravine_active=1;mc_ravine_walking=0;mc_ravine_z=cz-8;
+    }
+    for(;;)
+    {
+        if(mc_ravine_walking)
+        {
+            result=mc_gen_ravine_walk(cx,cz,blocks);
+            if(!result)return 0;
+            mc_ravine_walking=0;
+            if(result<0){mc_ravine_active=0;return -1;}
+        }
+        if(!mc_biome_yield()){mc_ravine_active=0;return -1;}
+        z=mc_ravine_z;
+        if(z>cz+8){mc_ravine_active=0;return 1;}
+        mc_ravine_z=z+1;
+        mc_u64_from_i32(&x_part,x);mc_u64_multiply(&x_part,&x_part,&mc_ravine_x_factor);
+        mc_u64_from_i32(&z_part,z);mc_u64_multiply(&z_part,&z_part,&mc_ravine_z_factor);
         mc_u64_xor(&seed,&x_part,&z_part);mc_u64_xor(&seed,&seed,world_seed);mc_java_random_seed_u64(&random,&seed);
         if(mc_java_random_next_int_bound(&random,50)==0)
         {
@@ -133,11 +286,20 @@ int mc_gen_ravines(struct MCU64 *world_seed,int cx,int cz,char *blocks)
             width=(mc_java_random_next_float(&random)*2.0f+mc_java_random_next_float(&random))*2.0f;
             mc_java_random_next_long(&random,&node_seed);mc_fp_reset();
             mc_gen_store(position,mc_fp_i32(px));mc_gen_store(position+1,mc_fp_i32(py));mc_gen_store(position+2,mc_fp_i32(pz));
-            if(!mc_gen_ravine_node(&node_seed,cx,cz,blocks,position,width,yaw,pitch))return 0;
+            mc_gen_ravine_begin(&node_seed,cx,cz,width,yaw,pitch);
         }
-        if(!mc_biome_yield())return 0;
+    }
+}
+int mc_gen_ravines(struct MCU64 *world_seed,int cx,int cz,char *blocks)
+{
+    int x,result;
+    if(!mc_biome_region(1,cx*16,cz*16,16,16,mc_gen_biomes,mc_biome_scratch,3072))return 0;
+    mc_ravine_active=0;
+    for(x=cx-8;x<=cx+8;x=x+1)
+    {
+        do {mc_gen_work=0;result=mc_gen_ravines_row(world_seed,cx,cz,blocks,x);}while(!result);
+        if(result<0)return 0;
     }
     return 1;
 }
 #endif
-

@@ -91,8 +91,8 @@ def main():
             "name": "Super Mario Bros.", "text_file": text.name, "data_file": data.name,
             "entry_text_offset": symbols["main"] - TEXT_BASE,
             "bss_bytes": bss_bytes, "stack_bytes": 8192, "heap_bytes": 4096,
-            "api_minor": 20, "capabilities_low": 70,
-            "imports": [{"service_id": svc, "minimum_version": 2 if svc == 0x700 else 1}
+            "api_minor": 22, "capabilities_low": 70,
+            "imports": [{"service_id": svc, "minimum_version": 2 if svc in (0x500, 0x700) else 1}
                         for svc in (0, 2, 4, 9, 12, 0x100, 0x500, 0x700)],
             "relocations": relocations,
         }))

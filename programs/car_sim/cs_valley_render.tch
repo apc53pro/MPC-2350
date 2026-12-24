@@ -1,0 +1,190 @@
+#ifndef CS_VALLEY_RENDER_TCH
+#define CS_VALLEY_RENDER_TCH
+
+// Camera-centred grids with a hole for the finer grid below. Each grid
+// snaps to the next grid's spacing, so its outside edge can always meet
+// a coarser edge exactly. Split the zero line to make a 12 m road bed.
+#define CS_RING_WIDTH 18
+#define CS_ROAD_EDGE 6.0f
+int csRangeX[CS_RING_WIDTH], csRangeZ[CS_RING_WIDTH];
+// A ring changes only when its snapped origin or radius changes. Retain
+// the stitched heights by grid slot, including the two sides of a road.
+// The full-resolution terrain sampler remains independent of this cache.
+struct CsRingHeights {
+    int x;
+    int z;
+    int radius;
+    unsigned char ready[CS_RING_WIDTH*CS_RING_WIDTH];
+    float y[CS_RING_WIDTH*CS_RING_WIDTH];
+};
+struct CsRingHeights csHeights[6];
+
+int cs_range_axis(int *grid, int first, int last, int stride) {
+    int n=0;
+    for (int i=first; i<=last; i+=stride) {
+        grid[n++]=i;
+        if (!i && first<0 && last>0) grid[n++]=i;
+    }
+    return n;
+}
+
+float cs_range_coord(const int *grid, int k) {
+    if (grid[k]) return (float)grid[k]*CS_VALLEY_STEP;
+    return k==0 || grid[k-1]==0 ? CS_ROAD_EDGE : -CS_ROAD_EDGE;
+}
+
+// Stitch the unmatched midpoint to the adjacent coarse triangle. The
+// endpoint beside the highway is offset sideways by the road half-width.
+float cs_range_seam(int i, int j, int stride, int across) {
+    int dx=across ? stride : 0, dz=across ? 0 : stride;
+    float a=cs_peak(i-dx,j-dz), b=cs_peak(i+dx,j+dz);
+    int v=across ? i : j;
+    float span=stride*CS_VALLEY_STEP;
+    float t=0.5f;
+    if (v==stride) t=(span-CS_ROAD_EDGE)/(2*span-CS_ROAD_EDGE);
+    if (v==-stride) t=span/(2*span-CS_ROAD_EDGE);
+    return a+(b-a)*t;
+}
+
+uint cs_range_colour(float y, float sx, float sz, int mist) {
+    float slope=cs_absf(sx)+cs_absf(sz);
+    uint base=y>328 || (y>282 && slope<0.70f) ? 0xf2f0eau :
+              y>190 || slope>1.05f ? 0x867d7au :
+              y>100 || slope>0.58f ? 0x516752u : y>44 ? 0x527d68u : 0x65958bu;
+    int shade=(int)cs_clampf((sx*0.76f-sz*0.36f)*152,-106,130);
+    if (shade>0) base=cs_city_mix(base,0x26354au,shade);
+    else base=cs_city_mix(base,0xb7e6ffu,-shade);
+    return cs_city_mix(base,0xeaceadu,mist);
+}
+
+void cs_road_line(int axis, float lo, float hi, float ya, float yb, float u, float width, uint colour) {
+    float p[3];
+    int s=CS_RING_WIDTH*CS_RING_WIDTH;
+    for (int i=0; i<4; ++i) {
+        p[axis]=i<2 ? lo : hi;
+        p[2-axis]=u+((i==0 || i==3) ? -width : width);
+        p[1]=(i<2 ? ya : yb)+0.038f;
+        csVstamp[s+i]=csStamp-1;
+        cs_vertex(s+i,p);
+    }
+    cs_triangle(s,s+1,s+2,colour,CS_3D_FLAGS);
+    cs_triangle(s,s+2,s+3,colour,CS_3D_FLAGS);
+}
+
+void cs_valley_draw() {
+    float zero[3]={0,0,0};
+    cs_set_object(0,zero);
+    // Bound each strip between two grid rows against the left and right
+    // frustum planes. Maximise over the entire elevation range so even a
+    // tilted or rolled camera keeps every potentially visible peak.
+    float px[2], pz[2], bias[2], xs[CS_RING_WIDTH], zs[CS_RING_WIDTH];
+    for (int k=0; k<2; ++k) {
+        float scale=k ? -CS_FOCAL : CS_FOCAL;
+        px[k]=320*csCamFwd[0]+scale*csCamRight[0];
+        pz[k]=320*csCamFwd[2]+scale*csCamRight[2];
+        float py=320*csCamFwd[1]+scale*csCamRight[1];
+        bias[k]=py*((py>0 ? 700 : 0)-csCamPos[1])-px[k]*csCamPos[0]-pz[k]*csCamPos[2]+2;
+    }
+    int oldX=0, oldZ=0, oldR=0;
+    // At street level the near side of the ridge hides the outer slopes.
+    int farStride=csCamPos[1]<60 && cs_absf(csCamPos[0])<192 && cs_absf(csCamPos[2])<192 ? 16 : 32;
+    int level=-1;
+    for (int stride=1; stride<=farStride; stride*=2) {
+        ++level;
+        int pitch=2*stride;
+        int cx=pitch*cs_floor(csCamPos[0]/(pitch*CS_VALLEY_STEP)+0.5f);
+        int cz=pitch*cs_floor(csCamPos[2]/(pitch*CS_VALLEY_STEP)+0.5f);
+        int r=(stride>=8 ? 8 : 6)*stride;
+        // A road straddles zero and belongs to one ring in its entirety.
+        if (stride<8 && (cx==r || cx==-r || cz==r || cz==-r)) r+=pitch;
+        if (cx==r) cx-=pitch;
+        if (cx==-r) cx+=pitch;
+        if (cz==r) cz-=pitch;
+        if (cz==-r) cz+=pitch;
+        int flat=CS_PLAIN/CS_VALLEY_STEP;
+        if (cx-r>=-flat && cx+r<=flat && cz-r>=-flat && cz+r<=flat) {
+            oldX=cx; oldZ=cz; oldR=r;
+            continue;
+        }
+        int nx=cs_range_axis(csRangeX,cx-r,cx+r,stride);
+        int nz=cs_range_axis(csRangeZ,cz-r,cz+r,stride);
+        for (int i=0; i<nx; ++i) xs[i]=cs_range_coord(csRangeX,i);
+        for (int j=0; j<nz; ++j) zs[j]=cs_range_coord(csRangeZ,j);
+        struct CsRingHeights *cache=&csHeights[level];
+        if (cache->x!=cx || cache->z!=cz || cache->radius!=r) {
+            cache->x=cx; cache->z=cz; cache->radius=r;
+            memset(cache->ready,0,CS_RING_WIDTH*CS_RING_WIDTH);
+        }
+        ++csStamp;
+        float step=stride*CS_VALLEY_STEP;
+        for (int j=0; j<nz-1; ++j) {
+            int v=csRangeZ[j], vz=csRangeZ[j+1];
+            int first=0, last=nx-1;
+            for (int k=0; k<2; ++k) {
+                float limit=-bias[k]-pz[k]*(pz[k]>0 ? zs[j+1] : zs[j]);
+                if (px[k]>=0) {
+                    while (first<last && px[k]*xs[first+1]<limit) ++first;
+                } else {
+                    while (first<last && px[k]*xs[last-1]<limit) --last;
+                }
+            }
+            if (first>=last) continue;
+            for (int row=j; row<=j+1; ++row) {
+                int z=csRangeZ[row];
+                for (int i=first; i<=last; ++i) {
+                    int k=i+row*nx;
+                    if (csVstamp[k]==csStamp) continue;
+                    int u=csRangeX[i];
+                    if (u>oldX-oldR && u<oldX+oldR && z>oldZ-oldR && z<oldZ+oldR) continue;
+                    if (!cache->ready[k]) {
+                        if ((row==0 || row==nz-1) && (u&stride)) cache->y[k]=cs_range_seam(u,z,stride,1);
+                        else if ((i==0 || i==nx-1) && (z&stride)) cache->y[k]=cs_range_seam(u,z,stride,0);
+                        else cache->y[k]=cs_peak(u,z);
+                        cache->ready[k]=1;
+                    }
+                    float p[3];
+                    p[0]=xs[i]; p[1]=cache->y[k]; p[2]=zs[row];
+                    cs_vertex(k,p);
+                }
+            }
+            for (int i=first; i<last; ++i) {
+                int u=csRangeX[i], ux=csRangeX[i+1];
+                if (oldR && u>=oldX-oldR && ux<=oldX+oldR && v>=oldZ-oldR && vz<=oldZ+oldR) continue;
+                if (u>=-flat && ux<=flat && v>=-flat && vz<=flat) continue;
+                int a=i+j*nx, b=a+1, d=a+nx, c=d+1;
+                if (csVcode[a]&csVcode[b]&csVcode[c]&csVcode[d]) continue;
+                float h0=cache->y[a], h1=cache->y[b], h2=cache->y[c], h3=cache->y[d];
+#ifdef CS_CITY_VISIBILITY_TCH
+                if (csCoverCount && cs_hidden((xs[i]+xs[i+1])*0.5f,(zs[j]+zs[j+1])*0.5f,
+                        (xs[i+1]-xs[i])*0.5f,(zs[j+1]-zs[j])*0.5f,0,
+                        cs_maxf(cs_maxf(h0,h1),cs_maxf(h2,h3))+0.04f)) continue;
+#endif
+                float dist=(csVcz[a]+csVcz[c])*0.5f;
+                int mist=(int)cs_clampf((dist-70)*0.078f,0,235);
+                if (u==ux || v==vz) {
+                    uint road=cs_city_mix(CS_ASPHALT,0xeaceadu,mist);
+                    cs_triangle(a,b,c,road,CS_3D_FLAGS);
+                    cs_triangle(a,c,d,road,CS_3D_FLAGS);
+                    if (dist>188 || dist< -step) continue;
+                    int axis=u==ux ? 2 : 0;
+                    float lo=(axis ? v : u)*CS_VALLEY_STEP;
+                    float hi=(axis ? vz : ux)*CS_VALLEY_STEP;
+                    cs_road_line(axis,lo,hi,h0,h2,0,0.11f,CS_GOLD);
+                    if (dist<94) {
+                        cs_road_line(axis,lo,hi,h0,h2,5.50f,0.09f,CS_MARKING);
+                        cs_road_line(axis,lo,hi,h0,h2,-5.50f,0.09f,CS_MARKING);
+                    }
+                } else {
+                    // Keep both sides. Coarse/fine seam vertices round to
+                    // Q4 independently, exposing occasional distant pixels.
+                    uint col=cs_range_colour((h0+h1+h2)/3,(h1-h0)/step,(h2-h1)/step,mist);
+                    cs_triangle(a,b,c,col,CS_3D_FLAGS);
+                    col=cs_range_colour((h0+h3+h2)/3,(h2-h3)/step,(h3-h0)/step,mist);
+                    cs_triangle(a,c,d,col,CS_3D_FLAGS);
+                }
+            }
+        }
+        oldX=cx; oldZ=cz; oldR=r;
+    }
+}
+#endif

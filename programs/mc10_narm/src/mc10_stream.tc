@@ -1,21 +1,24 @@
 /*
  * Existing-world ChunkProvider adapter. Minecraft 1.0 keys loaded chunks by
  * their exact signed coordinates and loads complete Chunk/NibbleArray data
- * before publishing the chunk. This fixed nine-slot provider preserves those
+ * before publishing the chunk. This fixed-slot provider preserves those
  * invariants without pretending missing/corrupt chunks are generated air.
  *
- * A transition is NOT whole-window atomic: each replacement is staged and
- * validated before its old slot is touched, but five diagonal replacements
- * cannot all be staged in one buffer. Render/physics remain blocked until all
- * nine target chunks AND their neighbor-dependent cache are complete. On
- * failure each published slot is valid; retry/retarget reloads any missing
- * coordinates. No pointers to NBT/parser/staging memory escape a commit.
+ * The 3x3 window around the player is drawn and simulated. Walking into the
+ * next chunk only moves the window: play goes on while the chunks it now
+ * lacks load or generate between frames, a few milliseconds at a time, and
+ * the row the player walks towards is fetched before it is needed. Play
+ * stops only for the first window, a respawn, and when the player reaches a
+ * chunk that is still missing (the whole window then loads at once).
+ *
+ * A slot is unpublished (state 0) from the eviction of its old chunk until
+ * the new one is complete. On failure the slot stays empty; retry loads it
+ * again. No pointers to NBT/parser/staging memory escape a commit.
  */
 #if defined(MC10_PLAYER_FOUNDATION) && !defined(MC10_AUTOPROFILE)
 #define MC_STREAM_IDLE 0
 #define MC_STREAM_LOADING 1
 #define MC_STREAM_REBUILDING 2
-#define MC_STREAM_COLORS 3
 #define MC_STREAM_ERR_CANCELLED -44
 #define MC_STREAM_ERR_RANGE -45
 #define MC_STREAM_ERR_STATE -46
@@ -26,23 +29,29 @@
  * region record (arrays plus tags and entity extras) from here in one call. */
 #define MC_STREAM_STAGE_BYTES 102400
 
-void mc_render_rebuild_begin(void);
-void mc_render_rebuild_begin_stream(void);
-void mc_render_rebuild_cancel(void);
-int mc_render_rebuild_step(void);
-int mc_render_rebuild_block_error(void);
+int mc_surface_sync(int all,uint budget_ms);
+void mc_surface_collect(int urgent);
+void mc_surface_moved(void);
+void mc_surface_drop(int slot);
+int mc_surface_has(int x,int z);
+#ifdef MC10_WORLD_SYSTEMS
+#endif
 void mc_render_forget_cache(void);
+int mc_render_rebuild_block_error(void);
 
 #ifdef MC10_WORLD_EDIT
-void mc_save_evict(int slot);
+int mc_save_evict(int slot);
+int mc_save_io_finish(void);
+int mc_save_pending_chunk(int x,int z);
 void mc_save_capture_chunk(int slot,int level);
 void mc_save_capture_empty(int slot);
 int mc_pop_generate(int cx,int cz,char *blocks,char *metadata,char *sky,char *blocklight,char *height);
 void mc_pop_bind(struct MCResidentChunk *r,char *blocks,char *metadata,char *sky,char *blocklight,char *height,int cx,int cz);
 void mc_pop_mark_generated(int slot);
 void mc_pop_after_load(int cx,int cz);
-int mc_edit_take_render(void);
-void mc_render_mark_slots_dirty(int slots);
+int mc_pop_after_load_part(int cx,int cz,int k,uint ms);
+void mc_pop_generate_begin(void);
+int mc_pop_generate_step(int cx,int cz,char *blocks,char *metadata,char *sky,char *blocklight,char *height);
 #endif
 char mc_stream_staging[MC_STREAM_STAGE_BYTES];
 struct MCResidentChunk mc_stream_staged;
@@ -52,6 +61,13 @@ int mc_stream_target_x,mc_stream_target_z;
 int mc_stream_failed_x,mc_stream_failed_z;
 int mc_stream_commits;
 uint mc_stream_generation;
+/* The one chunk being brought in. */
+#define MC_STREAM_JOB_LOAD 1     /* the slot is free: read or start generating */
+#define MC_STREAM_JOB_GENERATE 2
+#define MC_STREAM_JOB_POPULATE 3 /* resident: the four populate checks */
+int mc_stream_job,mc_stream_job_slot,mc_stream_job_x,mc_stream_job_z,mc_stream_job_part;
+int mc_stream_bad,mc_stream_bad_x,mc_stream_bad_z; /* a prefetch that failed */
+uint mc_stream_last_ms;
 
 int mc_stream_target_contains(int x,int z)
 {
@@ -76,7 +92,7 @@ int mc_stream_ready(void)
 void mc_stream_reset(void)
 {
     mc_region_headers_reset(); /* a new world's region files */
-    mc_render_rebuild_cancel();mc_render_forget_cache();
+    mc_render_forget_cache();mc_stream_job=0;mc_stream_bad=0;
     mc_stream_status=MC_STREAM_IDLE;mc_stream_dirty=1;mc_runtime_access_ok=0;
     mc_stream_target_x=mc_runtime_center_x;mc_stream_target_z=mc_runtime_center_z;
     mc_stream_failed_x=0;mc_stream_failed_z=0;mc_stream_commits=0;mc_stream_generation=0;
@@ -92,7 +108,14 @@ int mc_stream_request(int x,int z)
         if(mc_stream_status>0)return 0;
         if(mc_stream_ready()&&mc_runtime_center_x==x&&mc_runtime_center_z==z)return 1;
     }
-    mc_render_rebuild_cancel();mc_runtime_access_ok=0;mc_stream_dirty=1;
+    else if(mc_stream_ready()&&mc_surface_has(x,z)&&x>= -1874999&&x<=1874998&&z>= -1874999&&z<=1874998)
+    {
+        /* Walked into the next chunk: the window moves, play goes on. */
+        mc_stream_target_x=x;mc_stream_target_z=z;mc_runtime_center_x=x;mc_runtime_center_z=z;
+        mc_surface_moved();mc_stream_generation=mc_stream_generation+1;
+        return 1;
+    }
+    mc_runtime_access_ok=0;mc_stream_dirty=1;
     mc_stream_target_x=x;mc_stream_target_z=z;
     /* All nine chunks must stay inside World's exact +/-30,000,000 bounds. */
     if(x < -1874999 || x > 1874998 || z < -1874999 || z > 1874998)
@@ -109,8 +132,14 @@ int mc_stream_retry(void)
 
 void mc_stream_cancel(void)
 {
-    mc_render_rebuild_cancel();mc_runtime_access_ok=0;mc_stream_dirty=1;
+    mc_runtime_access_ok=0;mc_stream_dirty=1;
     mc_stream_status=MC_STREAM_ERR_CANCELLED;
+}
+/* Stop play until the whole window is resident and in the surface cache. */
+void mc_stream_block(void)
+{
+    mc_runtime_access_ok=0;mc_stream_dirty=1;
+    if(mc_stream_status>=0)mc_stream_status=MC_STREAM_LOADING;
 }
 
 void mc_stream_recount(void)
@@ -134,18 +163,16 @@ void mc_stream_recount(void)
 }
 
 /* Publish state last, after all arrays and their fixed-slot bindings agree.
- * No yield between invalidation and publication; caller has already flushed
- * frame submissions and suspended collision/render access. */
+ * The chunk was decoded (or generated) straight into the slot's arrays,
+ * which were invalidated (state 0) first: the old 82 KB staging copy cost
+ * ~10 ms of PSRAM traffic per chunk. No yield between invalidation and
+ * publication; caller has already flushed frame submissions and suspended
+ * collision/render access. */
 void mc_stream_commit(int slot)
 {
     struct MCResidentChunk *r=&mc_runtime_chunks[slot];
     struct MCChunk *s=&mc_stream_staged.chunk;
     r->state=0;
-    memcpy(&mc_runtime_blocks[slot*MC_CHUNK_BLOCK_COUNT],&mc_stream_staging[0],MC_CHUNK_BLOCK_COUNT);
-    memcpy(&mc_runtime_metadata[slot*MC_CHUNK_NIBBLE_BYTES],&mc_stream_staging[32768],MC_CHUNK_NIBBLE_BYTES);
-    memcpy(&mc_runtime_skylight[slot*MC_CHUNK_NIBBLE_BYTES],&mc_stream_staging[49152],MC_CHUNK_NIBBLE_BYTES);
-    memcpy(&mc_runtime_blocklight[slot*MC_CHUNK_NIBBLE_BYTES],&mc_stream_staging[65536],MC_CHUNK_NIBBLE_BYTES);
-    memcpy(&mc_runtime_heightmap[slot*256],&mc_stream_staging[81920],256);
     mc_nibble_array_bind(&r->data,&mc_runtime_metadata[slot*MC_CHUNK_NIBBLE_BYTES],7);
     mc_nibble_array_bind(&r->skylight,&mc_runtime_skylight[slot*MC_CHUNK_NIBBLE_BYTES],7);
     mc_nibble_array_bind(&r->blocklight,&mc_runtime_blocklight[slot*MC_CHUNK_NIBBLE_BYTES],7);
@@ -162,93 +189,215 @@ void mc_stream_commit(int slot)
     mc_stream_recount();
 }
 
-/* At most ONE complete region read/decode per pump. Center, cardinal, corner
- * priority is deterministic, but does not reorder rendering's slot traversal.
- * Loading itself is synchronous SD/zlib work; it is not claimed to be an
- * asynchronous or fixed-millisecond operation. Cache pumps are separately
- * bounded and never draw/clear/present over the last completed game image. */
+/* Where the player will be in about two seconds: chunks are fetched and
+ * kept around that point. */
+int mc_stream_ahead_x,mc_stream_ahead_z;
+void mc_stream_look_ahead(void)
+{
+    int dx=(int)(mc_render_double_to_float(&mc_fp_values[3])*36.0f),dz=(int)(mc_render_double_to_float(&mc_fp_values[5])*36.0f);
+    if(dx>12)dx=12;if(dx< -12)dx= -12;if(dz>12)dz=12;if(dz< -12)dz= -12;
+    mc_stream_ahead_x=mc_runtime_player.block_x+dx;mc_stream_ahead_z=mc_runtime_player.block_z+dz;
+}
+/* The slot for a new chunk: an empty one, else the farthest from that point
+ * outside the window. -1: none. */
+int mc_stream_distance(int x,int z)
+{
+    int dx=x*16+8-mc_stream_ahead_x,dz=z*16+8-mc_stream_ahead_z;
+    if(dx>2000||dx< -2000||dz>2000||dz< -2000)return 8000000;
+    return dx*dx+dz*dz;
+}
+int mc_stream_victim(void)
+{
+    int i,best=-1,d,far=-1;struct MCResidentChunk *r;
+    for(i=0;i<MC_RUNTIME_CHUNKS;i=i+1)
+    {
+        r=&mc_runtime_chunks[i];
+        if(r->state!=1)return i;
+        if(mc_stream_target_contains(r->chunk.x_position,r->chunk.z_position))continue;
+        d=mc_stream_distance(r->chunk.x_position,r->chunk.z_position);
+        if(d>far){far=d;best=i;}
+    }
+    return best;
+}
+int mc_stream_saved; /* the last job began by writing the chunk it replaced */
+/* Free a slot for chunk (x,z): ChunkProvider.unloadChunk saves the old one. */
+int mc_stream_begin_job(int x,int z)
+{
+    int slot;
+    mc_stream_look_ahead();slot=mc_stream_victim();
+    if(slot<0)return 0;
+#ifdef MC10_WORLD_EDIT
+    mc_stream_saved=mc_save_evict(slot);
+#endif
+    mc_surface_collect(1); /* notes made in the old chunk's coordinates */
+    mc_surface_drop(slot);  /* never drawn as the chunk that comes in */
+    mc_runtime_chunks[slot].state=0;
+    mc_stream_job=MC_STREAM_JOB_LOAD;mc_stream_job_slot=slot;mc_stream_job_x=x;mc_stream_job_z=z;
+    return 1;
+}
+/* One part of the current job. 1 the job is finished, 0 more to do, negative
+ * error (the slot stays empty). Reading and unpacking a saved chunk is one
+ * synchronous part. */
+int mc_stream_job_step(void)
+{
+    int slot=mc_stream_job_slot,x=mc_stream_job_x,z=mc_stream_job_z,result;
+    char *blocks=&mc_runtime_blocks[slot*MC_CHUNK_BLOCK_COUNT];
+    char *metadata=&mc_runtime_metadata[slot*MC_CHUNK_NIBBLE_BYTES];
+    char *sky=&mc_runtime_skylight[slot*MC_CHUNK_NIBBLE_BYTES];
+    char *blocklight=&mc_runtime_blocklight[slot*MC_CHUNK_NIBBLE_BYTES];
+    char *height=&mc_runtime_heightmap[slot*256];
+    if(mc_stream_job==MC_STREAM_JOB_LOAD)
+    {
+        mc_stream_staged.state=0;
+#ifdef MC10_WORLD_EDIT
+        if(mc_save_pending_chunk(x,z))mc_save_io_finish(); /* it left a moment ago */
+#endif
+        result=mc_region_load_chunk(mc_runtime_world.info,x,z,
+            &mc_stream_staged.chunk,&mc_stream_staged.data,&mc_stream_staged.skylight,
+            &mc_stream_staged.blocklight,blocks,metadata,sky,blocklight,height);
+#ifdef MC10_WORLD_EDIT
+        if(result==MC_REGION_ERR_MISSING)
+        {mc_pop_generate_begin();mc_stream_job=MC_STREAM_JOB_GENERATE;return 0;}
+#endif
+        /* Existing loader binds requested coords even when original NBT
+         * needed relocation; never publish a mismatched coordinate tag. */
+        if(result==MC_REGION_OK&&!mc_chunk_is_at_location(&mc_stream_staged.chunk,x,z))result=MC_STREAM_ERR_STATE;
+        if(result!=MC_REGION_OK){mc_stream_job=0;return result;}
+        mc_stream_commit(slot);
+#ifdef MC10_WORLD_EDIT
+        mc_save_capture_chunk(slot,mc_region_level);
+#endif
+        mc_stream_job=MC_STREAM_JOB_POPULATE;mc_stream_job_part=0;return 0;
+    }
+#ifdef MC10_WORLD_EDIT
+    if(mc_stream_job==MC_STREAM_JOB_GENERATE)
+    {
+        result=mc_pop_generate_step(x,z,blocks,metadata,sky,blocklight,height);
+        if(!result)return 0;
+        if(result<0){mc_stream_job=0;return MC_REGION_ERR_MISSING;}
+        mc_pop_bind(&mc_stream_staged,blocks,metadata,sky,blocklight,height,x,z);
+        mc_stream_commit(slot);
+        mc_save_capture_empty(slot);mc_pop_mark_generated(slot);
+        mc_stream_job=MC_STREAM_JOB_POPULATE;mc_stream_job_part=0;return 0;
+    }
+    /* Chunk.populateChunk; the changed columns are noted for the cache. */
+    if(mc_stream_job_part<4)
+    {
+        mc_surface_collect(1);
+        if(mc_pop_after_load_part(x,z,mc_stream_job_part,3))mc_stream_job_part=mc_stream_job_part+1;
+        mc_surface_collect(0);
+        return 0;
+    }
+#endif
+    mc_stream_job=0;return 1;
+}
+/* A missing chunk of the window, center first, then sides, then corners. */
+int mc_stream_missing(int *x,int *z)
+{
+    int dx,dz,distance;
+    for(distance=0;distance<=2;distance=distance+1)
+        for(dz=-1;dz<=1;dz=dz+1)
+            for(dx=-1;dx<=1;dx=dx+1)
+                if((dx<0?-dx:dx)+(dz<0?-dz:dz)==distance&&
+                   !mc_runtime_chunk_exists(mc_stream_target_x+dx,mc_stream_target_z+dz))
+                {*x=mc_stream_target_x+dx;*z=mc_stream_target_z+dz;return 1;}
+    return 0;
+}
+/* The nearest missing chunk just outside the window, once the point ahead of
+ * the player is within MC_STREAM_AHEAD blocks of needing it. It must be
+ * clearly nearer than the chunk it replaces, so walking back and forth does
+ * not reload the same ones. */
+#define MC_STREAM_AHEAD 8
+int mc_stream_ahead(int *x,int *z)
+{
+    int dx,dz,cx,cz,d,best=0x7fffffff,victim,gap;
+    int bx,bz;
+    mc_stream_look_ahead();bx=mc_stream_ahead_x;bz=mc_stream_ahead_z;
+    for(dz=-2;dz<=2;dz=dz+1)for(dx=-2;dx<=2;dx=dx+1)
+    {
+        if(dx> -2&&dx<2&&dz> -2&&dz<2)continue;
+        cx=mc_stream_target_x+dx;cz=mc_stream_target_z+dz;
+        if(cx< -1874999||cx>1874998||cz< -1874999||cz>1874998)continue;
+        if(dx==2||dx== -2){gap=dx>0?cx*16-bx:bx-(cx*16+15);if(gap>16+MC_STREAM_AHEAD)continue;}
+        if(dz==2||dz== -2){gap=dz>0?cz*16-bz:bz-(cz*16+15);if(gap>16+MC_STREAM_AHEAD)continue;}
+        if(mc_runtime_chunk_exists(cx,cz)||(mc_stream_bad&&cx==mc_stream_bad_x&&cz==mc_stream_bad_z))continue;
+        d=mc_stream_distance(cx,cz);
+        if(d<best){best=d;*x=cx;*z=cz;}
+    }
+    if(best==0x7fffffff)return 0;
+    victim=mc_stream_victim();if(victim<0)return 0;
+    if(mc_runtime_chunks[victim].state==1&&
+       mc_stream_distance(mc_runtime_chunks[victim].chunk.x_position,mc_runtime_chunks[victim].chunk.z_position)<best+384)return 0;
+    return 1;
+}
+/* Between frames while playing: show edits, then spend a few milliseconds on
+ * the chunks that are arriving. busy: this boundary already did slow work.
+ * 1, or a negative error when the window cannot be completed. */
+int mc_stream_background(int busy)
+{
+    uint started=narm_millis(),budget;int result,x=0,z=0,needed,urgent;
+    result=mc_surface_sync(0,6);
+    if(result<0){mc_stream_status=(mc_render_rebuild_block_error()?MC_STREAM_ERR_BLOCK:MC_STREAM_ERR_ASSET);mc_runtime_access_ok=0;mc_stream_dirty=1;return mc_stream_status;}
+    needed=!mc_stream_target_complete();urgent=needed;
+    budget=needed?16:10; /* milliseconds of a frame */
+    while(!busy&&(uint)(narm_millis()-started)<budget)
+    {
+        if(!mc_stream_job)
+        {
+            if(!result)break; /* arrived chunks first join the surface cache */
+            if(!mc_stream_missing(&x,&z)&&!mc_stream_ahead(&x,&z))break;
+            mc_stream_saved=0;
+            if(!mc_stream_begin_job(x,z)||mc_stream_saved)break; /* one card access per frame */
+            continue;
+        }
+        /* Reading a chunk is the longest part: not on top of other work,
+         * unless the window waits for it. */
+        if(mc_stream_job==MC_STREAM_JOB_LOAD&&!urgent&&(uint)(narm_millis()-started)>=4)break;
+        x=mc_stream_job;needed=mc_stream_job_step();
+        if(needed<0)
+        {
+            if(mc_stream_target_contains(mc_stream_job_x,mc_stream_job_z))
+            {
+                mc_stream_failed_x=mc_stream_job_x;mc_stream_failed_z=mc_stream_job_z;
+                mc_stream_status=needed;mc_runtime_access_ok=0;mc_stream_dirty=1;return needed;
+            }
+            mc_stream_bad=1;mc_stream_bad_x=mc_stream_job_x;mc_stream_bad_z=mc_stream_job_z;break;
+        }
+        if(needed)break;
+        if(x==MC_STREAM_JOB_LOAD)break; /* a file was read */
+    }
+    mc_stream_last_ms=(uint)(narm_millis()-started);
+    return 1;
+}
+/* Blocking: one complete chunk per call, then the surface cache. The last
+ * completed game image stays on the screen. */
 int mc_stream_step(void)
 {
-    int dx,dz,distance,slot,i,x=0,z=0,found=0,result,generated=0;
-    struct MCResidentChunk *r;
+    int x=0,z=0,result;
     if(mc_stream_status<0)return mc_stream_status;
     if(mc_stream_status==MC_STREAM_IDLE)return mc_stream_ready()?1:0;
     if(mc_stream_status==MC_STREAM_LOADING)
     {
-        for(distance=0;distance<=2&&!found;distance=distance+1)
-            for(dz=-1;dz<=1&&!found;dz=dz+1)
-                for(dx=-1;dx<=1&&!found;dx=dx+1)
-                    if((dx<0?-dx:dx)+(dz<0?-dz:dz)==distance&&
-                       !mc_runtime_chunk_exists(mc_stream_target_x+dx,mc_stream_target_z+dz))
-                    {x=mc_stream_target_x+dx;z=mc_stream_target_z+dz;found=1;}
-        if(found)
+        if(!mc_stream_job)
         {
-            slot=-1;
-            for(i=0;i<MC_RUNTIME_CHUNKS;i=i+1)
+            if(!mc_stream_missing(&x,&z))
             {
-                r=&mc_runtime_chunks[i];
-                if(r->state!=1||!mc_stream_target_contains(r->chunk.x_position,r->chunk.z_position))
-                {slot=i;break;}
+                mc_runtime_center_x=mc_stream_target_x;mc_runtime_center_z=mc_stream_target_z;
+                mc_surface_moved();mc_stream_status=MC_STREAM_REBUILDING;return 0;
             }
-            mc_stream_failed_x=x;mc_stream_failed_z=z;
-            if(slot<0){mc_stream_status=MC_STREAM_ERR_STATE;return mc_stream_status;}
-            mc_stream_staged.state=0;
-#ifdef MC10_WORLD_EDIT
-            /* ChunkProvider.unloadChunk saves the chunk leaving the window. */
-            mc_save_evict(slot);
-#endif
-            result=mc_region_load_chunk(mc_runtime_world.info,x,z,
-                &mc_stream_staged.chunk,&mc_stream_staged.data,&mc_stream_staged.skylight,
-                &mc_stream_staged.blocklight,&mc_stream_staging[0],&mc_stream_staging[32768],
-                &mc_stream_staging[49152],&mc_stream_staging[65536],&mc_stream_staging[81920]);
-#ifdef MC10_WORLD_EDIT
-            generated=0;
-            if(result==MC_REGION_ERR_MISSING&&mc_pop_generate(x,z,&mc_stream_staging[0],&mc_stream_staging[32768],
-                &mc_stream_staging[49152],&mc_stream_staging[65536],&mc_stream_staging[81920]))
-            {
-                mc_pop_bind(&mc_stream_staged,&mc_stream_staging[0],&mc_stream_staging[32768],
-                    &mc_stream_staging[49152],&mc_stream_staging[65536],&mc_stream_staging[81920],x,z);
-                result=MC_REGION_OK;generated=1;
-            }
-#endif
-            if(result!=MC_REGION_OK){mc_stream_status=result;return mc_stream_status;}
-            /* Existing loader binds requested coords even when original NBT
-             * needed relocation; never publish a mismatched coordinate tag. */
-            if(!mc_chunk_is_at_location(&mc_stream_staged.chunk,x,z))
-            {mc_stream_status=MC_STREAM_ERR_STATE;return mc_stream_status;}
-            mc_stream_commit(slot);
-#ifdef MC10_WORLD_EDIT
-            if(generated){mc_save_capture_empty(slot);mc_pop_mark_generated(slot);}
-            else mc_save_capture_chunk(slot,mc_region_level);
-            /* Chunk.populateChunk; touched resident slots are rescanned. */
-            mc_pop_after_load(x,z);
-            mc_render_mark_slots_dirty(mc_edit_take_render());
-#endif
-            return 0;
+            if(!mc_stream_begin_job(x,z))
+            {mc_stream_failed_x=x;mc_stream_failed_z=z;mc_stream_status=MC_STREAM_ERR_STATE;return mc_stream_status;}
         }
-        mc_runtime_center_x=mc_stream_target_x;mc_runtime_center_z=mc_stream_target_z;
-#ifdef MC10_WORLD_SYSTEMS
-        mc_block_colors_begin(mc_stream_target_x,mc_stream_target_z);
-        mc_stream_status=MC_STREAM_COLORS;return 0;
-#else
-        mc_render_rebuild_begin_stream();mc_stream_status=MC_STREAM_REBUILDING;return 0;
-#endif
+        do result=mc_stream_job_step();while(!result);
+        if(result<0)
+        {
+            mc_stream_failed_x=mc_stream_job_x;mc_stream_failed_z=mc_stream_job_z;
+            if(mc_stream_target_contains(mc_stream_job_x,mc_stream_job_z)){mc_stream_status=result;return result;}
+        }
+        return 0;
     }
-#ifdef MC10_WORLD_SYSTEMS
-    if(mc_stream_status==MC_STREAM_COLORS)
-    {
-        result=mc_block_colors_pump();
-        if(result<0){mc_stream_status=MC_STREAM_ERR_ASSET;return mc_stream_status;}
-        if(!result)return 0;
-        mc_render_rebuild_begin_stream();mc_stream_status=MC_STREAM_REBUILDING;return 0;
-    }
-#endif
-    if(!mc_render_rebuild_step())return 0;
-#ifdef MC10_WORLD_SYSTEMS
-    if(mc_block_mesh_error||mc_tint_error){mc_stream_status=MC_STREAM_ERR_ASSET;return mc_stream_status;}
-#endif
-    if(mc_render_rebuild_block_error())
-    {mc_stream_status=MC_STREAM_ERR_BLOCK;return mc_stream_status;}
+    result=mc_surface_sync(1,0);
+    if(result<0){mc_stream_status=(mc_render_rebuild_block_error()?MC_STREAM_ERR_BLOCK:MC_STREAM_ERR_ASSET);return mc_stream_status;}
     if(!mc_stream_target_complete()||!mc_runtime_verify_access())
     {mc_stream_status=MC_STREAM_ERR_ACCESS;return mc_stream_status;}
     mc_stream_recount();mc_runtime_access_ok=1;mc_stream_dirty=0;

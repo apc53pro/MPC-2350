@@ -17,4 +17,9 @@ tools/__pycache__/
 mc10_narm_build*/
 mc10_narm_fix*/
 mc10_narm_build*.zip
-
+# Game data from your own Minecraft install, and the card folder that holds it. Never commit it.
+MC10/assets565.mc10
+MC10/flash565.mc10
+MC10/blocksflash.dat
+MC10/blocktint565.dat
+sdcard/

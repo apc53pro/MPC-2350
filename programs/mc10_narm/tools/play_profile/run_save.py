@@ -75,7 +75,7 @@ def read_chunk(region, cx, cz):
 p = argparse.ArgumentParser()
 p.add_argument('image'); p.add_argument('map'); p.add_argument('--root', required=True)
 p.add_argument('--fresh', action='store_true'); p.add_argument('--reload', action='store_true')
-p.add_argument('--layout', default='new'); p.add_argument('--options')
+p.add_argument('--options')
 p.add_argument('--cpi-text', type=float, default=3.0); p.add_argument('--cpi-fast', type=float, default=1.3)
 p.add_argument('--trace'); p.add_argument('--profile-load', action='store_true'); p.add_argument('--f3', action='store_true')
 a = p.parse_args()
@@ -85,7 +85,6 @@ root = Path(a.root)
 if a.fresh or not root.exists():
     if root.exists(): shutil.rmtree(root)
     (root/'MC10').mkdir(parents=True)
-    for f in (FW/'mc10_narm_build47_pipelined_frames/MC10').iterdir(): shutil.copy(f, root/'MC10'/f.name)
     shutil.copytree(FW/'MC10/saves', root/'MC10/saves')
 shutil.copy(a.image, root/'MC10/mc10_narm.narm')
 state_file = root/'save_check.json'
@@ -98,7 +97,7 @@ def check(cond, what):
     if not cond: failures.append(what)
 def chunk_base(i): return g.gaddr('mc_runtime_chunks') + i*CHUNK_BYTES
 def slot_of(x, z):
-    for i in range(9):
+    for i in range(12):  # MC_RUNTIME_CHUNKS
         b = chunk_base(i)
         state = struct.unpack('<i', bytes(g.uc.mem_read(b+STATE_OFFSET, 4)))[0]
         px, pz = struct.unpack('<ii', bytes(g.uc.mem_read(b+20, 8)))
@@ -127,6 +126,10 @@ def on_tick(g_):
     if st['s'] == 0 and g.presents >= 2:
         g.wr('mc_menu_pointer_x', 160); g.wr('mc_menu_pointer_y', 118)
         g.keys.extend([(ENTER, 1), (ENTER, 2)]); st['s'] = 1; st['at'] = t
+    elif st['step'] == 4 and t > st['exit_at'] + 4:
+        # Saved and back in the world list, which draws nothing while idle.
+        print(f'  exit + save took {time.time()-st["t_exit"]:.0f} s wall; chunks written {g.rd("mc_save_chunks_written")}, errors {g.rd("mc_save_errors")}', flush=True)
+        check(g.rd('mc_save_errors') == 0, 'no save errors'); st['step'] = 5; g.uc.emu_stop()
     elif st['s'] == 1 and t > st['at'] + 0.5:
         g.wr('mc_menu_pointer_x', 160); g.wr('mc_menu_pointer_y', 50)
         g.keys.extend([(ENTER, 1), (ENTER, 2), (ENTER, 1), (ENTER, 2)]); st['s'] = 2
@@ -143,9 +146,11 @@ def on_frame(g_):
         want = json.loads(state_file.read_text())
         x, y, z = want['hole']
         check(block(x, y, z) == 0, f'saved hole at {x,y,z} is still open after reload (id {block(x, y, z)})')
-        its = items()
-        check(any(e['id'] == want['item'] and abs(e['pos'][0]-want['item_pos'][0]) < 2 for e in its),
-              f'thrown item entity restored: {its}')
+        its = [e for e in items() if e['id'] == want['item']]
+        slot = struct.unpack('<2i', bytes(g.uc.mem_read(g.gaddr('mc_inventory_slots'), 8)))
+        # It lies next to the player, who may already have picked it up again.
+        check(slot == (want['item'], 5) or slot == (want['item'], 4) and any(abs(e['pos'][0]-want['item_pos'][0]) < 2 for e in its),
+              f'thrown item entity restored: slot 0 {slot}, items {its}')
         g.uc.emu_stop(); return
     if step == 0:
         g.wr('mc_inventory_creative', 1); set_look(0.0, 90.0); set_slot(0, 3, 5); g.wr('mc_inventory_selected', 0)
@@ -158,16 +163,14 @@ def on_frame(g_):
         check(block(*st['hole']) == 0, 'block broken')
         set_look(0.0, 0.0); g.keys.extend([(KEY_Q, 1), (KEY_Q, 2)]); st['step'] = 3; st['wait'] = 4
     elif step == 3:
-        its = items(); print('  items', its, flush=True)
+        # The world may hold older items of its own; the thrown one is new.
+        its = [e for e in items() if e['id'] == 3]; print('  thrown items', its, flush=True)
         check(len(its) == 1 and its[0]['id'] == 3, 'one thrown dirt item')
         st['item_pos'] = its[0]['pos'] if its else (0, 0, 0)
         fp = g.gaddr('mc_fp_values')
         st['player'] = struct.unpack('<3d', bytes(g.uc.mem_read(fp, 24)))
         st['t_exit'] = time.time()
-        g.wr('mc_game_exit', 1); st['step'] = 4; st['wait'] = 6
-    elif step == 4:
-        print(f'  exit + save took {time.time()-st["t_exit"]:.0f} s wall; chunks written {g.rd("mc_save_chunks_written")}, errors {g.rd("mc_save_errors")}', flush=True)
-        g.uc.emu_stop()
+        g.wr('mc_game_exit', 1); st['step'] = 4; st['exit_at'] = now()
 
 try:
     g.run(on_frame, on_tick)
@@ -190,7 +193,7 @@ if not a.reload and 'hole' in st:
         print('  entities', [e.get('id') for e in ents], 'tile entities', len(lv['TileEntities']), 'stamp', stamp, flush=True)
         ix, iz = st['item_pos'][0], st['item_pos'][2]
         if (math.floor(ix) >> 4, math.floor(iz) >> 4) == (cx, cz):
-            it = [e for e in ents if e.get('id') == 'Item']
+            it = [e for e in ents if e.get('id') == 'Item' and e['Item']['id'] == 3]
             check(len(it) == 1 and it[0]['Item']['id'] == 3 and it[0]['Item']['Count'] == 1, f'item entity saved: {it}')
     except Exception as e:
         import traceback; traceback.print_exc(); check(False, f'region read: {e}')

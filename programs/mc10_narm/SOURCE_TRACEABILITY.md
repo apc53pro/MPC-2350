@@ -296,7 +296,7 @@ statistics implementation is invented in this update.
 | Reference | Implementation | Reproduced boundary |
 | --- | --- | --- |
 | Java binary64 finite arithmetic | `mc10_fp64.tc` | Integer two-word add/subtract/multiply/divide/sqrt, round-to-nearest-even and float conversions; positions/motions/AABBs are not narrowed to float. 12,571 host vectors pass |
-| `MathHelper.sin/cos/sqrt_float` | `mc10_math.tc`, host `mc10_math_pack.py` | Original Java sine table exported offline into CRC-checked `math10.dat`; source float index expressions and sqrt conversion |
+| `MathHelper.sin/cos/sqrt_float` | `mc10_math.tc`, host `mc10_math_pack.py` | Original Java sine table exported offline into `math10.dat`, built into the program with `#embed`; source float index expressions and sqrt conversion |
 | `AxisAlignedBB`, `World.getCollidingBoundingBoxes` | `mc10_collision.tc` | Sweep/expand/offset, intersection and axis clipping; X/Z/Y source scan order; 512-box fixed pool replaces Java lists |
 | Block collision methods | `mc10_collision.tc` | Resident standard blocks, farmland, stairs, fence, pane, door and ladder shapes; source null boxes for plants/torch/crops/fluids/pressure plate. Unknown block IDs pause instead of becoming invented cubes |
 | `Entity.readFromNBT/setRotation/setAngles/moveFlying/moveEntity` | `mc10_player.tc` | Source motion clamp, rotation remainder, binary64 positions/bounds, sensitivity-scaled look/pitch limits, Y/X/Z collision order, stepping/ySize, grounded/motion clipping and fall-distance tracking |

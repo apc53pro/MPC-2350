@@ -1,0 +1,220 @@
+#ifndef CS_WEAPON_RENDER_TCH
+#define CS_WEAPON_RENDER_TCH
+
+// A part in the item's local frame. Unlit faces are reserved for luminous
+// sight inserts. Reuse the clipper's checker slots under a new stamp.
+CS_HOT void cs_part(float x, float y, float z, float w, float h, float l, uint colour) {
+    float p[3], c[3], half[3], n[3];
+    c[0] = x; c[1] = y; c[2] = z;
+    half[0] = w; half[1] = h; half[2] = l;
+    ++csStamp;
+    int s = CS_SLOT_CHECK;
+    for (int i = 0; i < 8; ++i) {
+        p[0] = i&1 ? x+w : x-w;
+        p[1] = i&2 ? y+h : y-h;
+        p[2] = i&4 ? z+l : z-l;
+        cs_vertex(s+i,p);
+    }
+    for (int f = 0; f < 6; ++f) {
+        int axis = csBoxFaceAxis[f];
+        float sign = csBoxFaceSign[f];
+        if ((csEyeLocal[axis]-c[axis])*sign < half[axis]) continue;
+        n[0] = 0.0f; n[1] = 0.0f; n[2] = 0.0f; n[axis] = sign;
+        uint lit = (colour & 0x1000000u) ? colour & 0xffffffu : cs_lit(colour,n);
+        int a = s+csBoxFace[f*4], b = s+csBoxFace[f*4+1];
+        int u = s+csBoxFace[f*4+2], v = s+csBoxFace[f*4+3];
+        cs_triangle(a,b,u,lit,CS_3D_FLAGS);
+        cs_triangle(a,u,v,lit,CS_3D_FLAGS);
+    }
+}
+
+#include "cs_gun_models.tch"
+
+CS_HOT void cs_prop_model(int id) {
+    uint shell = 0x56504au, edge = 0x302c28u, latch = 0x4cc6ffu;
+    if (id == CS_CASE) {
+        cs_part(0.0f,0.0f,0.135f,0.072f,0.108f,0.202f,shell);
+        cs_part(0.0f,0.0f,0.135f,0.009f,0.111f,0.205f,edge);
+        cs_part(0.0f,0.153f,0.025f,0.016f,0.013f,0.095f,edge);
+        for (int k = 0; k < 2; ++k) {
+            float z = k ? 0.313f : -0.043f;
+            cs_part(0.0f,0.0f,z,0.076f,0.112f,0.018f,edge);
+            cs_part(0.0f,0.109f,z,0.023f,0.009f,0.014f,latch);
+            cs_part(0.0f,0.13f,k ? 0.107f : -0.057f,0.016f,0.028f,0.013f,edge);
+        }
+    } else {
+        int pistol = cs_mag_for(id) == CS_PISTOL;
+        float size = pistol ? 0.027f : 0.036f;
+        if (pistol) cs_glock_mag(0.0f,size);
+        else cs_m16_mag(0.101f,-0.084f);
+        cs_part(0.0f,-0.002f,size,0.020f,0.007f,size+0.005f,pistol ? latch : 0xd6b357u);
+        cs_part(0.0f,0.028f,size,0.018f,0.007f,size,CS_GRIP);
+        if (csMagazine[id]) cs_part(0.0f,0.038f,size,0.009f,0.005f,size-0.004f,latch);
+    }
+}
+
+CS_HOT void cs_item_model(int id, const float *a, const float *b, const float *grip, int active) {
+    float rot[9], right[3], up[3], forward[3];
+    cs_item_axes(id,a,b,grip,right,up,forward);
+    for (int d = 0; d < 3; ++d) {
+        rot[3*d] = right[d]; rot[3*d+1] = up[d]; rot[3*d+2] = forward[d];
+    }
+    cs_set_object(rot,a);
+    if (id == CS_PISTOL) cs_glock(active ? csSlide : 0.0f);
+    else if (id == CS_CARBINE) cs_m16();
+    else cs_prop_model(id);
+}
+
+// World-space flash or impact burst. Points disperse from the shot's
+// contact position while the weapon and the camera continue moving.
+void cs_burst(const float *pos, float radius, int impact) {
+    cs_set_object(0,pos);
+    int s = CS_SLOT_CHECK;
+    float p[3] = {0.0f,0.0f,0.0f};
+    cs_vertex(s,p);
+    for (int i = 0; i < 8; ++i) {
+        float scale = radius*(i&1 ? 0.34f : 1.0f);
+        for (int d = 0; d < 3; ++d) {
+            float x = csRing[2*i], y = csRing[2*i+1];
+            p[d] = scale*(csCamRight[d]*x + csCamUp[d]*y) - csCamFwd[d]*0.015f;
+        }
+        cs_vertex(s+1+i,p);
+    }
+    for (int i = 0; i < 8; ++i) {
+        uint colour = i&1 ? 0x7ceeffu : 0x25acffu;
+        if (impact && csShotHit == CS_HIT_GROUND) colour = i&1 ? 0xb7cfdau : 0x6b8595u;
+        cs_triangle(s,s+1+i,s+1+((i+1)&7),colour,CS_3D_FLAGS);
+    }
+}
+
+// A depth-tested ribbon of constant apparent width. The caller sets the
+// world transform so many edges can share it, including flying glass.
+void cs_world_line(const float *a, const float *b, float width, uint colour) {
+    float path[3], toEye[3], side[3], p[3];
+    for (int d=0; d<3; ++d) {
+        path[d]=b[d]-a[d];
+        toEye[d]=csCamPos[d]-a[d];
+    }
+    cs_cross3(side,path,toEye);
+    float length2=cs_dot3(side,side);
+    if (length2<0.00000001f) return;
+    float z=-cs_dot3(toEye,csCamFwd), dz=cs_dot3(path,csCamFwd);
+    if (z<CS_NEAR && z+dz<CS_NEAR) return;
+    float scale=width/(CS_FOCAL*sqrtf(length2));
+    ++csStamp;
+    for (int k=0; k<2; ++k) {
+        float half=scale*cs_maxf(CS_NEAR,k ? z+dz : z);
+        for (int d=0; d<3; ++d) p[d]=(k ? b[d] : a[d])-side[d]*half;
+        cs_vertex(2*k,p);
+        for (int d=0; d<3; ++d) p[d]=(k ? b[d] : a[d])+side[d]*half;
+        cs_vertex(2*k+1,p);
+    }
+    cs_triangle(0,1,2,colour,CS_3D_FLAGS);
+    cs_triangle(1,3,2,colour,CS_3D_FLAGS);
+}
+
+void cs_draw_trace() {
+    float zero[3]={0,0,0};
+    cs_set_object(0,zero);
+    cs_world_line(csShotFrom,csShotTo,0.60f,0x79eaffu);
+}
+
+// Small depth-tested droplets fan out from the hit point in world
+// space. Only their facing changes with the camera.
+void cs_blood() {
+    float normal[3], p[3];
+    for (int d = 0; d < 3; ++d) normal[d] = csShotFrom[d]-csShotTo[d];
+    float inv = 1.0f/sqrtf(cs_maxf(0.000001f,cs_dot3(normal,normal)));
+    for (int d = 0; d < 3; ++d) normal[d] *= inv;
+    float t = csShotAge, size = 1.0f-t/0.24f;
+    cs_set_object(0,csShotTo);
+    int s = CS_SLOT_CHECK;
+    for (int i = 0; i < 12; ++i) {
+        float u = csRing[2*((i+csShots)&7)], v = csRing[2*((i+csShots)&7)+1];
+        float side = u*(0.018f+t*(0.56f+0.22f*(float)(i%5)));
+        float lift = v*(0.019f+t*(0.48f+0.34f*(float)(i%4))) + t*(0.45f-0.5f*CS_G*t);
+        float back = 0.025f+t*(0.55f+0.18f*(float)(i%6));
+        float r = size*(0.009f+0.005f*(float)(i%4));
+        ++csStamp;
+        for (int k = 0; k < 3; ++k) {
+            float x = k == 0 ? -r : k == 1 ? r : 0.0f;
+            float y = k == 2 ? r*1.6f : -r;
+            for (int d = 0; d < 3; ++d)
+                p[d] = normal[d]*back + csCamRight[d]*x + csCamUp[d]*y;
+            p[0] += normal[2]*side; p[2] -= normal[0]*side; p[1] += lift;
+            cs_vertex(s+k,p);
+        }
+        cs_triangle(s,s+1,s+2,i&1 ? 0x1e20c9u : 0x101184u,CS_3D_FLAGS);
+    }
+}
+
+CS_HOT void cs_draw_items() {
+    if (csLooseCount) {
+        for (int id = 1; id <= CS_ITEMS; ++id) {
+            if (!csDropped[id]) continue;
+            struct CsJoint *p = &csLoose[3*(id-1)];
+            if (cs_sphere_visible(&p->p[0],0.7f))
+                cs_item_model(id,&p->p[0],&p[1].p[0],&p[2].p[0],0);
+        }
+    }
+    if (!csOnFoot) return;
+    if (csOffItem) cs_item_model(csOffItem,&csBody[csOffBase].p[0],&csBody[csOffBase+1].p[0],&csBody[CS_HAND].p[0],csGunLeft);
+    if (csMainItem) cs_item_model(csMainItem,&csBody[CS_BREECH].p[0],&csBody[CS_MUZZLE].p[0],&csBody[CS_HAND+1].p[0],!csGunLeft);
+    if (csWeapon && csShotAge < 0.24f) {
+        if (csShotAge < 0.055f) {
+            float radius = csWeapon == CS_CARBINE ? 0.137f : 0.086f;
+            cs_burst(&csBody[csGunBase+1].p[0],radius*(1.0f-csShotAge*8.0f),0);
+        }
+        if (csShotHit >= CS_CARS) cs_blood();
+        else if (csShotHit != CS_HIT_NONE && csShotAge < 0.115f)
+            cs_burst(csShotTo,0.028f+csShotAge*0.39f,1);
+        if (csShotAge < 0.10f) cs_draw_trace();
+    }
+}
+
+#ifdef CS_MODEL_VIEW
+// Test camera for checking silhouettes and occlusion in the GPU replay.
+// Use the same model, lighting, scale and clipping as a dropped item.
+void cs_model_view(int id) {
+    float focus[3] = {0.0f,-0.064f,0.068f};
+    float eye[3] = {0.365f,0.015f,-0.084f};
+    float origin[3] = {0.0f,0.0f,0.0f};
+    if (id == CS_CARBINE) {
+        focus[2]=0.158f; eye[0]=0.79f; eye[1]=0.063f; eye[2]=-0.112f;
+    }
+    cs_camera_look(eye,focus);
+    cs_set_object(0,origin);
+    if (id == CS_CARBINE) cs_m16();
+    else cs_glock(0.0f);
+}
+#endif
+
+// Project the actual ray hit. A close target has visible parallax between
+// the eye and the muzzle, especially while firing from the hip.
+CS_HOT void cs_reticle() {
+    if (!csWeapon || csLimp || csGetUp > 0.0f || csReload > 0.0f || csDrawTime > 0.0f || csThrowItem) return;
+    float right[3], up[3], bore[3], end[3];
+    const float *tip = &csBody[csGunBase+1].p[0];
+    cs_item_axes(csWeapon,&csBody[csGunBase].p[0],tip,&csBody[CS_HAND+1-csGunLeft].p[0],right,up,bore);
+    int hit = cs_shot_ray(tip,bore,end);
+    if (hit >= CS_CARS) csNpcAim = hit-CS_CARS;
+    for (int d = 0; d < 3; ++d) end[d] -= csCamPos[d];
+    float depth = cs_dot3(end,csCamFwd);
+    if (depth < CS_NEAR) return;
+    int x = (int)(320.5f + CS_FOCAL*cs_dot3(end,csCamRight)/depth);
+    int y = (int)(240.5f - CS_FOCAL*cs_dot3(end,csCamUp)/depth);
+    if (x < 13 || x > 626 || y < 13 || y > 466) return;
+    uint ink = 0x241e19u, dot = csShotAge < 0.12f && csShotHit >= 0 ? 0x39caffu : 0xf1ffffu;
+    gpu_draw_rect(x-2,y-2,x+2,y+2,ink);
+    gpu_draw_rect(x-1,y-1,x+1,y+1,dot);
+    if (csAim > 0.88f && !csBodyView) return;
+    for (int i = -1; i <= 1; i += 2) {
+        int tx = x+i*9, ty = y+i*9;
+        gpu_draw_rect(tx-3,y-1,tx+3,y+1,ink);
+        gpu_draw_rect(tx-2,y,tx+2,y,dot);
+        gpu_draw_rect(x-1,ty-3,x+1,ty+3,ink);
+        gpu_draw_rect(x,ty-2,x,ty+2,dot);
+    }
+}
+
+#endif

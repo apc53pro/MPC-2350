@@ -75,13 +75,9 @@ void fmBlit(uint address, int texW, int texH, int sx, int sy, int x, int y, int 
     int right = gd_min(x + w, 640);
     int bottom = gd_min(y + h, 480);
     if (left >= right || top >= bottom) return;
-    uint *r = gd_record(left, top, right, bottom, 0x90003u, 0x40002u, 0);
-    if (!r) return;
-    gd_rect_bounds(r, left, top, right, bottom);
-    r[3] = 0; /* RGB565 key 0: blank texels keep the background. */
-    r[12] = address; r[13] = (uint)texW; r[14] = (uint)texH; r[15] = (uint)texW * 2u;
-    r[17] = (uint)(sx + left - x);
-    r[18] = (uint)(sy + top - y);
+    /* RGB565 key 0: blank texels keep the background. */
+    gd_sprite(NARM_GPU_TEXTURE(address, gd_log2((uint)texW), gd_log2((uint)texH)), (uint)texW * 2u, 0,
+              sx + left - x, sy + top - y, left, top, right, bottom);
 }
 
 /* ---- Icons ------------------------------------------------------------- */

@@ -13,7 +13,7 @@ same Arduino-Pico board options. Only execution differs:
 | --- | --- | --- |
 | Compiler | NARMCC -O3 | GCC (Arduino-Pico `opt=Small`) |
 | Code | PSRAM through the 16 KB XIP cache | Flash through the 16 KB XIP cache |
-| Data | PSRAM | SRAM, except the 256 KB `gdRecords` staging array (PSRAM) |
+| Data | PSRAM | SRAM, except the 123 KB `gdRecords` staging array (PSRAM) |
 | Built-ins | Firmware service call | Direct call (`demo9_narm_shim.cpp`) |
 | Keyboard | PS/2 | USB serial: `w a s d q e f r v`, space, arrows, Esc |
 

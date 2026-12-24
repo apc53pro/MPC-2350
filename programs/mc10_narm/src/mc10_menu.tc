@@ -14,19 +14,8 @@
  * a black presentation placeholder is drawn behind the reproduced menu UI.
  */
 
-#define MC_MENU_SPLASH_BYTES 8192
-#define MC_MENU_BUTTON_200_BYTES (4000 * MC_PIXEL_BYTES)
-#define MC_MENU_BUTTON_200_WORDS (1000 * MC_PIXEL_BYTES)
-#define MC_MENU_BUTTON_98_BYTES (2000 * MC_PIXEL_BYTES)
-#define MC_MENU_BUTTON_98_WORDS (500 * MC_PIXEL_BYTES)
-#define MC_MENU_BUTTON_150_BYTES (3040 * MC_PIXEL_BYTES)
-#define MC_MENU_BUTTON_150_WORDS (760 * MC_PIXEL_BYTES)
-#define MC_MENU_BUTTON_70_BYTES (1440 * MC_PIXEL_BYTES)
-#define MC_MENU_BUTTON_70_WORDS (360 * MC_PIXEL_BYTES)
-#define MC_MENU_LOGO_BYTES (13728 * MC_PIXEL_BYTES)
-#define MC_MENU_LOGO_WORDS (3432 * MC_PIXEL_BYTES)
-#define MC_MENU_LOGO_MASK_BYTES 1708
-#define MC_MENU_LOGO_MASK_WORDS 427
+void mc_world_append(char *line, int capacity, char *text);
+void mc_world_append_uint(char *line, int capacity, uint value);
 
 struct MCMenuButton {
     int id;
@@ -39,12 +28,9 @@ struct MCMenuButton {
     char *display_string;
 };
 
-uint mc_menu_button_200[MC_MENU_BUTTON_200_WORDS * 3];
-uint mc_menu_button_98[MC_MENU_BUTTON_98_WORDS * 3];
-uint mc_menu_button_150[MC_MENU_BUTTON_150_WORDS * 3];
-uint mc_menu_button_70[MC_MENU_BUTTON_70_WORDS * 3];
-uint mc_menu_logo_pixels[MC_MENU_LOGO_WORDS * 2];
-uint mc_menu_logo_masks[MC_MENU_LOGO_MASK_WORDS * 2];
+/* Images in flash: button states disabled, normal, hover; both logos. */
+uint *mc_menu_button_200[3],*mc_menu_button_98[3],*mc_menu_button_150[3],*mc_menu_button_70[3];
+uint *mc_menu_logo_pixels[2],*mc_menu_logo_masks[2];
 uint mc_menu_font_mask[512];
 /* Exact 8x8 glyph masks, MSB-first like the original font atlas. */
 uint mc_menu_glyph_masks[512];
@@ -53,7 +39,7 @@ int mc_menu_glyph_cache_ready;
 uint mc_menu_glyph_fallbacks;
 char mc_menu_font_metrics[256];
 char mc_menu_labels[128];
-char mc_menu_splashes[MC_MENU_SPLASH_BYTES];
+char *mc_menu_splashes;
 char mc_menu_splash_glyphs[128];
 struct MCMenuButton mc_menu_buttons[5];
 struct MCJavaRandom mc_menu_random;
@@ -346,12 +332,12 @@ int mc_menu_button_hovered(struct MCMenuButton *button)
 uint *mc_menu_button_pixels(struct MCMenuButton *button, int state)
 {
     if (button->width == 70)
-        return &mc_menu_button_70[state * MC_MENU_BUTTON_70_WORDS];
+        return mc_menu_button_70[state];
     if (button->width == 98)
-        return &mc_menu_button_98[state * MC_MENU_BUTTON_98_WORDS];
+        return mc_menu_button_98[state];
     if (button->width == 150)
-        return &mc_menu_button_150[state * MC_MENU_BUTTON_150_WORDS];
-    return &mc_menu_button_200[state * MC_MENU_BUTTON_200_WORDS];
+        return mc_menu_button_150[state];
+    return mc_menu_button_200[state];
 }
 
 void mc_menu_draw_button(struct MCMenuButton *button)
@@ -454,100 +440,32 @@ void mc_menu_select_splash(void)
     mc_menu_splash_glyphs[length] = 0;
 }
 
-int mc_menu_load_payload_exact(char *name, void *destination,
-                               uint expected_bytes)
+int mc_menu_find_button(int width, uint **states)
 {
-    uint actual_bytes;
-    if (!mc_asset_read_payload(name, destination, expected_bytes,
-                               &actual_bytes)) return 0;
-    return actual_bytes == expected_bytes;
-}
-
-int mc_menu_load_mask_exact(char *name, void *destination,
-                            uint expected_bytes)
-{
-    uint actual_bytes;
-    if (!mc_asset_read_mask(name, destination, expected_bytes,
-                            &actual_bytes)) return 0;
-    return actual_bytes == expected_bytes;
+    char name[48];
+    uint *mask;
+    int state;
+    for (state = 0; state < 3; state = state + 1)
+    {
+        name[0] = 0;
+        mc_world_append(name, 48, "mc10/menu/button_");
+        mc_world_append_uint(name, 48, (uint)width);
+        mc_world_append(name, 48, state == 0 ? "x20_disabled" : (state == 1 ? "x20_normal" : "x20_hover"));
+        if (!mc_asset_image(name, width, 20, &states[state], &mask)) return 0;
+    }
+    return 1;
 }
 
 int mc_menu_load_cached_images(void)
 {
-    if (!mc_menu_load_payload_exact(
-        "mc10/menu/button_200x20_disabled",
-        &mc_menu_button_200[0 * MC_MENU_BUTTON_200_WORDS],
-        MC_MENU_BUTTON_200_BYTES)) return 0;
-    if (!mc_menu_load_payload_exact(
-        "mc10/menu/button_200x20_normal",
-        &mc_menu_button_200[1 * MC_MENU_BUTTON_200_WORDS],
-        MC_MENU_BUTTON_200_BYTES)) return 0;
-    if (!mc_menu_load_payload_exact(
-        "mc10/menu/button_200x20_hover",
-        &mc_menu_button_200[2 * MC_MENU_BUTTON_200_WORDS],
-        MC_MENU_BUTTON_200_BYTES)) return 0;
-    if (!mc_menu_load_payload_exact(
-        "mc10/menu/button_98x20_disabled",
-        &mc_menu_button_98[0 * MC_MENU_BUTTON_98_WORDS],
-        MC_MENU_BUTTON_98_BYTES)) return 0;
-    if (!mc_menu_load_payload_exact(
-        "mc10/menu/button_98x20_normal",
-        &mc_menu_button_98[1 * MC_MENU_BUTTON_98_WORDS],
-        MC_MENU_BUTTON_98_BYTES)) return 0;
-    if (!mc_menu_load_payload_exact(
-        "mc10/menu/button_98x20_hover",
-        &mc_menu_button_98[2 * MC_MENU_BUTTON_98_WORDS],
-        MC_MENU_BUTTON_98_BYTES)) return 0;
-    if (!mc_menu_load_payload_exact(
-        "mc10/menu/button_150x20_disabled",
-        &mc_menu_button_150[0 * MC_MENU_BUTTON_150_WORDS],
-        MC_MENU_BUTTON_150_BYTES)) return 0;
-    if (!mc_menu_load_payload_exact(
-        "mc10/menu/button_150x20_normal",
-        &mc_menu_button_150[1 * MC_MENU_BUTTON_150_WORDS],
-        MC_MENU_BUTTON_150_BYTES)) return 0;
-    if (!mc_menu_load_payload_exact(
-        "mc10/menu/button_150x20_hover",
-        &mc_menu_button_150[2 * MC_MENU_BUTTON_150_WORDS],
-        MC_MENU_BUTTON_150_BYTES)) return 0;
-    if (!mc_menu_load_payload_exact(
-        "mc10/menu/button_70x20_disabled",
-        &mc_menu_button_70[0 * MC_MENU_BUTTON_70_WORDS],
-        MC_MENU_BUTTON_70_BYTES)) return 0;
-    if (!mc_menu_load_payload_exact(
-        "mc10/menu/button_70x20_normal",
-        &mc_menu_button_70[1 * MC_MENU_BUTTON_70_WORDS],
-        MC_MENU_BUTTON_70_BYTES)) return 0;
-    if (!mc_menu_load_payload_exact(
-        "mc10/menu/button_70x20_hover",
-        &mc_menu_button_70[2 * MC_MENU_BUTTON_70_WORDS],
-        MC_MENU_BUTTON_70_BYTES)) return 0;
-    if (!mc_menu_load_payload_exact(
-        "mc10/title/logo_310x44",
-        &mc_menu_logo_pixels[0 * MC_MENU_LOGO_WORDS],
-        MC_MENU_LOGO_BYTES)) return 0;
-    if (!mc_menu_load_mask_exact(
-        "mc10/title/logo_310x44",
-        &mc_menu_logo_masks[0 * MC_MENU_LOGO_MASK_WORDS],
-        MC_MENU_LOGO_MASK_BYTES)) return 0;
-    if (!mc_menu_load_payload_exact(
-        "mc10/title/logo_rare_310x44",
-        &mc_menu_logo_pixels[1 * MC_MENU_LOGO_WORDS],
-        MC_MENU_LOGO_BYTES)) return 0;
-    if (!mc_menu_load_mask_exact(
-        "mc10/title/logo_rare_310x44",
-        &mc_menu_logo_masks[1 * MC_MENU_LOGO_MASK_WORDS],
-        MC_MENU_LOGO_MASK_BYTES)) return 0;
-#ifdef MC10_NANO_GPU
-    /* Never modified after loading: drawn without re-hashing. */
-    mc_gpu_static_region(mc_menu_button_200, sizeof(mc_menu_button_200));
-    mc_gpu_static_region(mc_menu_button_98, sizeof(mc_menu_button_98));
-    mc_gpu_static_region(mc_menu_button_150, sizeof(mc_menu_button_150));
-    mc_gpu_static_region(mc_menu_button_70, sizeof(mc_menu_button_70));
-    mc_gpu_static_region(mc_menu_logo_pixels, sizeof(mc_menu_logo_pixels));
-    mc_gpu_static_region(mc_menu_logo_masks, sizeof(mc_menu_logo_masks));
-#endif
-    return 1;
+    return mc_menu_find_button(200, mc_menu_button_200) &&
+           mc_menu_find_button(98, mc_menu_button_98) &&
+           mc_menu_find_button(150, mc_menu_button_150) &&
+           mc_menu_find_button(70, mc_menu_button_70) &&
+           mc_asset_image("mc10/title/logo_310x44", 310, 44,
+                          &mc_menu_logo_pixels[0], &mc_menu_logo_masks[0]) &&
+           mc_asset_image("mc10/title/logo_rare_310x44", 310, 44,
+                          &mc_menu_logo_pixels[1], &mc_menu_logo_masks[1]);
 }
 
 int mc_menu_init(void)
@@ -558,7 +476,7 @@ int mc_menu_init(void)
     mc_menu_ready = 0;
     mc_menu_glyph_cache_ready=0;
     if (!mc_menu_load_cached_images()) return 0;
-    if (!mc_asset_read_mask("font/default.png", &mc_menu_font_mask[0],
+    if (!mc_asset_read_payload("mc10/font/mask", &mc_menu_font_mask[0],
                             2048, &mc_menu_font_mask_bytes)) return 0;
     if (mc_menu_font_mask_bytes != 2048) return 0;
     if (!mc_asset_read_payload("mc10/font/default_metrics",
@@ -570,9 +488,8 @@ int mc_menu_init(void)
 #endif
     if (!mc_asset_read_payload("mc10/menu/labels", &mc_menu_labels[0],
                                128, &mc_menu_label_bytes)) return 0;
-    if (!mc_asset_read_payload("mc10/menu/splashes", &mc_menu_splashes[0],
-                               MC_MENU_SPLASH_BYTES,
-                               &mc_menu_splash_bytes)) return 0;
+    mc_menu_splashes = mc_asset_text("mc10/menu/splashes", &mc_menu_splash_bytes);
+    if (!mc_menu_splashes) return 0;
     mc_menu_bind_labels();
 
     entropy_low = narm_random_u32();
@@ -721,8 +638,8 @@ int mc_menu_draw(void)
     logo_index = mc_menu_update_counter < 0.0001f ? 1 : 0;
     narm_half_blit_masked(
         5, 30, 310, 44,
-        &mc_menu_logo_pixels[logo_index * MC_MENU_LOGO_WORDS],
-        &mc_menu_logo_masks[logo_index * MC_MENU_LOGO_MASK_WORDS]);
+        mc_menu_logo_pixels[logo_index],
+        mc_menu_logo_masks[logo_index]);
     mc_menu_draw_splash();
     mc_menu_draw_string("Minecraft 1.0.0", 2, MC_SCREEN_HEIGHT - 10, 0xffffff);
     mc_menu_draw_string("Copyright Mojang AB. Do not distribute!",

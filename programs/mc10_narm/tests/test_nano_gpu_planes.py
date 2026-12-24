@@ -2,16 +2,16 @@
 
 World triangles use binary32 gradients shared across a clipped polygon instead
 of the rasterization spec's exact rational equations. This test runs the real
-mc_gpu_gradients/mc_gpu_triangle_3d code, decodes the emitted 320-byte
-records and compares every plane with the exact rational plane through the
+mc_gpu_gradients/mc_gpu_fan code, decodes the emitted records and compares every plane with the exact rational plane through the
 same snapped vertices and binary32 attribute values. At covered pixel centers
-depth must stay within 8 D24 codes and U/q, V/q within 1/256 texel (measured
-worst cases: 5.2 codes, 0.0007 texel).
-mc_gpu_w64 must truncate exactly. One case in five is a thin sliver.
+depth must stay within 8 D24 codes and U/q, V/q within 1/256 texel. The
+steep planes of triangles less than 3 pixels thick amplify the rounding: their
+depth may be 32 codes off and U, V 1/64 texel. One case in five is such a sliver.
 
 Usage: python test_nano_gpu_planes.py --compiler ..\\..\\..\\Compiler_For_NARM\\narmcc.exe
 """
 import argparse
+import math
 from fractions import Fraction
 from pathlib import Path
 import random
@@ -19,6 +19,7 @@ import struct
 import subprocess
 import tempfile
 
+from gpu_records import Record
 from player_arm import execute
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -26,7 +27,6 @@ CASES = 400
 RESULTS = 0x5000000
 f32 = lambda v: struct.unpack('<f', struct.pack('<f', v))[0]
 bits = lambda v: struct.unpack('<I', struct.pack('<f', v))[0]
-signed = lambda v: struct.unpack('<i', struct.pack('<I', v))[0]
 
 
 def triangles(rng):
@@ -46,14 +46,10 @@ def triangles(rng):
         for (x, y), q in zip(pts, qs):
             depth, u, v = (f32(rng.uniform(lo, hi)) for lo, hi in ((0, 1), (0, 256), (0, 256)))
             qn = f32(q*qk)
-            verts.append((x, y, [f32(depth*f32(1099511562240.0)), f32(qn*f32(137438953472.0)),
-                                 f32(f32(u*qn)*f32(134217728.0)), f32(f32(v*qn)*f32(134217728.0))]))
+            verts.append((x, y, [f32(depth*f32(4294967040.0)), f32(qn*f32(8589934592.0)),
+                                 f32(f32(u*qn)*f32(8388608.0)), f32(f32(v*qn)*f32(8388608.0))]))
         out.append(verts)
     return out
-
-
-W64 = [f32(v) for v in (0.0, 1.0, -1.0, 2147483520.0, -2147483648.0, 3.0e9, -3.0e9,
-                        1.2345678e12, -9.87654e15, 4.0e18, -4.0e18, 123.75, -123.75)]
 
 
 def fixture(path, cases):
@@ -68,13 +64,11 @@ def fixture(path, cases):
 #include "src/mc10_types.tc"
 #include "src/mc10_gpu.tc"
 uint cases[{len(words)}]={{{','.join(str(w) for w in words)}}};
-uint w64_in[{len(W64)}]={{{','.join(str(bits(v)) for v in W64)}}};
 int main(void)
 {{
     uint *out=(uint *){RESULTS};
     struct MCGpuTexture tex; tex.address=0x400000; tex.width=16; tex.height=16; tex.keyed=0; tex.key=0;
-    for (int i=0;i<{len(W64)};++i) mc_gpu_w64(&out[i*2],*((float *)&w64_in[i]));
-    out=&out[64];
+    struct MCGpuLook look; mc_gpu_quad_look(&look,&tex,0,0xffffffu,0);
     for (int t=0;t<{len(cases)};++t)
     {{
         for (int k=0;k<3;++k)
@@ -84,14 +78,15 @@ int main(void)
             for (int a=0;a<4;++a) mc_gpu_attr[k*4+a]=*((float *)&c[2+a]);
         }}
         uint before=mc_gpu_count;
-        out[t*81]=0;
+        out[t*20]=0;
         if (!mc_gpu_gradients(1,2,0)) continue;
-        mc_gpu_triangle_3d(1,2,&tex,0,0xffffffu,0);
+        mc_gpu_fan(1,1,&look);
         if (mc_gpu_count==before) continue;
-        uint *r=mc_gpu_current_record();
-        out[t*81]=1;
-        for (int w=0;w<80;++w) out[t*81+1+w]=r[w];
-        if (mc_gpu_count>=64) {{ mc_gpu_count=0; mc_gpu_ref_count=0; }}
+        uint n=(mc_gpu_bounds[mc_gpu_count-1]>>9)&31u;
+        uint *r=(mc_gpu_set_ui==1?mc_gpu_ui_records+mc_gpu_record_words:mc_gpu_stage+mc_gpu_stage_used)-n;
+        out[t*20]=n;
+        for (uint w=0;w<n;++w) out[t*20+1+w]=r[w];
+        if (mc_gpu_count>=8) {{ mc_gpu_count=0; mc_gpu_ref_count=0; mc_gpu_stage_used=0; mc_gpu_record_words=0; }}
     }}
     return mc_gpu_error;
 }}
@@ -134,30 +129,25 @@ def run(compiler, directory, cases):
             0x1500, lambda u: 1 if u.reg_read(UC_ARM_REG_R1) == 0x100 else 0)))
 
     assert execute(image, setup) == 0
-    return bytes(holder['uc'].mem_read(RESULTS, 64*4 + len(cases)*81*4))
-
-
-def i64(words, k):
-    return struct.unpack('<q', struct.pack('<II', words[k], words[k+1]))[0]
+    return bytes(holder['uc'].mem_read(RESULTS, len(cases)*20*4))
 
 
 def check(cases, raw):
-    for i, value in enumerate(W64):
-        got = struct.unpack_from('<q', raw, i*8)[0]
-        assert got == int(value), ('w64', value, got)
-    rng = random.Random(7)
     emitted = samples = 0
-    worst_depth = worst_texel = 0.0
+    worst = [0.0, 0.0]; worst_texel = 0.0
     for t, verts in enumerate(cases):
-        words = struct.unpack_from('<81I', raw, 64*4 + t*81*4)
+        words = struct.unpack_from('<20I', raw, t*20*4)
         if not words[0]:
             continue
         emitted += 1
-        r = words[1:]
-        x0, y0, x1, y1 = (signed(v) for v in r[8:12])
-        edges = [[signed(v) for v in r[26+e*4:30+e*4]] for e in range(3)]
+        rng = random.Random(t)  # the samples do not depend on other triangles
+        r = Record(words[1:1+words[0]])
+        assert r.points[2] == verts[0][:2] and r.function == 1
+        x0, y0, x1, y1 = r.box()
         (ax, ay, fa), (bx, by, fb), (cx, cy, fc) = verts
         area = (bx-ax)*(cy-ay)-(by-ay)*(cx-ax)
+        longest = max(math.hypot(bx-ax, by-ay), math.hypot(cx-bx, cy-by), math.hypot(cx-ax, cy-ay))
+        thin = abs(area)/longest < 3*16  # vertices are in 1/16 pixel
 
         def exact(k, px, py):
             X, Y = px*16+8, py*16+8
@@ -167,23 +157,20 @@ def check(cases, raw):
             return a + l1*(Fraction(fb[k])-a) + l2*(Fraction(fc[k])-a)
 
         pixels = [(x0, y0), (x1-1, y0), (x0, y1-1), (x1-1, y1-1)]
-        pixels += [(rng.randrange(x0, x1), rng.randrange(y0, y1)) for _ in range(24)]
+        pixels += [(rng.randrange(x0, x1), rng.randrange(y0, y1)) for _ in range(100)]
         for px, py in pixels:
-            sx, sy = px*16+8, py*16+8
-            if any(A*sx+B*sy+C < 0 or (A*sx+B*sy+C == 0 and not inc) for A, B, C, inc in edges):
+            if not r.covers(px, py):
                 continue
             samples += 1
-            value = [i64(r, base) + (px-x0)*i64(r, base+2) + (py-y0)*i64(r, base+4)
-                     for base in (38, 62, 68, 74)]
-            depth = float(abs(value[0] - exact(0, px, py))) / 65536
-            q, qe = value[1], exact(1, px, py)
-            # U_raw/q_raw = u * 2^-10, so the texel error is 1024 * |difference|.
-            texel = max(float(abs(Fraction(value[k], q) - exact(k, px, py)/qe))*1024 for k in (2, 3))
-            worst_depth = max(worst_depth, depth); worst_texel = max(worst_texel, texel)
-            assert depth <= 8, ('depth codes', t, px, py, depth)
-            assert texel <= 1/256, ('texel', t, px, py, texel)
+            # D24.8 depth; U and V in texels are 1024 times their share of q.
+            depth = float(abs(r.plane('depth', px, py) - exact(0, px, py) / 256))
+            qe = exact(1, px, py)
+            texel = max(float(abs(value - exact(k, px, py)*1024/qe)) for k, value in zip((2, 3), r.texel(px, py)))
+            worst[thin] = max(worst[thin], depth); worst_texel = max(worst_texel, texel)
+            assert depth <= (32 if thin else 8), ('depth codes', t, px, py, depth)
+            assert texel <= (1/64 if thin else 1/256), ('texel', t, px, py, texel)
     assert emitted > CASES*0.9 and samples > emitted*4, (emitted, samples)
-    return emitted, samples, worst_depth, worst_texel
+    return emitted, samples, worst, worst_texel
 
 
 def main():
@@ -195,7 +182,7 @@ def main():
         raw = run(args.compiler.resolve(), directory, cases)
     emitted, samples, depth, texel = check(cases, raw)
     print(f'{emitted} binary32 GPU triangles, {samples} covered samples: PASS; '
-          f'worst {depth:.3f} D24 codes, {texel:.6f} texel')
+          f'worst {depth[0]:.3f} D24 codes ({depth[1]:.3f} in triangles under 3 pixels), {texel:.6f} texel')
 
 
 if __name__ == '__main__':

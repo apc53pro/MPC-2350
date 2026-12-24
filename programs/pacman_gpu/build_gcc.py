@@ -14,13 +14,18 @@ LINKER_SCRIPT = """
 ENTRY(main)
 SECTIONS {
   . = 0x10000000;
-  .text : { *(.text .text.*) }
+  .text : {
+    *(.text .text.*)
+    . = ALIGN(4);
+    _narm_rodata_start = .;
+    *(.rodata .rodata.*)
+    _narm_text_end = .;
+  }
   . = 0x20000000;
   .narm_data : {
     *(.got.plt)
     *(.got)
     _narm_got_end = .;
-    *(.rodata .rodata.*)
     *(.data .data.*)
   }
   .bss (NOLOAD) : {
@@ -67,11 +72,22 @@ def main():
             "-fsigned-char", "-DPACMAN_GCC", "-fPIC", "-msingle-pic-base", "-mpic-register=r9",
             "-mno-pic-data-is-text-relative", "-fno-builtin", "-fno-unwind-tables",
             "-fno-asynchronous-unwind-tables", "-ffunction-sections", "-fdata-sections", *gpu_defines,
-            "-I", source_dir, "-nostdlib", "-Wl,--gc-sections", "-T", linker, driver, "-o", elf)
+            "-I", source_dir, "-nostdlib", "-Wl,--gc-sections", "-Wl,--emit-relocs", "-T", linker,
+            driver, "-o", elf)
         symbols = {}
         for line in run("nm", "--defined-only", elf, capture=True).splitlines():
             address, _, name = line.split()
             symbols[name] = int(address, 16)
+        # Read-only data is linked into the flash code, which is never patched,
+        # and initialized data is only patched through the GOT. An absolute
+        # address stored in either (a table of pointers) would be wrong.
+        for line in run("readelf", "-rW", elf, capture=True).splitlines():
+            fields = line.split()
+            if len(fields) > 2 and fields[2] == "R_ARM_ABS32":
+                where = int(fields[0], 16)
+                if (symbols["_narm_rodata_start"] <= where < symbols["_narm_text_end"] or
+                        symbols["_narm_got_end"] <= where < symbols["_narm_bss_end"]):
+                    raise ValueError(f"absolute address stored in initialized data at {where:#x}: {line}")
 
         text = stage / "text.bin"
         data = stage / "data.bin"
@@ -89,10 +105,14 @@ def main():
             target, = struct.unpack_from("<I", payload, offset)
             if not target:
                 continue
-            if not DATA_BASE <= target < bss_end:
+            if DATA_BASE <= target < bss_end:
+                relocations.append({"type": "data_ptr32", "patch_data_offset": offset,
+                                    "target_addend": target - DATA_BASE})
+            elif symbols["_narm_rodata_start"] <= target < symbols["_narm_text_end"]:
+                relocations.append({"type": "text_ptr32", "patch_data_offset": offset,
+                                    "target_addend": target - TEXT_BASE})
+            else:
                 raise ValueError(f"Unexpected GOT entry at {offset:#x}: {target:#x}")
-            relocations.append({"type": "data_ptr32", "patch_data_offset": offset,
-                                "target_addend": target - DATA_BASE})
             struct.pack_into("<I", payload, offset, 0)
         data.write_bytes(payload)
 
@@ -102,8 +122,8 @@ def main():
             "name": "PACMAN GPU" if args.gpu else "PACMAN", "text_file": text.name, "data_file": data.name,
             "entry_text_offset": symbols["main"] - TEXT_BASE,
             "bss_bytes": bss_bytes, "stack_bytes": 8192, "heap_bytes": 4096,
-            "api_minor": 20, "capabilities_low": 78 if args.gpu else 15,
-            "imports": [{"service_id": x, "minimum_version": 2 if x == 0x700 else 1} for x in services],
+            "api_minor": 22 if args.gpu else 20, "capabilities_low": 78 if args.gpu else 15,
+            "imports": [{"service_id": x, "minimum_version": 2 if x in (0x500, 0x700) else 1} for x in services],
             "relocations": relocations,
         }))
         subprocess.run([sys.executable, str(args.image_tool), "build", str(manifest),

@@ -1,9 +1,8 @@
 #ifndef DEMO_3D_ENGINE9_GPU_TCH
 #define DEMO_3D_ENGINE9_GPU_TCH
 
-// Use most of the current record range below the SDK's marker address. Most
-// views fit one pass, with depth kept only if a scene spills into another.
-#define GD_MAX_RECORDS 800u
+// Every view fits one pass; depth is kept only if a scene spills into another.
+#define GD_MAX_RECORDS 1600u
 #define GD_MAX_REFS 24576u
 #define GD_MASK_CACHE_ENTRIES 32u
 // The per-frame rendering code and its scratch data prefer the firmware's
@@ -46,11 +45,13 @@ struct DemoProjected {
 struct DemoHudLine {
     const char *text;
     uint color;
-    uint address;
+    uint texture;
     uint width;
     uint pitch;
 };
 
+// The grid texture: 16x16 RGB565, one texture period per grid cell.
+struct GpuDrawImage demoGrid;
 struct DemoHudLine demoHud[DEMO_HUD_LINES];
 int demoHudCount;
 uint demoHudNext = DEMO_HUD_BASE;
@@ -58,6 +59,7 @@ int demoGridResident;
 int demoGridSplit;
 DEMO_HOT struct DemoVertex demoClip[2][DEMO_CLIP_VERTICES];
 DEMO_HOT struct DemoProjected demoProjected[DEMO_CLIP_VERTICES];
+DEMO_HOT struct GdTriVertex demoGridVertex[DEMO_CLIP_VERTICES];
 
 DEMO_HOT int demo_round_even(float value) {
     // All callers provide values in the signed 32-bit range.
@@ -67,134 +69,6 @@ DEMO_HOT int demo_round_even(float value) {
     if (remainder < -0.5f || (remainder == -0.5f && (integer & 1))) --integer;
     return integer;
 }
-
-DEMO_HOT long long demo_q16(float value) {
-    // Split before scaling. This uses M33 float-to-int conversion and keeps
-    // all the precision of the projected float without a wide numeric call.
-    int integer = (int)value;
-    return (long long)integer * 65536 + demo_round_even((value - (float)integer) * 65536.0f);
-}
-
-DEMO_HOT void demo_store64(uint *p, long long value) {
-    unsigned long long bits = (unsigned long long)value;
-    p[0] = (uint)bits;
-    p[1] = (uint)(bits >> 32);
-}
-
-DEMO_HOT int demo_round_remainder(int base, int remainder, int area) {
-    int magnitude = remainder < 0 ? -remainder : remainder;
-    if (magnitude * 2 > area || (magnitude * 2 == area && (base & 1)))
-        return remainder < 0 ? -1 : 1;
-    return 0;
-}
-
-DEMO_HOT long long demo_step(long long quotient, int remainder, int area) {
-    // The maximum viewport determinant is 640*480*256, so the
-    // scaled remainder fits signed 32 bits and uses hardware division.
-    int extra = (remainder * 16) / area;
-    int tail = remainder * 16 - extra * area;
-    return quotient * 16 + extra + demo_round_remainder(extra, tail, area);
-}
-
-DEMO_HOT long long demo_divide(long long value, int area) {
-    // Small triangles often fit the RP2350's native signed divide.
-    int low = (int)value;
-    if ((long long)low == value) return low / area;
-    return value / area;
-}
-
-DEMO_HOT int demo_plane(uint *p, long long a, long long b, long long c,
-               int dx1, int dy1, int dx2, int dy2, int sx, int sy, int area) {
-    long long nx = (b - a) * dy2 - (c - a) * dy1;
-    long long ny = (c - a) * dx1 - (b - a) * dx2;
-    long long qx = demo_divide(nx, area);
-    long long qy = demo_divide(ny, area);
-    // Bound the seed and the sum of all possible viewport increments.
-    // Both |sx|+16*width and |sy|+16*height are below 2^15.
-    long long limit = 140737488355328ll; // 2^47
-    if (qx <= -limit || qx >= limit || qy <= -limit || qy >= limit) return 0;
-    int rx = (int)(nx - qx * area);
-    int ry = (int)(ny - qy * area);
-    // Splitting the rational seed avoids products larger than 64 bits.
-    long long n = (long long)rx * sx + (long long)ry * sy;
-    int q = (int)demo_divide(n, area);
-    long long seed = a + qx * sx + qy * sy + q;
-    seed += demo_round_remainder((int)seed, (int)(n - (long long)q * area), area);
-    demo_store64(p, seed);
-    demo_store64(p + 2, demo_step(qx, rx, area));
-    demo_store64(p + 4, demo_step(qy, ry, area));
-    return 1;
-}
-
-// Binary32 plane setup, the default. demo_plane() above is the exact rational
-// setup (64-bit divisions, each a NARM firmware service call); build with
-// -DDEMO_EXACT_SETUP to use it, for pixel-exact comparison with the oracle.
-//
-// Same arguments as demo_plane() (Q16 vertex values). The cross products stay
-// exact 64-bit integers: NARM multiplies 64-bit values inline, and in binary32
-// they would cancel catastrophically on slivers. Only the division by the area
-// is binary32. Every conversion avoids float <-> 64-bit conversions (also
-// service calls): demo_i64_float() splits, demo_q16() rounds back. The plane
-// reproduces vertex 0's value exactly. Coverage and edges are unaffected:
-// they stay exact 32-bit integers.
-DEMO_HOT float demo_i64_float(long long value) {
-    // |value| < 2^55: both halves convert exactly; the sum rounds once.
-    return (float)(int)(value >> 24) * 16777216.0f + (float)(int)(value & 0xffffff);
-}
-
-DEMO_HOT float demo_absf(float value) { return value < 0.0f ? -value : value; }
-DEMO_HOT int demo_absi(int value) { return value < 0 ? -value : value; }
-
-// Planes that fell back to the exact setup (ill-conditioned slivers).
-uint demoExactFallbacks;
-
-DEMO_HOT int demo_plane_f32(uint *p, long long a, long long b, long long c,
-                            int dx1, int dy1, int dx2, int dy2, int sx, int sy, int area) {
-    long long nx = (b - a) * dy2 - (c - a) * dy1;
-    long long ny = (c - a) * dx1 - (b - a) * dx2;
-    // Gradients per Q4 subpixel, in the plane's units (Q16 scale removed).
-    float scale = 1.0f / ((float)area * 65536.0f);
-    float gx = demo_i64_float(nx) * scale, gy = demo_i64_float(ny) * scale;
-    float stepX = gx * 16.0f, stepY = gy * 16.0f;
-    // Conditioning. At a covered pixel the binary32 gradient error is about
-    // 2^-22 * (|stepX| * x distance + |stepY| * y distance) from vertex 0.
-    // For a normal triangle that is within a few times 2^-22 of the value
-    // range between its vertices. For a sliver, a large gradient whose
-    // components almost cancel along it, it is much more: such planes take
-    // the exact setup.
-    int ex = demo_absi(dx1) > demo_absi(dx2) ? demo_absi(dx1) : demo_absi(dx2);
-    int ey = demo_absi(dy1) > demo_absi(dy2) ? demo_absi(dy1) : demo_absi(dy2);
-    float growth = (demo_absf(stepX) * (float)ex + demo_absf(stepY) * (float)ey) * 0.0625f;
-    float span1 = demo_absf(demo_i64_float(b - a)), span2 = demo_absf(demo_i64_float(c - a));
-    float span = (span1 > span2 ? span1 : span2) * (1.0f / 65536.0f);
-    // Allow up to 8x the vertex range, plus 2^20 units (0.25 unit of error).
-    if (growth > span * 8.0f + 1048576.0f) {
-        ++demoExactFallbacks;
-        return demo_plane(p, a, b, c, dx1, dy1, dx2, dy2, sx, sy, area);
-    }
-    // demo_q16() needs |value| < 2^31. This is also stricter than the exact
-    // path's 2^47 Q16 bound on each Q4 gradient, so the GPU planes stay in range.
-    float limit = 1073741824.0f; // 2^30
-    if (stepX <= -limit || stepX >= limit || stepY <= -limit || stepY >= limit) return 0;
-    long long qx = demo_q16(stepX), qy = demo_q16(stepY);
-    // The GPU starts at the bounding-box corner, which for a sliver can lie
-    // far outside the triangle. Extrapolate the seed from vertex 0 with the
-    // stored integer steps, exactly (sx, sy are Q4: round the /16): the plane
-    // then passes through vertex 0, and the error at any covered pixel stays
-    // within the gradient's relative error times the triangle's value range.
-    long long seed = a + ((qx * sx + qy * sy + 8) >> 4);
-    demo_store64(p, seed);
-    demo_store64(p + 2, qx);
-    demo_store64(p + 4, qy);
-    return 1;
-}
-
-// Binary32 by default; exact with -DDEMO_EXACT_SETUP.
-#ifdef DEMO_EXACT_SETUP
-#define demo_plane_setup demo_plane
-#else
-#define demo_plane_setup demo_plane_f32
-#endif
 
 DEMO_HOT void demo_copy_vertex(struct DemoVertex *out, const struct DemoVertex *in) {
     out->x = in->x; out->y = in->y; out->z = in->z;
@@ -270,16 +144,8 @@ DEMO_HOT void demo_project(struct DemoProjected *p, const struct DemoVertex *v, 
     p->y = gd_min(7680, gd_max(0, demo_round_even((m[15] - (m[13]*v->y)*iz)*32.0f)));
 }
 
-DEMO_HOT long long demo_depth(float iz) {
-    // Perspective projected depth: near -> 0, far -> below the clear value.
-    float code = (DEMO_NEAR_INV - iz) * DEMO_DEPTH_SCALE;
-    if (code <= 0.0f) return 0;
-    if (code >= 16777214.0f) return 1099511496704ll;
-    return demo_q16(code);
-}
-
-// D24 code * 256 for a GPU-setup (kind 4) vertex, the same depth mapping as
-// demo_depth(). Split before scaling to keep the float's precision.
+// D24 code * 256: near -> 0, far -> below the clear value. Split before
+// scaling to keep the float's precision.
 DEMO_HOT uint demo_depth8(float iz) {
     float code = (DEMO_NEAR_INV - iz) * DEMO_DEPTH_SCALE;
     if (code <= 0.0f) return 0;
@@ -288,114 +154,81 @@ DEMO_HOT uint demo_depth8(float iz) {
     return ((uint)integer << 8) + (uint)(int)((code - (float)integer) * 256.0f);
 }
 
-DEMO_HOT void demo_edge(uint *r, int x, int y, int nextX, int nextY) {
-    int dx = nextX - x, dy = nextY - y;
-    r[0] = (uint)-dy;
-    r[1] = (uint)dx;
-    r[2] = (uint)(dy*x - dx*y);
-    r[3] = dy < 0 || (dy == 0 && dx > 0);
+#define DEMO_STATE (NARM_GPU_COLOR_WRITE | NARM_GPU_DEPTH_TEST | NARM_GPU_DEPTH_WRITE)
+
+DEMO_HOT uint demo_rgb(const struct DemoVertex *v) {
+    return (uint)demo_round_even(v->a) | ((uint)demo_round_even(v->b) << 8) |
+           ((uint)demo_round_even(v->c) << 16);
 }
 
-DEMO_HOT float demo_min3(float a, float b, float c) {
-    if (b < a) a = b;
-    if (c < a) a = c;
-    return a;
-}
-
-DEMO_HOT float demo_max3(float a, float b, float c) {
-    return -demo_min3(-a, -b, -c);
-}
-
-DEMO_HOT float demo_repeat_origin(float a, float b, float c) {
-    // Inputs are in grid cells. Rebase by a single whole texture period
-    // shared by all three vertices before converting to texel units.
-    return (float)(int)((demo_min3(a, b, c) + demo_max3(a, b, c))*0.5f);
-}
-
+// A flat or Gouraud triangle: the GPU orients it and sets it up.
 DEMO_HOT void demo_emit(const struct DemoProjected *p0, const struct DemoProjected *p1,
                const struct DemoProjected *p2, const struct DemoVertex *v0,
                const struct DemoVertex *v1, const struct DemoVertex *v2,
                uint mode, uint color) {
-    if (mode == NARM_GPU_SHADE_FLAT) {
-        // The GPU orients, culls and sets up flat triangles from vertices.
-        gpu_draw_vertex_triangle(p0->x, p0->y, demo_depth8(p0->iz),
-                                 p1->x, p1->y, demo_depth8(p1->iz),
-                                 p2->x, p2->y, demo_depth8(p2->iz),
-                                 NARM_GPU_COLOR_WRITE | NARM_GPU_DEPTH_TEST | NARM_GPU_DEPTH_WRITE,
-                                 gpu_rgb332(color), (color & DEMO_CULL_NEGATIVE) != 0);
-        return;
-    }
-    int area = (p1->x-p0->x)*(p2->y-p0->y) - (p2->x-p0->x)*(p1->y-p0->y);
-    if (!area || (area < 0 && (color & DEMO_CULL_NEGATIVE))) return;
-    if (area < 0) {
-        const struct DemoProjected *p = p1; p1 = p2; p2 = p;
-        const struct DemoVertex *v = v1; v1 = v2; v2 = v;
-        area = -area;
-    }
-    int x0 = p0->x, y0 = p0->y, x1 = p1->x, y1 = p1->y, x2 = p2->x, y2 = p2->y;
-    // Convert the snapped extent to half-open bounds of pixel centers.
-    int left = (gd_min(x0, gd_min(x1, x2)) + 7) / 16;
-    int top = (gd_min(y0, gd_min(y1, y2)) + 7) / 16;
-    int right = (gd_max(x0, gd_max(x1, x2)) + 8) / 16;
-    int bottom = (gd_max(y0, gd_max(y1, y2)) + 8) / 16;
-    if (left >= right || top >= bottom) return;
-
-    int dx1 = x1-x0, dy1 = y1-y0, dx2 = x2-x0, dy2 = y2-y0;
-    int sx = left*16 + 8 - x0, sy = top*16 + 8 - y0;
-    // Encode the planes before allocating the bin entry, so an unrepresentable
-    // sliver cannot leave a partial record in a pass.
-    uint planes[24];
-    if (!demo_plane_setup(planes, demo_depth(p0->iz),
-                    demo_depth(p1->iz), demo_depth(p2->iz),
-                    dx1, dy1, dx2, dy2, sx, sy, area)) return;
-
+    // Drop what the GPU would drop before it costs a record.
+    if ((color & DEMO_CULL_NEGATIVE) &&
+        (p1->x-p0->x)*(p2->y-p0->y) - (p2->x-p0->x)*(p1->y-p0->y) <= 0) return;
+    uint c0 = 0, c1 = 0, c2 = 0, head = NARM_GPU_RECORD_COLORS;
     if (mode == NARM_GPU_SHADE_GOURAUD) {
-        if (!demo_plane_setup(planes+6, demo_q16(v0->a), demo_q16(v1->a), demo_q16(v2->a),
-                        dx1, dy1, dx2, dy2, sx, sy, area) ||
-            !demo_plane_setup(planes+12, demo_q16(v0->b), demo_q16(v1->b), demo_q16(v2->b),
-                        dx1, dy1, dx2, dy2, sx, sy, area) ||
-            !demo_plane_setup(planes+18, demo_q16(v0->c), demo_q16(v1->c), demo_q16(v2->c),
-                        dx1, dy1, dx2, dy2, sx, sy, area)) return;
-    } else if (mode == NARM_GPU_SHADE_TEXTURE_REPLACE) {
-        float k = 0.5f / demo_max3(p0->iz, p1->iz, p2->iz);
-        float q0 = k*p0->iz, q1 = k*p1->iz, q2 = k*p2->iz;
-        float u = demo_repeat_origin(v0->a, v1->a, v2->a);
-        float v = demo_repeat_origin(v0->b, v1->b, v2->b);
-        if (!demo_plane_setup(planes+6, demo_q16(q0*2097152.0f), demo_q16(q1*2097152.0f),
-                        demo_q16(q2*2097152.0f), dx1, dy1, dx2, dy2, sx, sy, area) ||
-            !demo_plane_setup(planes+12, demo_q16((v0->a-u)*q0*32768.0f),
-                        demo_q16((v1->a-u)*q1*32768.0f), demo_q16((v2->a-u)*q2*32768.0f),
-                        dx1, dy1, dx2, dy2, sx, sy, area) ||
-            !demo_plane_setup(planes+18, demo_q16((v0->b-v)*q0*32768.0f),
-                        demo_q16((v1->b-v)*q1*32768.0f), demo_q16((v2->b-v)*q2*32768.0f),
-                        dx1, dy1, dx2, dy2, sx, sy, area)) return;
-    }
+        c0 = demo_rgb(v0); c1 = demo_rgb(v1); c2 = demo_rgb(v2);
+    } else head = gpu_rgb332(color);
+    gd_corner_triangle(NARM_GPU_POINT(p0->x, p0->y), demo_depth8(p0->iz), c0,
+                       NARM_GPU_POINT(p1->x, p1->y), demo_depth8(p1->iz), c1,
+                       NARM_GPU_POINT(p2->x, p2->y), demo_depth8(p2->iz), c2, DEMO_STATE, head);
+}
 
-    uint state = mode;
-    uint rgb = 0;
-    if (mode == NARM_GPU_SHADE_FLAT) rgb = gpu_rgb332(color);
-    if (mode == NARM_GPU_SHADE_TEXTURE_REPLACE) state |= 0x70000u;
-    uint *r = gd_record(left, top, right, bottom,
-                        NARM_GPU_COLOR_WRITE | NARM_GPU_DEPTH_TEST | NARM_GPU_DEPTH_WRITE, state, rgb);
-    if (!r) return;
-    gdDepthUsed = 1;
-    gd_rect_bounds(r, left, top, right, bottom);
-    r[20] = (uint)x0; r[21] = (uint)y0; r[22] = (uint)x1;
-    r[23] = (uint)y1; r[24] = (uint)x2; r[25] = (uint)y2;
-    demo_edge(r+26, x0, y0, x1, y1);
-    demo_edge(r+30, x1, y1, x2, y2);
-    demo_edge(r+34, x2, y2, x0, y0);
-    for (int i = 0; i < 6; ++i) r[38+i] = planes[i];
-    if (mode == NARM_GPU_SHADE_GOURAUD)
-        for (int i = 0; i < 18; ++i) r[44+i] = planes[6+i];
-    if (mode == NARM_GPU_SHADE_TEXTURE_REPLACE) {
-        r[12] = DEMO_GRID_BASE; r[13] = 16; r[14] = 16; r[15] = 32;
-        for (int i = 0; i < 18; ++i) r[62+i] = planes[6+i];
+DEMO_HOT int demo_area(const struct GdTriVertex *a, const struct GdTriVertex *b, const struct GdTriVertex *c) {
+    // Q4 screen positions: the products fit binary32's 24 bits or round
+    // harmlessly, since only their sizes are compared.
+    return (int)gd_absf((b->x - a->x) * (c->y - a->y) - (c->x - a->x) * (b->y - a->y));
+}
+
+// A clipped piece of a grid patch. It is flat, so two neighboring triangles
+// share their texture and depth planes in one record. The planes come from
+// the first; a much larger second one would magnify their rounding and gets
+// its own record.
+DEMO_HOT void demo_grid_fan(const struct DemoVertex *vertices, int count) {
+    struct GdTriVertex *out = demoGridVertex;
+    // Move the cell coordinates by whole texture periods near zero, which
+    // keeps their precision, then convert to the texture's 16 texels.
+    float lowU = vertices[0].a, highU = lowU, lowV = vertices[0].b, highV = lowV;
+    for (int i = 1; i < count; ++i) {
+        float u = vertices[i].a, v = vertices[i].b;
+        if (u < lowU) lowU = u;
+        if (u > highU) highU = u;
+        if (v < lowV) lowV = v;
+        if (v > highV) highV = v;
+    }
+    float u = (float)(int)((lowU + highU)*0.5f), v = (float)(int)((lowV + highV)*0.5f);
+    for (int i = 0; i < count; ++i) {
+        const struct DemoProjected *p = &demoProjected[i];
+        struct GdTriVertex *t = &out[i];
+        t->x = (float)p->x; t->y = (float)p->y; t->z = demo_depth8(p->iz);
+        t->r = 0.0f; t->g = 0.0f; t->b = 0.0f;
+        t->q = p->iz;
+        t->uq = (vertices[i].a - u) * 16.0f * p->iz;
+        t->vq = (vertices[i].b - v) * 16.0f * p->iz;
+    }
+    for (int i = 1; i < count - 1; ++i) {
+        const struct GdTriVertex *next = 0;
+        if (i + 2 < count) {
+            int first = demo_area(out, out + i, out + i + 1);
+            int second = demo_area(out, out + i + 1, out + i + 2);
+            if (first && second <= first * 4) next = out + i + 2;
+        }
+        gd_tri_emit(out, out + i, out + i + 1, next, DEMO_STATE, 0xffffffu, &demoGrid,
+                    NARM_GPU_U_REPEAT | NARM_GPU_V_REPEAT, 0);
+        if (next) ++i;
     }
 }
 
 DEMO_HOT void demo_fan(const struct DemoVertex *vertices, int count, const float *m, uint mode, uint color) {
     for (int i = 0; i < count; ++i) demo_project(&demoProjected[i], &vertices[i], m);
+    if (mode == NARM_GPU_SHADE_TEXTURE_REPLACE) {
+        demo_grid_fan(vertices, count);
+        return;
+    }
     for (int i = 1; i < count - 1; ++i)
         demo_emit(&demoProjected[0], &demoProjected[i], &demoProjected[i+1],
                   &vertices[0], &vertices[i], &vertices[i+1], mode, color);
@@ -490,6 +323,10 @@ int demo_upload_grid(const uint *texture) {
         pixels[2*i+1] = gpu_rgb565(gpu_rgb332(src >> 16)) |
                         (gpu_rgb565(gpu_rgb332(src >> 24)) << 16);
     }
+    demoGrid.texture = NARM_GPU_TEXTURE(DEMO_GRID_BASE, 4, 4);
+    demoGrid.pitch = 32;
+    demoGrid.tex_width = 16;
+    demoGrid.tex_height = 16;
     demoGridResident = gd_upload(DEMO_GRID_BASE, pixels, 512);
     return demoGridResident;
 }
@@ -539,7 +376,7 @@ int demo_upload_hud(const char *text, uint color, const uint *font) {
     if (!gd_upload(at, gdAssetChunk, used * 4)) return -1;
     demoHud[slot].text = text;
     demoHud[slot].color = color;
-    demoHud[slot].address = address;
+    demoHud[slot].texture = NARM_GPU_TEXTURE(address, gd_log2(tw), 4);
     demoHud[slot].width = width;
     demoHud[slot].pitch = tw * 2;
     demoHudNext += tw * 32;
@@ -553,14 +390,7 @@ DEMO_HOT void demo_draw_hint(const char *text, int x, int y, uint color, const u
     if (i == demoHudCount) i = demo_upload_hud(text, color, font);
     if (i < 0) return;
     int right = x + (int)demoHud[i].width, bottom = y + 14;
-    uint *r = gd_record(x, y, right, bottom, 0x90003u, 0x40002u, 0);
-    if (!r) return;
-    gd_rect_bounds(r, x, y, right, bottom);
-    r[3] = 1;
-    r[12] = demoHud[i].address;
-    r[13] = demoHud[i].pitch / 2;
-    r[14] = 16;
-    r[15] = demoHud[i].pitch;
+    gd_sprite(demoHud[i].texture, demoHud[i].pitch, 1, 0, 0, x, y, right, bottom);
 }
 
 #endif

@@ -62,12 +62,12 @@ def render(rows):
              ' * ingredient; id 0 is an empty cell and damage -1 matches any. */',
              '#ifdef MC10_PLAYER_FOUNDATION',
              f'#define MC_RECIPE_COUNT {len(rows)}',
-             f'short mc_recipe_data[{len(data)}]={{']
+             f'const short mc_recipe_data[{len(data)}]={{']
     for row in rows:
         lines.append(','.join(str(v) for v in row) + ',')
     lines[-1] = lines[-1][:-1]
     lines.append('};')
-    lines.append(f'short mc_recipe_offset[{len(offsets)}]={{')
+    lines.append(f'const short mc_recipe_offset[{len(offsets)}]={{')
     for i in range(0, len(offsets), 24):
         lines.append(','.join(str(v) for v in offsets[i:i + 24]) + (',' if i + 24 < len(offsets) else ''))
     lines += ['};', '#endif', '']

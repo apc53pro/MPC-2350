@@ -1,0 +1,572 @@
+/* The surface cache of the streamed world, one segment per resident chunk.
+ *
+ * mc_render_cached_keys/style/mask, the geometry ranges, the section runs and
+ * the frame stamps are one arena of groups. Every resident chunk that has
+ * been scanned owns the contiguous segment [start,end) of it, sorted by cell.
+ * Nothing is rebuilt when the player crosses a chunk border: segments stay
+ * valid while their chunk is resident, and the 3x3 window only selects which
+ * of them are drawn.
+ *
+ * Every write to a resident block, metadata or light value is noted as a box
+ * in world coordinates. At the next frame boundary the boxes become column
+ * masks of the chunks they reach:
+ * - scan: columns whose faces may change (one block around a block change,
+ *   two in a chunk with a portal, whose frames look two blocks away);
+ * - light: columns whose captured geometry may change (two blocks around any
+ *   change: smooth lighting, fluids, connections).
+ * Updating a chunk copies its unmarked columns into a new segment, rescans
+ * the marked ones and carries the captured geometry of every group whose
+ * key, faces and surroundings did not change. A chunk that arrives is
+ * scanned whole and marks the facing columns of its scanned neighbors.
+ *
+ * The render origin stays where it was set until the player is far from it,
+ * so captured geometry (relative to the origin) survives crossings too. */
+#ifdef MC_RENDER_LAZY_STREAM_GEOMETRY
+#define MC_SURFACE_FAR 384 /* blocks from the origin before it moves */
+int mc_surface_started; /* tables, origin and tint recipes are valid */
+int mc_surface_failed;  /* capacity overflow: the exact scan draws */
+int mc_surface_built[MC_RUNTIME_CHUNKS],mc_surface_x[MC_RUNTIME_CHUNKS],mc_surface_z[MC_RUNTIME_CHUNKS];
+int mc_surface_work[MC_RUNTIME_CHUNKS]; /* 1 light only, 2 columns to scan, 4 remesh, 8 urgent */
+int mc_surface_skip[MC_RUNTIME_CHUNKS]; /* outside the window and not cacheable now */
+uint mc_surface_scan[MC_RUNTIME_CHUNKS*8],mc_surface_light[MC_RUNTIME_CHUNKS*8];
+int mc_surface_y0[MC_RUNTIME_CHUNKS],mc_surface_y1[MC_RUNTIME_CHUNKS];
+uint mc_surface_geometry_reset_at,mc_surface_updates;
+
+int mc_render_rebuild_block_error(void)
+{return mc_render_rebuild_bad_id!=0;}
+/* Any change that alters face visibility without a block change (graphics
+ * level, greedy mode, a new world) forgets the cache. */
+void mc_render_forget_cache(void)
+{mc_surface_started=0;mc_render_built_valid=0;mc_render_cache_ready=0;}
+
+/* ---------------------------------------------------------------- changes */
+int mc_surface_box[MC_RUNTIME_CHUNKS*12]; /* per slot: block box, light box */
+int mc_surface_boxes; /* bit slot*2: block box used, slot*2+1: light box */
+void mc_surface_note(int at,int x0,int y0,int z0,int x1,int y1,int z1)
+{
+    int *b=&mc_surface_box[at*6];
+    if(!(mc_surface_boxes&(1<<at)))
+    {b[0]=x0;b[1]=y0;b[2]=z0;b[3]=x1;b[4]=y1;b[5]=z1;mc_surface_boxes=mc_surface_boxes|(1<<at);return;}
+    if(x0<b[0])b[0]=x0;if(y0<b[1])b[1]=y0;if(z0<b[2])b[2]=z0;
+    if(x1>b[3])b[3]=x1;if(y1>b[4])b[4]=y1;if(z1>b[5])b[5]=z1;
+}
+void mc_render_note_dirty(int slot,int x0,int y0,int z0,int x1,int y1,int z1)
+{if(slot>=0&&slot<MC_RUNTIME_CHUNKS)mc_surface_note(slot*2,x0,y0,z0,x1,y1,z1);}
+void mc_render_note_light(int slot,int x0,int y0,int z0,int x1,int y1,int z1)
+{if(slot>=0&&slot<MC_RUNTIME_CHUNKS)mc_surface_note(slot*2+1,x0,y0,z0,x1,y1,z1);}
+/* Mark the columns of chunk c inside a box; 1 when there are any. */
+int mc_surface_mark(uint *mask,int c,int x0,int z0,int x1,int z1)
+{
+    int x,z;
+    x0=x0-mc_surface_x[c]*16;x1=x1-mc_surface_x[c]*16;z0=z0-mc_surface_z[c]*16;z1=z1-mc_surface_z[c]*16;
+    if(x0>15||x1<0||z0>15||z1<0)return 0;
+    if(x0<0)x0=0;if(x1>15)x1=15;if(z0<0)z0=0;if(z1>15)z1=15;
+    for(x=x0;x<=x1;x=x+1)for(z=z0;z<=z1;z=z+1)
+        mask[c*8+(x>>1)]=mask[c*8+(x>>1)]|(1u<<(((x&1)<<4)|z));
+    return 1;
+}
+void mc_surface_mark_box(int c,int *b,int light,int urgent)
+{
+    int reach=mc_surface_portal[c]?2:1,work=0;
+    if(!light&&mc_surface_mark(mc_surface_scan,c,b[0]-reach,b[2]-reach,b[3]+reach,b[5]+reach))work=2;
+    if(mc_surface_mark(mc_surface_light,c,b[0]-2,b[2]-2,b[3]+2,b[5]+2))
+    {
+        if(!mc_surface_work[c]){mc_surface_y0[c]=b[1]-2;mc_surface_y1[c]=b[4]+2;}
+        else
+        {
+            if(b[1]-2<mc_surface_y0[c])mc_surface_y0[c]=b[1]-2;
+            if(b[4]+2>mc_surface_y1[c])mc_surface_y1[c]=b[4]+2;
+        }
+        mc_surface_work[c]=mc_surface_work[c]|work|1|(urgent?8:0);
+    }
+}
+/* Turn the noted boxes into column masks. Also before a slot changes its
+ * chunk: the boxes are in the coordinates of the chunk being replaced.
+ * urgent: the change must show in the next frame (an edit, not a chunk that
+ * was just populated). */
+void mc_surface_collect(int urgent)
+{
+    int at,c;
+    if(!mc_surface_boxes)return;
+    for(at=0;at<MC_RUNTIME_CHUNKS*2;at=at+1)
+        if(mc_surface_boxes&(1<<at))
+            for(c=0;c<MC_RUNTIME_CHUNKS;c=c+1)
+                if(mc_surface_built[c])mc_surface_mark_box(c,&mc_surface_box[at*6],at&1,urgent);
+    mc_surface_boxes=0;
+    mc_surface_failed=0;
+}
+
+/* --------------------------------------------------------------- segments */
+void mc_surface_count(void)
+{
+    int c,n=0;
+    for(c=0;c<MC_RUNTIME_CHUNKS;c=c+1)n=n+mc_render_seg_end[c]-mc_render_seg_start[c];
+    mc_render_cache_group_count=n;
+}
+void mc_surface_free_range(uint range)
+{
+    if(!(range&0x80000000u))return;
+    mc_render_free_push((int)(range&16383u),MC_RENDER_RANGE_COUNT(range));
+    mc_render_geometry_blocks=mc_render_geometry_blocks-1;
+}
+/* Forget the tile entities of the scanned columns of chunk c (all: every
+ * column). */
+void mc_surface_drop_tesr(int c,int all)
+{
+#ifdef MC10_WORLD_SYSTEMS
+    int i,n=0;uint key,column;
+    for(i=0;i<mc_render_tesr_count;i=i+1)
+    {
+        key=mc_render_tesr_keys[i];column=(key&32767u)>>7;
+        if((int)((key>>15)&15u)==c&&(all||(mc_surface_scan[c*8+(int)(column>>5)]&(1u<<(column&31u)))))continue;
+        mc_render_tesr_keys[n]=key;n=n+1;
+    }
+    mc_render_tesr_count=n;
+#endif
+}
+/* Release everything chunk c owns: its slot is about to hold another one. */
+void mc_surface_drop(int c)
+{
+    int i;
+    if(!mc_surface_built[c])return;
+    for(i=mc_render_seg_start[c];i<mc_render_seg_end[c];i=i+1)mc_surface_free_range(mc_render_geometry_range[i]);
+#ifdef MC10_GREEDY_TERRAIN
+    mc_greedy_drop(c);
+#endif
+    mc_surface_drop_tesr(c,1);
+#ifdef MC10_WORLD_SYSTEMS
+    for(i=0;i<256;i=i+1)mc_render_pending_dynamic=mc_render_pending_dynamic-(int)mc_surface_dynamic[c*256+i];
+#endif
+    mc_render_seg_start[c]=0;mc_render_seg_end[c]=0;mc_surface_built[c]=0;mc_surface_work[c]=0;
+    mc_surface_portal[c]=0;
+    for(i=0;i<8;i=i+1){mc_surface_scan[c*8+i]=0;mc_surface_light[c*8+i]=0;}
+    mc_surface_count();
+}
+#define MC_SURFACE_ROOM 8192 /* groups kept free in one piece */
+/* The largest free stretch of the group arena. */
+int mc_surface_gap(int *size)
+{
+    int c,at=0,next,best=0,best_size=0;
+    for(;;)
+    {
+        next=mc_render_cache_limit;
+        for(c=0;c<MC_RUNTIME_CHUNKS;c=c+1)
+            if(mc_render_seg_end[c]>mc_render_seg_start[c]&&mc_render_seg_start[c]>=at&&mc_render_seg_start[c]<next)
+                next=mc_render_seg_start[c];
+        if(next-at>best_size){best=at;best_size=next-at;}
+        if(next>=mc_render_cache_limit)break;
+        for(c=0;c<MC_RUNTIME_CHUNKS;c=c+1)
+            if(mc_render_seg_end[c]>mc_render_seg_start[c]&&mc_render_seg_start[c]==next){at=mc_render_seg_end[c];break;}
+    }
+    *size=best_size;return best;
+}
+/* Slide the lowest segment that has a gap below it down to it. 0: none. */
+int mc_surface_slide(void)
+{
+    int c,at=0,next,i,n,from;
+    for(;;)
+    {
+        next=-1;
+        for(c=0;c<MC_RUNTIME_CHUNKS;c=c+1)
+            if(mc_render_seg_end[c]>mc_render_seg_start[c]&&mc_render_seg_start[c]>=at&&
+               (next<0||mc_render_seg_start[c]<mc_render_seg_start[next]))next=c;
+        if(next<0)return 0;
+        if(mc_render_seg_start[next]!=at)break;
+        at=mc_render_seg_end[next];
+    }
+    from=mc_render_seg_start[next];n=mc_render_seg_end[next]-from;
+    for(i=0;i<n;i=i+1)
+    {
+        mc_render_cached_keys[at+i]=mc_render_cached_keys[from+i];
+        mc_render_cached_style[at+i]=mc_render_cached_style[from+i];
+        mc_render_cached_mask[at+i]=mc_render_cached_mask[from+i];
+        mc_render_geometry_range[at+i]=mc_render_geometry_range[from+i];
+        mc_render_run_end[at+i]=mc_render_run_end[from+i]?mc_render_run_end[from+i]-(uint)(from-at):0u;
+#ifdef MC10_NANO_GPU
+        mc_render_runs[at+i]=mc_render_runs[from+i]; /* relative to the segment */
+#endif
+    }
+    mc_render_seg_start[next]=at;mc_render_seg_end[next]=at+n;
+    return 1;
+}
+/* Slide every segment down to the start of the arena. */
+void mc_surface_compact(void)
+{while(mc_surface_slide()){}}
+
+/* --------------------------------------------------------------- geometry */
+/* The pool is full: release the geometry of groups not drawn in the last 8
+ * frames. They capture again on their next visible frame. Returns the quads
+ * released. */
+int mc_render_evict_stale(void)
+{
+    int c,i,freed=0;uint range;
+    if(!mc_render_cache_ready)return 0;
+    for(c=0;c<MC_RUNTIME_CHUNKS;c=c+1)
+        for(i=mc_render_seg_start[c];i<mc_render_seg_end[c];i=i+1)
+        {
+            range=mc_render_geometry_range[i];
+            if(!(range&0x80000000u)||!MC_RENDER_RANGE_COUNT(range))continue;
+            if(((mc_render_frame_stamp-MC_RENDER_RANGE_STAMP(range))&255u)<8u)continue;
+            mc_surface_free_range(range);
+            mc_render_geometry_range[i]=MC_RENDER_GEOMETRY_UNBUILT;
+            freed=freed+MC_RENDER_RANGE_COUNT(range);
+        }
+    return freed;
+}
+/* Empty the pool: every group captures again when it is next visible. */
+void mc_surface_reset_geometry(void)
+{
+    int c,i;
+    mc_render_geometry_count=0;mc_render_geometry_blocks=0;mc_render_free_reset();
+    for(c=0;c<MC_RUNTIME_CHUNKS;c=c+1)
+    {
+        for(i=mc_render_seg_start[c];i<mc_render_seg_end[c];i=i+1)mc_render_geometry_range[i]=MC_RENDER_GEOMETRY_UNBUILT;
+#ifdef MC10_GREEDY_TERRAIN
+        if(mc_surface_built[c]&&mc_render_greedy_enabled)
+        {
+            if(!mc_surface_work[c]){mc_surface_y0[c]=0;mc_surface_y1[c]=-1;}
+            mc_surface_work[c]=mc_surface_work[c]|4;
+        }
+#endif
+    }
+#ifdef MC10_GREEDY_TERRAIN
+    mc_render_greedy_count=0;
+#endif
+    mc_surface_geometry_failed=0;mc_surface_geometry_reset_at=narm_millis();
+}
+void mc_surface_set_origin(void)
+{
+    mc_render_origin_x=mc_runtime_center_x*16;mc_render_origin_z=mc_runtime_center_z*16;
+    mc_render_geometry_origin_x=mc_render_origin_x;mc_render_geometry_origin_z=mc_render_origin_z;
+}
+
+/* ----------------------------------------------------------------- update */
+void mc_surface_begin(void)
+{
+    int c,i;
+    for(c=0;c<MC_RUNTIME_CHUNKS;c=c+1)
+    {
+        mc_surface_built[c]=0;mc_surface_work[c]=0;mc_surface_portal[c]=0;
+        mc_render_seg_start[c]=0;mc_render_seg_end[c]=0;
+        for(i=0;i<8;i=i+1){mc_surface_scan[c*8+i]=0;mc_surface_light[c*8+i]=0;}
+    }
+    mc_surface_boxes=0;mc_surface_failed=0;
+    mc_render_cache_group_count=0;mc_render_cache_error=0;mc_render_cache_ready=0;mc_render_cache_cursor=0;
+    mc_render_capture=0;mc_render_capture_fancy=0;
+    mc_render_cached_block=0;mc_render_cached_standard=0;
+    mc_render_texture_override=-1;mc_render_force_mask=0;
+    mc_render_rebuild_bad_id=0;mc_render_rebuild_bad_x=0;mc_render_rebuild_bad_y=0;mc_render_rebuild_bad_z=0;
+    mc_surface_reset_geometry();mc_surface_set_origin();
+    for(i=0;i<MC_RENDER_SECTIONS;i=i+1)mc_render_section_state[i]=0;
+    for(i=0;i<256;i=i+1)mc_render_rebuild_opaque[i]=(unsigned char)mc_block_is_opaque((uint)i);
+    for(i=0;i<256;i=i+1)
+    {
+        mc_render_rebuild_kind[i]=i==0?0:2;
+#ifdef MC10_WORLD_SYSTEMS
+        if(i>0&&i<=17&&(i<8||i>=12)&&mc_block_static_status((uint)i)==1&&
+#else
+        if(i>0&&i<=17&&(i<8||i>=12)&&mc_blocks[i].present&&
+#endif
+           mc_blocks[i].render_type==0&&mc_render_rebuild_opaque[i])mc_render_rebuild_kind[i]=1;
+    }
+    mc_render_refresh_light_lookup();
+#ifdef MC10_WORLD_SYSTEMS
+    mc_render_tesr_count=0;mc_render_tesr_overflow=0;mc_render_pending_dynamic=0;
+    mc_render_source_tint_slot=0;mc_render_source_dynamic=0;
+    mc_block_mesh_error=0;mc_tint_reset();
+#ifdef MC10_TILE_PROFILE
+    mc_render_list_error=0;
+#endif
+#endif
+    mc_surface_started=1;
+}
+/* Section runs of the segment [first,end). */
+void mc_surface_runs(int first,int end)
+{
+    int i,run=first,previous=-1,section;
+    for(i=first;i<end;i=i+1)
+    {
+        section=mc_render_section_id(mc_render_cached_keys[i]);mc_render_run_end[i]=0;
+        if(section!=previous){if(i>first)mc_render_run_end[run]=(uint)i;run=i;previous=section;}
+    }
+    if(end>first)mc_render_run_end[run]=(uint)end;
+}
+/* One group [from] of the old segment becomes group [to]. The faces drawn
+ * before travel in run_end, rewritten by mc_surface_runs. */
+__prefer_sram int mc_surface_columns(int c,int old,int old_end,int first)
+{
+    int column,n=first,scan_first,y;uint key,range,ordinal;
+    uint *scan=&mc_surface_scan[c*8],*light=&mc_surface_light[c*8];
+    int y0=mc_surface_y0[c],y1=mc_surface_y1[c];
+    for(column=0;column<256;column=column+1)
+    {
+        uint bit=1u<<(column&31);int lit=(light[column>>5]&bit)!=0;
+        if(!(scan[column>>5]&bit))
+        {
+            while(old<old_end)
+            {
+                key=mc_render_cached_keys[old];
+                if((int)((key&32767u)>>7)!=column)break;
+                if(n>=mc_render_cache_limit){mc_render_cache_error=1;return n;}
+                range=mc_render_geometry_range[old];y=(int)(key&127u);
+                if(lit&&y>=y0&&y<=y1){mc_surface_free_range(range);range=MC_RENDER_GEOMETRY_UNBUILT;}
+                mc_render_cached_keys[n]=key;mc_render_cached_mask[n]=mc_render_cached_mask[old];
+                mc_render_cached_style[n]=mc_render_cached_style[old];
+                mc_render_geometry_range[n]=range;
+                n=n+1;old=old+1;
+            }
+            continue;
+        }
+        mc_render_cache_group_count=n;scan_first=n;
+        mc_render_rebuild_cells(c,column<<7,(column<<7)+128);
+        n=mc_render_cache_group_count;
+        if(mc_render_cache_error||mc_render_rebuild_bad_id)return n;
+        while(scan_first<n)
+        {
+            key=mc_render_cached_keys[scan_first];ordinal=key&32767u;range=MC_RENDER_GEOMETRY_UNBUILT;
+            while(old<old_end&&(mc_render_cached_keys[old]&32767u)<ordinal)
+            {mc_surface_free_range(mc_render_geometry_range[old]);old=old+1;}
+            if(old<old_end&&(mc_render_cached_keys[old]&32767u)==ordinal)
+            {
+                y=(int)(key&127u);
+                if(mc_render_cached_keys[old]==key&&mc_render_cached_mask[old]==mc_render_cached_mask[scan_first]&&
+                   !(lit&&y>=y0&&y<=y1))
+                {
+                    range=mc_render_geometry_range[old];mc_render_cached_style[scan_first]=mc_render_cached_style[old];
+                }
+                else mc_surface_free_range(mc_render_geometry_range[old]);
+                old=old+1;
+            }
+            mc_render_geometry_range[scan_first]=range;scan_first=scan_first+1;
+        }
+        while(old<old_end&&(int)((mc_render_cached_keys[old]&32767u)>>7)==column)
+        {mc_surface_free_range(mc_render_geometry_range[old]);old=old+1;}
+    }
+    return n;
+}
+#ifdef MC10_GREEDY_TERRAIN
+/* Build chunk c's rectangles again. A group whose remaining faces changed
+ * captures again. */
+void mc_surface_remesh(int c,int first,int end)
+{
+    int i;
+    mc_greedy_drop(c);
+    for(i=first;i<end;i=i+1)
+    {
+        mc_render_run_end[i]=(mc_render_cached_style[i]>>24)&63u;
+        mc_render_cached_style[i]=(uint)mc_render_cached_mask[i]<<24;
+    }
+    if(mc_render_greedy_enabled&&mc_render_geometry_enabled)mc_greedy_mesh(c,first,end);
+    for(i=first;i<end;i=i+1)
+        if(((mc_render_cached_style[i]>>24)&63u)!=mc_render_run_end[i]&&(mc_render_geometry_range[i]&0x80000000u))
+        {mc_surface_free_range(mc_render_geometry_range[i]);mc_render_geometry_range[i]=MC_RENDER_GEOMETRY_UNBUILT;}
+}
+#endif
+/* The facing columns of the neighbors of a chunk scanned for the first time:
+ * they were scanned while it was absent. */
+void mc_surface_mark_neighbors(int c)
+{
+    int d,b[6];
+    b[0]=mc_surface_x[c]*16;b[1]=0;b[2]=mc_surface_z[c]*16;b[3]=b[0]+15;b[4]=MC_WORLD_HEIGHT-1;b[5]=b[2]+15;
+    for(d=0;d<MC_RUNTIME_CHUNKS;d=d+1)if(d!=c&&mc_surface_built[d])mc_surface_mark_box(d,b,0,0);
+}
+/* 1 done, 0 out of groups, -1 unsupported block. known: the chunk was in
+ * the cache until now, so its neighbors were scanned with it present. */
+int mc_surface_known;
+int mc_surface_update(int c)
+{
+    struct MCResidentChunk *r=&mc_runtime_chunks[c];
+    int i,d,first,end,size,full=!mc_surface_built[c],limit=mc_render_cache_limit,old=mc_render_seg_start[c],old_end=mc_render_seg_end[c];
+    if(!full&&!(mc_surface_work[c]&2))
+    {
+        /* Light only: the groups stay, some of their geometry goes. */
+        first=old;end=old_end;
+        if(mc_surface_work[c]&1)for(i=first;i<end;i=i+1)
+        {
+            uint key=mc_render_cached_keys[i],column=(key&32767u)>>7;int y=(int)(key&127u);
+            if(y<mc_surface_y0[c]||y>mc_surface_y1[c]||
+               !(mc_surface_light[c*8+(int)(column>>5)]&(1u<<(column&31u))))continue;
+            mc_surface_free_range(mc_render_geometry_range[i]);mc_render_geometry_range[i]=MC_RENDER_GEOMETRY_UNBUILT;
+        }
+    }
+    else
+    {
+        if(full){mc_surface_x[c]=r->chunk.x_position;mc_surface_z[c]=r->chunk.z_position;}
+        first=mc_surface_gap(&size);
+        if(size<(full?5120:old_end-old+1024))
+        {
+            /* The arena is in pieces: slide it together. */
+            mc_surface_compact();old=mc_render_seg_start[c];old_end=mc_render_seg_end[c];
+            first=mc_surface_gap(&size);
+        }
+        for(d=0;d<4;d=d+1)
+        {
+            struct MCResidentChunk *near=mc_runtime_find_chunk(r->chunk.x_position+(d==0?-1:d==1?1:0),
+                                                              r->chunk.z_position+(d==2?-1:d==3?1:0));
+            mc_render_slot_near[c*4+d]=near?near->chunk.blocks:0;
+        }
+        mc_render_cache_limit=first+size;mc_render_cache_group_count=first;mc_render_cache_error=0;
+        if(full)
+        {
+            for(i=0;i<256;i=i+1)mc_surface_dynamic[c*256+i]=0;
+            mc_render_rebuild_cells(c,0,MC_CHUNK_BLOCK_COUNT);end=mc_render_cache_group_count;
+            for(i=first;i<end;i=i+1)mc_render_geometry_range[i]=MC_RENDER_GEOMETRY_UNBUILT;
+        }
+        else
+        {
+            mc_surface_drop_tesr(c,0);
+            for(i=0;i<256;i=i+1)if(mc_surface_scan[c*8+(i>>5)]&(1u<<(i&31)))
+            {
+                mc_render_pending_dynamic=mc_render_pending_dynamic-(int)mc_surface_dynamic[c*256+i];
+                mc_surface_dynamic[c*256+i]=0;
+            }
+            end=mc_surface_columns(c,old,old_end,first);
+        }
+        mc_render_cache_limit=limit;
+        if(mc_render_rebuild_bad_id)return -1;
+        if(mc_render_cache_error||end-first>32767)return 0; /* the run index holds 15 bits */
+        mc_render_seg_start[c]=first;mc_render_seg_end[c]=end;mc_surface_built[c]=1;
+        mc_surface_count();
+    }
+#ifdef MC10_GREEDY_TERRAIN
+    if(mc_render_greedy_enabled||mc_render_greedy_count)mc_surface_remesh(c,first,end);
+#endif
+    mc_surface_runs(first,end);
+#ifdef MC10_NANO_GPU
+    mc_render_index_runs(c);
+#endif
+    mc_surface_work[c]=0;
+    for(i=0;i<8;i=i+1){mc_surface_scan[c*8+i]=0;mc_surface_light[c*8+i]=0;}
+    if(full&&!mc_surface_known)mc_surface_mark_neighbors(c);
+    mc_surface_updates=mc_surface_updates+1;mc_render_last_incremental=!full;
+    return 1;
+}
+int mc_surface_in_window(int c)
+{
+    int dx=mc_runtime_chunks[c].chunk.x_position-mc_runtime_center_x,dz=mc_runtime_chunks[c].chunk.z_position-mc_runtime_center_z;
+    return mc_runtime_chunks[c].state==1&&dx>=-1&&dx<=1&&dz>=-1&&dz<=1;
+}
+/* Chunk (x,z) is resident and scanned. */
+int mc_surface_has(int x,int z)
+{return mc_surface_started&&mc_runtime_find_chunk(x,z)&&mc_surface_built[mc_runtime_find_last]&&!mc_surface_failed;}
+/* The window moved: every resident chunk may join the cache again. */
+void mc_surface_moved(void)
+{int c;for(c=0;c<MC_RUNTIME_CHUNKS;c=c+1)mc_surface_skip[c]=0;mc_surface_failed=0;}
+/* The next chunk to update: edited ones, then other changed ones, then new
+ * ones, the nearest to the player first. -1: none. */
+int mc_surface_next(int window)
+{
+    int c,best=-1,score,best_score=0,dx,dz;
+    for(c=0;c<MC_RUNTIME_CHUNKS;c=c+1)
+    {
+        if(mc_runtime_chunks[c].state!=1||(mc_surface_built[c]&&!mc_surface_work[c]))continue;
+        /* The slot may hold a new chunk since it was skipped: only outside
+         * the window does the mark count. */
+        if((window||mc_surface_skip[c])&&!mc_surface_in_window(c))continue;
+#ifdef MC10_WORLD_EDIT
+        /* More changes follow in the next frames: once, when they are done. */
+        if(!window&&mc_pop_active&&!(mc_surface_work[c]&8))continue;
+#endif
+        dx=mc_runtime_chunks[c].chunk.x_position-mc_runtime_center_x;dz=mc_runtime_chunks[c].chunk.z_position-mc_runtime_center_z;
+        score=dx*dx+dz*dz+(mc_surface_work[c]&8?0:mc_surface_built[c]?1000:2000);
+        if(best<0||score<best_score){best=c;best_score=score;}
+    }
+    return best;
+}
+/* Forget a chunk whose update stopped half way. */
+/* The next frame boundary will rebuild part of the surface. */
+int mc_surface_busy(void){return mc_surface_started&&!mc_surface_failed&&(mc_surface_boxes||mc_surface_next(0)>=0);}
+void mc_surface_abandon(int c)
+{
+    int i;
+    if(!mc_surface_built[c]){mc_render_seg_start[c]=0;mc_render_seg_end[c]=0;}
+    else
+    {
+        /* Part of its geometry is already released: empty the pool. */
+        mc_surface_reset_geometry();
+        for(i=mc_render_seg_start[c];i<mc_render_seg_end[c];i=i+1)mc_render_geometry_range[i]=0;
+    }
+    mc_surface_built[c]=1;mc_surface_drop(c);
+}
+/* Bring the cache up to date at a frame boundary. all: finish the window;
+ * else edited chunks, then others until about budget_ms have passed. 1 up to
+ * date, 0 more to do, -1 unsupported block or missing asset in the window. */
+int mc_surface_sync(int all,uint budget_ms)
+{
+    int c,d,result,dx,dz,size,known,updated=0;uint started=narm_millis();
+#ifdef MC10_FULL_REBUILD
+    mc_surface_started=0; /* reference build for equivalence tests */
+#endif
+    if(!mc_surface_started)mc_surface_begin();
+    mc_surface_collect(1);
+    for(c=0;c<MC_RUNTIME_CHUNKS;c=c+1)
+        if(mc_surface_built[c]&&(mc_runtime_chunks[c].state!=1||mc_runtime_chunks[c].chunk.x_position!=mc_surface_x[c]||
+                                 mc_runtime_chunks[c].chunk.z_position!=mc_surface_z[c]))mc_surface_drop(c);
+    if(mc_surface_failed)return 1;
+    dx=mc_runtime_center_x*16-mc_render_origin_x;dz=mc_runtime_center_z*16-mc_render_origin_z;
+    if(dx>MC_SURFACE_FAR||dx< 0-MC_SURFACE_FAR||dz>MC_SURFACE_FAR||dz< 0-MC_SURFACE_FAR)
+    {mc_surface_reset_geometry();mc_surface_set_origin();}
+    /* Captures fail although much of the pool is free, in pieces of other
+     * sizes: start it over, at most every five seconds. */
+    if(mc_surface_geometry_failed&&mc_render_free_quads>1536&&(uint)(started-mc_surface_geometry_reset_at)>5000u)
+        mc_surface_reset_geometry();
+    mc_surface_geometry_failed=0;
+#ifdef MC10_WORLD_SYSTEMS
+    if(mc_tint_recipe_count>MC_TINT_RECIPES-512){mc_tint_reset();mc_surface_reset_geometry();}
+#endif
+    for(;;)
+    {
+        c=mc_surface_next(all);
+        if(c<0)break;
+        if(!all&&updated&&!(mc_surface_work[c]&8)&&(uint)(narm_millis()-started)>=budget_ms)
+        {mc_surface_last_ms=(uint)(narm_millis()-started);mc_render_cache_ready=1;return 0;}
+        updated=1;
+#ifdef MC10_WORLD_SYSTEMS
+        result=mc_block_colors_slot(c);
+        if(result<0)
+        {
+            if(!mc_surface_in_window(c)){mc_surface_skip[c]=1;mc_block_colors_error=0;continue;}
+            return -1;
+        }
+        if(result==2&&!all)continue; /* prepared now; the scan is the next part */
+#endif
+        known=mc_surface_built[c];
+        result=mc_surface_update(c);
+        if(result>0)continue;
+        mc_surface_abandon(c);
+        if(result<0)
+        {
+            if(mc_surface_in_window(c)){mc_render_forget_cache();return -1;}
+            mc_render_rebuild_bad_id=0;mc_surface_skip[c]=1;continue;
+        }
+        /* Out of groups: only the window keeps its place. */
+        mc_render_cache_error=0;
+        for(d=0;d<MC_RUNTIME_CHUNKS;d=d+1)
+            if(mc_runtime_chunks[d].state==1&&!mc_surface_in_window(d)){mc_surface_drop(d);mc_surface_skip[d]=1;}
+        if(!mc_surface_in_window(c))continue;
+        mc_surface_compact();
+        /* Marking the neighbors again would go round forever: with the arena
+         * nearly full they do not fit twice either, are rebuilt and mark
+         * this chunk. */
+        mc_surface_known=known;result=mc_surface_update(c);mc_surface_known=0;
+        if(result>0)continue;
+        mc_render_forget_cache();
+        if(result<0)return -1;
+        /* The window has more groups than the arena: the exact scan draws
+         * until the world or the window changes. */
+        mc_surface_begin();mc_surface_failed=1;mc_render_cache_error=1;
+        return 1;
+    }
+    /* An idle frame closes one hole of the arena before a new chunk needs
+     * the room and has to close them all at once. */
+    if(!all&&!updated)
+    {
+        mc_surface_gap(&size);
+        if(size<MC_SURFACE_ROOM)mc_surface_slide();
+    }
+    mc_render_cache_ready=1;mc_render_cache_error=0;mc_render_built_valid=1;
+    mc_surface_last_ms=(uint)(narm_millis()-started);
+    if(all)mc_render_cache_build_ms=mc_surface_last_ms;
+    return 1;
+}
+#endif

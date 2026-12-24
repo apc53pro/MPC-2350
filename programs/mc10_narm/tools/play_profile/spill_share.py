@@ -6,15 +6,17 @@ Disassembles every function, weights each instruction by the executions of
 its block (from run_play.py --dump-prof) and reports, per hot function and in
 total, how many executed instructions are sp-relative loads and stores.
 """
-import argparse, collections, json, re, struct, subprocess, tempfile
+import argparse, collections, json, re, struct, subprocess, sys, tempfile
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[5] / 'Compiler_For_NARM' / 'tools'))
+import narm_image
 OBJDUMP = r'C:/Users/enzob/AppData/Local/Arduino15/packages/rp2040/tools/pqt-gcc/4.1.0-1aec55e/bin/arm-none-eabi-objdump.exe'
 ap = argparse.ArgumentParser()
 ap.add_argument('image'); ap.add_argument('map'); ap.add_argument('prof'); ap.add_argument('--top', type=int, default=15)
 a = ap.parse_args()
-img = Path(a.image).read_bytes(); u32 = lambda o: struct.unpack_from('<I', img, o)[0]
+img = Path(a.image).read_bytes(); image = narm_image.NarmImage(img)
 prof = {int(k, 16): v for k, v in json.loads(Path(a.prof).read_text()).items()}
-secs = {'text': (0x100000, u32(0x1c), u32(0x20)), 'fast': (0x20000000, u32(0x88), u32(0x8c))}
+secs = narm_image.code_segments(image, narm_image.harness_placement(image))
 syms = collections.defaultdict(list)
 for line in open(a.map):
     sec, off, name = line.split()

@@ -1,0 +1,337 @@
+// ---- The pines and grass on the near bank ----
+//
+// A pine is a few hundred branches around a trunk; each branch carries sprays
+// of needles. They are projected once per frame, then drawn as thin
+// antialiased strokes, front to back, into a strip of AG_STRIP columns.
+
+#define AG_STRIP 8
+#define AG_BRANCHES 1500
+#define AG_BLADES 2600
+#define AG_PINES 4
+
+HOTDATA unsigned agLayer[AG_STRIP * AG_H];   // r, g, b (1.0 = 320) and coverage, a byte each
+
+short agBr[AG_BRANCHES][8];            // x0 y0 x1 y1 (Q4), sag, spray dx, spray length, light
+int agBrFirst[AG_PINES + 1];
+short agBlade[AG_BLADES][6];           // x0 y0 x1 y1 (Q4), light, unused
+int agBladeFirst[AG_PINES + 2];        // blades drawn before pine k
+
+// What each strip shows, nearest first: lists of blades (their number),
+// branches (AG_BRANCH + number) and trunks (AG_TRUNK + pine).
+#define AG_PLANT_STRIPS 38
+#define AG_NODES 20000
+#define AG_BRANCH 4096
+#define AG_TRUNK 8192
+short agHead[AG_PLANT_STRIPS];
+short agNode[AG_NODES][2];             // item, next node (0 ends the list)
+int agNodes;
+float agPine[AG_PINES][5];             // x, z, height, trunk screen x, ground height
+unsigned agSeed;
+
+HOT float ag_rand() {
+    agSeed = agSeed * 1664525u + 1013904223u;
+    return (float)(int)(agSeed >> 12) * (1.0f / 1048576.0f);
+}
+
+// A stroke from (x0, y0) to (x1, y1), Q4 screen coordinates; width in 1/16
+// pixel, up to about 2 pixels. Colors 0..255.
+HOT void ag_stroke(int x0, int y0, int x1, int y1, int width, int r, int g, int b) {
+    int dx = x1 - x0;
+    int dy = y1 - y0;
+    int ax = dx < 0 ? -dx : dx;
+    int ay = dy < 0 ? -dy : dy;
+    int left = agLayerX;
+    unsigned srb = (unsigned)r | ((unsigned)b << 16);
+    unsigned sga = (unsigned)g | (255u << 16);
+    if (ax > ay) {
+        if (dx < 0) {
+            int q = x0; x0 = x1; x1 = q;
+            q = y0; y0 = y1; y1 = q;
+            dy = -dy;
+        }
+        int a = x0 >> 4;
+        int e = x1 >> 4;
+        int k = (dy << 12) / (ax + 1);                  // Q12 rows per column
+        int y = (y0 << 8) + ((((a << 4) + 8 - x0) * k) >> 4);
+        if (a < left) {
+            y = y + (left - a) * k;
+            a = left;
+        }
+        if (e > left + AG_STRIP - 1) e = left + AG_STRIP - 1;
+        int half = width << 7;
+        for (; a <= e; ++a) {
+            int t0 = y - half;
+            int t1 = y + half;
+            y = y + k;
+            int p = t0 >> 12;
+            int last = t1 >> 12;
+            if (p < 0) p = 0;
+            if (last > AG_H - 1) last = AG_H - 1;
+            unsigned *o = agLayer + (p << 3) + a - left;
+            for (; p <= last; ++p) {
+                unsigned w = o[0];
+                if (w >= 0xfa000000u) {         // hidden by what is nearer
+                    o = o + AG_STRIP;
+                    continue;
+                }
+                int c0 = p << 12;
+                int c1 = c0 + 4096;
+                if (c0 < t0) c0 = t0;
+                if (c1 > t1) c1 = t1;
+                unsigned c = ((unsigned)(c1 - c0) * (256u - (w >> 24))) >> 12;
+                o[0] = w + (((srb * c) >> 8) & 0xff00ffu) + ((sga * c) & 0xff00ff00u);
+                o = o + AG_STRIP;
+            }
+        }
+    } else {
+        if (dy < 0) {
+            int q = x0; x0 = x1; x1 = q;
+            q = y0; y0 = y1; y1 = q;
+            dx = -dx;
+        }
+        int a = y0 >> 4;
+        int e = y1 >> 4;
+        int k = (dx << 12) / (ay + 1);
+        int x = (x0 << 8) + ((((a << 4) + 8 - y0) * k) >> 4) - (left << 12);
+        if (a < 0) {
+            x = x - a * k;
+            a = 0;
+        }
+        if (e > AG_H - 1) e = AG_H - 1;
+        int half = width << 7;
+        for (; a <= e; ++a) {
+            int t0 = x - half;
+            int t1 = x + half;
+            x = x + k;
+            int p = t0 >> 12;
+            int last = t1 >> 12;
+            if (p < 0) p = 0;
+            if (last > AG_STRIP - 1) last = AG_STRIP - 1;
+            unsigned *o = agLayer + (a << 3) + p;
+            for (; p <= last; ++p) {
+                unsigned w = o[0];
+                if (w >= 0xfa000000u) {         // hidden by what is nearer
+                    o = o + 1;
+                    continue;
+                }
+                int c0 = p << 12;
+                int c1 = c0 + 4096;
+                if (c0 < t0) c0 = t0;
+                if (c1 > t1) c1 = t1;
+                unsigned c = ((unsigned)(c1 - c0) * (256u - (w >> 24))) >> 12;
+                o[0] = w + (((srb * c) >> 8) & 0xff00ffu) + ((sga * c) & 0xff00ff00u);
+                o = o + 1;
+            }
+        }
+    }
+}
+
+void ag_place_pine(int i, float x, float z, float height) {
+    agPine[i][0] = x;
+    agPine[i][1] = z;
+    agPine[i][2] = height;
+    agPine[i][3] = 0.5f * (float)AG_W + x / z * AG_FOCAL;
+    agPine[i][4] = ag_near_h(x, z);
+}
+
+// Adds an item that spans the Q4 columns xa to xb, and pad more on each side,
+// to the lists of the strips it touches.
+HOT void ag_list(int item, int xa, int xb, int pad) {
+    if (xa > xb) {
+        int q = xa;
+        xa = xb;
+        xb = q;
+    }
+    int s = (xa - pad) >> 7;                    // 8 columns of 16
+    int e = (xb + pad) >> 7;
+    if (s < 0) s = 0;
+    if (e > AG_PLANT_STRIPS - 1) e = AG_PLANT_STRIPS - 1;
+    for (; s <= e && agNodes < AG_NODES; ++s) {
+        agNode[agNodes][0] = (short)item;
+        agNode[agNodes][1] = agHead[s];
+        agHead[s] = (short)agNodes;
+        ++agNodes;
+    }
+}
+
+// Projects the bank's plants. Pines are listed from far to near.
+HOT void ag_plants() {
+    ag_place_pine(0, -21.5f, 43.0f, 13.0f);
+    ag_place_pine(1, -12.3f, 40.0f, 7.5f);
+    ag_place_pine(2, -20.5f, 33.0f, 19.0f);
+    ag_place_pine(3, -13.4f, 28.0f, 15.5f);
+    int n = 0;
+    agSeed = 20261221u;
+    for (int i = 0; i < AG_PINES; ++i) {
+        float height = agPine[i][2];
+        agBrFirst[i] = n;
+        // Four depth layers, from the far side of the trunk to the near side.
+        int count = (int)(height * 21.0f);
+        if (n + count > AG_BRANCHES) count = AG_BRANCHES - n;
+        for (int j = 0; j < count; ++j) {
+            float layer = (float)j / (float)count;       // 0 far side .. 1 near side
+            float side = (float)(j & 1) * 2.0f - 1.0f;
+            float dirz = 1.0f - 2.0f * layer;            // cosine of the branch angle to +z
+            float dirx = sqrtf(1.0f - dirz * dirz) * side;
+            float up = ag_rand();
+            up = 0.07f + 0.92f * (1.0f - (1.0f - up) * (1.0f - up * 0.15f));
+            float len = height * 0.215f * (1.0f - up) * (0.65f + 0.5f * ag_rand()) + 0.12f;
+            float bx = agPine[i][0];
+            float by = agPine[i][4] + height * up;
+            float bz = agPine[i][1];
+            float k0 = AG_FOCAL / bz;
+            float k1 = AG_FOCAL / (bz + dirz * len);
+            float rise = 0.35f * up - 0.42f + 0.16f * ag_rand();
+            short *o = agBr[n];
+            o[0] = (short)(int)((320.0f + bx * k0) * 16.0f);
+            o[1] = (short)(int)((AG_HORIZON - (by - AG_EYE_H) * k0) * 16.0f);
+            o[2] = (short)(int)((320.0f + (bx + dirx * len) * k1) * 16.0f);
+            o[3] = (short)(int)((AG_HORIZON - (by + rise * len - AG_EYE_H) * k1) * 16.0f);
+            o[4] = (short)(int)(len * k1 * 0.10f * 16.0f);
+            float spray = 0.16f + 0.20f * len;
+            o[5] = (short)(int)(dirz * spray * k1 * 16.0f);
+            o[6] = (short)(int)(spray * k1 * 16.0f);
+            float lit = dirx * agSunX + dirz * agSunZ;
+            lit = 0.30f + 0.70f * lit;
+            if (lit < 0.03f) lit = 0.03f;
+            o[7] = (short)(int)(lit * 256.0f);
+            ++n;
+        }
+    }
+    agBrFirst[AG_PINES] = n;
+
+    // Grass, from far to near.
+    int m = 0;
+    int pine = 0;
+    agBladeFirst[0] = 0;
+    for (int j = 0; j < AG_BLADES; ++j) {
+        float f = (float)j / (float)AG_BLADES;
+        float z = 54.0f - 40.5f * f;
+        float x = z * (-0.66f + 0.62f * ag_rand());
+        while (pine < AG_PINES && z < agPine[pine][1]) agBladeFirst[pine++] = m;
+        float h = ag_near_h(x, z);
+        float tall = 0.24f + 0.42f * ag_rand() + 0.4f * ag_noise(x * 204.8f, z * 204.8f);
+        float lean = 0.45f * ag_rand() - 0.12f;
+        if (h < 1.0f || tall < 0.12f) continue;
+        float k = AG_FOCAL / z;
+        short *o = agBlade[m];
+        o[0] = (short)(int)((320.0f + x * k) * 16.0f);
+        o[1] = (short)(int)((AG_HORIZON - (h - 0.05f - AG_EYE_H) * k) * 16.0f);
+        o[2] = (short)(int)((320.0f + (x + lean * tall) * k) * 16.0f);
+        o[3] = (short)(int)((AG_HORIZON - (h + tall - AG_EYE_H) * k) * 16.0f);
+        o[4] = (short)(int)(90.0f + 166.0f * ag_rand());
+        ++m;
+    }
+    while (pine < AG_PINES) agBladeFirst[pine++] = m;
+    agBladeFirst[AG_PINES + 1] = m;
+
+    // Lists: adding from far to near leaves the nearest in front.
+    agNodes = 1;
+    for (int i = 0; i < AG_PLANT_STRIPS; ++i) agHead[i] = 0;
+    int blade = 0;
+    for (int k = 0; k <= AG_PINES; ++k) {
+        int end = agBladeFirst[k < AG_PINES ? k : AG_PINES + 1];
+        for (; blade < end; ++blade) {
+            const short *o = agBlade[blade];
+            ag_list(blade, o[0], o[2], 16);
+        }
+        if (k == AG_PINES) break;
+        int mid = (agBrFirst[k] + agBrFirst[k + 1]) >> 1;
+        for (int i = agBrFirst[k]; i < agBrFirst[k + 1]; ++i) {
+            if (i == mid) {
+                // The trunk stands between the far and the near branches.
+                int x = (int)(agPine[k][3] * 16.0f);
+                ag_list(AG_TRUNK + k, x, x, 16 + (int)(agPine[k][2] * (0.022f * 16.0f) * AG_FOCAL / agPine[k][1]));
+            }
+            const short *o = agBr[i];
+            ag_list(AG_BRANCH + i, o[0], o[2], o[6] + 32);
+        }
+    }
+}
+
+HOT void ag_draw_blade(int i) {
+    const short *o = agBlade[i];
+    int x0 = o[0];
+    int x1 = o[2];
+    int l = o[4];
+    int mx = x0 + ((x1 - x0) >> 2);
+    int my = (o[1] + o[3]) >> 1;
+    ag_stroke(mx, my, x1, o[3], 12, (120 * l) >> 8, (84 * l) >> 8, (22 * l) >> 8);
+    ag_stroke(x0, o[1], mx, my, 18, (30 * l) >> 8, (30 * l) >> 8, (9 * l) >> 8);
+}
+
+HOT void ag_draw_branch(int i) {
+    const short *o = agBr[i];
+    int x0 = o[0];
+    int y0 = o[1];
+    int dx = o[2] - x0;
+    int dy = o[3] - y0;
+    int sag = o[4];
+    int light = o[7];
+    int reach = o[6];
+    int turn = o[5];
+    int near = (agLayerX << 4) - 14;
+    int far = near + (AG_STRIP << 4) + 28;
+    int ax = dx < 0 ? -dx : dx;
+    int ay = dy < 0 ? -dy : dy;
+    int count = 8 + ((ax + ay + reach) >> 5);
+    if (count > 25) count = 25;
+    int inc = 65536 / count;
+    int s = inc >> 1;
+    unsigned h = (unsigned)i * 2654435761u;
+    for (; count > 0; --count) {
+        h = h * 1664525u + 1013904223u;
+        int u = s >> 8;
+        s = s + inc;
+        int bx = x0 + ((dx * u) >> 8);
+        int size = 150 + (int)((h >> 20) & 127u) - (u >> 1);     // sprays shorten outward
+        int out = (turn * size) >> 8;
+        int ex = bx + ((h >> 31) ? out : -out) + ((dx * size) >> 11);
+        if ((bx < near && ex < near) || (bx > far && ex > far)) continue;
+        int by = y0 + ((dy * u) >> 8) + ((sag * u * (256 - u)) >> 14);
+        int ey = by + ((reach * (int)((h >> 12) & 255u)) >> 9) + (reach >> 3);
+        // Needles catch the sun toward the branch tips.
+        int l = (light * (70 + ((u * 200) >> 8)) * (int)(150u + ((h >> 5) & 127u))) >> 16;
+        ag_stroke(bx, by, ex, ey, 22, 7 + ((l * 92) >> 8), 12 + ((l * 64) >> 8), 11 + ((l * 14) >> 8));
+    }
+    // The wood.
+    ag_stroke(x0, y0, x0 + (dx >> 1), y0 + (dy >> 1) + sag, 16, 16, 11, 8);
+    ag_stroke(x0 + (dx >> 1), y0 + (dy >> 1) + sag, x0 + dx, y0 + dy, 11, 16, 12, 8);
+}
+
+HOT void ag_draw_trunk(int k) {
+    float px = AG_FOCAL / agPine[k][1];
+    int tx = (int)(agPine[k][3] * 16.0f);
+    int y0 = (int)((AG_HORIZON - (agPine[k][4] - 0.2f - AG_EYE_H) * px) * 16.0f);
+    int y1 = (int)((AG_HORIZON - (agPine[k][4] + agPine[k][2] - AG_EYE_H) * px) * 16.0f);
+    int wide = (int)(agPine[k][2] * 0.022f * px * 16.0f);
+    for (int j = 0; j < 8; ++j) {
+        int ya = y0 + (((y1 - y0) * j) >> 3);
+        int yb = y0 + (((y1 - y0) * (j + 1)) >> 3);
+        int tw = (wide * (9 - j)) >> 4;
+        for (int c = 2; c > -3; --c) {
+            int l = 3 - c;
+            ag_stroke(tx + ((tw * c) >> 2), ya, tx + ((tw * c * 7) >> 5), yb, (tw >> 1) + 9,
+                      10 + l * l * 3, 8 + l * l * 2, 8 + l);
+        }
+    }
+}
+
+// Draws the plants that reach the strip of columns starting at x.
+HOT void ag_layer(int x) {
+    int strip = x / AG_STRIP;
+    agLayerX = x;
+    agLayerUsed = strip < AG_PLANT_STRIPS && agHead[strip];
+    if (!agLayerUsed) return;
+    memset(agLayer, 0, AG_STRIP * AG_H * 4);
+    for (int n = agHead[strip]; n; n = agNode[n][1]) {
+        int item = agNode[n][0];
+        if (item >= AG_TRUNK) {
+            ag_draw_trunk(item - AG_TRUNK);
+        } else if (item >= AG_BRANCH) {
+            ag_draw_branch(item - AG_BRANCH);
+        } else {
+            ag_draw_blade(item);
+        }
+    }
+}

@@ -344,3 +344,13 @@ int mc_blocks_self_test(void)
     return 1;
 }
 
+/* Metadata without what only counts time and never shows: leaf decay and
+ * player-placed flags, sapling stage, cactus and reed age, and how wet
+ * farmland is beyond wet or dry. Equal looks share one mesh key. */
+uint mc_block_look(uint id,uint metadata)
+{
+    if(id==18||id==6)return metadata&3;
+    if(id==81||id==83)return 0;
+    if(id==60)return metadata>0;
+    return metadata;
+}

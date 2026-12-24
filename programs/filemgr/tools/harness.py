@@ -10,6 +10,9 @@ from pathlib import Path
 from unicorn import Uc, UC_ARCH_ARM, UC_MODE_THUMB, UC_HOOK_CODE, UC_HOOK_BLOCK
 from unicorn.arm_const import *
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / 'Compiler_For_NARM' / 'tools'))
+import narm_image  # noqa: E402
+
 TEXT, DATA, CTX, STACK = 0x100000, 0x2000000, 0x3000000, 0x4000000
 STOP, INVOKE, GET, GPU, KEYPOLL, MSTATE, MPOLL, FILE, ZERO, AUDIO, ONE = range(CTX + 0x1000, CTX + 0x1058, 8)
 KEY_API, MOUSE_API, FILE_API, GPU_API, AUDIO_API = [CTX + n for n in (0x300, 0x400, 0x500, 0x200, 0x600)]
@@ -59,6 +62,7 @@ class Machine:
         self.audio = {'loaded': False}
         self.labels = {}
         self.iter_instr = []
+        self.spawned = []       # (path, storage) of each narm_spawn_program
 
     # --- script helpers -------------------------------------------------
     def apply_script(self):
@@ -97,33 +101,14 @@ class Machine:
         align = lambda n, a: (n + a - 1) & ~(a - 1)
         emu = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
         self.emu = emu
-        emu.mem_map(TEXT, align(u32(0x20), 4096))
         emu.mem_map(DATA, 0x800000)
         emu.mem_map(CTX, 0x2000)
         emu.mem_map(STACK, 0x10000)
-        size = u32(0x2c)
-        data = align(size, u32(0x3c))
-        emu.mem_write(TEXT, image[u32(0x1c):u32(0x1c) + u32(0x20)])
-        if size:
-            emu.mem_write(DATA, image[u32(0x28):u32(0x28) + size])
-        if u32(0x38):
-            emu.mem_write(DATA + data, image[u32(0x34):u32(0x34) + u32(0x38)])
         fast_text, fast_data = 0x20000000, 0x20040000
-        for address, offset, sz, msz in ((fast_text, u32(0x88), u32(0x8c), u32(0x8c)),
-                                          (fast_data, u32(0x90), u32(0x94), u32(0x94) + u32(0x98))):
-            if msz:
-                emu.mem_map(address, align(msz, 4096))
-            if sz:
-                emu.mem_write(address, image[offset:offset + sz])
+        self.loaded = narm_image.load_unicorn(emu, image, text=TEXT, data=DATA, fast=fast_data, code_sram=fast_text)
 
         def put(a, v):
             emu.mem_write(a, struct.pack('<I', v & 0xffffffff))
-        for i in range(u32(0x54)):
-            off, target, kind, flags = struct.unpack_from('<IIHH', image, u32(0x50) + 12 * i)
-            if not kind:
-                continue
-            base = {1: DATA, 2: TEXT, 3: TEXT, 4: CTX, 5: fast_data, 6: fast_text}[kind]
-            put((fast_data if flags & 1 else DATA) + off, (base + target) | (kind in (3, 6)))
         for a, v in ((CTX + 8, CTX + 0x100), (CTX + 52, KEY_API), (CTX + 56, GPU_API),
                      (CTX + 60, AUDIO_API), (CTX + 64, FILE_API), (CTX + 0x110, INVOKE | 1),
                      (CTX + 0x114, ZERO | 1), (CTX + 0x118, STOP | 1), (CTX + 0x11c, GET | 1),
@@ -140,8 +125,7 @@ class Machine:
         for r, v in ((UC_ARM_REG_R9, DATA), (UC_ARM_REG_R10, CTX), (UC_ARM_REG_SP, STACK + 0xf000),
                      (UC_ARM_REG_LR, STOP | 1), (UC_ARM_REG_FPEXC, 1 << 30)):
             emu.reg_write(r, v)
-        if u32(0x94) or u32(0x98):
-            emu.reg_write(UC_ARM_REG_R11, fast_data)
+        emu.reg_write(UC_ARM_REG_R11, self.loaded.r11)
 
         def cstr(a):
             b = bytes(emu.mem_read(a, 256))
@@ -168,6 +152,7 @@ class Machine:
                 elif cmd == 0x0c:
                     result = 0
                 elif cmd == 0x0d:
+                    self.spawned.append((cstr(a[0]), a[1]))
                     result = 7
                 elif cmd == 3:
                     result = 42
@@ -208,7 +193,7 @@ class Machine:
                 payload = struct.pack('<' + 'I' * words, *arg)
                 if cmd == 0x100:
                     result = 1 ^ (self.presents & 1)
-                elif cmd == 3:
+                elif cmd in (3, 0x10B):  # WRITE_HEAP, WRITE_HEAP_DURING_PASS
                     assert 0 < arg[2] <= 956 and 0x280000 <= arg[0] < 0x800000, arg
                     payload = struct.pack('<I', arg[0]) + bytes(cpu.mem_read(arg[1], arg[2]))
                     self.frame_upload += arg[2]
@@ -246,7 +231,7 @@ class Machine:
             self.block_counts = {}
             emu.hook_add(UC_HOOK_BLOCK, blk)
         self.apply_script()
-        emu.emu_start((TEXT + u32(0x18)) | 1, STOP, count=4_000_000_000)
+        emu.emu_start(self.loaded.entry, STOP, count=4_000_000_000)
         return self
 
     def count_block(self, address, size):
@@ -362,7 +347,7 @@ class Machine:
 
 
 def demo_fs():
-    narm = b'NARM' + bytes([160, 0, 1, 0, 0, 0, 0, 0, 1, 0, 8, 0]) + bytes(400)
+    narm = b'NARM' + bytes([0x64, 0, 2, 0, 1, 0, 0, 0, 1, 0, 8, 0]) + bytes(400)
     wav = b'RIFF' + bytes(4) + b'WAVE' + bytes(200)
     sd = {
         'Music': None, 'Music/big.bin': bytes(range(256)) * 1200, 'Music/Albums': None, 'Music/Albums/Live at the Grand Hall 2026': None, 'Music/Albums/Live at the Grand Hall 2026/Disc one': None, 'Music/Albums/Live at the Grand Hall 2026/Disc one/01 Opening.wav': b'RIFF' + bytes(4) + b'WAVE' + bytes(100), 'Music/Daft Groove.wav': wav, 'Music/Rain Loop.wav': wav,

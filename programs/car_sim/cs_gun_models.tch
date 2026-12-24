@@ -1,0 +1,232 @@
+#ifndef CS_GUN_MODELS_TCH
+#define CS_GUN_MODELS_TCH
+
+// Original low-poly gun silhouettes. Local +Z runs from the wrist towards
+// the muzzle. All geometry, including the iron sights, is depth tested.
+// Colours are BGR, with an extra bit for the white paint on the sights.
+#define CS_POLYMER 0x393633u
+#define CS_GRIP 0x272522u
+#define CS_PARKER 0x655e56u
+#define CS_MATTE 0x474541u
+#define CS_STEEL 0x898379u
+#define CS_SLOT_INK 0x171412u
+#define CS_SIGHT_PAINT 0x1effaffu
+
+CS_HOT void cs_gun_quad(int a, int b, int c, int d, uint colour) {
+    cs_triangle(a,b,c,colour,CS_3D_FLAGS);
+    cs_triangle(a,c,d,colour,CS_3D_FLAGS);
+}
+
+// Extrude a convex side profile across the width of the model. The four
+// (z,y) corners run clockwise from the back lower corner.
+CS_HOT void cs_profile(float half, uint colour, float z0, float y0, float z1, float y1,
+                       float z2, float y2, float z3, float y3) {
+    float y[4], z[4], p[3], n[3];
+    y[0]=y0; y[1]=y1; y[2]=y2; y[3]=y3;
+    z[0]=z0; z[1]=z1; z[2]=z2; z[3]=z3;
+    int s = CS_SLOT_CHECK;
+    ++csStamp;
+    for (int i=0; i<4; ++i) {
+        p[1]=y[i]; p[2]=z[i];
+        p[0]=-half; cs_vertex(s+i,p);
+        p[0]=half; cs_vertex(s+i+4,p);
+    }
+    n[0]=0.0f;
+    for (int i=0; i<4; ++i) {
+        int j = (i+1)&3;
+        n[1]=z[j]-z[i]; n[2]=y[i]-y[j];
+        if (n[1]*(csEyeLocal[1]-y[i])+n[2]*(csEyeLocal[2]-z[i]) <= 0.0f) continue;
+        float inv = 1.0f/sqrtf(cs_dot3(n,n));
+        n[1]*=inv; n[2]*=inv;
+        cs_gun_quad(s+i,s+j,s+j+4,s+i+4,cs_lit(colour,n));
+    }
+    if (cs_absf(csEyeLocal[0]) <= half) return;
+    n[0]=csEyeLocal[0]>0.0f ? 1.0f : -1.0f; n[1]=0.0f; n[2]=0.0f;
+    if (n[0]>0.0f) s+=4;
+    cs_gun_quad(s,s+1,s+2,s+3,cs_lit(colour,n));
+}
+
+// Cross sections for round metalwork, a bevelled slide and a triangular
+// fore-end. The last two sections have a broad flat underside.
+CS_HOT const float csGunSections[48] = {
+    1.0f,0.41f, 0.41f,1.0f, -0.41f,1.0f, -1.0f,0.41f,
+    -1.0f,-0.41f, -0.41f,-1.0f, 0.41f,-1.0f, 1.0f,-0.41f,
+    1.0f,0.61f, 0.74f,1.0f, -0.74f,1.0f, -1.0f,0.61f,
+    -1.0f,-0.86f, -0.84f,-1.0f, 0.84f,-1.0f, 1.0f,-0.86f,
+    0.55f,0.72f, 0.28f,1.0f, -0.28f,1.0f, -0.55f,0.72f,
+    -1.0f,-0.56f, -0.76f,-1.0f, 0.76f,-1.0f, 1.0f,-0.56f
+};
+
+CS_HOT void cs_barrel_part(int shape, float y, float z0, float z1, float w, float h,
+                           float taper, uint colour) {
+    const float *ring = &csGunSections[16*shape];
+    float p[3], n[3];
+    int s = CS_SLOT_CHECK;
+    ++csStamp;
+    for (int i=0; i<8; ++i) {
+        float x = w*ring[i*2], v = h*ring[i*2+1];
+        p[0]=x; p[1]=y+v; p[2]=z0; cs_vertex(s+i,p);
+        p[0]=x*taper; p[1]=y+v*taper; p[2]=z1; cs_vertex(s+i+8,p);
+    }
+    float slope = (1.0f-taper)/(z1-z0);
+    for (int i=0; i<8; ++i) {
+        int j=(i+1)&7;
+        float x = ring[i*2]*w, v = ring[i*2+1]*h;
+        n[0]=ring[j*2+1]*h-v; n[1]=x-ring[j*2]*w;
+        n[2]=(x*n[0]+v*n[1])*slope;
+        if (n[0]*(csEyeLocal[0]-x)+n[1]*(csEyeLocal[1]-y-v)+n[2]*(csEyeLocal[2]-z0)<=0.0f) continue;
+        float inv=1.0f/sqrtf(cs_dot3(n,n));
+        for (int d=0; d<3; ++d) n[d]*=inv;
+        cs_gun_quad(s+i,s+j,s+j+8,s+i+8,cs_lit(colour,n));
+    }
+    if (csEyeLocal[2]>=z0 && csEyeLocal[2]<=z1) return;
+    n[0]=0.0f; n[1]=0.0f; n[2]=csEyeLocal[2]>z1 ? 1.0f : -1.0f;
+    if (n[2]>0.0f) s+=8;
+    uint cap = cs_lit(colour,n);
+    for (int i=1; i<7; ++i) cs_triangle(s,s+i,s+i+1,cap,CS_3D_FLAGS);
+}
+
+// Each narrow groove only needs one visible face. Drawing closed boxes
+// for the grooves and vents would spill more records out of SRAM.
+CS_HOT void cs_groove(float x, float y, float z, float dx, float dy, float dz) {
+    float p[3];
+    int s = CS_SLOT_CHECK;
+    ++csStamp;
+    p[0]=x-dx; p[1]=y-dy; p[2]=z-dz; cs_vertex(s,p);
+    p[0]=x+dx; p[1]=y+dy; cs_vertex(s+1,p);
+    p[2]=z+dz; cs_vertex(s+2,p);
+    p[0]=x-dx; p[1]=y-dy; cs_vertex(s+3,p);
+    cs_gun_quad(s,s+1,s+2,s+3,0x0b0a09u);
+}
+
+// A square-nosed Glock with a raked polymer grip, recessed side panels,
+// open trigger guard, bevelled slide and white outline rear sight.
+// A detachable magazine with its own body and floor plate.
+void cs_glock_mag(float y, float z) {
+    cs_part(0.0f,y-0.038f,z,0.016f,0.072f,0.024f,CS_POLYMER);
+    cs_part(0.0f,y-0.114f,z,0.023f,0.006f,0.033f,CS_MATTE);
+}
+
+CS_HOT void cs_glock(float travel) {
+    cs_profile(0.020f,CS_POLYMER,-0.045f,-0.157f,-0.025f,-0.030f,0.039f,-0.030f,0.012f,-0.157f);
+    cs_profile(0.021f,CS_GRIP,-0.041f,-0.143f,-0.024f,-0.065f,0.024f,-0.065f,0.008f,-0.143f);
+    if (csInserted[CS_PISTOL]) cs_glock_mag(-0.047f,-0.018f);
+    else cs_part(0.0f,-0.158f,-0.017f,0.015f,0.001f,0.021f,CS_SLOT_INK);
+    cs_profile(0.020f,CS_POLYMER,-0.022f,-0.045f,-0.046f,-0.019f,0.18f,-0.019f,0.178f,-0.039f);
+    cs_part(0.0f,-0.052f,0.093f,0.011f,0.018f,0.005f,CS_POLYMER);
+    cs_profile(0.011f,CS_POLYMER,0.026f,-0.070f,0.026f,-0.063f,0.096f,-0.064f,0.095f,-0.072f);
+    cs_profile(0.006f,CS_GRIP,0.050f,-0.061f,0.063f,-0.038f,0.071f,-0.038f,0.057f,-0.062f);
+    cs_part(0.0f,-0.029f,0.034f,0.022f,0.004f,0.010f,CS_SLOT_INK);
+    float tip=csItemLength[CS_PISTOL];
+    cs_barrel_part(0,0.0f,0.118f,tip,0.013f,0.013f,1.0f,CS_PARKER);
+    cs_barrel_part(0,0.0f,tip,tip+0.001f,0.008f,0.008f,1.0f,CS_SLOT_INK);
+    // Keep the barrel and frame still relative to the hand when the
+    // slide recoils. The sights and grooves travel with the slide.
+    float front=tip-travel-0.002f, back=-0.051f-travel;
+    cs_barrel_part(1,0.0f,back,front,0.022f,0.020f,1.0f,0x595550u);
+    cs_barrel_part(1,0.0f,back-0.002f,back,0.015f,0.015f,1.0f,CS_GRIP);
+    if (cs_absf(csEyeLocal[0])>0.022f) {
+        float edge=csEyeLocal[0]>0.0f ? 0.0226f : -0.0226f;
+        for (int i=0; i<7; ++i)
+            cs_groove(edge,-0.002f,back+0.008f+0.006f*(float)i,0.0f,0.014f,0.0018f);
+    }
+    cs_part(0.001f,0.018f,0.071f-travel,0.015f,0.0025f,0.029f,CS_SLOT_INK);
+    cs_part(0.003f,0.019f,0.069f-travel,0.013f,0.002f,0.025f,CS_STEEL);
+    cs_part(0.021f,0.011f,0.071f-travel,0.002f,0.009f,0.028f,CS_GRIP);
+    cs_part(0.0f,0.0f,back-0.003f,0.010f,0.002f,0.001f,CS_MATTE);
+    float rear=back+0.021f;
+    cs_part(0.0f,0.023f,rear,0.021f,0.004f,0.008f,CS_GRIP);
+    cs_part(0.0f,0.025f,rear-0.009f,0.010f,0.0014f,0.0006f,CS_SIGHT_PAINT);
+    for (int k=0; k<2; ++k) {
+        float side=k ? 1.0f : -1.0f;
+        cs_part(side*0.014f,0.030f,rear,0.007f,0.006f,0.008f,CS_GRIP);
+        cs_part(side*0.010f,0.029f,rear-0.009f,0.0014f,0.005f,0.0006f,CS_SIGHT_PAINT);
+    }
+    cs_part(0.0f,0.028f,front-0.019f,0.0043f,0.008f,0.008f,CS_SLOT_INK);
+    cs_part(0.0f,0.032f,front-0.028f,0.0026f,0.0026f,0.001f,CS_SIGHT_PAINT);
+}
+
+// Hollow rear aperture. The front post is visible through the opening
+// only when the eye and simulated rifle are lined up.
+CS_HOT void cs_peep() {
+    int s = CS_SLOT_CHECK;
+    ++csStamp;
+    float p[3];
+    p[2] = 0.005f;
+    for (int i=0; i<8; ++i) {
+        float x=csGunSections[i*2], y=csGunSections[i*2+1];
+        p[0]=x*0.013f; p[1]=0.074f+y*0.013f; cs_vertex(s+i,p);
+        p[0]=x*0.0086f; p[1]=0.074f+y*0.0086f; cs_vertex(s+i+8,p);
+    }
+    for (int i=0; i<8; ++i) {
+        int j=(i+1)&7;
+        cs_gun_quad(s+i,s+j,s+j+8,s+i+8,i<3 ? 0x524a41u : 0x1e1d1cu);
+    }
+}
+
+// Use the same curved magazine in the rifle, the off hand and on the ground.
+CS_HOT void cs_m16_mag(float y, float z) {
+    cs_profile(0.018f,CS_MATTE,z+0.092f,y-0.161f,z+0.084f,y-0.081f,z+0.155f,y-0.071f,z+0.166f,y-0.145f);
+    cs_profile(0.018f,CS_MATTE,z+0.122f,y-0.229f,z+0.092f,y-0.161f,z+0.166f,y-0.145f,z+0.191f,y-0.206f);
+    cs_profile(0.020f,CS_GRIP,z+0.125f,y-0.236f,z+0.121f,y-0.228f,z+0.191f,y-0.205f,z+0.195f,y-0.213f);
+    for (int i=0; i<3; ++i) {
+        float r=z+0.101f+0.019f*(float)i;
+        cs_profile(0.019f,CS_PARKER,r+0.009f,y-0.151f,r,y-0.090f,r+0.006f,y-0.090f,r+0.015f,y-0.151f);
+    }
+}
+
+// Classic M16 silhouette with a fixed stock, integral carry handle,
+// curved magazine, triangular handguard and tall open front sight.
+CS_HOT void cs_m16() {
+    cs_profile(0.024f,CS_POLYMER,-0.325f,-0.105f,-0.308f,0.018f,-0.030f,0.018f,-0.031f,-0.031f);
+    cs_profile(0.026f,CS_GRIP,-0.334f,-0.106f,-0.317f,0.020f,-0.306f,0.019f,-0.322f,-0.106f);
+    cs_profile(0.019f,CS_POLYMER,-0.059f,-0.157f,-0.015f,-0.033f,0.040f,-0.036f,-0.009f,-0.163f);
+    cs_part(0.0f,-0.073f,0.051f,0.011f,0.004f,0.036f,CS_PARKER);
+    cs_profile(0.006f,CS_GRIP,0.042f,-0.069f,0.052f,-0.039f,0.061f,-0.039f,0.048f,-0.068f);
+    // Receiver, rear charging handle and raised detail on either side.
+    cs_barrel_part(0,0.0f,-0.038f,0.179f,0.027f,0.025f,1.0f,CS_PARKER);
+    cs_profile(0.024f,CS_PARKER,-0.036f,-0.035f,-0.038f,0.002f,0.168f,0.002f,0.160f,-0.050f);
+    cs_part(0.0f,0.016f,-0.030f,0.040f,0.007f,0.009f,CS_MATTE);
+    cs_part(0.028f,0.001f,0.075f,0.003f,0.012f,0.050f,CS_GRIP);
+    cs_part(0.029f,-0.010f,0.075f,0.004f,0.003f,0.053f,CS_STEEL);
+    cs_part(-0.026f,-0.017f,0.053f,0.005f,0.013f,0.008f,CS_MATTE);
+    cs_part(0.0f,-0.025f,-0.004f,0.026f,0.005f,0.005f,CS_STEEL);
+    // Magazine well and angled lower portion. Leave the trigger guard open.
+    cs_profile(0.027f,CS_PARKER,0.079f,-0.091f,0.073f,-0.038f,0.161f,-0.039f,0.164f,-0.078f);
+    if (csInserted[CS_CARBINE]) cs_m16_mag(0.0f,0.0f);
+    else cs_part(0.0f,-0.087f,0.122f,0.020f,0.003f,0.033f,CS_SLOT_INK);
+    // Carry handle with a recessed sight channel between the side rails.
+    cs_profile(0.019f,CS_PARKER,-0.019f,0.018f,-0.016f,0.061f,0.030f,0.061f,0.019f,0.018f);
+    cs_profile(0.018f,CS_PARKER,0.119f,0.017f,0.099f,0.052f,0.128f,0.052f,0.162f,0.017f);
+    cs_part(0.0f,0.050f,0.070f,0.018f,0.006f,0.058f,CS_PARKER);
+    for (int i=0; i<2; ++i) {
+        float side=i ? 1.0f : -1.0f;
+        cs_part(0.015f*side,0.059f,0.069f,0.003f,0.005f,0.059f,CS_MATTE);
+        cs_part(0.017f*side,0.066f,0.008f,0.004f,0.014f,0.018f,CS_MATTE);
+        cs_part(0.021f*side,0.065f,0.004f,0.004f,0.008f,0.010f,CS_POLYMER);
+    }
+    cs_peep();
+    cs_barrel_part(0,0.0f,0.164f,0.192f,0.039f,0.038f,0.96f,CS_MATTE);
+    cs_barrel_part(2,0.0f,0.19f,0.478f,0.042f,0.036f,0.69f,CS_POLYMER);
+    for (int i=0; i<10; ++i) {
+        float z=0.208f+0.027f*(float)i;
+        float height=0.0364f-0.00105f*(float)i;
+        cs_groove(0.0f,height,z,height*0.39f,0.0f,0.006f);
+    }
+    // Front sight tower. Keep the triangular opening visible in profile.
+    cs_barrel_part(0,0.0f,0.469f,0.49f,0.028f,0.027f,0.79f,CS_MATTE);
+    cs_profile(0.009f,CS_PARKER,0.481f,0.008f,0.482f,0.053f,0.496f,0.053f,0.498f,0.008f);
+    cs_profile(0.008f,CS_PARKER,0.519f,0.008f,0.490f,0.053f,0.501f,0.053f,0.535f,0.008f);
+    cs_part(0.0f,0.052f,0.490f,0.014f,0.005f,0.012f,CS_MATTE);
+    cs_part(0.0f,0.065f,0.490f,0.0028f,0.009f,0.003f,CS_SLOT_INK);
+    cs_part(0.0f,0.072f,0.487f,0.0028f,0.002f,0.0006f,CS_STEEL);
+    for (int i=0; i<2; ++i)
+        cs_part(i ? 0.014f : -0.014f,0.065f,0.490f,0.0027f,0.013f,0.010f,CS_POLYMER);
+    float tip=csItemLength[CS_CARBINE];
+    cs_barrel_part(0,0.0f,0.487f,tip-0.042f,0.012f,0.012f,0.91f,CS_PARKER);
+    cs_barrel_part(0,0.0f,tip-0.046f,tip,0.017f,0.017f,1.0f,CS_MATTE);
+    cs_barrel_part(0,0.0f,tip,tip+0.001f,0.009f,0.009f,1.0f,CS_SLOT_INK);
+    cs_part(0.0f,0.0f,tip-0.018f,0.0175f,0.003f,0.012f,CS_SLOT_INK);
+}
+
+#endif

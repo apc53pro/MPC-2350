@@ -103,7 +103,7 @@ int mc_item_icon(int id,int damage)
  * 1.0 classes by tests/test_survival.py: id, healAmount, saturationModifier
  * and potionEffectProbability as binary32 bits, alwaysEdible, potion id. */
 #define MC_FOOD_COUNT 16
-int mc_food_table[MC_FOOD_COUNT*6]={
+const int mc_food_table[MC_FOOD_COUNT*6]={
     260,4,1050253722,0,0,0, 282,8,1058642330,0,0,0, 297,5,1058642330,0,0,0,
     319,3,1050253722,0,0,0, 320,8,1061997773,0,0,0, 322,10,1067030938,1,10,1065353216,
     349,2,1050253722,0,0,0, 350,5,1058642330,0,0,0, 357,1,1036831949,0,0,0,

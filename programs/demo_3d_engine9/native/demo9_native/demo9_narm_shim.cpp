@@ -159,7 +159,8 @@ extern "C" int narm_gpu_submit(unsigned command, const unsigned *args, unsigned 
   // An overlapped present lets uploads and pass submits through; any other
   // command first reads its reply (blocking until the swap).
   if (gpu.present_overlapped()) {
-    if (command != NARM_GPU_WRITE_HEAP && command != NARM_GPU_SUBMIT_PASS && !gpu.present_finish())
+    if (command != NARM_GPU_WRITE_HEAP && command != NARM_GPU_WRITE_HEAP_DURING_PASS &&
+        command != NARM_GPU_SUBMIT_PASS && !gpu.present_finish())
       return kErrDevice;
   } else if (gpu.present_pending()) {
     // An async present owns the reply stream until its completion is consumed.
@@ -174,10 +175,11 @@ extern "C" int narm_gpu_submit(unsigned command, const unsigned *args, unsigned 
 
   switch (command) {
     case NARM_GPU_WRITE_HEAP:
+    case NARM_GPU_WRITE_HEAP_DURING_PASS:
       if (arg_words != 3u || args[2] > 956u || !in_heap(args[0], args[2], NanoGpu::kUserHeap))
         return kErrArguments;
       return result(gpu.write_heap(args[0], reinterpret_cast<const uint8_t *>((uintptr_t)args[1]),
-                                   args[2]));
+                                   args[2], command == NARM_GPU_WRITE_HEAP_DURING_PASS));
     case NARM_GPU_SUBMIT_PASS:
       if (arg_words != 1u || (args[0] & 3u) != 0u || !in_heap(args[0], 32u, NanoGpu::kUserHeap))
         return kErrArguments;

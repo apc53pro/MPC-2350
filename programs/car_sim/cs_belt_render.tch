@@ -1,0 +1,168 @@
+#ifndef CS_BELT_RENDER_TCH
+#define CS_BELT_RENDER_TCH
+
+#include "cs_belt_art.tch"
+struct GpuDrawImage csBeltImage;
+#define CS_BELT_ICE 0xddd96au
+
+// The panel, badges, icons and labels are all solid RGB565, including
+// empty spaces. Only the area outside the pointer uses a colour key.
+CS_HOT void cs_belt_card(int x, int y, int w, int h, int badge, uint border) {
+    int edge = border == CS_ART_LINE ? 0 : 1;
+    gpu_draw_rect(x-edge,y-edge,x+w-1+edge,y+h-1+edge,border);
+    gpu_draw_rect(x+1,y+1,x+w-2,y+h-2,CS_ART_PANEL);
+    gpu_draw_sprite_part(&csBeltImage,badge >= 5 ? 96 : 80,(badge >= 5 ? badge-2 : badge)*16,16,16,x+2,y+2,GPU_DRAW_NO_KEY);
+}
+
+void cs_belt_icon(int id, int cx, int y) {
+    int icon = id ? (cs_mag_for(id) ? cs_mag_for(id)+2 : id) : 6;
+    const unsigned char *p = &csBeltIcons[(icon-1)*3];
+    gpu_draw_sprite_part(&csBeltImage,p[0],p[1],p[2],26,cx-p[2]/2,y,GPU_DRAW_NO_KEY);
+}
+
+void cs_belt_caption(int id, int cx, int y, int brace) {
+    cs_hud_begin();
+    if (brace) cs_hud_add("BRACED");
+    else cs_hand_label(id);
+    cs_hud_text(&csHudLine[0],cx-cs_hud_width(&csHudLine[0])/2,y);
+}
+
+void cs_belt_spare(int id, int x, int y, int hover) {
+    if (hover) gpu_draw_rect(x+21,y+2,x+22,y+19,CS_HUD_YELLOW);
+    gpu_draw_sprite_part(&csBeltImage,110,(cs_mag_for(id)-1)*19,18,19,x+24,y+1,GPU_DRAW_NO_KEY);
+    cs_hud_begin();
+    cs_hud_add(cs_mag_for(id) == CS_PISTOL ? "G  " : "M  ");
+    cs_hud_add_number(csMagazine[id]);
+    cs_hud_text(&csHudLine[0],x+47,y+5);
+}
+
+// Project the live skeleton onto a small, fixed panel. Horizontal motion
+// is relative to the player's facing, so the left wrist stays on the left.
+CS_HOT void cs_belt_body(int compact) {
+    int x[CS_JOINTS], y[CS_JOINTS];
+    float *hip = &csBody[CS_PELVIS].p[0];
+    float floorY = cs_minf(csBody[CS_FOOT].p[1],csBody[CS_FOOT+1].p[1]);
+    int left = compact ? 304 : 293, topY = compact ? 407 : 346;
+    int right = 639-left, base = compact ? 449 : 418;
+    gpu_draw_rect(left,topY,right,base,CS_ART_LINE);
+    gpu_draw_rect(left+1,topY+1,right-1,base-1,CS_ART_PANEL);
+    float scale = compact ? 0.55f : 1.0f;
+    for (int i = 0; i < CS_JOINTS; ++i) {
+        float *p = &csBody[i].p[0];
+        float side = (p[0]-hip[0])*csHumanFz - (p[2]-hip[2])*csHumanFx;
+        float depth = (p[0]-hip[0])*csHumanFx + (p[2]-hip[2])*csHumanFz;
+        x[i] = 320+(int)(scale*cs_clampf(side*49.0f,-22.0f,21.0f));
+        y[i] = base-(compact ? 4 : 6)-(int)(scale*cs_clampf((p[1]-floorY)*36.0f+depth*9.0f,0.0f,60.0f));
+    }
+    uint ink = 0xddd5cbu;
+    for (int i = 0; i < CS_BONES; ++i) {
+        if ((i >= 2 && i < 4) || (i >= 5 && i < 7) || (i >= 10 && i < 14)) continue;
+        int a = csEnds[2*i], b = csEnds[2*i+1];
+        if (compact || i < 14) gpu_draw_line(x[a],y[a],x[b],y[b],ink);
+        else {
+            int wide = cs_absf((float)(x[a]-x[b])) > cs_absf((float)(y[a]-y[b]));
+            int dx = wide ? 0 : 2, dy = wide ? 2 : 0;
+            gpu_draw_line(x[a]-dx,y[a]-dy,x[b]-dx,y[b]-dy,ink);
+            gpu_draw_line(x[a]+dx,y[a]+dy,x[b]+dx,y[b]+dy,ink);
+        }
+    }
+    int head = x[CS_HEAD], top = y[CS_HEAD];
+    int r = compact ? 2 : 4;
+    gpu_draw_rect(head-r,top-r,head+r,top+r,ink);
+    gpu_draw_rect(head-r+1,top-r+1,head+r-1,top+r-1,CS_ART_PANEL);
+    for (int i = CS_HAND; i <= CS_HAND+1; ++i) {
+        int foot = CS_FOOT+i-CS_HAND;
+        gpu_draw_rect(x[foot]-3,y[foot],x[foot]+3,y[foot]+1,ink);
+        int held = i == CS_HAND ? csOffItem : csMainItem;
+        gpu_draw_rect(x[i]-2,y[i]-2,x[i]+2,y[i]+2,held ? CS_BELT_ICE : CS_HUD_GREY);
+    }
+}
+
+// Quiet play layout. Only opening the inventory expands the cards to the
+// full hit rectangles, with names, capacity and separate stacked targets.
+void cs_small_item(int id, int x, int y, int w, int hand) {
+    int mag = cs_mag_for(id);
+    int icon = id ? (mag ? mag+2 : id) : 6;
+    const unsigned char *p = &csSmallIcons[(icon-1)*2];
+    cs_hud_begin();
+    if (!id && csWeapon) cs_hud_add("BRACED");
+    else if (!id) cs_hud_add("EMPTY");
+    else if (id == CS_CASE) cs_hud_add("CASE");
+    else if (cs_is_gun(id) && !csInserted[id]) cs_hud_add(hand ? "OUT" : "-");
+    else {
+        if (mag && w > 40) cs_hud_add(mag == CS_PISTOL ? "G " : "M ");
+        cs_hud_add_number(cs_rounds(id));
+    }
+    int gap = hand ? 4 : w > 40 ? 2 : 1;
+    x += (w-p[1]-gap-cs_hud_width(&csHudLine[0]))/2;
+    gpu_draw_sprite_part(&csBeltImage,p[0],80,p[1],16,x,y+3,GPU_DRAW_NO_KEY);
+    cs_hud_text(&csHudLine[0],x+p[1]+gap,y+5);
+}
+
+CS_HOT void cs_small_belt() {
+    for (int k = 0; k < 2; ++k) {
+        int x = k ? 339 : 211;
+        cs_belt_card(x,428,90,22,5+k,CS_ART_LINE);
+        cs_small_item(k ? csMainItem : csOffItem,x+18,428,71,1);
+    }
+    for (int s = 1; s <= CS_BELT_SLOTS; ++s) {
+        int x = 129+(s-1)*77;
+        int id = cs_slot_item(s,0), second = id ? cs_slot_item(s,id) : 0;
+        uint border = CS_ART_LINE;
+        if (s == csHeldSlot) border = cs_slot_accepts(s,csSlotOff ? csOffItem : csMainItem) ? CS_HUD_YELLOW : CS_HUD_RED;
+        cs_belt_card(x,453,74,22,s-1,border);
+        if (second) {
+            cs_small_item(id,x+18,453,27,0);
+            cs_small_item(second,x+45,453,27,0);
+        } else if (id) cs_small_item(id,x+18,453,55,0);
+        else gpu_draw_rect(x+42,463,x+48,464,CS_HUD_GREY);
+    }
+    if (csHeldSlot) {
+        cs_hud_begin();
+        cs_hud_add("LMB LEFT   RMB RIGHT");
+        cs_hud_chip(312-cs_hud_width(&csHudLine[0])/2,382);
+    }
+}
+
+void cs_draw_belt() {
+    cs_belt_body(!csInvOpen);
+    if (!csInvOpen) { cs_small_belt(); return; }
+    int over = cs_belt_slot(csInvX,csInvY);
+    int hand = cs_belt_hand(csInvX,csInvY);
+    for (int off = 0; off <= 1; ++off) {
+        int x = CS_HAND_X+(1-off)*CS_HAND_STEP, cx = x+CS_HAND_W/2;
+        int id = off ? csOffItem : csMainItem;
+        uint colour = hand == off ? CS_HUD_YELLOW : off == csInvOff ? CS_BELT_ICE : CS_ART_LINE;
+        cs_belt_card(x,CS_HAND_Y,CS_HAND_W,CS_HAND_H,6-off,colour);
+        cs_belt_icon(id,cx,CS_HAND_Y+1);
+        cs_belt_caption(id,cx,CS_HAND_Y+27,!id && csWeapon);
+    }
+    for (int s = 1; s <= CS_BELT_SLOTS; ++s) {
+        int x = CS_SLOT_X+(s-1)*CS_SLOT_STEP, cx = x+CS_SLOT_W/2;
+        int id = cs_slot_item(s,0), second = id ? cs_slot_item(s,id) : 0;
+        int held = csInvOff ? csOffItem : csMainItem;
+        uint border = CS_ART_LINE;
+        if (s == over) border = cs_slot_accepts(s,held) ? CS_HUD_YELLOW : CS_HUD_RED;
+        cs_belt_card(x,CS_SLOT_Y,CS_SLOT_W,CS_SLOT_H,s-1,border);
+        if (second) {
+            int bottom = csInvY >= CS_SLOT_Y+CS_SLOT_H/2;
+            cs_belt_spare(id,x,CS_SLOT_Y+1,s == over && !bottom);
+            cs_belt_spare(second,x,CS_SLOT_Y+23,s == over && bottom);
+        } else if (id) {
+            cs_belt_icon(id,cx+8,CS_SLOT_Y+2);
+            cs_belt_caption(id,cx,CS_SLOT_Y+30,0);
+        } else {
+            gpu_draw_rect(cx-6,CS_SLOT_Y+22,cx+6,CS_SLOT_Y+23,CS_HUD_GREY);
+        }
+    }
+    cs_hud_begin();
+    if (csReload > 0.0f) cs_hud_add("RELOADING");
+    else {
+        cs_hud_add(csInvOff ? "LEFT HAND" : "RIGHT HAND");
+        cs_hud_add("    /    CLICK A HAND THEN A SLOT");
+    }
+    cs_hud_chip(312-cs_hud_width(&csHudLine[0])/2,320);
+    gpu_draw_sprite_part(&csBeltImage,113,40,13,18,csInvX,csInvY,CS_ART_KEY);
+}
+
+#endif

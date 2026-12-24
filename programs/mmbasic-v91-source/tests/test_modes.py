@@ -2,6 +2,9 @@
 from pathlib import Path
 import collections
 import struct
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "Compiler_For_NARM" / "tools"))
+import narm_image  # noqa: E402
 from PIL import Image, ImageDraw
 from unicorn import Uc, UC_ARCH_ARM, UC_MODE_THUMB, UC_HOOK_CODE
 from unicorn.arm_const import (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2,
@@ -31,19 +34,11 @@ def execute(scenario):
              'submit', 'exit', 'clear4', 'pixel4', 'rect4', 'line4', 'present4','file']
     handlers = {name: ctx+0x1000+i*8 for i, name in enumerate(names)}
     cpu = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
-    for addr, size in ((text,align(u32(0x20),4096)), (arena,0x800000),
+    for addr, size in ((arena,0x800000),
                        (ctx,0x2000), (stack,0x10000)):
         cpu.mem_map(addr,size)
-    cpu.mem_write(text, data[u32(0x1c):u32(0x1c)+u32(0x20)])
-    ro_size = u32(0x2c)
-    if ro_size: cpu.mem_write(arena,data[u32(0x28):u32(0x28)+ro_size])
-    if u32(0x38): cpu.mem_write(arena+align(ro_size,u32(0x3c)),data[u32(0x34):u32(0x34)+u32(0x38)])
     def write32(addr, val): cpu.mem_write(addr,struct.pack('<I',val))
-    for i in range(u32(0x54)):
-        patch,target,kind,_ = struct.unpack_from('<IIHH',data,u32(0x50)+12*i)
-        if kind:
-            value = arena+target if kind == 1 else (text+target)|(kind==3) if kind in (2,3) else ctx
-            write32(arena+patch,value)
+    loaded = narm_image.load_unicorn(cpu, data, text=text, data=arena)
     api, mouse, key, video = ctx+0x100,ctx+0x200,ctx+0x300,ctx+0x400
     for addr,val in ((ctx+8,api), (api+16,handlers['invoke']|1),
         (api+24,handlers['exit']|1), (api+28,handlers['get']|1),
@@ -177,7 +172,7 @@ def execute(scenario):
         uc.reg_write(UC_ARM_REG_PC,uc.reg_read(UC_ARM_REG_LR))
 
     cpu.hook_add(UC_HOOK_CODE,hook,begin=handlers['stop'],end=handlers['file'])
-    cpu.emu_start((text+u32(0x18))|1,handlers['stop'],count=100_000_000)
+    cpu.emu_start(loaded.entry,handlers['stop'],count=100_000_000)
     assert cpu.reg_read(UC_ARM_REG_PC) == handlers['stop'], ('timeout',scenario,frames,modal,ticks)
     assert cpu.reg_read(UC_ARM_REG_R0) == 0, ('result',scenario,cpu.reg_read(UC_ARM_REG_R0))
     if scenario == 1:

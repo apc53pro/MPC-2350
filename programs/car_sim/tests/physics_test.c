@@ -753,7 +753,8 @@ static void menu_checks(void) {
     // AUDIO: three volumes in percent, steps of 5.
     int a = CS_TAB_AUDIO;
     check("menu: audio rows", cs_tab_rows(a), 3, 3, "");
-    check("menu: five tabs", CS_TABS, 5, 5, "");
+    check("menu: five settings tabs", CS_TABS, 5, 5, "");
+    check("menu: maps have no settings rows", cs_tab_rows(CS_TAB_MAPS), 0, 0, "");
     int master = find_row(a, "MASTER %");
     cs_row_set(a, master, 0, 0, 57.0f);
     check("menu: master 57 snaps to 55", csVolMaster, 0.55 - 1e-6, 0.55 + 1e-6, "");
@@ -766,11 +767,11 @@ static void menu_checks(void) {
     check("menu: audio defaults master 80", csVolMaster, 0.8 - 1e-6, 0.8 + 1e-6, "");
     check("menu: audio defaults engine 100", csVolEngine, 1.0, 1.0, "");
     check("menu: audio defaults effects 100", csVolEffects, 1.0, 1.0, "");
-    // CONTROLS: 18 bindings and the stick's sensitivity.
+    // CONTROLS: bindings and the stick's sensitivity.
     int c = CS_TAB_CONTROLS;
     int sens = find_row(c, "STICK SENSITIVITY %");
-    check("menu: controls rows", cs_tab_rows(c), 19, 19, "");
-    check("menu: controls' last row ends above the buttons", cs_row_y(c, 18) + CS_ROW_H - 1, 0, 441, "px");
+    check("menu: controls rows", cs_tab_rows(c), CS_ACTIONS+1, CS_ACTIONS+1, "");
+    check("menu: controls' last row ends above the buttons", cs_row_y(c, sens) + CS_ROW_H - 1, 0, 441, "px");
     check("menu: vehicles' last row too", cs_row_y(v, cs_tab_rows(v) - 1) + CS_ROW_H - 1, 0, 441, "px");
     check("menu: row 0 is a binding", cs_row_kind(c, 0), CS_ROW_BIND, CS_ROW_BIND, "");
     check("menu: row 17 too", cs_row_kind(c, 17), CS_ROW_BIND, CS_ROW_BIND, "");

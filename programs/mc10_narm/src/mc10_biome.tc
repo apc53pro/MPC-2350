@@ -228,17 +228,20 @@ int mc_biome_voronoi(int n,int x,int z,int dx,int dz,int a,int b,int c,int d)
     if(mc_fp_lt(distances[2],distances[0])&&mc_fp_lt(distances[2],distances[1])&&mc_fp_lt(distances[2],distances[3]))return c;
     return d;
 }
-__prefer_sram int mc_biome_evaluate(int n,int x,int z,int width,int height)
+/* The part of the parent's cells a layer needs. */
+int mc_biome_from_x,mc_biome_from_z,mc_biome_from_width,mc_biome_from_height;
+void mc_biome_source_area(int kind,int x,int z,int width,int height)
 {
-    int result=mc_biome_allocate(width*height);int keep=mc_biome_work_used;
-    int kind=mc_biome_layers[n].kind;int parent=mc_biome_layers[n].parent;
-    int source=0;int auxiliary=0;int sx=x;int sz=z;int sw=width;int sh=height;
-    int px;int pz;int i;int j;int index;int value;int a;int b;int c;int d;int e;
-    int north;int south;int west;int east;int choice;int amount;int count;
-    int lower;int right;int middle;int u;int v;int step;struct MCU64 state;
-    int allowed[6]={2,4,3,6,1,5};
-    int *memo;int *out;
-    if(mc_biome_error)return result;
+    if(kind==1 || kind==3 || kind==12){x=x>>1;z=z>>1;width=(width>>1)+3;height=(height>>1)+3;}
+    else if(kind==17){x=(x-2)>>2;z=(z-2)>>2;width=(width>>2)+3;height=(height>>2)+3;}
+    else if(kind==2 || kind==4 || kind==5 || kind==7 || kind==8 || kind==15)
+    {x=x-1;z=z-1;width=width+2;height=height+2;}
+    mc_biome_from_x=x;mc_biome_from_z=z;mc_biome_from_width=width;mc_biome_from_height=height;
+}
+/* 1: the cells were computed before and are copied to result. */
+int mc_biome_recall(int n,int x,int z,int width,int height,int result)
+{
+    int i,j,u,amount;int *memo;int *out;
     for(i=0;i<mc_biome_memo_count;i=i+1)
         if(mc_biome_memo_node[i]==n&&x>=mc_biome_memo_x[i]&&z>=mc_biome_memo_z[i]&&
            x+width<=mc_biome_memo_x[i]+mc_biome_memo_w[i]&&z+height<=mc_biome_memo_z[i]+mc_biome_memo_h[i])
@@ -250,15 +253,32 @@ __prefer_sram int mc_biome_evaluate(int n,int x,int z,int width,int height)
                 for(u=0;u<width;u=u+1)out[u]=memo[u];
                 out=out+width;memo=memo+amount;
             }
-            return result;
+            return 1;
         }
-    if(kind==1 || kind==3 || kind==12){sx=x>>1;sz=z>>1;sw=(width>>1)+3;sh=(height>>1)+3;}
-    else if(kind==17){sx=(x-2)>>2;sz=(z-2)>>2;sw=(width>>2)+3;sh=(height>>2)+3;}
-    else if(kind==2 || kind==4 || kind==5 || kind==7 || kind==8 || kind==15)
-    {sx=x-1;sz=z-1;sw=width+2;sh=height+2;}
-    if(parent>=0)source=mc_biome_evaluate(parent,sx,sz,sw,sh);
-    if(kind==13 || kind==14 || kind==16)auxiliary=mc_biome_evaluate(mc_biome_layers[n].auxiliary,x,z,width,height);
-    if(mc_biome_error)return result;
+    return 0;
+}
+void mc_biome_remember(int n,int x,int z,int width,int height,int result)
+{
+    int i,j;int *memo;int *out;
+    if(mc_biome_memo_count<MC_BIOME_MEMO_ENTRIES&&mc_biome_memo_used+width*height<=MC_BIOME_MEMO_INTS)
+    {
+        i=mc_biome_memo_count;mc_biome_memo_count=i+1;
+        mc_biome_memo_node[i]=n;mc_biome_memo_x[i]=x;mc_biome_memo_z[i]=z;
+        mc_biome_memo_w[i]=width;mc_biome_memo_h[i]=height;mc_biome_memo_at[i]=mc_biome_memo_used;
+        memo=&mc_biome_memo[mc_biome_memo_used];out=&mc_biome_work[result];
+        for(j=0;j<width*height;j=j+1)memo[j]=out[j];
+        mc_biome_memo_used=mc_biome_memo_used+width*height;
+    }
+}
+/* The cells of one layer, from its parents' cells at source and auxiliary. */
+__prefer_sram void mc_biome_cells(int n,int x,int z,int width,int height,int result,int source,int auxiliary)
+{
+    int kind=mc_biome_layers[n].kind;int sx;int sz;int sw;
+    int px;int pz;int i;int j;int index;int value;int a;int b;int c;int d;int e;
+    int north;int south;int west;int east;int choice;int amount;int count;
+    int lower;int right;int middle;int u;int v;int step;struct MCU64 state;
+    int allowed[6]={2,4,3,6,1,5};
+    mc_biome_source_area(kind,x,z,width,height);sx=mc_biome_from_x;sz=mc_biome_from_z;sw=mc_biome_from_width;
     for(j=0;j<height;j=j+1)for(i=0;i<width;i=i+1)
     {
         index=result+i+j*width;
@@ -351,18 +371,28 @@ __prefer_sram int mc_biome_evaluate(int n,int x,int z,int width,int height)
         if((mc_biome_work_cells&63)==0)
         {
             mc_biome_yields=mc_biome_yields+1;
-            if(!mc_biome_yield()){mc_biome_error=4;return result;}
+            if(!mc_biome_yield()){mc_biome_error=4;return;}
         }
     }
-    if(mc_biome_memo_count<MC_BIOME_MEMO_ENTRIES&&mc_biome_memo_used+width*height<=MC_BIOME_MEMO_INTS)
+}
+/* Recurses about 20 layers deep: the loops are in functions of their own so
+ * that only this small frame repeats on the stack. */
+__prefer_sram int mc_biome_evaluate(int n,int x,int z,int width,int height)
+{
+    int result=mc_biome_allocate(width*height);int keep=mc_biome_work_used;
+    int kind=mc_biome_layers[n].kind;int source=0;int auxiliary=0;
+    if(mc_biome_error)return result;
+    if(mc_biome_recall(n,x,z,width,height,result))return result;
+    if(mc_biome_layers[n].parent>=0)
     {
-        i=mc_biome_memo_count;mc_biome_memo_count=i+1;
-        mc_biome_memo_node[i]=n;mc_biome_memo_x[i]=x;mc_biome_memo_z[i]=z;
-        mc_biome_memo_w[i]=width;mc_biome_memo_h[i]=height;mc_biome_memo_at[i]=mc_biome_memo_used;
-        memo=&mc_biome_memo[mc_biome_memo_used];out=&mc_biome_work[result];
-        for(j=0;j<width*height;j=j+1)memo[j]=out[j];
-        mc_biome_memo_used=mc_biome_memo_used+width*height;
+        mc_biome_source_area(kind,x,z,width,height);
+        source=mc_biome_evaluate(mc_biome_layers[n].parent,mc_biome_from_x,mc_biome_from_z,mc_biome_from_width,mc_biome_from_height);
     }
+    if(kind==13 || kind==14 || kind==16)auxiliary=mc_biome_evaluate(mc_biome_layers[n].auxiliary,x,z,width,height);
+    if(mc_biome_error)return result;
+    mc_biome_cells(n,x,z,width,height,result,source,auxiliary);
+    if(mc_biome_error)return result;
+    mc_biome_remember(n,x,z,width,height,result);
     mc_biome_work_used=keep;return result;
 }
 int mc_biome_region(int output,int x,int z,int width,int height,int *destination,

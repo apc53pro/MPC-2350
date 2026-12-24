@@ -15,10 +15,10 @@ int main(int argc, char **argv) {
     uint32_t f[3], last = 0; unsigned passes = 0, presents = 0;
     std::vector<uint8_t> bytes;
     while (input.read(reinterpret_cast<char *>(f), sizeof f)) {
-      if (f[0] == 3) {
+      if (f[0] == 3 || f[0] == 0x10B) {
         bytes.resize(f[2]);
         if (!input.read(reinterpret_cast<char *>(bytes.data()), f[2])) return 4;
-        if (!gpu.write_heap(f[1], bytes.data(), f[2])) { std::cerr << "heap " << gpu.error() << "\n"; return 5; }
+        if (!gpu.write_heap(f[1], bytes.data(), f[2], f[0] == 0x10B)) { std::cerr << "heap " << gpu.error() << "\n"; return 5; }
       } else if (f[0] == 4) {
         if (!gpu.submit_pass(f[1])) { std::cerr << "pass " << gpu.error() << "\n"; return 6; }
         ++passes;

@@ -4,11 +4,14 @@ pull away in 1st; X and R with E held must not disturb either car's engine.
 
   python programs/car_sim/tests/check_controls.py
 """
-from play_car_sim import MIDDLE, ROOT, Player, build
+from play_car_sim import MIDDLE, RIGHT, ROOT, Player, build
 
 
 def rebound(p):
+    yield from p.wait(3)
+    yield from p.tap("E")
     yield from p.wait(30)
+    assert p.probe(19) == 0
     p.key("F")                              # the stick's key: the mouse moves it
     yield
     p.motion = [0, -60, 0]
@@ -31,6 +34,7 @@ def rebound(p):
 
 
 def key_and_cars(p):
+    yield from p.tap("E")
     yield from p.wait(10)
     assert (p.probe(2), p.probe(4), p.probe(13)) == (1, 1, 0)
     p.key("E")                              # running: the ignition goes off
@@ -64,6 +68,7 @@ def key_and_cars(p):
 
 
 def key_while_away(p):
+    yield from p.tap("E")
     yield from p.wait(10)
     assert (p.probe(2), p.probe(4)) == (1, 1)
     p.lose_focus(sleeps=5)
@@ -79,13 +84,14 @@ def key_while_away(p):
 
 def row_at(row):
     """The middle of a CONTROLS row's box."""
-    return 400, 46 + row * 18 + 8
+    return 400, 44 + row * 15 + 7
 
 
 THROTTLE, LOCK30, CONTROLS_TAB = 0, 17, (16 + 4 * 102 + 50, 20)
 
 
 def menu_bindings(p):
+    yield from p.tap("E")
     yield from p.wait(5)
     yield from p.tap("ESC")
     yield from p.wait(10)

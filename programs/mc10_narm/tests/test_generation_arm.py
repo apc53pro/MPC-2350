@@ -6,6 +6,8 @@ Run the two Java-oracle host tests first, to produce their validated fixtures.
 from pathlib import Path
 import argparse,ctypes as C,json,os,struct,subprocess,sys
 from test_biome import GAME
+sys.path.insert(0,str(Path(__file__).resolve().parents[4]/'Compiler_For_NARM'/'tools'))
+import narm_image
 from test_generation_noise import Pair,pair
 sys.path.insert(0,'C:/Users/enzob/Documents/Codex/2026-10-13/co/work/arm_tools')
 sys.path.insert(0,str(GAME/'tests'))
@@ -14,27 +16,20 @@ def execute(path,math_bytes,ravine_bytes,cave_bytes):
  from unicorn.arm_const import UC_ARM_REG_R0,UC_ARM_REG_R9,UC_ARM_REG_R10,UC_ARM_REG_SP,UC_ARM_REG_LR,UC_ARM_REG_PC,UC_ARM_REG_FPEXC
  image=path.read_bytes();u32=lambda o:struct.unpack_from('<I',image,o)[0];align=lambda n,a:(n+a-1)&~(a-1)
  text,arena,ctx,stack,stop=0x100000,0x2000000,0x3000000,0x4000000,0x3001000
- uc=Uc(UC_ARCH_ARM,UC_MODE_THUMB);uc.mem_map(text,align(max(u32(0x20),4096),4096))
+ uc=Uc(UC_ARCH_ARM,UC_MODE_THUMB)
  uc.mem_map(arena,0x800000);uc.mem_map(ctx,0x2000);uc.mem_map(stack,0x10000)
- uc.mem_write(text,image[u32(0x1c):u32(0x1c)+u32(0x20)]);size=u32(0x2c);data=align(size,u32(0x3c))
- if size:uc.mem_write(arena,image[u32(0x28):u32(0x28)+size])
- if u32(0x38):uc.mem_write(arena+data,image[u32(0x34):u32(0x34)+u32(0x38)])
- for i in range(u32(0x54)):
-  patch,target,kind,_=struct.unpack_from('<IIHH',image,u32(0x50)+12*i)
-  if not kind:continue
-  value=arena+target if kind==1 else (text+target)|(kind==3) if kind in(2,3) else ctx
-  uc.mem_write(arena+patch,struct.pack('<I',value))
+ loaded=narm_image.load_unicorn(uc,image,text=text,data=arena);data_section=loaded.image.section(narm_image.DATA)
  uc.mem_write(stop,b'\x70\x47');uc.mem_write(stack,b'\x5a'*64)
  uc.reg_write(UC_ARM_REG_R9,arena);uc.reg_write(UC_ARM_REG_R10,ctx);uc.reg_write(UC_ARM_REG_SP,stack+32752)
  uc.reg_write(UC_ARM_REG_LR,stop|1);uc.reg_write(UC_ARM_REG_FPEXC,1<<30)
  uc.hook_add(UC_HOOK_CODE,lambda u,a,s,d:u.emu_stop(),begin=stop,end=stop)
- uc.emu_start((text+u32(0x18))|1,stop,count=100000)
+ uc.emu_start(loaded.entry,stop,count=100000)
  packet=uc.reg_read(UC_ARM_REG_R0);table,expected,cave_expected=struct.unpack('<III',bytes(uc.mem_read(packet,12)))
  uc.mem_write(table,math_bytes);uc.mem_write(expected,ravine_bytes);uc.mem_write(cave_expected,cave_bytes)
  uc.reg_write(UC_ARM_REG_SP,stack+32752);uc.reg_write(UC_ARM_REG_LR,stop|1)
- uc.emu_start((text+u32(0x18))|1,stop,count=1500000000)
+ uc.emu_start(loaded.entry,stop,count=1500000000)
  if uc.reg_read(UC_ARM_REG_PC)!=stop:
-  trace=data+image.find(struct.pack('<I',0xface0129),u32(0x34),u32(0x34)+u32(0x38))-u32(0x34)
+  trace=data_section.contents.find(struct.pack('<I',0xface0129))
   progress=struct.unpack('<I',bytes(uc.mem_read(arena+trace,4)))[0]
   raise AssertionError(('Thumb probe exhausted1.5B instruction budget',progress,hex(uc.reg_read(UC_ARM_REG_PC))))
  assert bytes(uc.mem_read(stack,64))==b'\x5a'*64,'32KiB stack guard damaged'

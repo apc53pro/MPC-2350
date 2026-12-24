@@ -16,12 +16,12 @@ typedef unsigned int uint;
 int main(void) __asm__("demo9_timing_main");
 
 // The demo's globals total about 561 KB; the RP2350 has 520 KB of SRAM. In the
-// NARM build every global lives in PSRAM. Here only the SDK's 256 KB record
-// staging array does (GD_MAX_RECORDS 800 x 80 words). It is written and then
+// NARM build every global lives in PSRAM. Here only the SDK's 123 KB record
+// staging array does (what fits one GPU bank). It is written and then
 // uploaded sequentially, the access pattern PSRAM handles best. Everything
 // else stays in SRAM. GCC applies this section to the SDK's own definition;
 // a size mismatch with that definition is a compile error.
-extern uint gdRecords[800u * 80u] __attribute__((section(".psram")));
+extern uint gdRecords[31432u] __attribute__((section(".psram")));
 
 // demo_3d_engine9_timing.tc and everything it includes, inlined verbatim by
 // programs/build_demo9_native.ps1 (Arduino does not copy .tc/.tch files).

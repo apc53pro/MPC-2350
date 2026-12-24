@@ -10,7 +10,8 @@ from PIL import Image
 
 from play_car_sim import RIGHT, ROOT, Player, build, pictures
 
-ART, ART_END = 0x2F0000 + 160 * 1024, 0x2F0000 + 160 * 1024 + 256 * 256 * 2
+ART = 0x2F0000 + 160 * 1024
+ART_END = ART + (256 * 256 + 128 * 128) * 2
 shots = {}
 
 
@@ -34,7 +35,7 @@ def art_uploads(p):
     """Art bytes uploaded in each presented frame."""
     out, current = [], 0
     for command, payload in p.commands:
-        if command == 3:
+        if command in (3, 0x10B):
             dest = int.from_bytes(payload[:4], "little")
             if ART <= dest < ART_END:
                 current += len(payload) - 4
@@ -45,6 +46,10 @@ def art_uploads(p):
 
 
 def states(p):
+    yield from p.wait(4)
+    snap(p, "on_foot")
+    yield from p.tap("E")
+    assert p.probe(19) == 0
     yield from p.wait(20)
     snap(p, "running_neutral", ignition=1, firing=1)
     yield from p.tap("E")
@@ -77,8 +82,17 @@ def states(p):
     snap(p, "help")
     yield from p.tap("F1")
     yield from p.tap("F3")
+    serial = len(p.commands)
     yield from p.wait(3)
+    assert sum(cmd == 6 for cmd, _ in p.commands[serial:]) == 3
     snap(p, "profiler")
+    p.key("SHIFT")
+    yield from p.tap("F3")
+    p.key("SHIFT", False)
+    live = len(p.commands)
+    yield from p.wait(3)
+    assert not any(cmd == 6 for cmd, _ in p.commands[live:])
+    snap(p, "live_profiler")
     yield from p.tap("F3")
     for _ in range(2):
         yield from p.tap("C")
@@ -114,7 +128,7 @@ def main():
     uploads = art_uploads(p)
     big = [i for i, n in enumerate(uploads) if n]
     focus = shots["after_focus"]
-    assert big and big[0] == 0 and uploads[0] >= 256 * 252 * 2, uploads[:3]
+    assert big and big[0] == 0 and uploads[0] == ART_END - ART, uploads[:3]
     assert len(big) == 2 and shots["bonnet_fwd_lock"] <= big[1] <= focus, (big, focus)
     print(f"art: {uploads[0]} bytes in the first frame, again only after the focus loss (frame {big[1]})")
     print(f"PASS: HUD pictures in {args.png}")

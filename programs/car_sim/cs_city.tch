@@ -1,0 +1,229 @@
+#ifndef CS_CITY_TCH
+#define CS_CITY_TCH
+
+// The valley floor has six blocks across, with seven through streets
+// in each direction. Each block owns a contiguous run of collision boxes.
+#define CS_BLOCKS 36
+#define CS_STREET 52.0f
+#define CS_OFFICE 1
+#define CS_SHOP 2
+#define CS_FLATS 3
+#define CS_PARK 4
+#define CS_BANK 5
+#define CS_GARAGE 6
+#define CS_HOTEL 7
+#define CS_WAREHOUSE 8
+#define CS_PIER 9
+#define CS_TRUNK 10
+#define CS_SIGNAL 11
+#define CS_LAMP 12
+#define CS_TRIM 13
+#define CS_TILL 14
+#define CS_FREIGHT 15
+
+// South to north, west to east. The west side has freight yards, the
+// centre a bank facing the market street, the east side a motor district.
+int csDistrict[CS_BLOCKS] = {
+    8, 6, 3, 7, 2, 8,
+    8, 3, 4, 1, 6, 8,
+    6, 7, 1, 2, 3, 2,
+    8, 3, 5, 4, 1, 3,
+    3, 4, 7, 1, 2, 6,
+    8, 2, 3, 6, 3, 8
+};
+
+float csCityTeleport[36] = {
+      5.4f, -20.0f,  0,  1,   // 1 Market Street, parked by the shops
+    -26.0f,   0.0f,  0,  1,   // 2 bank entrance
+     26.0f,   0.0f,  0,  1,   // 3 Exchange Square
+    -52.0f,  42.0f,  0,  1,   // 4 hotel row
+     80.6f,-104.0f,  0,  1,   // 5 south motor works
+   -156.0f,-100.0f,  0,  1,   // 6 freight yards
+    104.0f,  52.0f, -1,  0,   // 7 financial district
+    -52.0f, 156.0f,  1,  0,   // 8 north road
+      0.0f,-156.0f,  0,  1    // 9 full length of Central Avenue
+};
+
+int csCityFirst[CS_BLOCKS+1];
+int csCityKind[CS_MAX_WALLS];
+int csCityNear[CS_MAX_WALLS];
+int csCityOverflow;
+
+float cs_block_centre(int i) { return CS_STREET*((float)i-2.5f); }
+
+void cs_solid(int kind, float x, float z, float rx, float rz, float low, float high, uint paint) {
+    int w = csWallCount;
+    if (w >= CS_MAX_WALLS) { ++csCityOverflow; return; }
+    cs_wall_add(x,z,rx,(high-low)*0.5f,rz,0.0f,paint);
+    csWallCentre[3*w+1] = (high+low)*0.5f;
+    csCityKind[w] = kind;
+}
+
+#include "cs_building.tch"
+
+void cs_tree(float x, float z, int seed) {
+    cs_solid(CS_TRUNK,x,z,0.21f,0.21f,0,3.4f,seed&1 ? 0x528660u : 0x497f88u);
+}
+
+void cs_city_block(int b, float x, float z) {
+    int type = csDistrict[b];
+    int seed = (b*17+5)%13;
+    int open=csOccupied[b];
+    csBuilding[b].kind=0;
+    if (type == CS_BANK) {
+        cs_building(b,open,x,z,14,12,28,0xaac9dbu);
+    } else if (type == CS_GARAGE) {
+        // The workshop occupies the east wing beside the through lanes.
+        cs_solid(type,x-(open ? 5 : 0),z,open ? 10 : 15,14,4.8f,8,0x677589u);
+        cs_solid(CS_PIER,x-10,z,5,14,0,4.8f,0x777470u);
+        if (open) cs_building(b,1,x+10,z,5,14,8,0x777470u);
+        else cs_solid(CS_PIER,x+10,z,5,14,0,4.8f,0x777470u);
+        cs_solid(CS_PIER,x,z,0.42f,9,0,4.8f,0x448acbu);
+    } else if (type == CS_PARK) {
+        // Open paths cross at a stepped stone and copper monument.
+        cs_solid(CS_TRIM,x,z,3.6f,3.6f,0,0.52f,0xa7b5bfu);
+        cs_solid(CS_TRIM,x,z,1.9f,1.9f,0.52f,1.3f,0x798893u);
+        cs_solid(CS_TRIM,x,z,0.6f,0.6f,1.3f,7.8f,0x609359u);
+        cs_solid(CS_TRIM,x,z,1.0f,1.0f,7.8f,9,0x4eabebu);
+        for (int j = -1; j <= 1; j += 2)
+            for (int i = -1; i <= 1; i += 2) {
+                cs_tree(x+10*i,z+10*j,b+i+j);
+                cs_tree(x+5*i,z+14*j,b+i);
+                cs_solid(CS_TILL,x+9*i,z+4*j,1.6f,0.42f,0,0.56f,0x45637du);
+            }
+    } else if (type == CS_WAREHOUSE) {
+        cs_building(b,open,x,z+4,15,11,8+seed%5,0x8899a5u);
+        for (int j = 0; j < 3; ++j)
+            cs_solid(CS_FREIGHT,x+(j==2 ? 7 : -10+5*j),z-12,1.6f,3.4f,0,j == 1 ? 5.4f : 2.7f,
+                     j == 1 ? 0x756032u : j == 0 ? 0x345eacu : 0x3c9bd4u);
+    } else if (type == CS_OFFICE || type == CS_HOTEL) {
+        float height = type == CS_HOTEL ? 22+seed : 39+2*seed;
+        cs_building(b,open,x,z,14.5f,14.5f,height,type == CS_HOTEL ? 0x7992bdu : 0x897455u);
+        if (open) height=csBuilding[b].top;
+        cs_solid(CS_TRIM,x,z,10,10,height,height+3,0x8e8b84u);
+        cs_solid(CS_TRIM,x+4,z,2,4,height+3,height+5,0x756d63u);
+        cs_tree(x-16.8f,z+7,b);
+    } else {
+        // Split lots leave a 5 m alley, alternating direction by block.
+        for (int k = -1; k <= 1; k += 2) {
+            float w = 8.75f*k;
+            int along = type == CS_SHOP || (b&1);
+            float h = (type == CS_SHOP ? 7 : 14) + ((seed+k*3+9)%8);
+            uint tint = k == 1 ? 0x9cadccu : seed&1 ? 0x5a708eu : 0x6e779eu;
+            cs_building(b,open==k,x+(along ? w : 0),z+(along ? 0 : w),along ? 6.25f : 15,
+                        along ? 15 : 6.25f,h,tint);
+        }
+        cs_tree(x-17,z+8,seed);
+    }
+    // Street furniture is kept outside both the traffic lanes and alleys.
+    cs_solid(CS_SIGNAL,x-18,z-18,0.16f,0.16f,0,4.6f,0x464442u);
+    cs_solid(CS_LAMP,x+17.6f,z+15,0.13f,0.13f,0,5.7f,0x484946u);
+}
+
+// Index roadside trees by pass and distance, outside the block grid.
+#define CS_GROVES 24
+#define CS_GROVE_STEP 64
+#define CS_GROVE_START 192
+#define CS_PINE 26
+
+void cs_roadsides() {
+    float normal[3];
+    for (int road=0; road<4; ++road) {
+        for (int k=0; k<CS_GROVES; ++k) {
+            for (int i=0; i<3; ++i) {
+                int seed=k*3+i;
+                float along=CS_GROVE_START+CS_GROVE_STEP*k+8+44*cs_valley_hash(seed,road+3);
+                if (road&1) along=-along;
+                float across=11+cs_valley_hash(seed+71,road+5)*(i==0 ? 12 : 48);
+                if ((k+road+i*2)%5<2) across=-across;
+                float x=road<2 ? across : along, z=road<2 ? along : across;
+                float ground=cs_ground(x,z,normal), height=5+6*cs_valley_hash(seed+17,road);
+                cs_solid(CS_PINE,x,z,0.24f,0.24f,ground-0.22f,ground+height*0.7f,
+                         (k+i)&1 ? 0x385438u : 0x405d4au);
+            }
+        }
+    }
+}
+
+int cs_grove_first(int road, float distance) {
+    int k=(int)cs_clampf((distance-CS_GROVE_START)/CS_GROVE_STEP,0,CS_GROVES);
+    return csCityFirst[CS_BLOCKS]+(road*CS_GROVES+k)*3;
+}
+
+void cs_city_build() {
+    csWallCount = 0;
+    csCityOverflow = 0;
+    csDoorActive=0;
+    csOpaqueCount=0;
+    csTerrainTop=690;
+    for (int b = 0; b < CS_BLOCKS; ++b) {
+        csCityFirst[b] = csWallCount;
+        cs_city_block(b,cs_block_centre(b%6),cs_block_centre(b/6));
+    }
+    csCityFirst[CS_BLOCKS] = csWallCount;
+    cs_roadsides();
+}
+
+// Reuse the block layout as a spatial index. No 240 Hz scan of downtown.
+// Scratch IDs are consumed before the next query. No persistent pointers.
+int cs_city_query(float x, float z, float rx, float rz, float low, float high) {
+    int n = 0;
+    if (cs_absf(x)+rx>=CS_GROVE_START || cs_absf(z)+rz>=CS_GROVE_START) {
+        for (int road=0; road<4; ++road) {
+            if ((road<2 ? cs_absf(x)-rx : cs_absf(z)-rz)>60) continue;
+            float mid=(road<2 ? z : x)*(road&1 ? -1 : 1);
+            float radius=(road<2 ? rz : rx)+0.25f;
+            if (mid+radius<CS_GROVE_START) continue;
+            int start=cs_grove_first(road,mid-radius);
+            int end=cs_grove_first(road,mid+radius+CS_GROVE_STEP);
+            for (int w=start; w<end && w<csWallCount; ++w) csCityNear[n++]=w;
+        }
+    }
+    if (cs_absf(x)>149+rx || cs_absf(z)>149+rz || low>72) return n;
+    int x0 = (int)cs_clampf((x-rx+156)/CS_STREET,0,5);
+    int x1 = (int)cs_clampf((x+rx+156)/CS_STREET,0,5);
+    int z0 = (int)cs_clampf((z-rz+156)/CS_STREET,0,5);
+    int z1 = (int)cs_clampf((z+rz+156)/CS_STREET,0,5);
+    for (int j = z0; j <= z1; ++j) {
+        if (cs_absf(z-cs_block_centre(j)) > 19+rz) continue;
+        for (int i = x0; i <= x1; ++i) {
+            if (cs_absf(x-cs_block_centre(i)) > 19+rx) continue;
+            int b = j*6+i;
+            struct CsBuilding *a=&csBuilding[b];
+            for (int w=csCityFirst[b]; w<csCityFirst[b+1]; ++w) {
+                if (a->kind && w==a->first) {
+                    if (low<=a->top && cs_absf(x-a->x)<=rx+a->rx+0.0001f && cs_absf(z-a->z)<=rz+a->rz+CS_LEAF) {
+                        for (int h=w; h<=a->door && h<a->end; ++h) csCityNear[n++]=h;
+                        if (cs_absf(z-a->z)<=rz+a->rz+0.0001f) {
+                            int k0=(int)cs_clampf((low-0.25f)/CS_RISE,0,a->levels-1);
+                            int k1=(int)cs_clampf((high+0.25f)/CS_RISE+1,1,a->levels);
+                            // Do not visit all four rows of windows for a
+                            // person walking through the middle of a room.
+                            for (int k=k0; k<k1; ++k) {
+                                for (int face=0; face<4; ++face) {
+                                    float delta=face<2 ? z-a->z : x-a->x;
+                                    float extent=face<2 ? a->rz : a->rx;
+                                    float reach=face<2 ? rz : rx;
+                                    if (cs_absf(delta-(face&1 ? extent : -extent))>reach+0.4001f) continue;
+                                    int f=k*5+face;
+                                    for (int h=a->face[f]; h<a->face[f+1]; ++h)
+                                        if (csCityKind[h]!=CS_BROKEN) csCityNear[n++]=h;
+                                }
+                                for (int h=a->face[k*5+4]; h<a->floorStart[k+1]; ++h)
+                                    csCityNear[n++]=h;
+                            }
+                        }
+                    }
+                    w=a->end-1;
+                } else csCityNear[n++]=w;
+            }
+        }
+    }
+    return n;
+}
+
+int cs_city_near(float x, float z, float range) {
+    return cs_city_query(x,z,range,range,0,range+2);
+}
+
+#endif

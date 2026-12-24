@@ -28,6 +28,7 @@
 // cache and the terrain are in on-chip SRAM, and every unused slot wastes it.
 // physics_test fails when a feature does not fit.
 #define CS_MAX_TVERTS 900
+#define CS_MAX_PATCH_VERTS 448    // the renderer caches one patch at a time
 #define CS_MAX_TTRIS 1800
 #define CS_LODS 3
 
@@ -63,11 +64,57 @@ float csTerrainTop;                       // highest point of any patch
 
 float csGrid[CS_MAX_GRID];
 int csGridUsed;
+#ifdef GD_DYNAMIC_STAGING
+// The two maps never use each other's terrain. Overlay only CPU scratch
+// storage. VRAM, assets and pending GPU work remain independent.
+#define CS_CITY_WORDS 12288u
+#define CS_CITY_REFS 11008u
+struct CsTestGrounds {
+    uint records[GD_HOT_RECORD_WORDS];
+    uint lists[GD_HOT_REFS];
+    unsigned short tiles[GD_HOT_REFS];
+    float vertices[CS_MAX_TVERTS * 3];
+    unsigned short indices[CS_MAX_TTRIS * 3];
+    float planes[CS_MAX_TTRIS * 4];
+    uint colours[CS_MAX_TTRIS];
+};
+struct CsCityFrame {
+    uint records[CS_CITY_WORDS];
+    uint lists[CS_CITY_REFS];
+    unsigned short tiles[CS_CITY_REFS];
+};
+union CsMapMemory {
+    struct CsTestGrounds test;
+    struct CsCityFrame city;
+};
+CS_HOT union CsMapMemory csMapMemory;
+#define csTV csMapMemory.test.vertices
+#define csTTri csMapMemory.test.indices
+#define csTPlane csMapMemory.test.planes
+#define csTColour csMapMemory.test.colours
+
+void cs_bind_staging(int city) {
+    if (city) {
+        gdRecordsHot=csMapMemory.city.records;
+        gdListsHot=csMapMemory.city.lists;
+        gdRefTileHot=csMapMemory.city.tiles;
+        gdHotWords=CS_CITY_WORDS;
+        gdHotRefs=CS_CITY_REFS;
+    } else {
+        gdRecordsHot=csMapMemory.test.records;
+        gdListsHot=csMapMemory.test.lists;
+        gdRefTileHot=csMapMemory.test.tiles;
+        gdHotWords=GD_HOT_RECORD_WORDS;
+        gdHotRefs=GD_HOT_REFS;
+    }
+}
+#else
 CS_HOT float csTV[CS_MAX_TVERTS * 3];            // world vertices (x, height, z)
-int csTVUsed;
 CS_HOT unsigned short csTTri[CS_MAX_TTRIS * 3];  // drawable triangles: csTV indices
 CS_HOT float csTPlane[CS_MAX_TTRIS * 4];         // outward normal, d = n . v0
 CS_HOT uint csTColour[CS_MAX_TTRIS];             // baked shaded colour 0xBBGGRR
+#endif
+int csTVUsed;
 int csTTUsed;
 int csTerrainDropped;                     // features or triangles that did not fit
 
@@ -76,15 +123,17 @@ CS_HOT float cs_minf(float a, float b) { return a < b ? a : b; }
 CS_HOT float cs_maxf(float a, float b) { return a > b ? a : b; }
 CS_HOT float cs_clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
 
-// sin and cos for the generators only (start-up, not per frame): a Taylor
-// series after range reduction, so the host and NARM builds agree.
-float cs_sin_slow(float x) {
+// Deterministic sin for the terrain generators and the character solver.
+// Taylor series after range reduction so host and NARM builds agree.
+CS_HOT float cs_sin_slow(float x) {
     float twoPi = 6.2831853f;
     while (x > 3.1415927f) x -= twoPi;
     while (x < -3.1415927f) x += twoPi;
     float x2 = x * x;
     return x * (1.0f - x2 / 6.0f * (1.0f - x2 / 20.0f * (1.0f - x2 / 42.0f * (1.0f - x2 / 72.0f))));
 }
+
+#include "cs_valley.tch"
 
 // ---- Feature shapes -----------------------------------------------------------
 
@@ -235,7 +284,8 @@ void cs_add_triangle(int a, int b, int c, uint colour) {
 // csGrid[gz .. gz+nz] (z). Cells alternate between two colours so their
 // size and the slopes read on screen.
 void cs_patch_add(int kind, int gx, int nx, int gz, int nz, uint colourA, uint colourB) {
-    if (csPatchCount >= CS_MAX_PATCHES || csTVUsed + (nx + 1) * (nz + 1) > CS_MAX_TVERTS) {
+    int vertices = (nx + 1) * (nz + 1);
+    if (csPatchCount >= CS_MAX_PATCHES || vertices > CS_MAX_PATCH_VERTS || csTVUsed + vertices > CS_MAX_TVERTS) {
         ++csTerrainDropped;
         return;
     }
@@ -296,8 +346,13 @@ void cs_patch_add(int kind, int gx, int nx, int gz, int nz, uint colourA, uint c
     csPatchSphere[p * 4 + 3] = sqrtf(hx * hx + hy * hy + hz * hz);
 }
 
-void cs_terrain_init() {
+void cs_terrain_clear() {
     csPatchCount = 0; csGridUsed = 0; csTVUsed = 0; csTTUsed = 0; csTerrainTop = 0.0f;
+    csTerrainDropped = 0;
+}
+
+void cs_terrain_init() {
+    cs_terrain_clear();
     int gx, gz;
     // Speed bumps: x skirts, then each bump sampled at five points.
     gx = csGridUsed;
@@ -366,6 +421,7 @@ CS_HOT int cs_grid_cell(int first, int n, float v) {
 // Ground height at (x, z). Writes the unit surface normal to n[0..2]. Uses
 // exactly the drawn triangles.
 CS_HOT float cs_ground(float x, float z, float *n) {
+    if (csCity && (cs_absf(x)>CS_PLAIN || cs_absf(z)>CS_PLAIN)) return cs_valley_ground(x,z,n);
     for (int p = 0; p < csPatchCount; ++p) {
         const float *box = &csPatchBox[p * 4];
         if (x <= box[0] || z <= box[1] || x >= box[2] || z >= box[3]) continue;

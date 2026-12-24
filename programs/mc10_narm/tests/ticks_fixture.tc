@@ -1,0 +1,91 @@
+/* Block ticks, farming items and doors: the whole game's code, driven by
+ * tests/test_ticks.py. One 3x3 window is loaded from 0x5100000, then each
+ * operation runs and the runner reads the world through the pointers below. */
+#define main mc10_unused_entry
+#include "mc10_narm.tc"
+#undef main
+
+void fixture_copy(char *to,char *from,int n){for(int i=0;i<n;++i)to[i]=from[i];}
+int main(void)
+{
+    int *in=(int *)0x5000000,*out=(int *)0x5001000,*op=(int *)0x5010000;char *state=(char *)0x5100000;
+    int ops=in[0],slot=0,cx=in[1],cz=in[2];
+    struct MCU64 seed;
+    mc_options_defaults();mc_blocks_init();mc_blocks_set_graphics_level(1);
+    mc_fp_reset();
+    seed.lo=(uint)in[3];seed.hi=(uint)in[4];mc_biome_seed(&seed);
+    mc_runtime_center_x=cx;mc_runtime_center_z=cz;
+    for(int i=0;i<MC_RUNTIME_CHUNKS;++i)mc_runtime_chunks[i].state=0;
+    for(int x=-1;x<=1;++x)for(int z=-1;z<=1;++z)
+    {
+        struct MCResidentChunk *r=&mc_runtime_chunks[slot];
+        fixture_copy(&mc_runtime_blocks[slot*32768],state,32768);state=state+32768;
+        fixture_copy(&mc_runtime_metadata[slot*16384],state,16384);state=state+16384;
+        fixture_copy(&mc_runtime_skylight[slot*16384],state,16384);state=state+16384;
+        fixture_copy(&mc_runtime_blocklight[slot*16384],state,16384);state=state+16384;
+        fixture_copy(&mc_runtime_heightmap[slot*256],state,256);state=state+256;
+        mc_nibble_array_bind(&r->data,&mc_runtime_metadata[slot*16384],7);
+        mc_nibble_array_bind(&r->skylight,&mc_runtime_skylight[slot*16384],7);
+        mc_nibble_array_bind(&r->blocklight,&mc_runtime_blocklight[slot*16384],7);
+        mc_chunk_bind(&r->chunk,&mc_runtime_blocks[slot*32768],&mc_runtime_heightmap[slot*256],&r->data,&r->skylight,&r->blocklight,cx+x,cz+z);
+        r->chunk.is_terrain_populated=1;r->state=1;++slot;
+    }
+    mc_items_reset();mc_edit_reset();mc_items_seed();mc_tick_seed();
+    mc_java_random_seed_u32(&mc_world_rand,(uint)in[5]);mc_java_random_seed_u32(&mc_tick_item_rand,(uint)in[6]);
+    mc_world_rain_strength=in[7]?1.0f:0.0f;mc_world_skylight=in[8];
+    for(int i=0;i<3;++i){mc_player.box.low[i]=mc_fp_i32(1000000);mc_player.box.high[i]=mc_fp_i32(1000001);}
+    int mark=mc_fp_next;
+    if(in[9])
+    {
+        /* Edge of the window: the middle chunk alone, every block ticked
+         * many times. Nothing on its border may break for want of a
+         * neighbor: counted are farmland, reeds,
+         * vines, leaves and pumpkins (which take the place of farmland). */
+        int id,k;
+        for(slot=0;slot<9;++slot)if(slot!=4)mc_runtime_chunks[slot].state=0;
+        for(int i=8;i<18;++i)out[i]=0;
+        for(int pass=0;pass<2;++pass)
+        {
+            for(int x=0;x<16;++x)for(int z=0;z<16;++z)if(x==0||x==15||z==0||z==15)for(int y=50;y<80;++y)
+            {
+                id=(int)mc_edit_id(cx*16+x,y,cz*16+z);k=-1;
+                if(id==60)k=0;if(id==83)k=1;if(id==106)k=2;if(id==18)k=3;if(id==86||id==103)k=4;
+                if(k>=0)out[8+pass*5+k]=out[8+pass*5+k]+1;
+            }
+            if(pass)break;
+            mc_edit_by_tick=1;
+            for(int t=0;t<in[9];++t)for(int x=0;x<16;++x)for(int z=0;z<16;++z)if(x==0||x==15||z==0||z==15)for(int y=50;y<80;++y)
+            {
+                id=(int)mc_edit_id(cx*16+x,y,cz*16+z);
+                if(!(mc_tick_on_load[id>>5]&((uint)1<<(id&31))))continue;
+                mc_fp_next=mark;mc_tick_block((uint)id,cx*16+x,y,cz*16+z);
+            }
+            mc_edit_by_tick=0;
+        }
+        return 0;
+    }
+    out[1]=(int)&mc_runtime_blocks[0];out[2]=(int)&mc_runtime_metadata[0];out[3]=(int)&mc_runtime_skylight[0];
+    out[4]=(int)&mc_runtime_blocklight[0];out[5]=(int)&mc_runtime_heightmap[0];
+    for(int n=0;n<ops;++n)
+    {
+        struct MCItemStack stack;int x=op[1],y=op[2],z=op[3],r=0;
+        mc_fp_next=mark;
+        stack.id=op[0]==1?op[4]:0;stack.damage=stack.id>0?op[5]:0;stack.count=stack.id>0?5:0;stack.tag_offset=0;stack.tag_bytes=0;
+        mc_player.yaw=(float)op[7]*.25f;mc_inventory_food=10;mc_inventory_food_saturation=0;mc_inventory_creative=0;
+        if(op[0]==0)mc_tick_block(mc_edit_id(x,y,z),x,y,z);
+        else if(op[0]==1)r=mc_edit_item_use(&stack,x,y,z,op[6]);
+        else if(op[0]==2)r=mc_tick_activate(mc_edit_id(x,y,z),x,y,z);
+        else if(op[0]==3)mc_tick_clicked(mc_edit_id(x,y,z),x,y,z);
+        else if(op[0]==4)r=mc_edit_set_notify(x,y,z,(uint)op[4]);
+        else if(op[0]==5)mc_tick_cold(x,z);
+        out[8]=r;out[9]=stack.count;out[10]=stack.damage;out[11]=mc_inventory_food;
+        out[12]=(int)mc_world_rand.d0;out[13]=(int)mc_world_rand.d1;out[14]=(int)mc_tick_item_rand.d0;out[15]=(int)mc_tick_item_rand.d1;
+        r=0;
+        for(int i=0;i<MC_ITEM_MAX;++i)if(mc_items[i].active)
+        {out[17+r*3]=mc_items[i].id;out[18+r*3]=mc_items[i].damage;out[19+r*3]=mc_items[i].count;++r;mc_items[i].active=0;}
+        out[16]=r;
+        op=op+8;
+        out[0]=n+1; /* the runner compares here */
+    }
+    return 0;
+}

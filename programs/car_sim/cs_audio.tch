@@ -1,24 +1,27 @@
 // cs_audio.tch - DRIVE LAB's sound at run time (audio interface 2.0).
 //
-// The sound bank (car_sim.snd beside car_sim.narm, written by
-// tools/make_car_sounds.py) loads once at start-up into PSRAM. The program
-// owns one table of 23 voices, registered once; the firmware's Core-1 mixer
+// The sound bank (programs/car_sim.snd, written by tools/make_car_sounds.py)
+// is built into the program with #embed. As const data it is installed in
+// the firmware's flash program store and played from there: it takes no
+// PSRAM and is never read from a file. The program
+// owns one table of 25 voices, registered once; the firmware's Core-1 mixer
 // plays them. Each frame only writes voice fields (rates and gains) from the
 // rules in cs_audio_rules.tch:
 //
 //   per car (10):  4 engine voices (2 rpm-point slots x on/off throttle),
 //                  squeal, scrape, road, wind, shift clunk, starter;
-//   shared (3):    impacts, rotating.
+//   shared (5):    three impacts and two alternating weapon reports.
 //
 // Effect loops start once and play on at gain 0 when not heard; engine
 // voices restart only when a slot takes a new rpm point, which happens only
-// while that slot is silent. So nothing audible ever restarts. Without a
-// bank (missing, damaged, too big) the game runs silently and says why.
+// while that slot is silent. So nothing audible ever restarts. With a
+// damaged bank or no audio output the game runs silently and says why.
 //
 // Include after cs_physics.tch, cs_collide.tch, cs_render.tch,
 // narm_audio.tch and cs_audio_rules.tch; uses csCamera.
 
-#define CS_VOICES 23
+#define CS_VOICES 25
+#define CS_V_SHOT 23
 #define CS_CAR_VOICES 10
 #define CS_V_ENGINE 0      // slot k: on throttle 2k, off throttle 2k + 1
 #define CS_V_SQUEAL 4
@@ -28,8 +31,6 @@
 #define CS_V_SHIFT 8
 #define CS_V_STARTER 9
 #define CS_V_IMPACT 20     // 3 shared impact voices
-#define CS_BANK_MAX 600000u
-#define CS_AUDIO_PATH_CAP 160
 
 // Mix levels, set on the PC preview (tests/audio_preview.c). The bank's
 // sounds peak near full scale. tests/audio_crash_test.c checks that hard
@@ -52,18 +53,27 @@
 #define CS_IMPACT_MERGE 6.0f
 
 #define CS_AUDIO_ON 0
-#define CS_AUDIO_NO_BANK 1
 #define CS_AUDIO_BAD_BANK 2
 #define CS_AUDIO_NO_OUTPUT 3
 // The volumes csVolMaster, csVolEngine and csVolEffects are in cs_audio_rules.tch.
 
 CS_HOT struct NarmAudioVoice csVoices[CS_VOICES];
 CS_HOT struct CsCarSound csCarSounds[CS_CARS];
-unsigned csBankWords[CS_BANK_MAX / 4u];    // the bank, in PSRAM
+// The bank, in flash. Arrays are word aligned, so its header and samples
+// can be read as words and halfwords.
+const unsigned char csBankData[] = {
+#embed "../car_sim.snd"
+};
+#ifdef CS_WEAPON_TCH
+// Mono signed 16-bit samples at 20 kHz. See tools/make_shot.py.
+const unsigned char csShotPCM[] = {
+#embed "cs_shot.pcm"
+};
+int csShotsHeard;
+#endif
 struct CsBank csBank;
 unsigned csAudioBankBytes;
-char csAudioPath[CS_AUDIO_PATH_CAP];
-int csAudioState = CS_AUDIO_NO_BANK;
+int csAudioState = CS_AUDIO_BAD_BANK;
 int csAudioMuted;
 float csAudioTime;                         // seconds of play, from the frames' dt
 float csAudioListener[3];                  // camera position at the last frame
@@ -78,9 +88,8 @@ float csImpactRight[CS_CARS];
 float csImpactDop[CS_CARS];
 
 const char *cs_audio_off_reason() {
-    if (csAudioState == CS_AUDIO_BAD_BANK) return "BAD SOUND BANK";
     if (csAudioState == CS_AUDIO_NO_OUTPUT) return "NO AUDIO OUTPUT";
-    return "NO SOUND BANK";
+    return "BAD SOUND BANK";
 }
 
 // The path of a file in the program's folder, into out (128 bytes).
@@ -95,22 +104,6 @@ int cs_program_file(const char *name, char *out, unsigned *storage) {
         out[o++] = name[i];
     }
     out[o] = 0;
-    return 1;
-}
-
-// Reads car_sim.snd from the program's folder into csBankWords. Sets
-// csAudioState and returns 1 on success.
-int cs_audio_load() {
-    unsigned storage = 0;
-    csAudioState = CS_AUDIO_NO_BANK;
-    if (!cs_program_file("car_sim.snd", &csAudioPath[0], &storage)) return 0;
-    unsigned size = 0;
-    if (narm_file_size(&csAudioPath[0], storage, &size) < 0) return 0;
-    csAudioState = CS_AUDIO_BAD_BANK;
-    if (size < 32u || size > CS_BANK_MAX) return 0;
-    int got = narm_file_read(&csAudioPath[0], &csBankWords[0], 0u, size, storage);
-    if (got != (int)size) return 0;
-    csAudioBankBytes = size;
     return 1;
 }
 
@@ -146,13 +139,14 @@ void cs_audio_reset() {
         aud_stop(&csVoices[i * CS_CAR_VOICES + CS_V_SHIFT]);
     }
     for (int k = 0; k < 3; ++k) aud_stop(&csVoices[CS_V_IMPACT + k]);
+    for (int k = 0; k < 2; ++k) aud_stop(&csVoices[CS_V_SHOT + k]);
     csAudioListenerValid = 0;
 }
 
 // Loads the bank and registers the voices. Returns 1 with sound, 0 silent.
 int cs_audio_init() {
-    if (!cs_audio_load()) return 0;
-    if (!cs_bank_parse((const unsigned char *)&csBankWords[0], csAudioBankBytes, &csBank)) {
+    csAudioBankBytes = sizeof(csBankData);
+    if (!cs_bank_parse(&csBankData[0], csAudioBankBytes, &csBank)) {
         csAudioState = CS_AUDIO_BAD_BANK;
         return 0;
     }
@@ -192,6 +186,7 @@ void cs_audio_mute(int on) {
     }
     for (int i = 0; i < CS_CARS; ++i) aud_stop(&csVoices[i * CS_CAR_VOICES + CS_V_SHIFT]);
     for (int k = 0; k < 3; ++k) aud_stop(&csVoices[CS_V_IMPACT + k]);
+    for (int k = 0; k < 2; ++k) aud_stop(&csVoices[CS_V_SHOT + k]);
 }
 
 // One car's voices for this frame; lv is the listener's velocity.
@@ -203,7 +198,7 @@ CS_HOT void cs_audio_car(int i, float dt, const float *lv, float engineVolume, f
     float impactGain;
     cs_car_sound_step(s, c, dt, csAudioTime, &variant, &impactGain);
     float l, r, dop;
-    if (i == csActive && (csCamera == 2 || csCamera == 3)) {
+    if (!csOnFoot && i == csActive && (csCamera == 2 || csCamera == 3)) {
         // Bonnet and wheel cameras ride on the driven car: its sound is centred.
         l = 0.70710678f * CS_INSIDE_GAIN; r = l; dop = 1.0f;
     } else {
@@ -305,6 +300,15 @@ CS_HOT void cs_audio_frame(float dt) {
     float effectVolume = csVolMaster * csVolEffects * mute;
     for (int i = 0; i < CS_CARS; ++i) cs_audio_car(i, dt, &lv[0], engineVolume, effectVolume);
     cs_audio_impacts();
+#ifdef CS_WEAPON_TCH
+    if (csShotsHeard != csShots) {
+        csShotsHeard = csShots;
+        float gain = effectVolume*0.70f;
+        float hz = csWeapon == CS_PISTOL ? 22800.0f : 18300.0f;
+        aud_play(&csVoices[CS_V_SHOT+(csShots & 1)],(const short *)&csShotPCM[0],
+                 sizeof(csShotPCM)/2,1u,hz,gain,gain);
+    }
+#endif
 }
 
 // Voices the mixer is playing now (F3).

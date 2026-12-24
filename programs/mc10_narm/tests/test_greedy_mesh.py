@@ -6,6 +6,7 @@ import struct
 import subprocess
 import tempfile
 
+from gpu_records import COLOR, DEPTH_WRITE, records_of, TRIANGLE
 from player_arm import execute
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -73,31 +74,25 @@ def run(image, enabled, grass, view):
         def video(uc, command, args):
             if command == 0x100:
                 return 1
-            if command == 3:
+            if command in (3, 0x10b):
                 dest, src, length = args
                 payload = uc.mem_read(src, length)
-                trace.extend(pack(3, dest, length) + payload)
+                trace.extend(pack(command, dest, length) + payload)
                 heap[dest:dest + length] = payload
             elif command == 4:
                 address, = args
                 trace.extend(pack(4, address, 0))
-                magic, target, _, _, _, table, tiles, _ = struct.unpack_from("<8I", heap, address)
-                assert (magic, target, tiles) == (0x3153504e, 1, 300)
-                records = set()
-                for i in range(tiles):
-                    ref, count = struct.unpack_from("<2I", heap, table + i * 8)
-                    records.update(struct.unpack_from("<" + "I" * count, heap, ref))
-                for ref in records:
-                    kind, mode = struct.unpack_from("<2I", heap, ref)
-                    assert kind & 255 == 0
-                    assert mode & 0x30000 == (0x30000 if enabled else 0)
+                (_, target, *_), _, records = records_of(heap, address)
+                assert target == 1
+                for r in records.values():
+                    assert r.kind == TRIANGLE and r.state & COLOR and r.state & DEPTH_WRITE
+                    assert r.repeat == (3 if enabled else 0)
                     if grass:
-                        base, width, height, pitch = struct.unpack_from("<4I", heap, ref + 48)
-                        assert 0x700000 <= base < 0x800000
-                        assert (width, height, pitch) == (16, 16, 32)
+                        assert 0x700000 <= r.texture < 0x800000
+                        assert (r.width, r.height, r.pitch) == (16, 16, 32)
                     elif enabled:
-                        assert struct.unpack_from("<4I", heap, ref + 48) == (0x528020, 16, 16, 512)
-                record_counts.append(len(records))
+                        assert (r.texture, r.width, r.height, r.pitch) == (0x528020, 16, 16, 512)
+                record_counts.append(sum(1 + r.strip for r in records.values()))
             elif command == 6:
                 trace.extend(pack(6, args[0], 0))
             elif command == 7:

@@ -53,7 +53,7 @@ void mc_create_world_run(void);
 struct MCWorldInfo mc_world_list[MC_WORLD_MAX];
 struct MCWorldInfo *mc_world_loaded;
 struct MCMenuButton mc_world_buttons[5];
-uint mc_world_background[MC_WORLD_BG_WORDS];
+uint *mc_world_background;
 char mc_world_labels[MC_WORLD_LABEL_BYTES];
 char mc_world_path[MC_WORLD_PATH_CAP];
 char mc_world_line[160];
@@ -374,15 +374,11 @@ void mc_world_init_buttons(void)
 
 int mc_world_init(void)
 {
-    uint bytes;
+    uint bytes, *mask;
     mc_world_ready = 0;
-    if (!mc_asset_read_payload("gui/background.png", mc_world_background,
-                               256*MC_PIXEL_BYTES, &bytes) || bytes != 256*MC_PIXEL_BYTES) return 0;
+    if (!mc_asset_image("gui/background.png", 16, 16, &mc_world_background, &mask)) return 0;
     if (!mc_asset_read_payload("mc10/select_world/labels", mc_world_labels,
                                MC_WORLD_LABEL_BYTES, &bytes)) return 0;
-#ifdef MC10_NANO_GPU
-    mc_gpu_static_region(mc_world_background, sizeof(mc_world_background));
-#endif
     mc_world_bind_labels();
     mc_world_init_buttons();
     mc_world_scan();

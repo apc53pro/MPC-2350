@@ -115,15 +115,8 @@ void sprite(uint base, uint width, uint height, uint pitch,
     int right = gd_min(x + w, clip ? SHOW_RIGHT : 640);
     int bottom = gd_min(y + h, clip ? SHOW_BOTTOM : 480);
     if (left >= right || top >= bottom) return;
-    uint *r = gd_record(left, top, right, bottom, COLOR | NARM_GPU_COLOR_KEY | NARM_GPU_KIND_SPRITE,
-                        0x40000u | NARM_GPU_SHADE_TEXTURE_REPLACE, 0);
-    if (!r) return;
-    r[3] = SHOW_ART_KEY;
-    if (clip) { r[4] = SHOW_LEFT; r[5] = SHOW_TOP; r[6] = SHOW_RIGHT; r[7] = SHOW_BOTTOM; }
-    // Keep the unclipped sprite bounds and source origin for the GPU scissor.
-    gd_rect_bounds(r, x, y, x + w, y + h);
-    r[12] = base; r[13] = width; r[14] = height; r[15] = pitch;
-    r[17] = (uint)sx; r[18] = (uint)sy;
+    gd_sprite(NARM_GPU_TEXTURE(base, gd_log2(width), gd_log2(height)), pitch, SHOW_ART_KEY,
+              sx + left - x, sy + top - y, left, top, right, bottom);
 }
 
 void flare(int x, int y, int frame) {
@@ -365,15 +358,9 @@ const int tunnelX[8] = { 39, 92, 92, 39, -39, -92, -92, -39 };
 const int tunnelY[8] = {-92,-39, 39, 92,  92,  39, -39, -92 };
 
 void gate_line(int x0, int y0, int x1, int y1, uint rgb) {
-    uint *r = gd_record(gd_max(SHOW_LEFT, gd_min(x0, x1)),
-                        gd_max(SHOW_TOP, gd_min(y0, y1)),
-                        gd_min(SHOW_RIGHT, gd_max(x0, x1) + 1),
-                        gd_min(SHOW_BOTTOM, gd_max(y0, y1) + 1),
-                        COLOR | NARM_GPU_KIND_LINE, NARM_GPU_SHADE_FLAT, rgb);
-    if (!r) return;
-    r[4] = SHOW_LEFT; r[5] = SHOW_TOP; r[6] = SHOW_RIGHT; r[7] = SHOW_BOTTOM;
-    r[17] = (uint)x0; r[18] = (uint)y0;
-    r[20] = (uint)x1; r[21] = (uint)y1;
+    gpu_draw_set_clip(SHOW_LEFT, SHOW_TOP, SHOW_RIGHT - SHOW_LEFT, SHOW_BOTTOM - SHOW_TOP);
+    gpu_draw_line(x0, y0, x1, y1, rgb);
+    gpu_draw_reset_clip();
 }
 
 void gate_ring(int cx, int cy, int radius, float cs, float sn, uint rgb,

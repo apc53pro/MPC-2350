@@ -7,8 +7,11 @@
 #define PG_PELLETS 0x290000u
 #define PG_MAP 0x340000u
 #define PG_ASSETS 0x400000u
-#define PG_RECORD_WORDS (NARM_GPU_PRIMITIVE_BYTES / 4)
-#define PG_SPRITE_PREFIX_BYTES (19 * 4)
+// Header, texture, key and pitch, source, two corners; records keep a fixed
+// stride and tile lists carry their length.
+#define PG_SPRITE_WORDS 6
+#define PG_DOT_WORDS 3
+#define PG_RECORD_BYTES (PG_SPRITE_WORDS * 4)
 #define PG_MAP_HEIGHT (DISPLAY_TILES_Y * 16)
 #define PG_KEY 0xf81fu
 #define PG_COLS NARM_GPU_TILE_COLUMNS
@@ -20,10 +23,10 @@
 #define PG_PASS_WORDS (8 + PG_TILES * 2 + PG_MAX_REFS)
 
 _Static_assert(PG_PASS + PG_PASS_WORDS * 4 <= PG_RECORDS, "GPU pass heap overlap");
-_Static_assert(PG_RECORDS + PG_DRAW_COUNT * NARM_GPU_PRIMITIVE_BYTES <= PG_PELLETS,
+_Static_assert(PG_RECORDS + PG_DRAW_COUNT * PG_RECORD_BYTES <= PG_PELLETS,
                "GPU frame record heap overlap");
 _Static_assert(PG_PELLETS + (VIEW_MAX_Y - VIEW_MIN_Y + 1) * AI_NODE_COUNT *
-               NARM_GPU_PRIMITIVE_BYTES <= PG_MAP, "GPU pellet record heap overlap");
+               PG_RECORD_BYTES <= PG_MAP, "GPU pellet record heap overlap");
 _Static_assert(PG_MAP + PG_MAP_HEIGHT * NARM_GPU_COLOR_PITCH <= PG_ASSETS,
                "GPU maze heap overlap");
 
@@ -58,7 +61,7 @@ static PgDraw pg_record_cache[PG_DRAW_COUNT];
 static unsigned short pg_record_clip[PG_DRAW_COUNT];
 static unsigned short pg_pixels[16 * NARM_GPU_WIDTH];
 static unsigned pg_pass[PG_PASS_WORDS];
-static unsigned pg_record[PG_RECORD_WORDS];
+static unsigned pg_record[PG_SPRITE_WORDS];
 static unsigned pg_sprite_base[64][32];
 static unsigned pg_pac_flip[5][4];
 static unsigned pg_label_base[PG_LABEL_COUNT];
@@ -210,28 +213,18 @@ static int pg_load_assets(void) {
     return pg_asset(&pg_pill, 16 * 16 * 2);
 }
 
-static void pg_bounds(unsigned *record, int x, int y, int w, int h, int clip_right) {
-    record[4] = 0;
-    record[5] = 0;
-    record[6] = clip_right;
-    record[7] = NARM_GPU_HEIGHT;
-    record[8] = x;
-    record[9] = y;
-    record[10] = x + w;
-    record[11] = y + h;
-}
+#define PG_POINT(x, y) NARM_GPU_POINT((x) * 16, (y) * 16)
 
+// Clipped to the screen and clip_right; only called for visible sprites.
 static void pg_sprite_record(const PgDraw *d, int clip_right) {
-    for (unsigned i = 0; i < PG_RECORD_WORDS; i++) pg_record[i] = 0;
-    pg_record[0] = 0x100 | NARM_GPU_KIND_SPRITE | NARM_GPU_COLOR_WRITE | NARM_GPU_COLOR_KEY;
-    pg_record[1] = (1 << 18) | NARM_GPU_SHADE_TEXTURE_REPLACE;
-    pg_record[3] = PG_KEY;
-    pg_bounds(pg_record, d->x, d->y, d->w, d->h, clip_right);
-    pg_record[12] = d->base;
-    pg_record[13] = d->texture_w;
-    pg_record[14] = d->texture_h;
-    pg_record[15] = d->texture_w * 2;
-    pg_record[17] = d->source_x;
+    int x0 = clamp_i(d->x, 0, clip_right), y0 = clamp_i(d->y, 0, NARM_GPU_HEIGHT);
+    int x1 = clamp_i(d->x + d->w, 0, clip_right), y1 = clamp_i(d->y + d->h, 0, NARM_GPU_HEIGHT);
+    pg_record[0] = NARM_GPU_KIND_SPRITE | NARM_GPU_RECORD_TEXTURE | NARM_GPU_RECORD_KEY | 0xffffff;
+    pg_record[1] = NARM_GPU_TEXTURE(d->base, __builtin_ctz(d->texture_w), __builtin_ctz(d->texture_h));
+    pg_record[2] = PG_KEY | ((unsigned)d->texture_w << 15); // Pitch / 4 = width / 2.
+    pg_record[3] = PG_POINT(d->source_x + x0 - d->x, y0 - d->y) | NARM_GPU_COLOR_WRITE | NARM_GPU_COLOR_KEY;
+    pg_record[4] = PG_POINT(x0, y0);
+    pg_record[5] = PG_POINT(x1, y1);
 }
 
 static int pg_original_tile(int x, int y) {
@@ -260,7 +253,7 @@ static int pg_load_map(void) {
 }
 
 static unsigned pg_pellet_base(int view, int idx) {
-    return PG_PELLETS + ((view - VIEW_MIN_Y) * AI_NODE_COUNT + idx) * NARM_GPU_PRIMITIVE_BYTES;
+    return PG_PELLETS + ((view - VIEW_MIN_Y) * AI_NODE_COUNT + idx) * PG_RECORD_BYTES;
 }
 
 static int pg_load_pellet_records(void) {
@@ -268,19 +261,20 @@ static int pg_load_pellet_records(void) {
         for (int y = view; y < view + VISIBLE_TILES_Y; y++) {
             for (int x = 0; x < DISPLAY_TILES_X; x++) {
                 int tile = pg_original_tile(x, y);
-                int sx = x * 16, sy = (y - view) * 16;
+                int sx = x * 16, sy = (y - view) * 16, words;
                 if (tile == TILE_PILL) {
                     PgDraw pill = {pg_pill, sx, sy, 16, 16, 0, 16, 16};
                     pg_sprite_record(&pill, UI_X * 2);
+                    words = PG_SPRITE_WORDS;
                 } else if (tile == TILE_DOT) {
-                    for (unsigned i = 0; i < PG_RECORD_WORDS; i++) pg_record[i] = 0;
-                    pg_record[0] = 0x100 | NARM_GPU_KIND_RECTANGLE | NARM_GPU_COLOR_WRITE;
-                    pg_record[2] = pg_rgb888(pg_color(pal_rgb332[COLOR_DOT * 4 + 1]));
-                    pg_bounds(pg_record, sx + 6, sy + 6, 4, 4, UI_X * 2);
+                    pg_record[0] = NARM_GPU_KIND_RECTANGLE | pg_rgb888(pg_color(pal_rgb332[COLOR_DOT * 4 + 1]));
+                    pg_record[1] = PG_POINT(sx + 6, sy + 6) | NARM_GPU_COLOR_WRITE;
+                    pg_record[2] = PG_POINT(sx + 10, sy + 10);
+                    words = PG_DOT_WORDS;
                 } else {
                     continue;
                 }
-                int result = pg_upload(pg_pellet_base(view, tile_index(x, y)), pg_record, sizeof pg_record);
+                int result = pg_upload(pg_pellet_base(view, tile_index(x, y)), pg_record, words * 4);
                 if (result) return result;
             }
         }
@@ -308,11 +302,7 @@ static int pg_result(int result) {
 static int pg_open(void) {
     if (!pg_result(pg_load_assets()) || !pg_result(pg_load_map()) ||
         !pg_result(pg_load_pellet_records())) return 0;
-    // The reserved tail of a 2D record stays zero. Warm frames send just
-    // the header, scissor, bounds, texture and source origin.
-    for (unsigned i = 0; i < PG_DRAW_COUNT * NARM_GPU_PRIMITIVE_BYTES / 2; i++) pg_pixels[i] = 0;
-    if (!pg_result(pg_upload(PG_RECORDS, pg_pixels, PG_DRAW_COUNT * NARM_GPU_PRIMITIVE_BYTES)) ||
-        !pg_result(narm_gpu_fence(++pg_token))) return 0;
+    if (!pg_result(narm_gpu_fence(++pg_token))) return 0;
     pg_ready = 1;
     return 1;
 }
@@ -449,8 +439,9 @@ static int pg_submit_frame(int target, int layout, int view) {
             for (int x = 0; x < DISPLAY_TILES_X; x++) {
                 int idx = tile_index(x, y + view);
                 int tile = video_ram[idx];
-                unsigned char visible = tile == TILE_DOT ||
-                                        (tile == TILE_PILL && color_ram[idx] != 0);
+                // The length of the visible pellet's record, or 0.
+                unsigned char visible = tile == TILE_DOT ? PG_DOT_WORDS :
+                                        tile == TILE_PILL && color_ram[idx] != 0 ? PG_SPRITE_WORDS : 0;
                 if (!rebuild && buffer->pellets[idx] != visible) dirty[(y / 2) * PG_COLS + x / 2] = 1;
                 buffer->pellets[idx] = visible;
             }
@@ -468,17 +459,19 @@ static int pg_submit_frame(int target, int layout, int view) {
             if (maze && x < UI_X * 2) {
                 int idx = tile_index(tx * 2, view + ty * 2);
                 for (int row = 0; row < 2; row++, idx += DISPLAY_TILES_X) {
-                    if (buffer->pellets[idx]) pg_pass[end++] = pg_pellet_base(view, idx);
-                    if (buffer->pellets[idx + 1]) pg_pass[end++] = pg_pellet_base(view, idx + 1);
+                    for (int i = idx; i < idx + 2; i++)
+                        if (buffer->pellets[i])
+                            pg_pass[end++] = NARM_GPU_REFERENCE(pg_pellet_base(view, i), buffer->pellets[i]);
                 }
             }
             for (int slot = 0; slot < PG_DRAW_COUNT; slot++) {
                 const PgDraw *d = &pg_scene[slot];
                 if (maze && slot < PG_LABELS && x >= UI_X * 2) continue;
-                if (d->base && d->x < x + 32 && d->x + d->w > x &&
+                int limit = maze && slot < PG_LABELS && x + 32 > UI_X * 2 ? UI_X * 2 : x + 32;
+                if (d->base && d->x < limit && d->x + d->w > x &&
                     d->y < y + 32 && d->y + d->h > y) {
                     used[slot] = 1;
-                    pg_pass[end++] = PG_RECORDS + slot * NARM_GPU_PRIMITIVE_BYTES;
+                    pg_pass[end++] = NARM_GPU_REFERENCE(PG_RECORDS + slot * PG_RECORD_BYTES, PG_SPRITE_WORDS);
                 }
             }
         }
@@ -490,8 +483,7 @@ static int pg_submit_frame(int target, int layout, int view) {
         if (used[slot] && (pg_record_clip[slot] != clip ||
                           !pg_same(&pg_record_cache[slot], &pg_scene[slot]))) {
             pg_sprite_record(&pg_scene[slot], clip);
-            int result = pg_upload(PG_RECORDS + slot * NARM_GPU_PRIMITIVE_BYTES, pg_record,
-                                   PG_SPRITE_PREFIX_BYTES);
+            int result = pg_upload(PG_RECORDS + slot * PG_RECORD_BYTES, pg_record, PG_RECORD_BYTES);
             if (result) return result;
             pg_record_cache[slot] = pg_scene[slot];
             pg_record_clip[slot] = clip;

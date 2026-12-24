@@ -5,19 +5,21 @@
 prof.json comes from run_play.py --dump-prof. Each block start is marked with
 the instructions it executed during the profile; hot loops stand out.
 """
-import argparse, json, re, struct, subprocess, tempfile
+import argparse, json, re, struct, subprocess, sys, tempfile
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[5] / 'Compiler_For_NARM' / 'tools'))
+import narm_image
 OBJDUMP = r'C:/Users/enzob/AppData/Local/Arduino15/packages/rp2040/tools/pqt-gcc/4.1.0-1aec55e/bin/arm-none-eabi-objdump.exe'
 ap = argparse.ArgumentParser()
 ap.add_argument('image'); ap.add_argument('map'); ap.add_argument('prof'); ap.add_argument('function')
 ap.add_argument('--objdump', default=OBJDUMP)
 a = ap.parse_args()
-img = Path(a.image).read_bytes(); u32 = lambda o: struct.unpack_from('<I', img, o)[0]
+img = Path(a.image).read_bytes(); image = narm_image.NarmImage(img)
+bases = narm_image.code_segments(image, narm_image.harness_placement(image))
 syms = []
 for line in open(a.map):
-    sec, off, name = line.split()
-    if sec in ('text', 'fast'): syms.append((sec, int(off, 16), name))
-bases = {'text': (0x100000, u32(0x1c), u32(0x20)), 'fast': (0x20000000, u32(0x88), u32(0x8c))}
+    sec, off, name = line.split()[:3]
+    if sec in bases: syms.append((sec, int(off, 16), name))
 for sec, off, name in syms:
     if name != a.function: continue
     base, file_off, size = bases[sec]

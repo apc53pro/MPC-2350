@@ -95,7 +95,7 @@ class Machine:
                 payload = struct.pack(f"<{nwords}I", *args)
                 if cmd == 0x100:
                     result = self.back
-                elif cmd == 3:
+                elif cmd in (3, 0x10B):  # WRITE_HEAP, WRITE_HEAP_DURING_PASS
                     dest, src, length = args
                     assert 0 < length <= 956 and 0x280000 <= dest < 0x800000, args
                     payload = struct.pack("<I", dest) + bytes(uc.mem_read(src, length))
@@ -104,7 +104,7 @@ class Machine:
                         span = self.uploaded[dest - IMAGE_BASE:dest - IMAGE_BASE + length]
                         self.reuploads[-1] += int(span.sum())
                         span[:] = True
-                    self.commands.append((3, payload))
+                    self.commands.append((cmd, payload))
                 elif cmd in (7, 0x109):
                     assert args[0] == self.back, (args, self.back)
                     self.commands.append((7, payload))

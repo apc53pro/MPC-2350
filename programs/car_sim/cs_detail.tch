@@ -12,7 +12,7 @@
 // car near a threshold does not flicker between levels.
 
 #define CS_FOCAL 461.0f            // 55 deg vertical, 70 deg horizontal field of view
-#define CS_NEAR 0.25f
+#define CS_NEAR 0.10f             // keep the stock and sights visible during recoil
 
 #define CS_LEVEL_LOW 0
 #define CS_LEVEL_MEDIUM 1

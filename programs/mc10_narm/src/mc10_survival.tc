@@ -383,6 +383,14 @@ void mc_sv_use_effects(int id)
     if(!mc_items_seeded)mc_items_seed();
     mc_items_randf(&mc_world_rand);
 }
+/* FoodStats.addStats */
+void mc_sv_add_food(int heal,float modifier)
+{
+    mc_inventory_food=mc_inventory_food+heal;if(mc_inventory_food>20)mc_inventory_food=20;
+    mc_inventory_food_saturation=mc_inventory_food_saturation+(float)heal*modifier*2.0f;
+    if(mc_inventory_food_saturation>(float)mc_inventory_food)mc_inventory_food_saturation=(float)mc_inventory_food;
+    mc_sv_sync();
+}
 void mc_sv_finish_eating(void)
 {
     struct MCItemStack *s=mc_inventory_current();int food=mc_item_food(s->id),heal;uint bits;float modifier;
@@ -391,10 +399,7 @@ void mc_sv_finish_eating(void)
     if(food>=0)
     {
         heal=mc_food_table[food*6+1];bits=(uint)mc_food_table[food*6+2];modifier=*(float *)&bits;
-        /* FoodStats.addStats */
-        mc_inventory_food=mc_inventory_food+heal;if(mc_inventory_food>20)mc_inventory_food=20;
-        mc_inventory_food_saturation=mc_inventory_food_saturation+(float)heal*modifier*2.0f;
-        if(mc_inventory_food_saturation>(float)mc_inventory_food)mc_inventory_food_saturation=(float)mc_inventory_food;
+        mc_sv_add_food(heal,modifier);
         if(!mc_items_seeded)mc_items_seed();
         mc_items_randf(&mc_world_rand); /* the random.burp pitch */
         if(mc_food_table[food*6+4]>0)
