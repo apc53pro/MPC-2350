@@ -1,0 +1,12 @@
+#include "narm.tch"
+
+// Compile-time probe of the calls the file manager uses: an audio voice table
+// (registered, then released) and spawning a child program.
+struct NarmAudioVoice voices[1];
+
+int main(void)
+{
+    if (narm_audio_voices(&voices[0], 1) < 0) return 1;
+    if (narm_audio_voices(&voices[0], 0) < 0) return 2;
+    return narm_spawn_program("/child.narm", NARM_STORAGE_LITTLEFS);
+}

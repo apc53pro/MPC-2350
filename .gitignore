@@ -1,3 +1,4 @@
 /build/
 /tests/ps2/.test-build/
 __pycache__/
+/vendor-libraries/

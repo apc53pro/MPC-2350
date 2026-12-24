@@ -1,0 +1,23 @@
+#include "narm.tch"
+
+int initialized = 5;
+int zero_initialized;
+int *initialized_pointer = &initialized;
+
+int triangular(int value) {
+    if (value <= 1) return value;
+    return value + triangular(value - 1);
+}
+
+int main(void) {
+    int total = 0;
+    int i = 0;
+    for (i = 0; i < 7; i = i + 1) {
+        total = total + i;
+    }
+    zero_initialized = triangular(6);
+    if (*initialized_pointer != 5) return -10;
+    if (total != 21) return -11;
+    if (zero_initialized != 21) return -12;
+    return total + zero_initialized;
+}

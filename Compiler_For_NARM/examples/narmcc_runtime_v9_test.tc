@@ -1,0 +1,9 @@
+#include "narm.tch"
+
+int main(void)
+{
+    float x = narm_sin(0.5f) + narm_cos(0.25f);
+    int down = narm_ps2_key_down(0x1c, 0);
+    if (x > 1000.0f || down < 0) return 1;
+    return narm_run_program("/next.narm", NARM_STORAGE_LITTLEFS);
+}

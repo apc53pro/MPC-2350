@@ -1,0 +1,10 @@
+/* ncc.tch: the whole compiler as one include. Define the narm_file_* calls
+ * (built in under NARMCC and ncc, a stdio shim on a PC host) before this. */
+#include "ncc_base.tch"
+#include "ncc_vm.tch"
+#include "ncc_lex.tch"
+#include "ncc_arm.tch"
+#include "ncc_type.tch"
+#include "ncc_expr.tch"
+#include "ncc_decl.tch"
+#include "ncc_image.tch"

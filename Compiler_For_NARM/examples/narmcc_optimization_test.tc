@@ -1,0 +1,26 @@
+#include "narm.tch"
+
+unsigned unreachable_function(unsigned value)
+{
+    return (value * 37) / 11;
+}
+
+unsigned optimized_math(unsigned value)
+{
+    unsigned base = 3;
+    unsigned propagated = base + 4;
+    123 + 456;                    /* removable pure expression */
+    value = value + propagated;
+    value = value * 8;
+    value = value >> 2;
+    value = value % 16;
+    if (0) value = narm_random_u32();
+    if (1) value = value + 0;
+    while (0) value = value + 1;
+    return value + (3 * 4) + (100 / 5);
+}
+
+int main(void)
+{
+    return (int)optimized_math(narm_millis());
+}

@@ -1,0 +1,75 @@
+// manager.tc - the valley game: spawns the gems (copies of the "gem"
+// template) on the ground, counts time, draws the HUD, and after all gems
+// are found shows the time and returns to the intro.
+
+#define MANAGER_GEMS 10
+
+int gemsTotal;
+float playTime, wonTime;
+int won;
+char managerLine[64];
+unsigned managerSeed;
+
+float manager_random(void) {
+    managerSeed = managerSeed * 1664525u + 1013904223u;
+    return (float)(managerSeed >> 8) * (1.0f / 16777216.0f);
+}
+
+void manager_start(struct GameObject *self) {
+    gemsFound = 0;
+    gemsTotal = 0;
+    playTime = 0.0f;
+    wonTime = 0.0f;
+    won = 0;
+    managerSeed = pf_random();
+    struct GameObject *gem = game_find("gem");
+    if (!gem) return;
+    game_collision_frame();
+    for (int tries = 0; tries < 400 && gemsTotal < MANAGER_GEMS; ++tries) {
+        float a = manager_random() * 6.2831853f;
+        float r = 9.0f + manager_random() * 22.0f;
+        float x = pf_sin(a) * r, z = pf_cos(a) * r;
+        float lx = x - 24.0f, lz = z - 22.0f;
+        if (lx * lx + lz * lz < 12.0f * 12.0f) continue;   // Not in the lake
+        struct GameHit hit;
+        if (!game_raycast(x, 60.0f, z, 0.0f, -1.0f, 0.0f, 120.0f, &hit)) continue;
+        if (hit.point[1] < -0.2f || hit.point[1] > 4.0f) continue;   // Not on the rim
+        if (game_spawn(gem, x, hit.point[1] + 1.0f, z)) ++gemsTotal;
+    }
+}
+
+void manager_update(struct GameObject *self, float dt) {
+    if (!won) {
+        playTime += dt;
+        if (gemsTotal > 0 && gemsFound >= gemsTotal) won = 1;
+    } else {
+        wonTime += dt;
+        if (wonTime > 6.0f) game_load_scene("intro");
+    }
+}
+
+void manager_shadow_text(int x, int y, const char *text, int scale, uint rgb) {
+    eng_draw_text(x + scale, y + scale, text, scale, 0x101010u);
+    eng_draw_text(x, y, text, scale, rgb);
+}
+
+void manager_draw(struct GameObject *self) {
+    char *p = eng_text_put(managerLine, "Gems ");
+    p = eng_text_int(p, gemsFound);
+    p = eng_text_put(p, " / ");
+    p = eng_text_int(p, gemsTotal);
+    p = eng_text_put(p, "    Time ");
+    p = eng_text_float(p, playTime, 1);
+    eng_text_put(p, " s");
+    manager_shadow_text(12, 446, managerLine, 2, 0x80f0ffu);
+    if (playTime < 6.0f && !won)
+        eng_draw_text_centered(320, 400, "Find the gems!  WASD move, arrows turn, Space jumps", 1, 0xffffffu);
+    if (won) {
+        eng_draw_text_centered(323, 163, "ALL GEMS FOUND!", 4, 0x101010u);
+        eng_draw_text_centered(320, 160, "ALL GEMS FOUND!", 4, 0x60e0ffu);
+        p = eng_text_put(managerLine, "in ");
+        p = eng_text_float(p, playTime, 1);
+        eng_text_put(p, " seconds");
+        eng_draw_text_centered(320, 210, managerLine, 2, 0xffffffu);
+    }
+}

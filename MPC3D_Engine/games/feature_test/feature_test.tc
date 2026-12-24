@@ -1,0 +1,204 @@
+// feature_test.tc - shows the engine's newer features in one scene, for
+// screenshots on the PC and a look on the device:
+//   text (eng_draw_text...), smooth lighting (mesh normals), distance fog
+//   (eng_set_fog), a sky gradient (eng_set_sky), billboards, particles and
+//   2D images (eng_draw_billboard, EngParticles, eng_draw_image).
+// Keys: arrows look, W/S move, F toggles fog, L toggles smooth lighting,
+//       K toggles the sky gradient, Esc quits.
+
+#include "engine.tch"
+
+#define SPHERE_RINGS 12
+#define SPHERE_SEGMENTS 20
+#define SPHERE_VERTICES ((SPHERE_RINGS + 1) * (SPHERE_SEGMENTS + 1))
+#define SPHERE_TRIANGLES (SPHERE_RINGS * SPHERE_SEGMENTS * 2)
+#define FLOOR_CELLS 16
+#define FLOOR_VERTICES ((FLOOR_CELLS + 1) * (FLOOR_CELLS + 1))
+#define FLOOR_TRIANGLES (FLOOR_CELLS * FLOOR_CELLS * 2)
+
+unsigned short texChecker[32 * 32];
+unsigned short texCrate[64 * 64];
+unsigned short texSpark[16 * 16];
+unsigned short texTree[32 * 64];
+struct EngParticles fountain;
+float spherePositions[SPHERE_VERTICES * 3];
+float sphereNormals[SPHERE_VERTICES * 3];
+unsigned short sphereIndices[SPHERE_TRIANGLES * 3];
+float floorPositions[FLOOR_VERTICES * 3];
+float floorUvs[FLOOR_VERTICES * 2];
+unsigned short floorIndices[FLOOR_TRIANGLES * 3];
+float cubePositions[24 * 3];
+float cubeUvs[24 * 2];
+unsigned short cubeIndices[36];
+
+struct EngMesh meshSphere;
+struct EngMesh meshFloor;
+struct EngMesh meshCube;
+struct EngCamera camera;
+float model[12];
+
+#define FOG_RGB 0xc8b49au     // 0xBBGGRR: a pale blue-grey haze
+#define SKY_TOP 0x9a5a28u
+
+int fogOn = 1, smoothOn = 1, skyOn = 1;
+
+void make_textures(void) {
+    unsigned short a = eng_rgb565(0x5a6e48u), b = eng_rgb565(0x3c4a30u);
+    for (int y = 0; y < 32; ++y)
+        for (int x = 0; x < 32; ++x)
+            texChecker[y * 32 + x] = ((x >> 4) ^ (y >> 4)) & 1 ? a : b;
+    for (int y = 0; y < 64; ++y)
+        for (int x = 0; x < 64; ++x) {
+            uint grain = (uint)(((x * 7 + y * 3) ^ (y * 11)) & 15);
+            uint r = 150u + grain * 3u, g = 100u + grain * 2u, bl = 50u + grain;
+            int frame = x < 6 || x >= 58 || y < 6 || y >= 58;
+            if (frame || (x - y >= -4 && x - y <= 4)) { r = 95u + grain; g = 60u + grain; bl = 28u; }
+            texCrate[y * 64 + x] = eng_rgb565(eng_rgb(r, g, bl));
+        }
+}
+
+// A UV sphere of radius 1: rings from the top down, clockwise front faces
+// seen from outside; normals are the positions.
+void make_sphere(void) {
+    for (int r = 0; r <= SPHERE_RINGS; ++r) {
+        float phi = ENG_PI * (float)r / (float)SPHERE_RINGS;
+        float y = pf_cos(phi), rad = pf_sin(phi);
+        for (int s = 0; s <= SPHERE_SEGMENTS; ++s) {
+            float th = 2.0f * ENG_PI * (float)s / (float)SPHERE_SEGMENTS;
+            int i = r * (SPHERE_SEGMENTS + 1) + s;
+            spherePositions[i * 3] = rad * pf_sin(th);
+            spherePositions[i * 3 + 1] = y;
+            spherePositions[i * 3 + 2] = rad * pf_cos(th);
+        }
+    }
+    int t = 0;
+    for (int r = 0; r < SPHERE_RINGS; ++r)
+        for (int s = 0; s < SPHERE_SEGMENTS; ++s) {
+            unsigned short a = (unsigned short)(r * (SPHERE_SEGMENTS + 1) + s);
+            unsigned short b = (unsigned short)(a + 1);
+            unsigned short c = (unsigned short)(a + SPHERE_SEGMENTS + 1);
+            unsigned short d = (unsigned short)(c + 1);
+            sphereIndices[t++] = a; sphereIndices[t++] = c; sphereIndices[t++] = b;
+            sphereIndices[t++] = b; sphereIndices[t++] = c; sphereIndices[t++] = d;
+        }
+    eng_mesh_init(&meshSphere);
+    meshSphere.vertex_count = SPHERE_VERTICES;
+    meshSphere.positions = spherePositions;
+    meshSphere.triangle_count = SPHERE_TRIANGLES;
+    meshSphere.indices = sphereIndices;
+    meshSphere.rgb = 0x3070e0u;
+    eng_mesh_compute_normals(&meshSphere, sphereNormals);
+}
+
+// Color-keyed cutouts: a round spark and a simple tree.
+void make_cutouts(void) {
+    for (int y = 0; y < 16; ++y)
+        for (int x = 0; x < 16; ++x) {
+            int dx = 2 * x - 15, dy = 2 * y - 15, d2 = dx * dx + dy * dy;
+            texSpark[y * 16 + x] = d2 > 225 ? (unsigned short)ENG_KEY565 : eng_rgb565(d2 < 80 ? 0xffffffu : 0xe0e0e0u);
+        }
+    for (int y = 0; y < 64; ++y)
+        for (int x = 0; x < 32; ++x) {
+            unsigned short c = (unsigned short)ENG_KEY565;
+            int halfWidth = (y * 15) / 48;          // A cone of leaves on top
+            if (y < 48 && x >= 16 - halfWidth - 1 && x <= 15 + halfWidth + 1)
+                c = eng_rgb565(((x + y) & 3) ? 0x2a7a2au : 0x1e5e1eu);
+            if (y >= 48 && x >= 13 && x <= 18) c = eng_rgb565(0x1e3c5au);   // Trunk
+            texTree[y * 32 + x] = c;
+        }
+}
+
+int main(void) {
+    if (!pf_init()) return 1;
+    make_textures();
+    make_cutouts();
+    int checker = eng_texture_create(texChecker, 32, 32);
+    int crate = eng_texture_create(texCrate, 64, 64);
+    int spark = eng_texture_create(texSpark, 16, 16);
+    int tree = eng_texture_create(texTree, 32, 64);
+    eng_particles_init(&fountain, spark, ENG_KEY565);
+    fountain.size_start = 0.25f; fountain.size_end = 0.08f;
+    fountain.color_start = 0x40e0ffu; fountain.color_end = 0x2040c0u;
+    fountain.gravity = 6.0f; fountain.drag = 0.2f;
+    eng_texture_preload_all();
+    make_sphere();
+    eng_build_grid(floorPositions, floorUvs, floorIndices, FLOOR_CELLS, 6.0f, 64.0f);
+    eng_mesh_init(&meshFloor);
+    meshFloor.vertex_count = FLOOR_VERTICES; meshFloor.positions = floorPositions; meshFloor.uvs = floorUvs;
+    meshFloor.triangle_count = FLOOR_TRIANGLES; meshFloor.indices = floorIndices;
+    meshFloor.image = checker; meshFloor.shade = PF_SHADE_TEXTURE_FLAT;
+    meshFloor.addressing = PF_U_REPEAT | PF_V_REPEAT;
+    eng_build_cube(cubePositions, cubeUvs, cubeIndices, 64.0f);
+    eng_mesh_init(&meshCube);
+    meshCube.vertex_count = 24; meshCube.positions = cubePositions; meshCube.uvs = cubeUvs;
+    meshCube.triangle_count = 12; meshCube.indices = cubeIndices;
+    meshCube.image = crate; meshCube.shade = PF_SHADE_TEXTURE_FLAT;
+
+    eng_camera_default(&camera);
+    camera.x = 0.0f; camera.y = 1.7f; camera.z = -6.0f; camera.pitch = 0.08f;
+    camera.far_z = 200.0f;
+    eng_set_light(-0.4f, 0.9f, -0.6f);
+    char line[64];
+    unsigned frame = 0;
+    while (1) {
+        int state = pf_poll();
+        if (state == PF_QUIT) break;
+        if (state == PF_PAUSED) continue;
+        if (pf_key_down(PF_KEY_ESCAPE)) break;
+        if (pf_key_pressed(PF_KEY_F)) fogOn = !fogOn;
+        if (pf_key_pressed(PF_KEY_L)) smoothOn = !smoothOn;
+        if (pf_key_pressed(PF_KEY_K)) skyOn = !skyOn;
+        float dt = eng_frame_time();
+        if (dt <= 0.0f) dt = 1.0f / 60.0f;
+        eng_particles_burst(&fountain, 2, 0.0f, 0.2f, 2.5f, 0.6f, 4.0f, 6.0f, 1.0f, 1.6f);
+        eng_particles_update(&fountain, dt);
+        if (pf_key_down(PF_KEY_LEFT)) camera.yaw -= 1.5f * dt;
+        if (pf_key_down(PF_KEY_RIGHT)) camera.yaw += 1.5f * dt;
+        if (pf_key_down(PF_KEY_UP)) camera.pitch -= 1.0f * dt;
+        if (pf_key_down(PF_KEY_DOWN)) camera.pitch += 1.0f * dt;
+        if (pf_key_down(PF_KEY_W)) { camera.x += pf_sin(camera.yaw) * 5.0f * dt; camera.z += pf_cos(camera.yaw) * 5.0f * dt; }
+        if (pf_key_down(PF_KEY_S)) { camera.x -= pf_sin(camera.yaw) * 5.0f * dt; camera.z -= pf_cos(camera.yaw) * 5.0f * dt; }
+
+        if (fogOn) eng_set_fog(FOG_RGB, 8.0f, 45.0f); else eng_set_fog(FOG_RGB, 0.0f, 0.0f);
+        eng_set_sky(skyOn, FOG_RGB, SKY_TOP);
+        eng_camera_apply(&camera);
+        eng_frame_begin(FOG_RGB);
+
+        eng_matrix_identity(model);
+        eng_draw_mesh(&meshFloor, model);
+        // Two spheres: per-face lighting on the left, smooth on the right.
+        meshSphere.normals = 0;
+        eng_matrix_transform(model, -1.6f, 1.2f, 0.0f, 0.0f, 0.0f, 1.0f);
+        eng_draw_mesh(&meshSphere, model);
+        meshSphere.normals = smoothOn ? sphereNormals : 0;
+        eng_matrix_transform(model, 1.6f, 1.2f, 0.0f, 0.0f, 0.0f, 1.0f);
+        eng_draw_mesh(&meshSphere, model);
+        // A row of crates walking into the fog.
+        for (int i = 0; i < 8; ++i) {
+            eng_matrix_transform(model, -4.0f + (float)(i & 1) * 8.0f, 1.0f, 4.0f + (float)i * 6.0f,
+                                 0.4f * (float)i, 0.0f, 1.0f);
+            eng_draw_mesh(&meshCube, model);
+        }
+
+        // Upright billboard trees, and the fountain.
+        for (int i = 0; i < 6; ++i)
+            eng_draw_billboard(tree, -7.0f + (float)(i % 3) * 7.0f, 2.0f, 10.0f + (float)(i / 3) * 12.0f,
+                               2.0f, 4.0f, 0xffffffu, ENG_KEY565, 1);
+        eng_particles_draw(&fountain);
+
+        eng_draw_image(crate, 576.0f, 8.0f, 56.0f, 56.0f, 0xffffffu, ENG_NO_KEY);
+        eng_draw_text_shadow(10, 10, "MPC3D feature test", 2, 0xffffffu, 0x000000u);
+        char *p = eng_text_put(line, fogOn ? "fog on" : "fog off");
+        p = eng_text_put(p, smoothOn ? "  smooth on" : "  smooth off");
+        eng_text_put(p, skyOn ? "  sky on" : "  sky off");
+        eng_draw_text_shadow(10, 34, line, 1, 0xffffffu, 0x000000u);
+        p = eng_text_put(line, "triangles ");
+        p = eng_text_int(p, (int)engStats.accepted);
+        p = eng_text_put(p, "  fogged ");
+        eng_text_int(p, (int)engStats.fogged);
+        eng_draw_text_shadow(10, 46, line, 1, 0xffffffu, 0x000000u);
+        if (!eng_frame_end()) return 3;
+        ++frame;
+    }
+    return 0;
+}

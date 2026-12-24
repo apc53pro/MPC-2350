@@ -1,0 +1,58 @@
+{
+  "name": "stage1-video-test",
+  "text_hex": "f0b581b0daf80870ff6927b350460421090201220023b847e8b104464d462e6804352a68696808354944a7585046b84700280ed4013ef4d1daf808703f695046042140f268124a440123b847002800d4492001b0f0bd01204042fae7",
+  "data_words": [
+    14,
+    8, 116,
+    16, 120,
+    16, 140,
+    16, 160,
+    16, 180,
+    16, 200,
+    16, 220,
+    20, 240,
+    20, 260,
+    16, 280,
+    20, 300,
+    20, 320,
+    20, 340,
+    24, 0,
+
+    1,
+    0, 0, 639, 479, 0,
+    8, 8, 631, 471, 1,
+    32, 32, 300, 210, 4,
+    339, 32, 607, 210, 9,
+    32, 269, 300, 447, 12,
+    339, 269, 607, 447, 8,
+    0, 0, 639, 479, 0,
+    0, 479, 639, 0, 0,
+    220, 160, 419, 319, 1,
+    270, 195, 270, 285, 0,
+    270, 195, 370, 285, 0,
+    370, 195, 370, 285, 0,
+    10000
+  ],
+  "entry_text_offset": 0,
+  "text_alignment": 16,
+  "rodata_alignment": 1,
+  "data_alignment": 4,
+  "bss_bytes": 0,
+  "bss_alignment": 4,
+  "stack_bytes": 4096,
+  "heap_bytes": 256,
+  "api_major": 1,
+  "api_minor": 1,
+  "capabilities_low": 1,
+  "flags": [
+    "position_independent",
+    "cooperative_safepoints",
+    "has_crc32",
+    "trusted_privileged"
+  ],
+  "relocations": [],
+  "imports": [
+    {"service_id": 1024, "minimum_version": 1},
+    {"service_id": 4, "minimum_version": 1}
+  ]
+}

@@ -1,0 +1,14 @@
+// burst.tc - sparks where a gem was taken: a particle emitter (the object's
+// built-in particle settings) that emits for 0.2 s, then removes itself once
+// the sparks have died.
+
+void burst_start(struct GameObject *self) {
+    game_emitter_start(self);
+}
+
+void burst_update(struct GameObject *self, float dt) {
+    self->timer += dt;
+    if (self->timer > 0.2f) self->param[0] = 0.0f;   // Stop emitting
+    game_emitter_update(self, dt);
+    if (self->timer > 1.3f) game_destroy(self);
+}

@@ -1,0 +1,278 @@
+// collision_test.tc - checks the collision system (engine/collide.tch and the
+// game.tch player, game_move, raycasts and triggers) the same way on the
+// MPC-2350 and in the PC player. Simulation runs at a fixed 1/60 s step.
+//
+// Boxes: green passed, red failed. The big number is the failure count (also
+// the exit status). PC: collision_test.exe --frames 5 --fixed-step
+
+#include "game.tch"
+
+#define CHECKS 20
+int result[CHECKS];
+void check(int index, int ok) {
+    if (result[index] != 2) result[index] = ok ? 1 : 2;
+}
+int near(float a, float b, float tolerance) { return a - b < tolerance && b - a < tolerance; }
+
+#define DT (1.0f / 60.0f)
+
+// ---- Meshes built at run time (scenes get theirs from the editor) ----------------
+
+float floorV[12] = { -50.0f, 0.0f, -50.0f, 50.0f, 0.0f, -50.0f, 50.0f, 0.0f, 50.0f, -50.0f, 0.0f, 50.0f };
+unsigned short quadT[6] = { 0, 1, 2, 0, 2, 3 };
+// 30 degrees from x = 10 to 14; 60 degrees from x = 20 to 21.155.
+float ramp30V[12] = { 10.0f, 0.0f, -1.0f, 14.0f, 2.3094f, -1.0f, 14.0f, 2.3094f, 1.0f, 10.0f, 0.0f, 1.0f };
+float ramp60V[12] = { 20.0f, 0.0f, -1.0f, 21.1547f, 2.0f, -1.0f, 21.1547f, 2.0f, 1.0f, 20.0f, 0.0f, 1.0f };
+// A concave U channel: two walls at z = -1 and z = +1, x -45..-35.
+float channelV[24] = {
+    -45.0f, 0.0f, -1.0f, -35.0f, 0.0f, -1.0f, -35.0f, 2.0f, -1.0f, -45.0f, 2.0f, -1.0f,
+    -45.0f, 0.0f, 1.0f, -35.0f, 0.0f, 1.0f, -35.0f, 2.0f, 1.0f, -45.0f, 2.0f, 1.0f };
+unsigned short channelT[12] = { 0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6 };
+
+unsigned starts[5][256];
+unsigned short lists[5][1024];
+struct ColMesh floorMesh, ramp30Mesh, ramp60Mesh, channelMesh;
+
+// The L compound: two convex box pieces, as convex decomposition makes.
+float pieceAV[24], pieceBV[24], pieceAP[24], pieceBP[24];
+void box_hull(float *v, float *p, float x0, float x1, float y0, float y1, float z0, float z1) {
+    for (int i = 0; i < 8; ++i) {
+        v[i * 3] = (i & 1) ? x1 : x0;
+        v[i * 3 + 1] = (i & 2) ? y1 : y0;
+        v[i * 3 + 2] = (i & 4) ? z1 : z0;
+    }
+    float planes[24] = { 1.0f, 0.0f, 0.0f, 0.0f, -1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f,
+                         0.0f, -1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, -1.0f, 0.0f };
+    planes[3] = x1; planes[7] = -x0; planes[11] = y1; planes[15] = -y0; planes[19] = z1; planes[23] = -z0;
+    for (int i = 0; i < 24; ++i) p[i] = planes[i];
+}
+
+int touches, untouches;
+void trigger_touch(struct GameObject *self, struct GameObject *other) { if (other == &gamePlayer) ++touches; }
+void trigger_untouch(struct GameObject *self, struct GameObject *other) { if (other == &gamePlayer) ++untouches; }
+
+struct GameObject *platform, *ball, *yawBox;
+
+void build_world(void) {
+    gameController = GAME_CONTROLLER_WALK;
+    gamePlayerCollides = 1;
+    int ok = col_mesh_build(&floorMesh, floorV, 4, quadT, 2, 10.0f, starts[0], 256, lists[0], 1024) &&
+             col_mesh_build(&ramp30Mesh, ramp30V, 4, quadT, 2, 1.0f, starts[1], 256, lists[1], 1024) &&
+             col_mesh_build(&ramp60Mesh, ramp60V, 4, quadT, 2, 1.0f, starts[2], 256, lists[2], 1024) &&
+             col_mesh_build(&channelMesh, channelV, 8, channelT, 4, 2.0f, starts[3], 256, lists[3], 1024);
+    check(0, ok && floorMesh.nx == 11 && floorMesh.nz == 11);
+    struct GameObject *o;
+    o = game_add("floor"); game_collider_begin(o, GAME_SOLID); game_collider_mesh(o, &floorMesh); game_collider_end(o);
+    o = game_add("wall"); game_collider_begin(o, GAME_SOLID); game_collider_box(o, 0.0f, 1.0f, 10.0f, 5.0f, 1.0f, 0.25f); game_collider_end(o);
+    o = game_add("ramp30"); game_collider_begin(o, GAME_SOLID); game_collider_mesh(o, &ramp30Mesh); game_collider_end(o);
+    o = game_add("ramp60"); game_collider_begin(o, GAME_SOLID); game_collider_mesh(o, &ramp60Mesh); game_collider_end(o);
+    o = game_add("step_low"); game_collider_begin(o, GAME_SOLID); game_collider_box(o, 30.0f, 0.15f, 0.0f, 1.0f, 0.15f, 1.0f); game_collider_end(o);
+    o = game_add("step_high"); game_collider_begin(o, GAME_SOLID); game_collider_box(o, 40.0f, 0.3f, 0.0f, 1.0f, 0.3f, 1.0f); game_collider_end(o);
+    // The platform's shape is centered on the object, so it moves with o->x.
+    platform = game_add("platform");
+    platform->z = -20.0f; platform->y = 0.25f;
+    game_collider_begin(platform, GAME_SOLID); game_collider_box(platform, 0.0f, 0.0f, 0.0f, 1.5f, 0.25f, 1.5f); game_collider_end(platform);
+    platform->col_dynamic = 1;
+    o = game_add("trigger"); game_collider_begin(o, GAME_TRIGGER); game_collider_box(o, -20.0f, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f); game_collider_end(o);
+    o->touch = trigger_touch; o->untouch = trigger_untouch;
+    o = game_add("channel"); game_collider_begin(o, GAME_SOLID); game_collider_mesh(o, &channelMesh); game_collider_end(o);
+    box_hull(pieceAV, pieceAP, -2.0f, 2.0f, 0.0f, 2.0f, 30.0f, 31.0f);
+    box_hull(pieceBV, pieceBP, -2.0f, -1.0f, 0.0f, 2.0f, 31.0f, 34.0f);
+    o = game_add("L"); game_collider_begin(o, GAME_SOLID);
+    game_collider_hull(o, pieceAV, 8, pieceAP, 6); game_collider_hull(o, pieceBV, 8, pieceBP, 6);
+    game_collider_end(o);
+    yawBox = game_add("yaw_box");
+    yawBox->x = 20.0f; yawBox->y = 1.0f; yawBox->z = 20.0f; yawBox->yaw = 0.7853982f;
+    game_collider_begin(yawBox, GAME_SOLID); game_collider_box(yawBox, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f); game_collider_end(yawBox);
+    o = game_add("capsule"); o->x = 25.0f; o->y = 1.0f; o->z = -10.0f;
+    game_collider_begin(o, GAME_SOLID); game_collider_capsule(o, 0.0f, 0.0f, 0.0f, 0.5f, 0.5f); game_collider_end(o);
+    ball = game_add("ball");
+    ball->x = 45.0f; ball->y = 0.4f; ball->z = 45.0f;   // Out of the way until move_checks
+    game_collider_begin(ball, GAME_SOLID); game_collider_sphere(ball, 0.0f, 0.0f, 0.0f, 0.4f); game_collider_end(ball);
+    ball->col_dynamic = 1;
+}
+
+void game_setup(void) {}   // game_main is not used here
+
+void place_player(float x, float y, float z) {
+    gameCamera.x = x; gameCamera.y = y + gamePlayerEye; gameCamera.z = z;
+    game_player_start();
+}
+
+float maxY;
+// Runs frames with a constant walking velocity; jumps on frame `jump_at`.
+void run(float vx, float vz, int frames, int jump_at) {
+    for (int f = 0; f < frames; ++f) {
+        game_collision_frame();
+        game_player_motion(vx * DT, vz * DT, 0.0f, f == jump_at, DT);
+        game_triggers();
+        if (gamePlayer.y > maxY) maxY = gamePlayer.y;
+    }
+}
+
+void contact_checks(void) {
+    struct ColShape sa, sb;
+    struct ColConvex a, b;
+    float rot[9], pos[3];
+    col_identity(rot);
+    // Spheres: radius 1 at x = 1.8 and 0: depth 0.2, pushing A along +x.
+    col_shape_init(&sa, COL_SPHERE); sa.h[0] = 1.0f; col_shape_bound(&sa);
+    col_shape_init(&sb, COL_SPHERE); sb.h[0] = 1.0f; col_shape_bound(&sb);
+    col_set(pos, 1.8f, 0.0f, 0.0f); game_convex(&a, &sa, rot, pos);
+    col_set(pos, 0.0f, 0.0f, 0.0f); game_convex(&b, &sb, rot, pos);
+    check(1, col_contact(&a, &b) && near(colDepth, 0.2f, 0.02f) && colNormal[0] > 0.95f);
+    // Boxes: unit box at 0; B turned 45 degrees at x = 2.3 reaches x = 0.886.
+    col_shape_init(&sa, COL_BOX); col_set(sa.h, 1.0f, 1.0f, 1.0f); col_shape_bound(&sa);
+    col_shape_init(&sb, COL_BOX); col_set(sb.h, 1.0f, 1.0f, 1.0f); col_shape_bound(&sb);
+    col_set(pos, 0.0f, 0.0f, 0.0f); game_convex(&a, &sa, rot, pos);
+    float yawRot[9];
+    col_identity(yawRot);
+    yawRot[0] = 0.70710678f; yawRot[2] = 0.70710678f; yawRot[6] = -0.70710678f; yawRot[8] = 0.70710678f;
+    col_set(pos, 2.3f, 0.0f, 0.0f); game_convex(&b, &sb, yawRot, pos);
+    int overlapping = col_contact(&a, &b) && near(colDepth, 0.1142f, 0.02f) && colNormal[0] < -0.9f;
+    col_set(pos, 2.5f, 0.0f, 0.0f); game_convex(&b, &sb, yawRot, pos);
+    check(2, overlapping && !col_contact(&a, &b));
+    // A capsule 0.1 into a big triangle at y = 0: pushed up by 0.1.
+    col_shape_init(&sa, COL_CAPSULE); sa.h[0] = 0.35f; sa.h[1] = 0.55f; col_shape_bound(&sa);
+    col_set(pos, 0.0f, 0.8f, 0.0f); game_convex(&a, &sa, rot, pos);
+    col_triangle_convex(&b, &floorMesh, 0);
+    check(3, col_contact(&a, &b) && near(colDepth, 0.1f, 0.01f) && colNormal[1] > 0.99f);
+}
+
+void raycast_checks(void) {
+    struct GameHit hit;
+    // The 45-degree box: its corner at z = 20 - 1.414.
+    int a = game_raycast(20.0f, 1.0f, 15.0f, 0.0f, 0.0f, 1.0f, 50.0f, &hit) && hit.object == yawBox &&
+            near(hit.distance, 3.5858f, 0.01f);
+    // Down onto the 30-degree ramp at x = 12: y = 1.1547, normal (-0.5, 0.866, 0).
+    int b = game_raycast(12.0f, 5.0f, 0.0f, 0.0f, -1.0f, 0.0f, 50.0f, &hit) && near(hit.point[1], 1.1547f, 0.01f) &&
+            near(hit.normal[1], 0.866f, 0.01f) && near(hit.normal[0], -0.5f, 0.01f);
+    check(4, a && b);
+    // The capsule's side; the L's first hull piece; a long ray across the floor grid.
+    int c = game_raycast(25.0f, 1.0f, -15.0f, 0.0f, 0.0f, 1.0f, 50.0f, &hit) && near(hit.distance, 4.5f, 0.01f);
+    int d = game_raycast(0.0f, 1.0f, 25.0f, 0.0f, 0.0f, 1.0f, 50.0f, &hit) && near(hit.distance, 5.0f, 0.01f) &&
+            near(hit.normal[2], -1.0f, 0.01f);
+    int e = game_raycast(-45.0f, 3.0f, -45.0f, 1.0f, -0.05f, 1.0f, 500.0f, &hit) && game_streq(hit.object->name, "floor") &&
+            near(hit.point[1], 0.0f, 0.001f);
+    check(5, c && d && e);
+}
+
+void player_checks(void) {
+    // Falls and lands on the floor.
+    place_player(0.0f, 1.0f, 0.0f);
+    run(0.0f, 0.0f, 60, -1);
+    check(6, gamePlayerGrounded && near(gamePlayer.y, 0.0f, 0.02f));
+    // Stops at the wall (front at z = 9.75) at 10 units/s: no tunneling.
+    place_player(0.0f, 0.0f, 5.0f);
+    run(0.0f, 0.0f, 10, -1);
+    run(0.0f, 10.0f, 90, -1);
+    check(7, near(gamePlayer.z, 9.4f, 0.05f));
+    // Walks up the 30-degree ramp, staying on it.
+    place_player(8.0f, 0.0f, 0.0f);
+    run(0.0f, 0.0f, 10, -1);
+    run(3.5f, 0.0f, 80, -1);
+    check(8, gamePlayerGrounded && gamePlayer.x > 12.0f && near(gamePlayer.y, (gamePlayer.x - 10.0f) * 0.57735f, 0.15f));
+    // Cannot climb the 60-degree ramp.
+    place_player(18.0f, 0.0f, 0.0f);
+    run(0.0f, 0.0f, 10, -1);
+    run(3.5f, 0.0f, 120, -1);
+    check(9, gamePlayer.y < 0.5f && gamePlayer.x < 20.6f);
+    // Steps up 0.3 (60 frames at 3 units/s ends on top of the 2-unit step), not 0.6.
+    place_player(27.0f, 0.0f, 0.0f);
+    run(0.0f, 0.0f, 10, -1);
+    run(3.0f, 0.0f, 60, -1);
+    int low = gamePlayer.x > 29.5f && near(gamePlayer.y, 0.3f, 0.03f) && gamePlayerGrounded;
+    place_player(37.0f, 0.0f, 0.0f);
+    run(0.0f, 0.0f, 10, -1);
+    run(3.0f, 0.0f, 60, -1);
+    check(10, low && gamePlayer.x < 38.8f && gamePlayer.y < 0.05f);
+    // A jump peaks near v^2 / 2g and lands.
+    place_player(0.0f, 0.0f, -5.0f);
+    run(0.0f, 0.0f, 10, -1);
+    maxY = 0.0f;
+    run(0.0f, 0.0f, 90, 1);
+    check(11, near(maxY, gameJumpSpeed * gameJumpSpeed / (2.0f * gameGravity), 0.08f) && gamePlayerGrounded &&
+              near(gamePlayer.y, 0.0f, 0.02f));
+    // Rides the platform: it moves 1 unit/s along x for 1 s.
+    place_player(0.0f, 0.6f, -20.0f);
+    run(0.0f, 0.0f, 20, -1);
+    int onPlatform = gamePlayerGrounded && gamePlayerGround == platform;
+    for (int f = 0; f < 60; ++f) {
+        platform->x += DT;
+        game_collision_frame();
+        game_player_motion(0.0f, 0.0f, 0.0f, 0, DT);
+    }
+    check(12, onPlatform && near(gamePlayer.x, 1.0f, 0.05f) && gamePlayerGrounded && near(gamePlayer.y, 0.5f, 0.03f));
+    // The trigger reports entering and leaving once each.
+    place_player(-23.0f, 0.0f, 0.0f);
+    run(0.0f, 0.0f, 10, -1);
+    run(3.0f, 0.0f, 60, -1);
+    int entered = touches == 1 && untouches == 0;
+    run(3.0f, 0.0f, 60, -1);
+    check(13, entered && touches == 1 && untouches == 1);
+    // Inside the concave channel: stopped by each inner wall.
+    place_player(-40.0f, 0.0f, 0.0f);
+    run(0.0f, 0.0f, 10, -1);
+    run(0.0f, 3.0f, 60, -1);
+    float zUp = gamePlayer.z;
+    run(0.0f, -3.0f, 90, -1);
+    check(14, near(zUp, 0.65f, 0.05f) && near(gamePlayer.z, -0.65f, 0.05f) && gamePlayerGrounded);
+}
+
+void move_checks(void) {
+    // A ball rolled into the wall stops at its face.
+    ball->x = 0.0f; ball->y = 0.5f; ball->z = 8.0f;
+    int flags = game_move(ball, 0.0f, 0.0f, 5.0f);
+    check(15, (flags & GAME_HIT_WALL) && near(ball->z, 9.35f, 0.05f));
+    // Dropped onto the floor.
+    ball->x = 5.0f; ball->y = 3.0f; ball->z = 8.0f;
+    flags = game_move(ball, 0.0f, -5.0f, 0.0f);
+    check(16, (flags & GAME_HIT_GROUND) && near(ball->y, 0.4f, 0.02f));
+    // Into the L's inner corner (x > -1, z > 31): stops against both pieces.
+    ball->x = 1.0f; ball->y = 1.0f; ball->z = 33.0f;
+    game_move(ball, -3.0f, 0.0f, -3.0f);
+    struct GameObject *l = game_find("L");
+    check(17, near(ball->x, -0.6f, 0.08f) && near(ball->z, 31.4f, 0.08f) && !game_overlap(ball, l));
+    // Overlap queries.
+    ball->x = 0.0f; ball->y = 1.0f; ball->z = 30.5f;
+    game_collider_pose(ball);
+    int inside = game_overlap(ball, l) && game_first_overlap(ball) == l;
+    ball->x = 0.0f; ball->y = 1.0f; ball->z = 29.0f;
+    game_collider_pose(ball);
+    check(18, inside && !game_overlap(ball, l));
+    // A rotated (yawed) box blocks along its rotated faces.
+    ball->x = 20.0f; ball->y = 1.0f; ball->z = 15.0f;
+    game_move(ball, 0.0f, 0.0f, 5.0f);
+    check(19, ball->z < 20.0f - 1.4142f - 0.35f && ball->z > 20.0f - 1.4142f - 0.45f);
+}
+
+int main(void) {
+    if (!pf_init()) return 100;
+    eng_camera_default(&gameCamera);
+    build_world();
+    contact_checks();
+    raycast_checks();
+    player_checks();
+    move_checks();
+    int failures = 0;
+    for (int i = 0; i < CHECKS; ++i) if (result[i] == 2) ++failures;
+    struct EngCamera view;
+    eng_camera_default(&view);
+    while (1) {
+        int state = pf_poll();
+        if (state == PF_QUIT) break;
+        if (state == PF_PAUSED) continue;
+        if (pf_key_down(PF_KEY_ESCAPE)) break;
+        eng_camera_apply(&view);
+        eng_frame_begin(0x202020u);
+        for (int i = 0; i < CHECKS; ++i) {
+            uint color = result[i] == 1 ? 0x40d040u : (result[i] == 2 ? 0x4040e0u : 0x808080u);
+            int x = 40 + (i % 10) * 56, y = 140 + (i / 10) * 70;
+            pf_rect(x, y, x + 44, y + 50, color);
+            eng_draw_number(x + 40, y + 60, (uint)i, 1, 0xc0c0c0u);
+        }
+        eng_draw_number(600, 30, (uint)failures, 6, failures ? 0x4040ffu : 0x40ff40u);
+        if (!eng_frame_end()) return 101;
+    }
+    return failures;
+}

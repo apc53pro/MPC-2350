@@ -1,0 +1,234 @@
+/* ncc_hdr.tch: the standard headers a freestanding C99 compiler provides,
+ * built in: #include <stdint.h> needs no file. A file of the same name in
+ * the include path is used instead. Generated from tools/headers/ by
+ * tools/make_headers.py. */
+
+#define NCC_HDR_STORAGE 0x1000
+
+char hdrText0[] =
+    "#ifndef __NCC_STDDEF_H\n"
+    "#define __NCC_STDDEF_H\n"
+    "typedef unsigned int size_t;\n"
+    "typedef int ptrdiff_t;\n"
+    "typedef unsigned int wchar_t;\n"
+    "#ifndef NULL\n"
+    "#define NULL ((void *)0)\n"
+    "#endif\n"
+    "#define offsetof(type, member) __builtin_offsetof(type, member)\n"
+    "#endif\n";
+
+char hdrText1[] =
+    "#ifndef __NCC_STDINT_H\n"
+    "#define __NCC_STDINT_H\n"
+    "typedef signed char int8_t;\n"
+    "typedef unsigned char uint8_t;\n"
+    "typedef short int16_t;\n"
+    "typedef unsigned short uint16_t;\n"
+    "typedef int int32_t;\n"
+    "typedef unsigned int uint32_t;\n"
+    "typedef long long int64_t;\n"
+    "typedef unsigned long long uint64_t;\n"
+    "typedef signed char int_least8_t;\n"
+    "typedef unsigned char uint_least8_t;\n"
+    "typedef short int_least16_t;\n"
+    "typedef unsigned short uint_least16_t;\n"
+    "typedef int int_least32_t;\n"
+    "typedef unsigned int uint_least32_t;\n"
+    "typedef long long int_least64_t;\n"
+    "typedef unsigned long long uint_least64_t;\n"
+    "typedef int int_fast8_t;\n"
+    "typedef unsigned int uint_fast8_t;\n"
+    "typedef int int_fast16_t;\n"
+    "typedef unsigned int uint_fast16_t;\n"
+    "typedef int int_fast32_t;\n"
+    "typedef unsigned int uint_fast32_t;\n"
+    "typedef long long int_fast64_t;\n"
+    "typedef unsigned long long uint_fast64_t;\n"
+    "typedef int intptr_t;\n"
+    "typedef unsigned int uintptr_t;\n"
+    "typedef long long intmax_t;\n"
+    "typedef unsigned long long uintmax_t;\n"
+    "#define INT8_MIN (-128)\n"
+    "#define INT8_MAX 127\n"
+    "#define UINT8_MAX 255\n"
+    "#define INT16_MIN (-32768)\n"
+    "#define INT16_MAX 32767\n"
+    "#define UINT16_MAX 65535\n"
+    "#define INT32_MIN (-2147483647 - 1)\n"
+    "#define INT32_MAX 2147483647\n"
+    "#define UINT32_MAX 4294967295U\n"
+    "#define INT64_MIN (-9223372036854775807LL - 1LL)\n"
+    "#define INT64_MAX 9223372036854775807LL\n"
+    "#define UINT64_MAX 18446744073709551615ULL\n"
+    "#define INT_LEAST8_MIN INT8_MIN\n"
+    "#define INT_LEAST8_MAX INT8_MAX\n"
+    "#define UINT_LEAST8_MAX UINT8_MAX\n"
+    "#define INT_LEAST16_MIN INT16_MIN\n"
+    "#define INT_LEAST16_MAX INT16_MAX\n"
+    "#define UINT_LEAST16_MAX UINT16_MAX\n"
+    "#define INT_LEAST32_MIN INT32_MIN\n"
+    "#define INT_LEAST32_MAX INT32_MAX\n"
+    "#define UINT_LEAST32_MAX UINT32_MAX\n"
+    "#define INT_LEAST64_MIN INT64_MIN\n"
+    "#define INT_LEAST64_MAX INT64_MAX\n"
+    "#define UINT_LEAST64_MAX UINT64_MAX\n"
+    "#define INT_FAST8_MIN INT32_MIN\n"
+    "#define INT_FAST8_MAX INT32_MAX\n"
+    "#define UINT_FAST8_MAX UINT32_MAX\n"
+    "#define INT_FAST16_MIN INT32_MIN\n"
+    "#define INT_FAST16_MAX INT32_MAX\n"
+    "#define UINT_FAST16_MAX UINT32_MAX\n"
+    "#define INT_FAST32_MIN INT32_MIN\n"
+    "#define INT_FAST32_MAX INT32_MAX\n"
+    "#define UINT_FAST32_MAX UINT32_MAX\n"
+    "#define INT_FAST64_MIN INT64_MIN\n"
+    "#define INT_FAST64_MAX INT64_MAX\n"
+    "#define UINT_FAST64_MAX UINT64_MAX\n"
+    "#define INTPTR_MIN INT32_MIN\n"
+    "#define INTPTR_MAX INT32_MAX\n"
+    "#define UINTPTR_MAX UINT32_MAX\n"
+    "#define INTMAX_MIN INT64_MIN\n"
+    "#define INTMAX_MAX INT64_MAX\n"
+    "#define UINTMAX_MAX UINT64_MAX\n"
+    "#define PTRDIFF_MIN INT32_MIN\n"
+    "#define PTRDIFF_MAX INT32_MAX\n"
+    "#define SIG_ATOMIC_MIN INT32_MIN\n"
+    "#define SIG_ATOMIC_MAX INT32_MAX\n"
+    "#define SIZE_MAX UINT32_MAX\n"
+    "#define WCHAR_MIN 0U\n"
+    "#define WCHAR_MAX UINT32_MAX\n"
+    "#define WINT_MIN 0U\n"
+    "#define WINT_MAX UINT32_MAX\n"
+    "#define INT8_C(c) c\n"
+    "#define UINT8_C(c) c\n"
+    "#define INT16_C(c) c\n"
+    "#define UINT16_C(c) c\n"
+    "#define INT32_C(c) c\n"
+    "#define UINT32_C(c) c ## U\n"
+    "#define INT64_C(c) c ## LL\n"
+    "#define UINT64_C(c) c ## ULL\n"
+    "#define INTMAX_C(c) c ## LL\n"
+    "#define UINTMAX_C(c) c ## ULL\n"
+    "#endif\n";
+
+char hdrText2[] =
+    "#ifndef __NCC_STDBOOL_H\n"
+    "#define __NCC_STDBOOL_H\n"
+    "#define bool _Bool\n"
+    "#define true 1\n"
+    "#define false 0\n"
+    "#define __bool_true_false_are_defined 1\n"
+    "#endif\n";
+
+char hdrText3[] =
+    "#ifndef __NCC_STDARG_H\n"
+    "#define __NCC_STDARG_H\n"
+    "/* Arguments are 32-bit words in order (64-bit values take two); a function\n"
+    " * with '...' keeps all of them in memory, so va_list walks them. */\n"
+    "typedef char *va_list;\n"
+    "#define __va_words(x) ((sizeof(x) + 3u) & ~3u)\n"
+    "#define va_start(ap, last) ((void)((ap) = (char *)&(last) + __va_words(last)))\n"
+    "#define va_arg(ap, type) (*(type *)(((ap) += __va_words(type)) - __va_words(type)))\n"
+    "#define va_end(ap) ((void)0)\n"
+    "#define va_copy(dest, src) ((void)((dest) = (src)))\n"
+    "#endif\n";
+
+char hdrText4[] =
+    "#ifndef __NCC_LIMITS_H\n"
+    "#define __NCC_LIMITS_H\n"
+    "#define CHAR_BIT 8\n"
+    "#define SCHAR_MIN (-128)\n"
+    "#define SCHAR_MAX 127\n"
+    "#define UCHAR_MAX 255\n"
+    "#define CHAR_MIN (-128)\n"
+    "#define CHAR_MAX 127\n"
+    "#define MB_LEN_MAX 4\n"
+    "#define SHRT_MIN (-32768)\n"
+    "#define SHRT_MAX 32767\n"
+    "#define USHRT_MAX 65535\n"
+    "#define INT_MIN (-2147483647 - 1)\n"
+    "#define INT_MAX 2147483647\n"
+    "#define UINT_MAX 4294967295U\n"
+    "#define LONG_MIN (-2147483647L - 1L)\n"
+    "#define LONG_MAX 2147483647L\n"
+    "#define ULONG_MAX 4294967295UL\n"
+    "#define LLONG_MIN (-9223372036854775807LL - 1LL)\n"
+    "#define LLONG_MAX 9223372036854775807LL\n"
+    "#define ULLONG_MAX 18446744073709551615ULL\n"
+    "#endif\n";
+
+char hdrText5[] =
+    "#ifndef __NCC_FLOAT_H\n"
+    "#define __NCC_FLOAT_H\n"
+    "#define FLT_RADIX 2\n"
+    "#define FLT_ROUNDS 1\n"
+    "#define FLT_EVAL_METHOD 0\n"
+    "#define DECIMAL_DIG 17\n"
+    "#define FLT_MANT_DIG 24\n"
+    "#define DBL_MANT_DIG 53\n"
+    "#define LDBL_MANT_DIG 53\n"
+    "#define FLT_DIG 6\n"
+    "#define DBL_DIG 15\n"
+    "#define LDBL_DIG 15\n"
+    "#define FLT_MIN_EXP (-125)\n"
+    "#define DBL_MIN_EXP (-1021)\n"
+    "#define LDBL_MIN_EXP (-1021)\n"
+    "#define FLT_MIN_10_EXP (-37)\n"
+    "#define DBL_MIN_10_EXP (-307)\n"
+    "#define LDBL_MIN_10_EXP (-307)\n"
+    "#define FLT_MAX_EXP 128\n"
+    "#define DBL_MAX_EXP 1024\n"
+    "#define LDBL_MAX_EXP 1024\n"
+    "#define FLT_MAX_10_EXP 38\n"
+    "#define DBL_MAX_10_EXP 308\n"
+    "#define LDBL_MAX_10_EXP 308\n"
+    "#define FLT_MAX 3.40282347e+38F\n"
+    "#define DBL_MAX 1.7976931348623157e+308\n"
+    "#define LDBL_MAX 1.7976931348623157e+308L\n"
+    "#define FLT_EPSILON 1.19209290e-07F\n"
+    "#define DBL_EPSILON 2.2204460492503131e-16\n"
+    "#define LDBL_EPSILON 2.2204460492503131e-16L\n"
+    "#define FLT_MIN 1.17549435e-38F\n"
+    "#define DBL_MIN 2.2250738585072014e-308\n"
+    "#define LDBL_MIN 2.2250738585072014e-308L\n"
+    "#endif\n";
+
+char hdrText6[] =
+    "#ifndef __NCC_ISO646_H\n"
+    "#define __NCC_ISO646_H\n"
+    "#define and &&\n"
+    "#define and_eq &=\n"
+    "#define bitand &\n"
+    "#define bitor |\n"
+    "#define compl ~\n"
+    "#define not !\n"
+    "#define not_eq !=\n"
+    "#define or ||\n"
+    "#define or_eq |=\n"
+    "#define xor ^\n"
+    "#define xor_eq ^=\n"
+    "#endif\n";
+
+char *hdr_text(int h)
+{
+    if (h == 0) return hdrText0;
+    if (h == 1) return hdrText1;
+    if (h == 2) return hdrText2;
+    if (h == 3) return hdrText3;
+    if (h == 4) return hdrText4;
+    if (h == 5) return hdrText5;
+    if (h == 6) return hdrText6;
+    return hdrText0;
+}
+
+int hdr_find(char *name)
+{
+    if (ncc_streq(name, "stddef.h")) return 0;
+    if (ncc_streq(name, "stdint.h")) return 1;
+    if (ncc_streq(name, "stdbool.h")) return 2;
+    if (ncc_streq(name, "stdarg.h")) return 3;
+    if (ncc_streq(name, "limits.h")) return 4;
+    if (ncc_streq(name, "float.h")) return 5;
+    if (ncc_streq(name, "iso646.h")) return 6;
+    return -1;
+}

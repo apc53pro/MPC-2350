@@ -1,0 +1,136 @@
+/* ncc - the on-board NARM C compiler.
+ * ncc_base.tch: limits, shared buffers, diagnostics and small utilities.
+ *
+ * The compiler is written in the same C subset it compiles, so it can be
+ * built by NARMCC on the PC, by gcc for host testing, and by itself.
+ * Rules for this source: no malloc, no structs by value, no varargs,
+ * no long long/double, one declarator per struct member line.
+ */
+
+/* Limits. Nothing here limits how big a program can be: code, data,
+ * symbols, types, names and macros live in paged segments backed by swap
+ * files (ncc_vm.tch), and source files stream through a window. What
+ * remains are nesting depths and the size of single items. Every one can
+ * be overridden with -D. */
+#ifndef NCC_SRC_WIN
+#define NCC_SRC_WIN 16384        /* source window; the longest token */
+#endif
+#ifndef NCC_EXPAND_MAX
+#define NCC_EXPAND_MAX 65536     /* live macro expansions */
+#endif
+#ifndef NCC_HASH_SIZE
+#define NCC_HASH_SIZE 8192       /* identifier hash buckets (chained), power of two */
+#endif
+#define NCC_MAX_LEVELS 64        /* nested includes plus live macro expansions */
+#define NCC_PATH_MAX 128
+#define NCC_DIAG_MAX 4096
+#ifndef NCC_STR_MAX
+#define NCC_STR_MAX 2048         /* longer string literals are split in pieces */
+#endif
+#define NCC_MAX_INCDIRS 4
+#define NCC_MAX_IFDEPTH 64
+
+/* ---- options (set by the driver before ncc_compile) ---- */
+char nccIncDir[NCC_MAX_INCDIRS][NCC_PATH_MAX];
+unsigned nccIncStorage[NCC_MAX_INCDIRS];
+int nccIncCount;
+unsigned nccStackBytes = 16384;
+unsigned nccHeapBytes = 4096;
+int nccBackground;
+char nccName[64];
+
+/* ---- results ---- */
+char nccDiag[NCC_DIAG_MAX];
+int nccDiagLen;
+int nccErrors;
+int nccWarnings;
+char nccErrFile[NCC_PATH_MAX];
+int nccErrLine;
+unsigned nccImageBytes;
+unsigned nccTextBytes;
+unsigned nccDataBytes;
+unsigned nccBssBytes;
+
+/* ---- output sizes (the bytes are in SEG_TEXT and SEG_DATA) ---- */
+int nccTextLen;
+int nccDataLen;
+int nccBssLen;
+
+/* ---- string utilities ---- */
+int ncc_strlen(char *s)
+{
+    int n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+void ncc_strcpy(char *d, char *s, int cap)
+{
+    int i = 0;
+    while (s[i] && i < cap - 1) { d[i] = s[i]; i++; }
+    d[i] = 0;
+}
+
+int ncc_streq(char *a, char *b)
+{
+    int i = 0;
+    while (a[i] && a[i] == b[i]) i++;
+    return a[i] == b[i];
+}
+
+/* Appends text to the diagnostic buffer. */
+void ncc_diag_str(char *s)
+{
+    int i = 0;
+    while (s[i] && nccDiagLen < NCC_DIAG_MAX - 1) nccDiag[nccDiagLen++] = s[i++];
+    nccDiag[nccDiagLen] = 0;
+}
+
+void ncc_diag_chars(char *s, int len)
+{
+    int i = 0;
+    while (i < len && nccDiagLen < NCC_DIAG_MAX - 1) nccDiag[nccDiagLen++] = s[i++];
+    nccDiag[nccDiagLen] = 0;
+}
+
+void ncc_utoa(unsigned v, char *out)
+{
+    char tmp[12];
+    int n = 0;
+    int i = 0;
+    do { tmp[n++] = (char)('0' + v % 10u); v = v / 10u; } while (v);
+    while (n) out[i++] = tmp[--n];
+    out[i] = 0;
+}
+
+void ncc_diag_int(int v)
+{
+    char b[12];
+    if (v < 0) { ncc_diag_str("-"); v = -v; }
+    ncc_utoa((unsigned)v, b);
+    ncc_diag_str(b);
+}
+
+void ncc_put16(unsigned char *p, unsigned v)
+{
+    p[0] = (unsigned char)v;
+    p[1] = (unsigned char)(v >> 8);
+}
+
+void ncc_put32(unsigned char *p, unsigned v)
+{
+    p[0] = (unsigned char)v;
+    p[1] = (unsigned char)(v >> 8);
+    p[2] = (unsigned char)(v >> 16);
+    p[3] = (unsigned char)(v >> 24);
+}
+
+unsigned ncc_get32(unsigned char *p)
+{
+    return (unsigned)p[0] | ((unsigned)p[1] << 8) | ((unsigned)p[2] << 16) | ((unsigned)p[3] << 24);
+}
+
+unsigned ncc_align(unsigned v, unsigned a)
+{
+    return (v + a - 1u) & ~(a - 1u);
+}

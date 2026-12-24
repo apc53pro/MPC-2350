@@ -1,0 +1,17 @@
+// orbit.tc - an MPC3D script. It runs on the MPC-2350 and in the PC player.
+//
+// Moves the object in a circle around the world's vertical axis, at the
+// distance where it was placed, turning it to face along its path.
+
+void orbit_start(struct GameObject *self) {
+    self->param[0] = pf_sqrt(self->x * self->x + self->z * self->z);   // Radius
+    self->param[1] = 0.8f;                                                // Radians per second
+}
+
+void orbit_update(struct GameObject *self, float dt) {
+    self->timer += dt;
+    float a = self->timer * self->param[1];
+    self->x = pf_cos(a) * self->param[0];
+    self->z = pf_sin(a) * self->param[0];
+    self->yaw = -a;
+}

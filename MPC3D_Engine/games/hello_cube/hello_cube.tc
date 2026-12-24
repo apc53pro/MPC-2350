@@ -1,0 +1,179 @@
+// hello_cube.tc - MPC3D proof of concept: one source, two machines.
+//
+//   MPC-2350:  narmcc -> hello_cube.narm (Nano GPU draw SDK)
+//   Windows:   MSVC   -> hello_cube.exe  (OpenGL), no emulation
+//
+// A textured floor and a few lit, textured cubes; one spins. The HUD shows
+// frames per second (top right) and triangles accepted this frame (below).
+//
+// Controls: W/S move, A/D strafe, Q/E down/up, arrow keys look,
+//           Space pauses the spin, Esc quits.
+
+#include "engine.tch"
+
+#define FLOOR_CELLS 12
+#define FLOOR_VERTICES ((FLOOR_CELLS + 1) * (FLOOR_CELLS + 1))
+#define FLOOR_TRIANGLES (FLOOR_CELLS * FLOOR_CELLS * 2)
+
+unsigned short texChecker[32 * 32];
+unsigned short texCrate[64 * 64];
+
+float cubePositions[24 * 3];
+float cubeUvs[24 * 2];
+unsigned short cubeIndices[36];
+float floorPositions[FLOOR_VERTICES * 3];
+float floorUvs[FLOOR_VERTICES * 2];
+unsigned short floorIndices[FLOOR_TRIANGLES * 3];
+
+struct EngMesh meshCube;
+struct EngMesh meshFloor;
+struct EngCamera camera;
+float model[12];
+
+// Two-tone checker, 16 texels per square: one floor cell shows 2x2 squares.
+void make_checker(void) {
+    unsigned short a = eng_rgb565(0x5a6e48u), b = eng_rgb565(0x3c4a30u);
+    for (int y = 0; y < 32; ++y)
+        for (int x = 0; x < 32; ++x)
+            texChecker[y * 32 + x] = ((x >> 4) ^ (y >> 4)) & 1 ? a : b;
+}
+
+// A wooden crate: planks with a dark frame and a diagonal brace.
+void make_crate(void) {
+    for (int y = 0; y < 64; ++y) {
+        for (int x = 0; x < 64; ++x) {
+            uint grain = (uint)(((x * 7 + y * 3) ^ (y * 11)) & 15);
+            uint r = 150u + grain * 3u, g = 100u + grain * 2u, b = 50u + grain;
+            if (((y >> 3) & 1) == 0 && (x & 7) == 0) { r -= 40u; g -= 30u; b -= 15u; }
+            int frame = x < 6 || x >= 58 || y < 6 || y >= 58;
+            int dx = x - y;
+            int brace = dx >= -4 && dx <= 4;
+            if (frame || brace) { r = 95u + grain; g = 60u + grain; b = 28u; }
+            if (x == 0 || y == 0 || x == 63 || y == 63) { r = 40u; g = 26u; b = 12u; }
+            texCrate[y * 64 + x] = eng_rgb565(eng_rgb(r, g, b));
+        }
+    }
+}
+
+int init_scene(void) {
+    make_checker();
+    make_crate();
+    int checker = eng_texture_create(texChecker, 32, 32);
+    int crate = eng_texture_create(texCrate, 64, 64);
+    if (checker == PF_NO_IMAGE || crate == PF_NO_IMAGE) return 0;
+    eng_texture_preload_all();   // Upload now, not during the first frame
+
+    eng_build_cube(cubePositions, cubeUvs, cubeIndices, 64.0f);
+    eng_mesh_init(&meshCube);
+    meshCube.vertex_count = 24;
+    meshCube.positions = cubePositions;
+    meshCube.uvs = cubeUvs;
+    meshCube.triangle_count = 12;
+    meshCube.indices = cubeIndices;
+    meshCube.image = crate;
+    meshCube.shade = PF_SHADE_TEXTURE_FLAT;
+    meshCube.rgb = 0xffffffu;
+
+    eng_build_grid(floorPositions, floorUvs, floorIndices, FLOOR_CELLS, 2.0f, 32.0f);
+    eng_mesh_init(&meshFloor);
+    meshFloor.vertex_count = FLOOR_VERTICES;
+    meshFloor.positions = floorPositions;
+    meshFloor.uvs = floorUvs;
+    meshFloor.triangle_count = FLOOR_TRIANGLES;
+    meshFloor.indices = floorIndices;
+    meshFloor.image = checker;
+    meshFloor.shade = PF_SHADE_TEXTURE_FLAT;
+    meshFloor.addressing = PF_U_REPEAT | PF_V_REPEAT;
+    meshFloor.rgb = 0xffffffu;
+
+    eng_camera_default(&camera);
+    camera.y = 2.2f;
+    camera.z = -6.5f;
+    camera.pitch = 0.22f;
+    eng_set_light(-0.4f, 0.9f, -0.6f);
+    return 1;
+}
+
+void move_camera(float dt) {
+    float forward[3], right[3];
+    eng_camera_forward(&camera, forward);
+    eng_camera_right(&camera, right);
+    float speed = pf_key_down(PF_KEY_LEFT_SHIFT) ? 8.0f : 3.5f;
+    float step = speed * dt, turn = 1.8f * dt;
+    // Walk on the horizontal plane.
+    float fx = forward[0], fz = forward[2];
+    float flen = pf_sqrt(fx * fx + fz * fz);
+    if (flen > 0.0f) { fx /= flen; fz /= flen; }
+    if (pf_key_down(PF_KEY_W)) { camera.x += fx * step; camera.z += fz * step; }
+    if (pf_key_down(PF_KEY_S)) { camera.x -= fx * step; camera.z -= fz * step; }
+    if (pf_key_down(PF_KEY_D)) { camera.x += right[0] * step; camera.z += right[2] * step; }
+    if (pf_key_down(PF_KEY_A)) { camera.x -= right[0] * step; camera.z -= right[2] * step; }
+    if (pf_key_down(PF_KEY_E)) camera.y += step;
+    if (pf_key_down(PF_KEY_Q)) camera.y -= step;
+    if (pf_key_down(PF_KEY_LEFT)) camera.yaw -= turn;
+    if (pf_key_down(PF_KEY_RIGHT)) camera.yaw += turn;
+    if (pf_key_down(PF_KEY_UP)) camera.pitch -= turn;
+    if (pf_key_down(PF_KEY_DOWN)) camera.pitch += turn;
+    camera.pitch = eng_clampf(camera.pitch, -1.4f, 1.4f);
+    if (camera.y < 0.3f) camera.y = 0.3f;
+}
+
+void draw_scene(float spin) {
+    eng_camera_apply(&camera);
+    eng_frame_begin(0x8a6a3au);    // Sky blue (0xBBGGRR)
+
+    eng_matrix_identity(model);
+    eng_draw_mesh(&meshFloor, model);
+
+    // The spinning crate.
+    eng_matrix_transform(model, 0.0f, 1.6f, 0.0f, spin, spin * 0.6f, 1.0f);
+    eng_draw_mesh(&meshCube, model);
+    // A row of still crates resting on the floor.
+    eng_matrix_transform(model, -3.5f, 0.75f, 2.0f, 0.3f, 0.0f, 0.75f);
+    eng_draw_mesh(&meshCube, model);
+    eng_matrix_transform(model, 3.2f, 0.5f, 1.0f, -0.5f, 0.0f, 0.5f);
+    eng_draw_mesh(&meshCube, model);
+    eng_matrix_transform(model, 3.2f, 1.35f, 1.0f, -0.2f, 0.0f, 0.35f);
+    eng_draw_mesh(&meshCube, model);
+}
+
+uint fpsFrames, fpsValue, fpsStartMs;
+
+void draw_hud(void) {
+    eng_draw_number(632, 8, fpsValue, 2, 0xffffffu);
+    eng_draw_number(632, 26, engStats.accepted, 1, 0x80ffffu);
+}
+
+int main(void) {
+    if (!pf_init()) return 1;
+    if (!init_scene()) return 2;
+    float spin = 0.0f;
+    int paused = 0, spaceWasDown = 0;
+    fpsStartMs = pf_millis();
+    while (1) {
+        int state = pf_poll();
+        if (state == PF_QUIT) break;
+        if (state == PF_PAUSED) continue;
+        if (pf_key_down(PF_KEY_ESCAPE)) break;
+        int spaceDown = pf_key_down(PF_KEY_SPACE);
+        if (spaceDown && !spaceWasDown) paused = !paused;
+        spaceWasDown = spaceDown;
+
+        float dt = eng_frame_time();
+        move_camera(dt);
+        if (!paused) spin += dt * 0.9f;
+
+        draw_scene(spin);
+        draw_hud();
+        if (!eng_frame_end()) return 3;
+
+        ++fpsFrames;
+        unsigned now = pf_millis();
+        if (now - fpsStartMs >= 1000u) {
+            fpsValue = (fpsFrames * 1000u + (now - fpsStartMs) / 2u) / (now - fpsStartMs);
+            fpsFrames = 0;
+            fpsStartMs = now;
+        }
+    }
+    return 0;
+}

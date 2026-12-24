@@ -1,0 +1,1435 @@
+#ifndef MPC3D_GAME_TCH
+#define MPC3D_GAME_TCH
+
+// game.tch - the runtime of games made in the MPC3D editor.
+//
+// The editor generates one Tiny-C file per project that includes this file,
+// defines the project's textures, meshes and collision data as arrays,
+// includes its scripts and defines game_setup(), which creates the scene's
+// objects. Everything here is plain Tiny-C on top of engine.tch and
+// collide.tch, so it runs on the MPC-2350 and natively on Windows.
+//
+// Script API (scripts/<name>.tc in a project; each function is optional):
+//   void <name>_start(struct GameObject *self);            once, before the first frame
+//   void <name>_update(struct GameObject *self, float dt);  every frame
+//   void <name>_draw(struct GameObject *self);              every frame, after the 3D
+//                                                           scene: pf_rect, eng_draw_number
+//   void <name>_touch(struct GameObject *self, struct GameObject *other);
+//   void <name>_untouch(struct GameObject *self, struct GameObject *other);
+//                     a trigger: something entered / left it (other may be the
+//                     player, game_find("player"))
+// Objects: self->x/y/z, yaw/pitch/roll (radians), sx/sy/sz, visible, param[],
+//   vx/vy/vz, timer, state, mesh.rgb; game_find("name"); gameCamera; gameTime.
+// Collision: game_move(self, dx, dy, dz) moves with sliding; game_raycast();
+//   game_overlap(a, b); game_first_overlap(self); gamePlayer, gamePlayerGrounded.
+// Input: pf_key_down/pressed/released(PF_KEY_*), pf_next_char(),
+//   pf_mouse(&m), pf_mouse_relative(1).
+// Files (game's data folder): pf_file_read/write/size/exists/create/delete.
+// Sound (one voice): pf_audio_play_wav("x.wav"), pf_audio_play_pcm, pf_audio_stop,
+//   pf_audio_playing, pf_audio_volume.
+// Other: pf_random(), eng_random_range(lo, hi), pf_millis(), pf_sin/cos/sqrt.
+// See engine/platform.tch and engine/collide.tch for the exact contracts.
+
+#include "engine.tch"
+#include "collide.tch"
+
+#ifndef GAME_MAX_OBJECTS
+#define GAME_MAX_OBJECTS 256
+#endif
+#ifndef GAME_MAX_SHAPES
+#define GAME_MAX_SHAPES 1024
+#endif
+
+#define GAME_CONTROLLER_NONE 0
+#define GAME_CONTROLLER_FLY 1
+#define GAME_CONTROLLER_WALK 2
+#define GAME_CONTROLLER_THIRD 3    // Walk, seen from behind: the camera orbits the player
+#define GAME_CONTROLLER_PATH 4     // The camera plays the camera path (a flythrough)
+
+#define GAME_MAX_PATH_KEYS 64
+
+// Collider flags.
+#define GAME_SOLID 1        // Blocks the player and game_move; raycasts hit it
+#define GAME_TRIGGER 2      // Reports what enters and leaves it; blocks nothing
+
+// game_move / player move results.
+#define GAME_HIT 1
+#define GAME_HIT_GROUND 2   // A walkable surface below
+#define GAME_HIT_WALL 4
+#define GAME_HIT_CEILING 8
+
+// Tiny-C takes function-pointer fields only through a typedef.
+struct GameObject;
+typedef void (*GameStartFn)(struct GameObject *self);
+typedef void (*GameUpdateFn)(struct GameObject *self, float dt);
+typedef void (*GameDrawFn)(struct GameObject *self);
+typedef void (*GameTouchFn)(struct GameObject *self, struct GameObject *other);
+
+struct GameObject {
+    const char *name;
+    int id;
+    int visible;
+    float x;
+    float y;
+    float z;
+    float yaw;          // Radians
+    float pitch;
+    float roll;
+    float sx;
+    float sy;
+    float sz;
+    float param[4];     // Behaviour parameters (set in the editor)
+    float vx;           // Free for scripts
+    float vy;
+    float vz;
+    float timer;
+    int state;
+    struct EngMesh mesh;
+    GameStartFn start;
+    GameUpdateFn update;
+    GameDrawFn draw;
+    GameTouchFn touch;
+    GameTouchFn untouch;
+    // Collision. Shapes are in object space with the editor's scale baked
+    // in; changing sx/sy/sz at run time does not resize them.
+    int col_first;
+    int col_count;
+    int col_flags;          // GAME_SOLID or GAME_TRIGGER
+    int col_dynamic;        // Moved by a script or behaviour: triggers watch it
+    float col_bound_c[3];   // Bounding sphere of all shapes (object space)
+    float col_bound_r;
+    float col_rot[9];       // Pose this frame (rotation, position; no scale)
+    float col_pos[3];
+    float col_prev_rot[9];  // ... and last frame (riding platforms)
+    float col_prev_pos[3];
+    float col_prev_yaw;
+    int col_player_inside;  // Triggers: the player is inside
+    // The rotation of yaw/pitch/roll, recomputed only when they change
+    // (sin/cos are firmware calls).
+    float rot[9];
+    float rot_yaw;
+    float rot_pitch;
+    float rot_roll;
+    int rot_valid;
+    unsigned col_inside[8]; // Triggers: which objects are inside (bits)
+    // Spawning (game_spawn / game_destroy): a template is never updated,
+    // drawn or collided with, only copied; a dead object's slot is free.
+    int is_template;
+    int dead;
+    int dying;              // game_destroy called: removed at the end of game_update
+    int tpl_visible;        // A template's own visibility and shape count
+    int tpl_col_count;
+    int billboard;          // 0: draw the mesh; 1: an upright billboard of its texture
+                            // (sx x sy, standing on its position); 2: facing the camera
+    int emitter;            // Particle emitter behaviour: its system in gameEmitters, or -1
+    float emit_acc;
+};
+
+struct GameObject gameObjects[GAME_MAX_OBJECTS];
+int gameObjectCount;
+struct ColShape gameShapes[GAME_MAX_SHAPES];
+int gameShapeCount;
+struct EngCamera gameCamera;
+int gameController = GAME_CONTROLLER_FLY;
+float gameMoveSpeed = 3.5f;
+float gameTurnSpeed = 1.8f;
+float gameEyeHeight = 1.6f;          // Walk without collision: fixed eye height
+uint gameSky = 0x8a6a3au;
+int gameShowFps = 1;
+int gameMouseLook = 0;               // 1: the controller turns with the mouse
+float gameMouseSensitivity = 0.004f; // Radians per unit of mouse movement
+int gameEscapeQuits = 1;
+float gameTime;
+struct PfMouse gameMouse;
+int gameQuit;
+float gameModel[12];
+
+// The player's body: a capsule standing on gamePlayer.x/y/z (its feet).
+struct GameObject gamePlayer;
+int gamePlayerCollides = 1;
+float gamePlayerHeight = 1.8f;
+float gamePlayerRadius = 0.35f;
+float gamePlayerEye = 1.6f;          // Eye height above the feet
+
+// Third-person camera (GAME_CONTROLLER_THIRD): it looks at a point
+// gameThirdHeight above the player's feet from gameThirdDistance away,
+// orbiting with the look keys/mouse, and moves in when a solid object is
+// between. The avatar (optional) is an object placed at the player's feet
+// each frame, turned toward the direction of movement; give it no collider.
+float gameThirdDistance = 4.0f;
+float gameThirdHeight = 1.4f;
+struct GameObject *gamePlayerAvatar;
+float gameAvatarYaw;
+
+// Camera path (GAME_CONTROLLER_PATH, or game_camera_path_play): keys with a
+// position, a view direction and the seconds to the next key. Positions
+// follow a Catmull-Rom curve through the keys; yaw and pitch ease between.
+struct GameCameraKey {
+    float x;
+    float y;
+    float z;
+    float yaw;
+    float pitch;
+    float seconds;      // From this key to the next
+};
+struct GameCameraKey gamePath[GAME_MAX_PATH_KEYS];
+int gamePathCount;
+int gamePathLoop = 1;                // 1: start over after the last key
+int gamePathPlaying;
+int gamePathKey;                     // The key being left
+float gamePathTime;                  // Seconds since it
+int gamePathThen = GAME_CONTROLLER_NONE;   // Controller after a path that does not loop
+float gameJumpSpeed = 5.5f;
+float gameGravity = 16.0f;
+float gameMaxSlopeCos = 0.70f;       // Walkable up to about 45 degrees
+float gameStepHeight = 0.35f;
+int gamePlayerGrounded;
+struct GameObject *gamePlayerGround;
+struct ColShape gamePlayerShape;
+
+// The last contact found (world space): normal out of the object, depth.
+float gameHitNormal[3];
+float gameHitDepth;
+struct GameObject *gameHitObject;
+
+int game_streq(const char *a, const char *b) {
+    while (*a && *a == *b) { ++a; ++b; }
+    return *a == *b;
+}
+
+// The first object with this name, or 0. "player" finds gamePlayer.
+struct GameObject *game_find(const char *name) {
+    for (int i = 0; i < gameObjectCount; ++i)
+        if (!gameObjects[i].dead && game_streq(gameObjects[i].name, name)) return &gameObjects[i];
+    if (game_streq(name, "player")) return &gamePlayer;
+    return 0;
+}
+
+void game_object_init(struct GameObject *o, const char *name, int id) {
+    o->name = name;
+    o->id = id;
+    o->visible = 1;
+    o->x = 0.0f; o->y = 0.0f; o->z = 0.0f;
+    o->yaw = 0.0f; o->pitch = 0.0f; o->roll = 0.0f;
+    o->sx = 1.0f; o->sy = 1.0f; o->sz = 1.0f;
+    for (int i = 0; i < 4; ++i) o->param[i] = 0.0f;
+    o->vx = 0.0f; o->vy = 0.0f; o->vz = 0.0f;
+    o->timer = 0.0f;
+    o->state = 0;
+    eng_mesh_init(&o->mesh);
+    o->start = 0; o->update = 0; o->draw = 0; o->touch = 0; o->untouch = 0;
+    o->col_first = 0; o->col_count = 0; o->col_flags = 0; o->col_dynamic = 0;
+    col_set(o->col_bound_c, 0.0f, 0.0f, 0.0f);
+    o->col_bound_r = 0.0f;
+    col_identity(o->col_rot); col_identity(o->col_prev_rot);
+    o->rot_valid = 0;
+    col_set(o->col_pos, 0.0f, 0.0f, 0.0f); col_set(o->col_prev_pos, 0.0f, 0.0f, 0.0f);
+    o->col_prev_yaw = 0.0f;
+    o->col_player_inside = 0;
+    for (int i = 0; i < 8; ++i) o->col_inside[i] = 0u;
+    o->is_template = 0; o->dead = 0; o->dying = 0; o->tpl_visible = 1; o->tpl_col_count = 0;
+    o->billboard = 0; o->emitter = -1; o->emit_acc = 0.0f;
+}
+
+// A new object at the origin, unit scale, no mesh. 0 when the table is full.
+struct GameObject *game_add(const char *name) {
+    if (gameObjectCount >= GAME_MAX_OBJECTS) return 0;
+    struct GameObject *o = &gameObjects[gameObjectCount];
+    game_object_init(o, name, gameObjectCount);
+    ++gameObjectCount;
+    return o;
+}
+
+// ---- Spawning ------------------------------------------------------------------
+// Prefab-style objects: a template (made in the editor, or with
+// game_make_template) is a complete object - mesh, colliders, script - that
+// is never active itself. game_spawn copies it into a free slot at a
+// position; game_destroy frees a slot at the end of the frame's update, so
+// scripts may destroy themselves or others while objects are updating.
+
+int gameSpawned, gameDestroyed;      // Totals, for HUDs and tests
+
+// Particle systems for emitter objects (the built-in "particles" behaviour).
+#ifndef GAME_MAX_EMITTERS
+#define GAME_MAX_EMITTERS 8
+#endif
+struct EngParticles gameEmitters[GAME_MAX_EMITTERS];
+int gameEmitterUsed[GAME_MAX_EMITTERS];
+void game_collider_pose(struct GameObject *o);
+
+// Makes `o` a template: hidden, no collisions, no updates.
+void game_make_template(struct GameObject *o) {
+    if (o->is_template) return;
+    o->is_template = 1;
+    o->tpl_visible = o->visible;
+    o->tpl_col_count = o->col_count;
+    o->visible = 0;
+    o->col_count = 0;
+}
+
+// A copy of template `t` at (x, y, z), its start function called. 0 when
+// the object table is full.
+struct GameObject *game_spawn(struct GameObject *t, float x, float y, float z) {
+    int slot = -1;
+    for (int i = 0; i < gameObjectCount; ++i)
+        if (gameObjects[i].dead) { slot = i; break; }
+    if (slot < 0) {
+        if (gameObjectCount >= GAME_MAX_OBJECTS) return 0;
+        slot = gameObjectCount++;
+    }
+    struct GameObject *o = &gameObjects[slot];
+    memcpy(o, t, sizeof(struct GameObject));
+    o->id = slot;
+    o->is_template = 0;
+    o->dead = 0;
+    o->dying = 0;
+    o->visible = t->is_template ? t->tpl_visible : t->visible;
+    o->col_count = t->is_template ? t->tpl_col_count : t->col_count;
+    o->x = x; o->y = y; o->z = z;
+    o->vx = 0.0f; o->vy = 0.0f; o->vz = 0.0f;
+    o->timer = 0.0f;
+    o->state = 0;
+    o->rot_valid = 0;
+    o->col_player_inside = 0;
+    o->emitter = -1;
+    o->emit_acc = 0.0f;
+    for (int i = 0; i < 8; ++i) o->col_inside[i] = 0u;
+    if (o->col_count) {
+        game_collider_pose(o);
+        for (int k = 0; k < 9; ++k) o->col_prev_rot[k] = o->col_rot[k];
+        col_copy(o->col_prev_pos, o->col_pos);
+        o->col_prev_yaw = o->yaw;
+    }
+    ++gameSpawned;
+    if (o->start) o->start(o);
+    return o;
+}
+
+// Removes `o` at the end of this frame's update (it is not drawn this frame).
+void game_destroy(struct GameObject *o) {
+    if (!o || o == &gamePlayer || o->dead || o->is_template) return;
+    o->dying = 1;
+    o->visible = 0;
+}
+
+// Frees the slots of objects destroyed this frame; triggers that had one
+// inside get their _untouch.
+void game_reap(void) {
+    for (int i = 0; i < gameObjectCount; ++i) {
+        struct GameObject *o = &gameObjects[i];
+        if (!o->dying) continue;
+        if (i < 256) {
+            unsigned bit = 1u << (i & 31);
+            for (int j = 0; j < gameObjectCount; ++j) {
+                struct GameObject *t = &gameObjects[j];
+                if (t->dead || !(t->col_inside[i >> 5] & bit)) continue;
+                t->col_inside[i >> 5] &= ~bit;
+                if (t->untouch && !t->dying) t->untouch(t, o);
+            }
+        }
+        if (gamePlayerGround == o) { gamePlayerGround = 0; gamePlayerGrounded = 0; }
+        if (gamePlayerAvatar == o) gamePlayerAvatar = 0;
+        if (o->emitter >= 0) { gameEmitterUsed[o->emitter] = 0; o->emitter = -1; }
+        o->dying = 0;
+        o->dead = 1;
+        o->visible = 0;
+        o->col_count = 0;
+        o->start = 0; o->update = 0; o->draw = 0; o->touch = 0; o->untouch = 0;
+        ++gameDestroyed;
+    }
+}
+
+// ---- Colliders ---------------------------------------------------------------------
+// Give an object its shapes between game_collider_begin and game_collider_end
+// (one object at a time). Values are in object space with the scale applied.
+
+void game_collider_begin(struct GameObject *o, int flags) {
+    o->col_first = gameShapeCount;
+    o->col_count = 0;
+    o->col_flags = flags;
+}
+
+struct ColShape *game_collider_add(struct GameObject *o, int type) {
+    if (gameShapeCount >= GAME_MAX_SHAPES) return 0;
+    struct ColShape *s = &gameShapes[gameShapeCount++];
+    col_shape_init(s, type);
+    ++o->col_count;
+    return s;
+}
+
+void game_collider_sphere(struct GameObject *o, float cx, float cy, float cz, float r) {
+    struct ColShape *s = game_collider_add(o, COL_SPHERE);
+    if (!s) return;
+    col_set(s->c, cx, cy, cz);
+    s->h[0] = r;
+    col_shape_bound(s);
+}
+
+void game_collider_box(struct GameObject *o, float cx, float cy, float cz, float hx, float hy, float hz) {
+    struct ColShape *s = game_collider_add(o, COL_BOX);
+    if (!s) return;
+    col_set(s->c, cx, cy, cz);
+    col_set(s->h, hx, hy, hz);
+    col_shape_bound(s);
+}
+
+// A capsule along the object's y axis: radius r, segment from cy - half to cy + half.
+void game_collider_capsule(struct GameObject *o, float cx, float cy, float cz, float r, float half) {
+    struct ColShape *s = game_collider_add(o, COL_CAPSULE);
+    if (!s) return;
+    col_set(s->c, cx, cy, cz);
+    s->h[0] = r;
+    s->h[1] = half;
+    col_shape_bound(s);
+}
+
+void game_collider_hull(struct GameObject *o, const float *verts, int vert_count, const float *planes, int plane_count) {
+    struct ColShape *s = game_collider_add(o, COL_HULL);
+    if (!s) return;
+    s->verts = verts; s->vert_count = vert_count;
+    s->planes = planes; s->plane_count = plane_count;
+    col_shape_bound(s);
+}
+
+void game_collider_mesh(struct GameObject *o, const struct ColMesh *mesh) {
+    struct ColShape *s = game_collider_add(o, COL_MESH);
+    if (!s) return;
+    s->mesh = mesh;
+    col_shape_bound(s);
+}
+
+// The pose (rotation and position, no scale) from x/y/z and yaw/pitch/roll.
+// The object's rotation (row-major 3x3), cached until yaw/pitch/roll change.
+ENG_HOT const float *game_rotation(struct GameObject *o) {
+    if (!o->rot_valid || o->rot_yaw != o->yaw || o->rot_pitch != o->pitch || o->rot_roll != o->roll) {
+        float m[12];
+        eng_matrix_trs(m, 0.0f, 0.0f, 0.0f, o->yaw, o->pitch, o->roll, 1.0f, 1.0f, 1.0f);
+        o->rot[0] = m[0]; o->rot[1] = m[1]; o->rot[2] = m[2];
+        o->rot[3] = m[4]; o->rot[4] = m[5]; o->rot[5] = m[6];
+        o->rot[6] = m[8]; o->rot[7] = m[9]; o->rot[8] = m[10];
+        o->rot_yaw = o->yaw; o->rot_pitch = o->pitch; o->rot_roll = o->roll;
+        o->rot_valid = 1;
+    }
+    return o->rot;
+}
+
+// The draw transform: rotation * scale, then position.
+ENG_HOT void game_model_matrix(struct GameObject *o, float *m) {
+    const float *r = game_rotation(o);
+    m[0] = r[0] * o->sx; m[1] = r[1] * o->sy; m[2] = r[2] * o->sz;  m[3] = o->x;
+    m[4] = r[3] * o->sx; m[5] = r[4] * o->sy; m[6] = r[5] * o->sz;  m[7] = o->y;
+    m[8] = r[6] * o->sx; m[9] = r[7] * o->sy; m[10] = r[8] * o->sz; m[11] = o->z;
+}
+
+ENG_HOT void game_collider_pose(struct GameObject *o) {
+    const float *r = game_rotation(o);
+    for (int i = 0; i < 9; ++i) o->col_rot[i] = r[i];
+    col_set(o->col_pos, o->x, o->y, o->z);
+}
+
+void game_collider_end(struct GameObject *o) {
+    // A bounding sphere around all shapes.
+    if (!o->col_count) return;
+    float lo[3], hi[3];
+    for (int i = 0; i < o->col_count; ++i) {
+        const struct ColShape *s = &gameShapes[o->col_first + i];
+        for (int k = 0; k < 3; ++k) {
+            float a = s->bound_c[k] - s->bound_r, b = s->bound_c[k] + s->bound_r;
+            if (i == 0 || a < lo[k]) lo[k] = a;
+            if (i == 0 || b > hi[k]) hi[k] = b;
+        }
+    }
+    for (int k = 0; k < 3; ++k) o->col_bound_c[k] = 0.5f * (lo[k] + hi[k]);
+    float r = 0.0f, d[3];
+    for (int i = 0; i < o->col_count; ++i) {
+        const struct ColShape *s = &gameShapes[o->col_first + i];
+        col_sub(d, s->bound_c, o->col_bound_c);
+        float e = pf_sqrt(col_len2(d)) + s->bound_r;
+        if (e > r) r = e;
+    }
+    o->col_bound_r = r;
+    game_collider_pose(o);
+    for (int i = 0; i < 9; ++i) o->col_prev_rot[i] = o->col_rot[i];
+    col_copy(o->col_prev_pos, o->col_pos);
+    o->col_prev_yaw = o->yaw;
+}
+
+ENG_HOT void game_bound_world(const struct GameObject *o, float *c) {
+    col_mat_vec(c, o->col_rot, o->col_bound_c);
+    col_add(c, c, o->col_pos);
+}
+
+// ---- Contacts -----------------------------------------------------------------------
+
+// Places shape s of an object posed (rot, pos) as a convex in that pose's frame.
+ENG_HOT void game_convex(struct ColConvex *x, const struct ColShape *s, const float *rot, const float *pos) {
+    x->type = s->type;
+    x->s = s;
+    for (int i = 0; i < 9; ++i) x->r[i] = rot[i];
+    col_copy(x->t, pos);
+}
+
+// Re-expresses world convex a in object b's frame.
+ENG_HOT void game_to_local(struct ColConvex *out, const struct ColConvex *a, const struct GameObject *b) {
+    float rel[3];
+    out->type = a->type;
+    out->s = a->s;
+    col_mat_tmul(out->r, b->col_rot, a->r);
+    col_sub(rel, a->t, b->col_pos);
+    col_mat_tvec(out->t, b->col_rot, rel);
+}
+
+struct ColConvex gameLocalA, gameShapeB;
+
+// The deepest contact of world convex a with object b's shapes (deeper than
+// gameHitDepth already is). Returns 1 and updates gameHit* when found.
+ENG_HOT int game_contact_object(const struct ColConvex *a, struct GameObject *b) {
+    int found = 0;
+    game_to_local(&gameLocalA, a, b);
+    float ac[3];
+    col_mat_vec(ac, gameLocalA.r, a->s->bound_c);
+    col_add(ac, ac, gameLocalA.t);
+    float ar = a->s->bound_r;
+    for (int i = 0; i < b->col_count; ++i) {
+        const struct ColShape *s = &gameShapes[b->col_first + i];
+        float d[3];
+        col_sub(d, ac, s->bound_c);
+        float reach = ar + s->bound_r;
+        if (col_len2(d) > reach * reach) continue;
+        if (s->type == COL_MESH) {
+            float lo[3], hi[3];
+            for (int k = 0; k < 3; ++k) { lo[k] = ac[k] - ar; hi[k] = ac[k] + ar; }
+            int n = col_mesh_candidates(s->mesh, lo, hi);
+            for (int j = 0; j < n; ++j) {
+                col_triangle_convex(&gameShapeB, s->mesh, colCandidates[j]);
+                if (col_contact(&gameLocalA, &gameShapeB) && colDepth > gameHitDepth) {
+                    gameHitDepth = colDepth;
+                    col_mat_vec(gameHitNormal, b->col_rot, colNormal);
+                    gameHitObject = b;
+                    found = 1;
+                }
+            }
+        } else {
+            gameShapeB.type = s->type;
+            gameShapeB.s = s;
+            col_identity(gameShapeB.r);
+            col_set(gameShapeB.t, 0.0f, 0.0f, 0.0f);
+            if (col_contact(&gameLocalA, &gameShapeB) && colDepth > gameHitDepth) {
+                gameHitDepth = colDepth;
+                col_mat_vec(gameHitNormal, b->col_rot, colNormal);
+                gameHitObject = b;
+                found = 1;
+            }
+        }
+    }
+    return found;
+}
+
+// Whether world convex a overlaps any of b's shapes [first, first + count) (no depth).
+ENG_HOT int game_touch_shapes(const struct ColConvex *a, struct GameObject *b, int first, int count) {
+    game_to_local(&gameLocalA, a, b);
+    float ac[3];
+    col_mat_vec(ac, gameLocalA.r, a->s->bound_c);
+    col_add(ac, ac, gameLocalA.t);
+    float ar = a->s->bound_r;
+    for (int i = 0; i < count; ++i) {
+        const struct ColShape *s = &gameShapes[first + i];
+        float d[3];
+        col_sub(d, ac, s->bound_c);
+        float reach = ar + s->bound_r;
+        if (col_len2(d) > reach * reach) continue;
+        if (s->type == COL_MESH) {
+            float lo[3], hi[3];
+            for (int k = 0; k < 3; ++k) { lo[k] = ac[k] - ar; hi[k] = ac[k] + ar; }
+            int n = col_mesh_candidates(s->mesh, lo, hi);
+            for (int j = 0; j < n; ++j) {
+                col_triangle_convex(&gameShapeB, s->mesh, colCandidates[j]);
+                if (col_gjk(&gameLocalA, &gameShapeB)) return 1;
+            }
+        } else {
+            gameShapeB.type = s->type;
+            gameShapeB.s = s;
+            col_identity(gameShapeB.r);
+            col_set(gameShapeB.t, 0.0f, 0.0f, 0.0f);
+            if (col_gjk(&gameLocalA, &gameShapeB)) return 1;
+        }
+    }
+    return 0;
+}
+
+ENG_HOT int game_touch_object(const struct ColConvex *a, struct GameObject *b) {
+    return game_touch_shapes(a, b, b->col_first, b->col_count);
+}
+
+// Whether two objects' bounding spheres (world) are within reach.
+ENG_HOT int game_bounds_near(const struct GameObject *a, const struct GameObject *b) {
+    float ca[3], cb[3], d[3];
+    game_bound_world(a, ca);
+    game_bound_world(b, cb);
+    col_sub(d, ca, cb);
+    float reach = a->col_bound_r + b->col_bound_r;
+    return col_len2(d) <= reach * reach;
+}
+
+// The player's capsule as a world convex.
+struct ColConvex gamePlayerConvex;
+ENG_HOT void game_player_convex(void) {
+    float rot[9], pos[3];
+    col_identity(rot);
+    col_set(pos, gamePlayer.x, gamePlayer.y + 0.5f * gamePlayerHeight, gamePlayer.z);
+    game_convex(&gamePlayerConvex, &gamePlayerShape, rot, pos);
+    for (int i = 0; i < 9; ++i) gamePlayer.col_rot[i] = rot[i];
+    col_copy(gamePlayer.col_pos, pos);
+}
+
+void game_player_shape(void) {
+    gamePlayer.name = "player";
+    col_shape_init(&gamePlayerShape, COL_CAPSULE);
+    float r = gamePlayerRadius;
+    float half = 0.5f * gamePlayerHeight - r;
+    if (half < 0.0f) half = 0.0f;
+    gamePlayerShape.h[0] = r;
+    gamePlayerShape.h[1] = half;
+    col_shape_bound(&gamePlayerShape);
+    gamePlayer.col_bound_r = gamePlayerShape.bound_r;
+    col_set(gamePlayer.col_bound_c, 0.0f, 0.0f, 0.0f);
+}
+
+// ---- Moving objects -----------------------------------------------------------------
+
+struct ColConvex gameMoverConvex;
+
+// The deepest contact of object o's convex shapes with solid objects and the player.
+ENG_HOT int game_object_deepest(struct GameObject *o) {
+    gameHitDepth = 0.0f;
+    gameHitObject = 0;
+    int found = 0;
+    for (int i = 0; i < o->col_count; ++i) {
+        const struct ColShape *s = &gameShapes[o->col_first + i];
+        if (s->type == COL_MESH) continue;              // Meshes do not move-collide
+        game_convex(&gameMoverConvex, s, o->col_rot, o->col_pos);
+        for (int j = 0; j < gameObjectCount; ++j) {
+            struct GameObject *b = &gameObjects[j];
+            if (b == o || !b->col_count || !(b->col_flags & GAME_SOLID)) continue;
+            if (!game_bounds_near(o, b)) continue;
+            if (game_contact_object(&gameMoverConvex, b)) found = 1;
+        }
+        if (gamePlayerCollides && gameController != GAME_CONTROLLER_NONE) {
+            game_player_convex();
+            if (col_contact(&gameMoverConvex, &gamePlayerConvex) && colDepth > gameHitDepth) {
+                gameHitDepth = colDepth;
+                col_copy(gameHitNormal, colNormal);
+                gameHitObject = &gamePlayer;
+                found = 1;
+            }
+        }
+    }
+    return found;
+}
+
+// Moves o by (dx, dy, dz), sliding along solid objects (and the player).
+// Returns GAME_HIT* flags. Objects without a collider just move.
+ENG_HOT int game_move(struct GameObject *o, float dx, float dy, float dz) {
+    game_collider_pose(o);
+    if (!o->col_count) { o->x += dx; o->y += dy; o->z += dz; return 0; }
+    float len = pf_sqrt(dx * dx + dy * dy + dz * dz);
+    float small = o->col_bound_r;
+    for (int i = 0; i < o->col_count; ++i)
+        if (gameShapes[o->col_first + i].bound_r < small) small = gameShapes[o->col_first + i].bound_r;
+    int steps = 1 + (int)(len / (0.5f * (small > 0.05f ? small : 0.05f)));
+    if (steps > 16) steps = 16;
+    int flags = 0;
+    for (int s = 0; s < steps; ++s) {
+        o->x += dx / (float)steps; o->y += dy / (float)steps; o->z += dz / (float)steps;
+        game_collider_pose(o);
+        for (int it = 0; it < 6; ++it) {
+            if (!game_object_deepest(o)) break;
+            float push = gameHitDepth + 0.001f;
+            o->x += gameHitNormal[0] * push;
+            o->y += gameHitNormal[1] * push;
+            o->z += gameHitNormal[2] * push;
+            game_collider_pose(o);
+            flags |= GAME_HIT;
+            if (gameHitNormal[1] >= gameMaxSlopeCos) flags |= GAME_HIT_GROUND;
+            else if (gameHitNormal[1] <= -0.3f) flags |= GAME_HIT_CEILING;
+            else flags |= GAME_HIT_WALL;
+        }
+    }
+    return flags;
+}
+
+// ---- Queries ------------------------------------------------------------------------
+
+struct GameHit {
+    struct GameObject *object;
+    float distance;
+    float point[3];
+    float normal[3];
+};
+
+// The nearest solid object along a ray (triggers and the player are ignored).
+// (dx, dy, dz) need not be normalized. Returns 1 and fills *hit.
+ENG_HOT int game_raycast(float ox, float oy, float oz, float dx, float dy, float dz, float max_distance, struct GameHit *hit) {
+    float o[3], d[3];
+    col_set(o, ox, oy, oz);
+    col_set(d, dx, dy, dz);
+    if (!col_normalize(d)) return 0;
+    float best = max_distance, bestN[3];
+    struct GameObject *bestObject = 0;
+    for (int i = 0; i < gameObjectCount; ++i) {
+        struct GameObject *b = &gameObjects[i];
+        if (!b->col_count || !(b->col_flags & GAME_SOLID) || b == gamePlayerAvatar) continue;
+        // The ray against the bounding sphere first.
+        float c[3], oc[3];
+        game_bound_world(b, c);
+        col_sub(oc, o, c);
+        float bb = col_dot(oc, d), cc = col_dot(oc, oc) - b->col_bound_r * b->col_bound_r;
+        if (cc > 0.0f && (bb > 0.0f || bb * bb - cc < 0.0f)) continue;
+        float lo[3], ld[3], rel[3];
+        col_sub(rel, o, b->col_pos);
+        col_mat_tvec(lo, b->col_rot, rel);
+        col_mat_tvec(ld, b->col_rot, d);
+        for (int k = 0; k < b->col_count; ++k) {
+            if (col_ray_shape(&gameShapes[b->col_first + k], lo, ld, best)) {
+                best = colRayT;
+                col_mat_vec(bestN, b->col_rot, colRayN);
+                bestObject = b;
+            }
+        }
+    }
+    if (!bestObject) return 0;
+    hit->object = bestObject;
+    hit->distance = best;
+    col_madd(hit->point, o, d, best);
+    col_copy(hit->normal, bestN);
+    return 1;
+}
+
+// Whether two objects' colliders overlap (two triangle meshes never do).
+ENG_HOT int game_overlap(struct GameObject *a, struct GameObject *b) {
+    if (a == &gamePlayer && b == &gamePlayer) return 0;
+    if (b == &gamePlayer) { struct GameObject *t = a; a = b; b = t; }
+    if (a == &gamePlayer) {
+        if (!b->col_count) return 0;
+        game_player_convex();
+        if (!game_bounds_near(a, b)) return 0;
+        return game_touch_object(&gamePlayerConvex, b);
+    }
+    if (!a->col_count || !b->col_count || a == b || !game_bounds_near(a, b)) return 0;
+    for (int i = 0; i < a->col_count; ++i) {
+        const struct ColShape *s = &gameShapes[a->col_first + i];
+        if (s->type == COL_MESH) {
+            // Roles swapped: b's convex shapes against this mesh of a.
+            for (int j = 0; j < b->col_count; ++j) {
+                const struct ColShape *t = &gameShapes[b->col_first + j];
+                if (t->type == COL_MESH) continue;
+                game_convex(&gameMoverConvex, t, b->col_rot, b->col_pos);
+                if (game_touch_shapes(&gameMoverConvex, a, a->col_first + i, 1)) return 1;
+            }
+            continue;
+        }
+        game_convex(&gameMoverConvex, s, a->col_rot, a->col_pos);
+        if (game_touch_object(&gameMoverConvex, b)) return 1;
+    }
+    return 0;
+}
+
+// The first object (solid or trigger) overlapping self, or 0.
+struct GameObject *game_first_overlap(struct GameObject *self) {
+    for (int i = 0; i < gameObjectCount; ++i) {
+        struct GameObject *o = &gameObjects[i];
+        if (o != self && o->col_count && game_overlap(self, o)) return o;
+    }
+    if (self != &gamePlayer && gamePlayerCollides && game_overlap(self, &gamePlayer)) return &gamePlayer;
+    return 0;
+}
+
+// ---- Player -------------------------------------------------------------------------
+
+#define GAME_PHASE_HORIZONTAL 0
+#define GAME_PHASE_VERTICAL 1
+#define GAME_PHASE_FREE 2
+#define GAME_PHASE_SETTLE 3     // Vertical, moving down: landing on what is below
+
+// A ray against one object's shapes (world space, |d| = 1). Returns 1 with
+// colRayT and colRayN (world).
+ENG_HOT int game_raycast_object(struct GameObject *b, const float *o, const float *d, float max_t) {
+    float lo[3], ld[3], rel[3], best = max_t, n[3];
+    int hit = 0;
+    col_sub(rel, o, b->col_pos);
+    col_mat_tvec(lo, b->col_rot, rel);
+    col_mat_tvec(ld, b->col_rot, d);
+    for (int k = 0; k < b->col_count; ++k)
+        if (col_ray_shape(&gameShapes[b->col_first + k], lo, ld, best)) {
+            best = colRayT;
+            col_mat_vec(n, b->col_rot, colRayN);
+            hit = 1;
+        }
+    if (!hit) return 0;
+    colRayT = best;
+    col_copy(colRayN, n);
+    return 1;
+}
+
+// Whether a too-steep contact under the player is really the rim of a
+// walkable surface (a step's edge): the face just inside the contact point,
+// probed straight down, is walkable. A steep ramp's own face is not.
+ENG_HOT int game_rim_walkable(struct GameObject *b, const float *n, float depth) {
+    if (!b || b == &gamePlayer) return 0;
+    float bottom[3], point[3], o[3], down[3];
+    col_set(bottom, gamePlayer.x, gamePlayer.y + gamePlayerRadius, gamePlayer.z);
+    col_madd(point, bottom, n, -(gamePlayerRadius - depth));
+    float h = pf_sqrt(n[0] * n[0] + n[2] * n[2]);
+    col_copy(o, point);
+    if (h > 1e-4f) { o[0] -= n[0] / h * 0.02f; o[2] -= n[2] / h * 0.02f; }
+    o[1] += 0.05f;
+    col_set(down, 0.0f, -1.0f, 0.0f);
+    return game_raycast_object(b, o, down, 0.15f) && colRayN[1] >= gameMaxSlopeCos;
+}
+
+// The deepest contact of the player's capsule with solid objects.
+ENG_HOT int game_player_deepest(void) {
+    gameHitDepth = 0.0f;
+    gameHitObject = 0;
+    int found = 0;
+    game_player_convex();
+    for (int j = 0; j < gameObjectCount; ++j) {
+        struct GameObject *b = &gameObjects[j];
+        if (!b->col_count || !(b->col_flags & GAME_SOLID)) continue;
+        if (!game_bounds_near(&gamePlayer, b)) continue;
+        if (game_contact_object(&gamePlayerConvex, b)) found = 1;
+    }
+    return found;
+}
+
+// Pushes the player out of solid objects. Walkable floors push straight up
+// (no sliding down slopes); in the horizontal phase other surfaces push
+// horizontally only (no climbing steep slopes or walls).
+ENG_HOT int game_player_resolve(int phase) {
+    int flags = 0;
+    for (int it = 0; it < 6; ++it) {
+        if (!game_player_deepest()) break;
+        float n[3], depth = gameHitDepth + 0.001f;
+        col_copy(n, gameHitNormal);
+        float push[3];
+        int walkable = n[1] >= gameMaxSlopeCos;
+        if (!walkable && phase == GAME_PHASE_SETTLE && n[1] > 0.05f && game_rim_walkable(gameHitObject, n, gameHitDepth))
+            walkable = 1;
+        flags |= GAME_HIT;
+        if (walkable && phase != GAME_PHASE_FREE) {
+            float up = depth / n[1];
+            if (up > depth * 4.0f) up = depth * 4.0f;
+            col_set(push, 0.0f, up, 0.0f);
+            flags |= GAME_HIT_GROUND;
+            gamePlayerGround = gameHitObject;
+        } else if (phase == GAME_PHASE_HORIZONTAL && n[1] > -0.3f) {
+            // Out along the normal's horizontal part, far enough to clear.
+            float h = pf_sqrt(n[0] * n[0] + n[2] * n[2]);
+            if (h > 1e-4f) {
+                float k = depth / (h > 0.3f ? h : 0.3f) / h;
+                col_set(push, n[0] * k, 0.0f, n[2] * k);
+            } else {
+                col_set(push, n[0] * depth, n[1] * depth, n[2] * depth);
+            }
+            flags |= GAME_HIT_WALL;
+        } else {
+            col_set(push, n[0] * depth, n[1] * depth, n[2] * depth);
+            if (walkable) { flags |= GAME_HIT_GROUND; gamePlayerGround = gameHitObject; }
+            else if (n[1] <= -0.3f) flags |= GAME_HIT_CEILING;
+            else flags |= GAME_HIT_WALL;
+        }
+        gamePlayer.x += push[0];
+        gamePlayer.y += push[1];
+        gamePlayer.z += push[2];
+    }
+    return flags;
+}
+
+// Moves the player's feet by (dx, dy, dz) with collision, in small steps.
+ENG_HOT int game_player_move(float dx, float dy, float dz, int phase) {
+    float len = pf_sqrt(dx * dx + dy * dy + dz * dz);
+    int steps = 1 + (int)(len / (0.5f * gamePlayerRadius));
+    if (steps > 16) steps = 16;
+    int flags = 0;
+    for (int s = 0; s < steps; ++s) {
+        gamePlayer.x += dx / (float)steps;
+        gamePlayer.y += dy / (float)steps;
+        gamePlayer.z += dz / (float)steps;
+        flags |= game_player_resolve(phase);
+    }
+    return flags;
+}
+
+// Turning: arrow keys and (with mouse look) the mouse.
+void game_look(float dt) {
+    if (gameController == GAME_CONTROLLER_NONE) return;
+    float turn = gameTurnSpeed * dt;
+    if (pf_key_down(PF_KEY_LEFT)) gameCamera.yaw -= turn;
+    if (pf_key_down(PF_KEY_RIGHT)) gameCamera.yaw += turn;
+    if (pf_key_down(PF_KEY_UP)) gameCamera.pitch -= turn;
+    if (pf_key_down(PF_KEY_DOWN)) gameCamera.pitch += turn;
+    if (gameMouseLook && pf_mouse(&gameMouse)) {
+        gameCamera.yaw += (float)gameMouse.dx * gameMouseSensitivity;
+        gameCamera.pitch += (float)gameMouse.dy * gameMouseSensitivity;
+    }
+    gameCamera.pitch = eng_clampf(gameCamera.pitch, -1.4f, 1.4f);
+}
+
+// Carries the player with the object it stands on (moving platforms).
+ENG_HOT void game_player_ride(void) {
+    struct GameObject *g = gamePlayerGround;
+    if (!gamePlayerGrounded || !g || g == &gamePlayer || !g->col_count) return;
+    float feet[3], rel[3], local[3], now[3];
+    col_set(feet, gamePlayer.x, gamePlayer.y, gamePlayer.z);
+    col_sub(rel, feet, g->col_prev_pos);
+    col_mat_tvec(local, g->col_prev_rot, rel);
+    col_mat_vec(now, g->col_rot, local);
+    col_add(now, now, g->col_pos);
+    gamePlayer.x = now[0];
+    gamePlayer.y = now[1];
+    gamePlayer.z = now[2];
+    gameCamera.yaw += g->yaw - g->col_prev_yaw;
+}
+
+// The player's movement for one frame: horizontal displacement (hx, hz), fly
+// up/down displacement dy, and a jump request. Collision, gravity, slopes,
+// steps and platforms are applied here; game_player_update reads the keys.
+ENG_HOT void game_player_motion(float hx, float hz, float dy, int jump, float dt) {
+    if (!gamePlayerCollides) {
+        // Free camera: no body.
+        gameCamera.x += hx;
+        gameCamera.z += hz;
+        if (gameController == GAME_CONTROLLER_FLY) gameCamera.y += dy;
+        else gameCamera.y = gameEyeHeight;
+        gamePlayer.x = gameCamera.x; gamePlayer.y = gameCamera.y - gamePlayerEye; gamePlayer.z = gameCamera.z;
+        return;
+    }
+
+    if (gameController == GAME_CONTROLLER_FLY) {
+        game_player_move(hx, dy, hz, GAME_PHASE_FREE);
+        gamePlayerGrounded = 0;
+    } else {
+        game_player_ride();
+        int wasGrounded = gamePlayerGrounded;
+        gamePlayerGrounded = 0;
+        if (wasGrounded && jump) {
+            gamePlayer.vy = gameJumpSpeed;
+            wasGrounded = 0;
+        }
+        if (wasGrounded) {
+            // Lift by a step, move, then settle: climbs steps, follows slopes
+            // and stairs down, stops at walls.
+            float y0 = gamePlayer.y;
+            game_player_move(0.0f, gameStepHeight, 0.0f, GAME_PHASE_VERTICAL);
+            float lifted = gamePlayer.y - y0;
+            game_player_move(hx, 0.0f, hz, GAME_PHASE_HORIZONTAL);
+            gamePlayerGround = 0;
+            int flags = game_player_move(0.0f, -(lifted + gameStepHeight), 0.0f, GAME_PHASE_SETTLE);
+            if (flags & GAME_HIT_GROUND) {
+                gamePlayerGrounded = 1;
+                gamePlayer.vy = 0.0f;
+            } else {
+                // Walked off an edge: fall from where the step started.
+                gamePlayer.y = y0;
+                gamePlayer.vy = 0.0f;
+                gamePlayerGround = 0;
+            }
+        } else {
+            game_player_move(hx, 0.0f, hz, GAME_PHASE_HORIZONTAL);
+            gamePlayer.vy -= gameGravity * dt;
+            gamePlayerGround = 0;
+            int flags = game_player_move(0.0f, gamePlayer.vy * dt, 0.0f,
+                                         gamePlayer.vy < 0.0f ? GAME_PHASE_SETTLE : GAME_PHASE_VERTICAL);
+            if ((flags & GAME_HIT_GROUND) && gamePlayer.vy <= 0.0f) {
+                gamePlayerGrounded = 1;
+                gamePlayer.vy = 0.0f;
+            }
+            if ((flags & GAME_HIT_CEILING) && gamePlayer.vy > 0.0f) gamePlayer.vy = 0.0f;
+        }
+    }
+    gameCamera.x = gamePlayer.x;
+    gameCamera.y = gamePlayer.y + gamePlayerEye;
+    gameCamera.z = gamePlayer.z;
+}
+
+// ---- Third-person camera and avatar ------------------------------------------
+
+float game_wrap_angle(float a) {
+    while (a > ENG_PI) a -= 2.0f * ENG_PI;
+    while (a < -ENG_PI) a += 2.0f * ENG_PI;
+    return a;
+}
+
+// Puts the camera behind the player (after its movement this frame).
+ENG_HOT void game_third_camera(float hx, float hz, float dt) {
+    float tx = gamePlayer.x, ty = gamePlayer.y + gameThirdHeight, tz = gamePlayer.z;
+    float f[3];
+    eng_camera_forward(&gameCamera, f);
+    float dist = gameThirdDistance;
+    struct GameHit hit;
+    if (game_raycast(tx, ty, tz, -f[0], -f[1], -f[2], dist, &hit)) {
+        dist = hit.distance - 0.2f;
+        if (dist < 0.3f) dist = 0.3f;
+    }
+    gameCamera.x = tx - f[0] * dist;
+    gameCamera.y = ty - f[1] * dist;
+    gameCamera.z = tz - f[2] * dist;
+    // The avatar turns toward where it walks (at most 8 radians a second).
+    float moved = hx * hx + hz * hz;
+    if (moved > 1e-8f) {
+        float want = eng_atan2(hx, hz);
+        float diff = game_wrap_angle(want - gameAvatarYaw);
+        float step = 8.0f * dt;
+        if (diff > step) diff = step;
+        if (diff < -step) diff = -step;
+        gameAvatarYaw = game_wrap_angle(gameAvatarYaw + diff);
+    }
+    if (gamePlayerAvatar) {
+        gamePlayerAvatar->x = gamePlayer.x;
+        gamePlayerAvatar->y = gamePlayer.y;
+        gamePlayerAvatar->z = gamePlayer.z;
+        gamePlayerAvatar->yaw = gameAvatarYaw;
+        gamePlayerAvatar->visible = 1;
+    }
+}
+
+// ---- Camera path ---------------------------------------------------------------
+
+// Adds a key; `seconds` is the time to the next key. Returns 1 when added.
+int game_camera_path_add(float x, float y, float z, float yaw, float pitch, float seconds) {
+    if (gamePathCount >= GAME_MAX_PATH_KEYS) return 0;
+    struct GameCameraKey *k = &gamePath[gamePathCount++];
+    k->x = x; k->y = y; k->z = z; k->yaw = yaw; k->pitch = pitch;
+    k->seconds = seconds > 0.01f ? seconds : 0.01f;
+    return 1;
+}
+
+void game_camera_path_clear(void) { gamePathCount = 0; gamePathPlaying = 0; }
+
+// Starts the path from its first key. Without `loop`, the controller becomes
+// `then` (e.g. GAME_CONTROLLER_WALK) after the last key.
+void game_camera_path_play(int loop, int then) {
+    if (gamePathCount < 2) return;
+    gamePathLoop = loop;
+    gamePathThen = then;
+    gamePathKey = 0;
+    gamePathTime = 0.0f;
+    gamePathPlaying = 1;
+    gameController = GAME_CONTROLLER_PATH;
+}
+
+float game_catmull(float p0, float p1, float p2, float p3, float t) {
+    float t2 = t * t, t3 = t2 * t;
+    return 0.5f * (2.0f * p1 + (p2 - p0) * t + (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * t2 +
+                   (3.0f * p1 - p0 - 3.0f * p2 + p3) * t3);
+}
+
+int game_path_index(int i) {
+    if (gamePathLoop) {
+        while (i < 0) i += gamePathCount;
+        return i % gamePathCount;
+    }
+    return i < 0 ? 0 : (i >= gamePathCount ? gamePathCount - 1 : i);
+}
+
+ENG_HOT void game_path_update(float dt) {
+    if (!gamePathPlaying || gamePathCount < 2) return;
+    gamePathTime += dt;
+    while (gamePathTime >= gamePath[gamePathKey].seconds) {
+        gamePathTime -= gamePath[gamePathKey].seconds;
+        ++gamePathKey;
+        if (gamePathKey >= gamePathCount - (gamePathLoop ? 0 : 1)) {
+            if (!gamePathLoop) {
+                // The end: hold the last key and hand over.
+                const struct GameCameraKey *last = &gamePath[gamePathCount - 1];
+                gameCamera.x = last->x; gameCamera.y = last->y; gameCamera.z = last->z;
+                gameCamera.yaw = last->yaw; gameCamera.pitch = last->pitch;
+                gamePathPlaying = 0;
+                gameController = gamePathThen;
+                gamePlayer.x = gameCamera.x; gamePlayer.y = gameCamera.y - gamePlayerEye; gamePlayer.z = gameCamera.z;
+                game_player_convex();
+                return;
+            }
+            gamePathKey = 0;
+        }
+    }
+    const struct GameCameraKey *k0 = &gamePath[game_path_index(gamePathKey - 1)];
+    const struct GameCameraKey *k1 = &gamePath[gamePathKey];
+    const struct GameCameraKey *k2 = &gamePath[game_path_index(gamePathKey + 1)];
+    const struct GameCameraKey *k3 = &gamePath[game_path_index(gamePathKey + 2)];
+    float t = gamePathTime / k1->seconds;
+    gameCamera.x = game_catmull(k0->x, k1->x, k2->x, k3->x, t);
+    gameCamera.y = game_catmull(k0->y, k1->y, k2->y, k3->y, t);
+    gameCamera.z = game_catmull(k0->z, k1->z, k2->z, k3->z, t);
+    float e = t * t * (3.0f - 2.0f * t);   // Ease in and out
+    gameCamera.yaw = k1->yaw + game_wrap_angle(k2->yaw - k1->yaw) * e;
+    gameCamera.pitch = k1->pitch + (k2->pitch - k1->pitch) * e;
+}
+
+// W/S move, A/D strafe, Shift runs; Fly: Q/E down/up; Walk: Space jumps.
+void game_player_update(float dt) {
+    if (gameController == GAME_CONTROLLER_PATH) { game_path_update(dt); return; }
+    if (gamePlayerAvatar && gameController != GAME_CONTROLLER_THIRD) gamePlayerAvatar->visible = 0;
+    game_look(dt);
+    if (gameController == GAME_CONTROLLER_NONE) return;
+    float forward[3], right[3];
+    eng_camera_forward(&gameCamera, forward);
+    eng_camera_right(&gameCamera, right);
+    float speed = pf_key_down(PF_KEY_LEFT_SHIFT) ? gameMoveSpeed * 2.3f : gameMoveSpeed;
+    float fx = forward[0], fz = forward[2];
+    float flen = pf_sqrt(fx * fx + fz * fz);
+    if (flen > 0.0f) { fx /= flen; fz /= flen; }
+    float wx = 0.0f, wz = 0.0f, wy = 0.0f;
+    if (pf_key_down(PF_KEY_W)) { wx += fx; wz += fz; }
+    if (pf_key_down(PF_KEY_S)) { wx -= fx; wz -= fz; }
+    if (pf_key_down(PF_KEY_D)) { wx += right[0]; wz += right[2]; }
+    if (pf_key_down(PF_KEY_A)) { wx -= right[0]; wz -= right[2]; }
+    if (pf_key_down(PF_KEY_E)) wy += 1.0f;
+    if (pf_key_down(PF_KEY_Q)) wy -= 1.0f;
+    float wl = pf_sqrt(wx * wx + wz * wz);
+    if (wl > 1.0f) { wx /= wl; wz /= wl; }
+    game_player_motion(wx * speed * dt, wz * speed * dt, wy * speed * dt, pf_key_pressed(PF_KEY_SPACE), dt);
+    if (gameController == GAME_CONTROLLER_THIRD) game_third_camera(wx, wz, dt);
+}
+
+// Frame profile (microseconds), summed over a second and shown as averages
+// in tenths of a millisecond on the HUD's left (with gameShowFps):
+//   scripts | collision (poses, player, triggers) | draw (engine CPU work,
+//   HUD and script overlays) | frame end (GPU submit and wait).
+#define GAME_PROF_SCRIPTS 0
+#define GAME_PROF_COLLISION 1
+#define GAME_PROF_DRAW 2
+#define GAME_PROF_END 3
+#define GAME_PROF_COUNT 4
+unsigned gameProfSum[GAME_PROF_COUNT];
+unsigned gameProfShow[GAME_PROF_COUNT];
+unsigned gameProfMark;
+#ifdef MPC3D_HOST
+unsigned long long gameProfTotal[GAME_PROF_COUNT];   // PC test runs: whole-run sums
+unsigned gameProfFrames;
+#endif
+unsigned gameMeshesShown, gameMeshesCulledShown;
+
+// Charges the time since the last mark to a profile slot.
+ENG_HOT void game_prof(int slot) {
+    unsigned now = pf_micros();
+    gameProfSum[slot] += now - gameProfMark;
+#ifdef MPC3D_HOST
+    gameProfTotal[slot] += now - gameProfMark;
+#endif
+    gameProfMark = now;
+}
+
+// ---- Frame steps ----------------------------------------------------------------------
+
+// Poses for this frame; last frame's are kept for riding platforms.
+ENG_HOT void game_collision_frame(void) {
+    for (int i = 0; i < gameObjectCount; ++i) {
+        struct GameObject *o = &gameObjects[i];
+        if (!o->col_count) continue;
+        for (int k = 0; k < 9; ++k) o->col_prev_rot[k] = o->col_rot[k];
+        col_copy(o->col_prev_pos, o->col_pos);
+        game_collider_pose(o);
+    }
+}
+
+// After the frame's movement: call _touch / _untouch for triggers.
+ENG_HOT void game_triggers(void) {
+    for (int i = 0; i < gameObjectCount; ++i) {
+        struct GameObject *t = &gameObjects[i];
+        if (!t->col_count || !(t->col_flags & GAME_TRIGGER)) continue;
+        int playerInside = game_overlap(&gamePlayer, t);
+        if (playerInside && !t->col_player_inside && t->touch) t->touch(t, &gamePlayer);
+        if (!playerInside && t->col_player_inside && t->untouch) t->untouch(t, &gamePlayer);
+        t->col_player_inside = playerInside;
+        for (int j = 0; j < gameObjectCount && j < 256; ++j) {
+            struct GameObject *o = &gameObjects[j];
+            if (o == t || !o->col_count || !o->col_dynamic) continue;
+            unsigned bit = 1u << (j & 31);
+            int was = (t->col_inside[j >> 5] & bit) != 0u;
+            int inside = game_overlap(o, t);
+            if (inside && !was) { t->col_inside[j >> 5] |= bit; if (t->touch) t->touch(t, o); }
+            if (!inside && was) { t->col_inside[j >> 5] &= ~bit; if (t->untouch) t->untouch(t, o); }
+        }
+    }
+}
+
+// Places the player's body under the camera (after game_setup).
+void game_player_start(void) {
+    game_object_init(&gamePlayer, "player", -1);
+    game_player_shape();
+    gamePlayer.x = gameCamera.x;
+    gamePlayer.y = gameCamera.y - gamePlayerEye;
+    gamePlayer.z = gameCamera.z;
+    gamePlayerGrounded = 0;
+    gamePlayerGround = 0;
+    game_player_convex();
+}
+
+// One simulation step: scripts, collision poses, the player, triggers.
+ENG_HOT void game_update(float dt) {
+    gameTime += dt;
+    for (int i = 0; i < gameObjectCount; ++i) {
+        struct GameObject *o = &gameObjects[i];
+        if (o->update && !o->is_template && !o->dead && !o->dying) o->update(o, dt);
+    }
+    game_prof(GAME_PROF_SCRIPTS);
+    game_collision_frame();
+    game_player_update(dt);
+    game_triggers();
+    game_reap();
+    game_prof(GAME_PROF_COLLISION);
+    for (int i = 0; i < gameObjectCount; ++i) gameObjects[i].col_prev_yaw = gameObjects[i].yaw;
+}
+
+// ---- Built-in behaviours ----------------------------------------------------
+
+// Spin: param[0..2] = yaw, pitch, roll speed in radians per second.
+void game_spin_update(struct GameObject *self, float dt) {
+    self->yaw += self->param[0] * dt;
+    self->pitch += self->param[1] * dt;
+    self->roll += self->param[2] * dt;
+}
+
+// Particles: param[0] = particles per second, param[1] = speed (units/s),
+// param[2] = life (s), param[3] = gravity. The object's texture (color-keyed
+// for round shapes) and color; particles start sx units wide and leave along
+// the object's up axis, fading to a third of the color.
+void game_emitter_start(struct GameObject *self) {
+    self->emitter = -1;
+    for (int i = 0; i < GAME_MAX_EMITTERS; ++i)
+        if (!gameEmitterUsed[i]) { self->emitter = i; break; }
+    if (self->emitter < 0) return;
+    gameEmitterUsed[self->emitter] = 1;
+    struct EngParticles *ps = &gameEmitters[self->emitter];
+    eng_particles_init(ps, self->mesh.shade >= PF_SHADE_TEXTURE ? self->mesh.image : PF_NO_IMAGE,
+                       (self->mesh.flags & PF_COLOR_KEY) ? self->mesh.key : ENG_NO_KEY);
+    ps->gravity = self->param[3];
+    ps->drag = 0.3f;
+    ps->size_start = self->sx;
+    ps->size_end = self->sx * 0.3f;
+    ps->color_start = self->mesh.rgb;
+    ps->color_end = eng_rgb_scale(self->mesh.rgb, 0.33f);
+    self->emit_acc = 0.0f;
+}
+
+ENG_HOT void game_emitter_update(struct GameObject *self, float dt) {
+    if (self->emitter < 0) return;
+    struct EngParticles *ps = &gameEmitters[self->emitter];
+    const float *r = game_rotation(self);   // Column 1 is the object's up axis
+    float speed = self->param[1], life = self->param[2] > 0.05f ? self->param[2] : 0.05f;
+    self->emit_acc += self->param[0] * dt;
+    while (self->emit_acc >= 1.0f) {
+        self->emit_acc -= 1.0f;
+        float side = speed * 0.25f;
+        float vx = eng_random_range(-side, side), vz = eng_random_range(-side, side);
+        float vy = eng_random_range(speed * 0.75f, speed);
+        eng_particles_emit(ps, self->x, self->y, self->z,
+                           r[0] * vx + r[1] * vy + r[2] * vz,
+                           r[3] * vx + r[4] * vy + r[5] * vz,
+                           r[6] * vx + r[7] * vy + r[8] * vz, eng_random_range(life * 0.7f, life));
+    }
+    eng_particles_update(ps, dt);
+}
+
+// Camera key: param[0] = its place in the path, param[1] = seconds to the
+// next key. The editor turns these objects into game_camera_path_add calls;
+// they draw nothing in the game.
+
+// Bob: param[0] = height, param[1] = speed in radians per second.
+void game_bob_start(struct GameObject *self) { self->param[3] = self->y; }
+void game_bob_update(struct GameObject *self, float dt) {
+    self->timer += dt;
+    self->y = self->param[3] + self->param[0] * pf_sin(self->timer * self->param[1]);
+}
+
+// ---- Main loop --------------------------------------------------------------
+
+// Defined by the generated project file: creates images and objects.
+void game_setup(void);
+
+uint gameFpsFrames, gameFps, gameFpsStart;
+
+// The FPS display (gameShowFps): frames per second, triangles drawn, texture
+// memory, and the frame profile (one-second averages in milliseconds).
+char gameStatLine[80];
+const char *game_prof_name(int k) {
+    if (k == 0) return "scripts ";
+    if (k == 1) return "collision ";
+    if (k == 2) return "draw ";
+    return "frame end ";
+}
+
+void game_draw_stats(void) {
+    char *p = eng_text_int(gameStatLine, (int)gameFps);
+    eng_text_put(p, " fps");
+    int w = eng_text_width(gameStatLine, 2);
+    eng_draw_text_shadow(PF_WIDTH - 8 - w, 6, gameStatLine, 2, 0xffffffu, 0x000000u);
+    p = eng_text_int(gameStatLine, (int)engStats.accepted);
+    p = eng_text_put(p, " tris  ");
+    p = eng_text_int(p, (int)(tcStats.used / 1024u));
+    p = eng_text_put(p, " KB tex");
+    if (tcStats.load_bytes) { p = eng_text_put(p, " +"); p = eng_text_int(p, (int)(tcStats.load_bytes / 1024u)); }
+    w = eng_text_width(gameStatLine, 1);
+    eng_draw_text_shadow(PF_WIDTH - 8 - w, 26, gameStatLine, 1, 0xc0ffffu, 0x000000u);
+    // Profile, left: green scripts, orange collision, cyan draw (CPU), red
+    // frame end (GPU submit and wait).
+    uint colors[GAME_PROF_COUNT];
+    colors[0] = 0x80ff80u; colors[1] = 0x80c0ffu; colors[2] = 0xffff80u; colors[3] = 0x8080ffu;   // 0xBBGGRR
+    for (int k = 0; k < GAME_PROF_COUNT; ++k) {
+        p = eng_text_put(gameStatLine, game_prof_name(k));
+        p = eng_text_float(p, (float)gameProfShow[k] * 0.1f, 1);
+        eng_text_put(p, " ms");
+        eng_draw_text_shadow(8, 6 + k * 11, gameStatLine, 1, colors[k], 0x000000u);
+    }
+    p = eng_text_put(gameStatLine, "meshes ");
+    p = eng_text_int(p, (int)gameMeshesShown);
+    p = eng_text_put(p, " drawn, ");
+    p = eng_text_int(p, (int)gameMeshesCulledShown);
+    eng_text_put(p, " culled");
+    eng_draw_text_shadow(8, 6 + 4 * 11, gameStatLine, 1, 0xc0c0c0u, 0x000000u);
+}
+
+// ---- Scenes ------------------------------------------------------------------
+// A project with several scenes registers a setup function per scene in
+// game_setup (game_add_scene); game_main enters the first. game_load_scene
+// switches at the end of the frame: every object, shape, emitter and the
+// camera path go; textures stay (all scenes share them).
+
+typedef void (*GameSceneFn)(void);
+#define GAME_MAX_SCENES 16
+GameSceneFn gameSceneSetup[GAME_MAX_SCENES];
+const char *gameSceneName[GAME_MAX_SCENES];
+int gameSceneCount;
+int gameScene = -1;                  // The scene playing
+int gameScenePending = -1;
+
+void game_add_scene(const char *name, GameSceneFn setup) {
+    if (gameSceneCount >= GAME_MAX_SCENES) return;
+    gameSceneName[gameSceneCount] = name;
+    gameSceneSetup[gameSceneCount] = setup;
+    ++gameSceneCount;
+}
+
+// Switches to the scene with this name after the current frame. Returns 1
+// when it exists.
+int game_load_scene(const char *name) {
+    for (int i = 0; i < gameSceneCount; ++i)
+        if (game_streq(gameSceneName[i], name)) { gameScenePending = i; return 1; }
+    return 0;
+}
+
+// Builds scene i now: called by game_main before the first frame and
+// between frames.
+void game_enter_scene(int i) {
+    gameObjectCount = 0;
+    gameShapeCount = 0;
+    for (int k = 0; k < GAME_MAX_EMITTERS; ++k) gameEmitterUsed[k] = 0;
+    game_camera_path_clear();
+    gamePlayerAvatar = 0;
+    gamePlayerGround = 0;
+    gamePlayerGrounded = 0;
+    eng_set_fog(0u, 0.0f, 0.0f);
+    eng_set_sky(0, 0u, 0u);
+    gameScene = i;
+    gameSceneSetup[i]();
+    game_player_start();
+    pf_mouse_relative(gameMouseLook && gameController != GAME_CONTROLLER_NONE);
+    for (int k = 0; k < gameObjectCount; ++k)
+        if (gameObjects[k].start && !gameObjects[k].is_template) gameObjects[k].start(&gameObjects[k]);
+}
+
+
+ENG_HOT void game_draw(void) {
+    eng_camera_apply(&gameCamera);
+    eng_frame_begin(gameSky);
+    for (int i = 0; i < gameObjectCount; ++i) {
+        struct GameObject *o = &gameObjects[i];
+        if (!o->visible) continue;
+        if (o->emitter >= 0) {
+            eng_particles_draw(&gameEmitters[o->emitter]);
+            continue;
+        }
+        if (o->billboard) {
+            uint key = (o->mesh.flags & PF_COLOR_KEY) ? o->mesh.key : ENG_NO_KEY;
+            int image = o->mesh.shade >= PF_SHADE_TEXTURE ? o->mesh.image : PF_NO_IMAGE;
+            float y = o->billboard == 1 ? o->y + 0.5f * o->sy : o->y;
+            eng_draw_billboard(image, o->x, y, o->z, o->sx, o->sy, o->mesh.rgb, key, o->billboard == 1);
+            continue;
+        }
+        if (!o->mesh.triangle_count) continue;
+        game_model_matrix(o, gameModel);
+        eng_draw_mesh(&o->mesh, gameModel);
+    }
+    // Script overlays (HUD), in object order.
+    for (int i = 0; i < gameObjectCount; ++i)
+        if (gameObjects[i].draw && !gameObjects[i].is_template && !gameObjects[i].dead) gameObjects[i].draw(&gameObjects[i]);
+    if (gameShowFps) game_draw_stats();
+}
+
+#ifdef MPC3D_HOST
+int printf(const char *format, ...);   // PC player only: test runs report where the player ended
+#endif
+
+int game_main(void) {
+    if (!pf_init()) return 1;
+    eng_camera_default(&gameCamera);
+    eng_set_light(-0.4f, 0.9f, -0.6f);
+    game_object_init(&gamePlayer, "player", -1);
+    game_setup();
+    if (gameSceneCount > 0) {
+        game_enter_scene(0);
+    } else {
+        // A setup that made its objects itself (no scenes registered).
+        game_player_start();
+        if (gameMouseLook && gameController != GAME_CONTROLLER_NONE) pf_mouse_relative(1);
+        for (int i = 0; i < gameObjectCount; ++i)
+            if (gameObjects[i].start && !gameObjects[i].is_template) gameObjects[i].start(&gameObjects[i]);
+    }
+    gameFpsStart = pf_millis();
+    while (!gameQuit) {
+        int state = pf_poll();
+        if (state == PF_QUIT) break;
+        if (state == PF_PAUSED) continue;
+        if (gameEscapeQuits && pf_key_down(PF_KEY_ESCAPE)) break;
+        gameProfMark = pf_micros();
+        game_update(eng_frame_time());
+        game_draw();
+        game_prof(GAME_PROF_DRAW);
+        if (!eng_frame_end()) return 3;
+        game_prof(GAME_PROF_END);
+        if (gameScenePending >= 0) {
+            int next = gameScenePending;
+            gameScenePending = -1;
+            game_enter_scene(next);
+        }
+#ifdef MPC3D_HOST
+        ++gameProfFrames;
+#endif
+
+        ++gameFpsFrames;
+        unsigned now = pf_millis();
+        if (now - gameFpsStart >= 1000u) {
+            gameFps = (gameFpsFrames * 1000u + (now - gameFpsStart) / 2u) / (now - gameFpsStart);
+            for (int k = 0; k < GAME_PROF_COUNT; ++k) {
+                gameProfShow[k] = gameProfSum[k] / (gameFpsFrames * 100u);
+                gameProfSum[k] = 0u;
+            }
+            gameMeshesShown = engStats.meshes - engStats.meshes_culled;
+            gameMeshesCulledShown = engStats.meshes_culled;
+            gameFpsFrames = 0;
+            gameFpsStart = now;
+        }
+    }
+#ifdef MPC3D_HOST
+    printf("MPC3D: player feet at %.3f %.3f %.3f, %s\n", gamePlayer.x, gamePlayer.y, gamePlayer.z,
+           gamePlayerGrounded ? "on the ground" : "in the air");
+    if (gameProfFrames)
+        printf("MPC3D: per frame (us): scripts %.1f, collision %.1f, draw %.1f, frame end %.1f\n",
+               (double)gameProfTotal[0] / gameProfFrames, (double)gameProfTotal[1] / gameProfFrames,
+               (double)gameProfTotal[2] / gameProfFrames, (double)gameProfTotal[3] / gameProfFrames);
+#endif
+    return 0;
+}
+
+#endif

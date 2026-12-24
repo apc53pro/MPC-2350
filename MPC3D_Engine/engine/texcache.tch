@@ -1,0 +1,563 @@
+#ifndef MPC3D_TEXCACHE_TCH
+#define MPC3D_TEXCACHE_TCH
+
+// texcache.tch - which textures are in GPU memory (VRAM), and where.
+//
+// Plain Tiny-C shared by both machines: the MPC-2350 and the PC player make
+// the same decisions, so the preview shows the device's uploads, evictions
+// and misses (tcStats).
+//
+//   eng_texture_create()       registers a texture; uses no VRAM yet
+//   eng_texture_preload_all()  uploads registered textures in creation order
+//                              while they fit (no eviction): call after
+//                              creating a scene's textures, before frame 1
+//   tc_use() (engine-internal) makes a texture resident when a mesh draws
+//                              with it, evicting if needed, and stamps the frame
+//
+// Placement: a buddy allocator over [PF_VRAM_BASE, PF_VRAM_END). Images are
+// padded to power-of-two sides, so their sizes are powers of two and buddy
+// blocks waste nothing beyond the GPU's own padding.
+//
+// Eviction: least recently used first. Every draw stamps its texture with the
+// frame number from the start (one store per textured mesh), so the first
+// eviction already knows which textures are old. Frames are pipelined: while
+// the CPU builds frame N, the GPU may still render frame N-1, and frame N's
+// staged triangles already reference texture addresses. So without a GPU
+// wait, textures drawn in the current or previous frame are never evicted.
+// When nothing else can make room, the cache sends the staged draws and
+// waits for the GPU (pf_gpu_wait, counted as a stall); then any texture may
+// go. A texture larger than any VRAM block cannot load: its mesh draws in
+// its flat color (counted as a miss).
+//
+// Transposed copies: the Nano GPU's texture cache is direct mapped, 64 lines
+// of 16 texels along a texture row, and the GPU rasterizes along screen
+// rows. A surface whose texture v axis runs along the screen rows (the
+// texture turned sideways on screen, as on many walls and ceilings) takes a
+// new texture row, so a new cache line, at almost every pixel, and rows 16
+// apart share a line: nearly every sample misses and stalls the GPU. For
+// such triangles the engine samples a transposed copy instead (u and v
+// swapped, so the same texels).
+//
+// Fog copies: the GPU can only multiply a texture by a color, so fog toward a
+// light color cannot be applied while drawing. Each fog level 1..4 has a copy
+// with every texel mixed toward the fog color by level/4 (the color key value
+// stays as it is, so cutouts keep their holes); the engine picks the level per
+// triangle.
+//
+// Copies are made on first need. Their pixels go in tcCopyPool
+// (ENG_TEXTURE_COPY_TEXELS texels of RAM; the editor sizes it per project),
+// and each copy is an ordinary cached texture (VRAM on use, LRU eviction).
+// Pool full: the triangle samples the original (correct but slower, or
+// without fog).
+
+#include "platform.tch"
+
+#ifndef ENG_TEXTURE_COPY_TEXELS
+#ifdef ENG_TRANSPOSE_TEXELS
+#define ENG_TEXTURE_COPY_TEXELS ENG_TRANSPOSE_TEXELS   // The older name
+#else
+#define ENG_TEXTURE_COPY_TEXELS 131072   // 256 KB of RAM for texture copies; 0 disables them
+#endif
+#endif
+
+// Copy kinds: index = transposed (bit 0) + 2 * fog level (0..4). Index 0 is
+// the texture itself.
+#define TC_COPY_KINDS 10
+#define TC_NO_KEY 0x10000u
+
+#define TC_MIN_ORDER 6           // 64-byte blocks: the GPU's image alignment
+#define TC_MAX_TOPS 24
+#define TC_MAX_FREE 1024
+
+struct TcTexture {
+    int registered;
+    int resident;
+    int used;                    // Drawn at least once since it was loaded
+    int order;                   // Block size 2^order bytes
+    int top;                     // Placement: top-level block and offset in it
+    unsigned rel;
+    unsigned bytes;              // GPU bytes (padded)
+    unsigned last_used;          // Frame of the last draw (valid while used)
+    unsigned use_seq;            // Order of the last draw across all textures (LRU key)
+    unsigned load_seq;           // Load order, oldest first among never-drawn textures
+    const unsigned short *pixels;
+    int width;
+    int height;
+    int copies[TC_COPY_KINDS];   // Handles of its copies, TC_NONE or TC_NEVER (index 0 unused)
+    int source;                  // A copy: the texture it copies, and which kind; else -1
+    int kind;
+    unsigned key;                // RGB565 value fog copies keep unmixed, or TC_NO_KEY
+    unsigned short *tpixels;     // A copy's pixels in tcCopyPool, and their capacity
+    unsigned tcapacity;
+    int white;                   // Every texel is 0xFFFF (multiplying by it changes nothing)
+};
+#define TC_NONE -1               // Not made yet
+#define TC_NEVER -2              // None possible (a copy itself, or the pool is full)
+
+struct TcStats {
+    unsigned capacity;           // VRAM bytes for images
+    unsigned used;               // Bytes in resident blocks
+    unsigned resident;           // Resident textures
+    unsigned largest_free;       // Largest free block
+    unsigned loads;              // This frame: textures uploaded
+    unsigned load_bytes;         // This frame: bytes uploaded
+    unsigned misses;             // This frame: draws without their texture
+    unsigned total_loads;
+    unsigned total_load_bytes;
+    unsigned total_evictions;
+    unsigned total_stalls;       // GPU waits forced by a full VRAM
+    unsigned total_misses;
+    unsigned copies;             // Texture copies made (transposed and fog)
+    unsigned copy_texels;        // Pool texels they use (of ENG_TEXTURE_COPY_TEXELS)
+};
+
+struct TcTexture tcTex[PF_MAX_IMAGES];
+struct TcStats tcStats;
+int tcReady;
+unsigned tcFrame;
+unsigned tcLoadSeq;
+unsigned tcUseSeq;               // Incremented by every tc_use
+unsigned tcSafeSeq;              // Uses up to this one are finished by the GPU (last wait)
+unsigned tcFogRgb;               // Fog copies mix toward this (0xBBGGRR)
+#if ENG_TEXTURE_COPY_TEXELS > 0
+unsigned short tcCopyPool[ENG_TEXTURE_COPY_TEXELS];
+#endif
+
+// Top-level blocks: the largest powers of two that tile the VRAM range.
+int tcTopCount;
+unsigned tcTopStart[TC_MAX_TOPS];
+int tcTopOrder[TC_MAX_TOPS];
+int tcLargestOrder;
+
+// Free blocks.
+int tcFreeCount;
+int tcFreeTop[TC_MAX_FREE];
+unsigned tcFreeRel[TC_MAX_FREE];
+int tcFreeOrder[TC_MAX_FREE];
+
+void tc_add_free(int top, unsigned rel, int order) {
+    if (tcFreeCount >= TC_MAX_FREE) return;   // Cannot happen with PF_MAX_IMAGES textures
+    tcFreeTop[tcFreeCount] = top;
+    tcFreeRel[tcFreeCount] = rel;
+    tcFreeOrder[tcFreeCount] = order;
+    ++tcFreeCount;
+}
+
+void tc_remove_free(int i) {
+    --tcFreeCount;
+    tcFreeTop[i] = tcFreeTop[tcFreeCount];
+    tcFreeRel[i] = tcFreeRel[tcFreeCount];
+    tcFreeOrder[i] = tcFreeOrder[tcFreeCount];
+}
+
+void tc_update_largest_free(void) {
+    unsigned largest = 0u;
+    for (int i = 0; i < tcFreeCount; ++i) {
+        unsigned size = 1u << tcFreeOrder[i];
+        if (size > largest) largest = size;
+    }
+    tcStats.largest_free = largest;
+}
+
+void tc_init(void) {
+    unsigned start = (PF_VRAM_BASE + 63u) & ~63u;
+    unsigned end = PF_VRAM_END & ~63u;
+    tcTopCount = 0;
+    tcFreeCount = 0;
+    tcLargestOrder = 0;
+    tcStats.capacity = 0u;
+    while (end > start && tcTopCount < TC_MAX_TOPS) {
+        unsigned left = end - start;
+        int order = 31;
+        while (order > TC_MIN_ORDER && (1u << order) > left) --order;
+        if ((1u << order) > left) break;
+        tcTopStart[tcTopCount] = start;
+        tcTopOrder[tcTopCount] = order;
+        if (order > tcLargestOrder) tcLargestOrder = order;
+        tc_add_free(tcTopCount, 0u, order);
+        tcStats.capacity += 1u << order;
+        start += 1u << order;
+        ++tcTopCount;
+    }
+    tc_update_largest_free();
+    tcReady = 1;
+}
+
+int tc_order_for(unsigned bytes) {
+    int order = TC_MIN_ORDER;
+    while (order < 31 && (1u << order) < bytes) ++order;
+    return order;
+}
+
+// Takes the smallest free block that fits and splits it down to `order`.
+int tc_alloc(int order, int *top, unsigned *rel) {
+    int best = -1;
+    for (int i = 0; i < tcFreeCount; ++i)
+        if (tcFreeOrder[i] >= order && (best < 0 || tcFreeOrder[i] < tcFreeOrder[best])) best = i;
+    if (best < 0) return 0;
+    int t = tcFreeTop[best], o = tcFreeOrder[best];
+    unsigned r = tcFreeRel[best];
+    tc_remove_free(best);
+    while (o > order) {
+        --o;
+        tc_add_free(t, r + (1u << o), o);
+    }
+    *top = t;
+    *rel = r;
+    return 1;
+}
+
+// Returns a block, merging it with its free buddies.
+void tc_release(int top, unsigned rel, int order) {
+    while (order < tcTopOrder[top]) {
+        unsigned buddy = rel ^ (1u << order);
+        int found = -1;
+        for (int i = 0; i < tcFreeCount; ++i)
+            if (tcFreeTop[i] == top && tcFreeRel[i] == buddy && tcFreeOrder[i] == order) { found = i; break; }
+        if (found < 0) break;
+        tc_remove_free(found);
+        rel &= ~(1u << order);
+        ++order;
+    }
+    tc_add_free(top, rel, order);
+}
+
+void tc_evict(int image) {
+    struct TcTexture *t = &tcTex[image];
+    if (!t->resident) return;
+    pf_image_unload(image);
+    tc_release(t->top, t->rel, t->order);
+    t->resident = 0;
+    t->used = 0;
+    tcStats.used -= 1u << t->order;
+    --tcStats.resident;
+}
+
+// The resident texture to evict first, or -1.
+//
+// Order: textures not drawn since they were loaded (preloaded, never shown)
+// first, oldest load first; then least recently drawn. A texture drawn in
+// the current or previous frame is a candidate only if a GPU wait came after
+// its last draw (use_seq <= tcSafeSeq): pf_gpu_wait sends this frame's draws
+// so far and waits for all of them.
+int tc_victim(void) {
+    int best = -1;
+    unsigned bestKey = 0u, bestSeq = 0u;
+    for (int i = 0; i < PF_MAX_IMAGES; ++i) {
+        struct TcTexture *t = &tcTex[i];
+        if (!t->resident) continue;
+        unsigned key = 0u;
+        if (t->used) {
+            if (t->last_used + 2u > tcFrame && t->use_seq > tcSafeSeq) continue;
+            key = t->use_seq;
+        }
+        if (best < 0 || key < bestKey || (key == bestKey && t->load_seq < bestSeq)) {
+            best = i;
+            bestKey = key;
+            bestSeq = t->load_seq;
+        }
+    }
+    return best;
+}
+
+int tc_place(int image, int top, unsigned rel) {
+    struct TcTexture *t = &tcTex[image];
+    if (!pf_image_load(image, tcTopStart[top] + rel)) {
+        tc_release(top, rel, t->order);
+        return 0;
+    }
+    t->top = top;
+    t->rel = rel;
+    t->resident = 1;
+    t->used = 0;
+    t->load_seq = ++tcLoadSeq;
+    tcStats.used += 1u << t->order;
+    ++tcStats.resident;
+    ++tcStats.loads;
+    tcStats.load_bytes += t->bytes;
+    ++tcStats.total_loads;
+    tcStats.total_load_bytes += t->bytes;
+    return 1;
+}
+
+void tc_wait_for_gpu(void) {
+    pf_gpu_wait();
+    tcSafeSeq = tcUseSeq;   // Every draw so far is finished
+    ++tcStats.total_stalls;
+}
+
+// Makes a texture resident, evicting others if needed. Returns 1, or 0 when
+// it cannot be placed (larger than any VRAM block, or a GPU fault).
+int tc_make_resident(int image) {
+    struct TcTexture *t = &tcTex[image];
+    if (t->resident) return 1;
+    if (t->order > tcLargestOrder) return 0;   // Larger than any VRAM block
+    int top = 0, waited = 0;
+    unsigned rel = 0u;
+    while (!tc_alloc(t->order, &top, &rel)) {
+        int victim = tc_victim();
+        if (victim < 0) {
+            if (waited) return 0;   // Nothing left to evict
+            // Every resident texture was drawn too recently: wait for the
+            // GPU, then they may go (this frame's are re-uploaded if drawn
+            // again: slow, and counted, but correct).
+            tc_wait_for_gpu();
+            waited = 1;
+            continue;
+        }
+        tc_evict(victim);
+        ++tcStats.total_evictions;
+    }
+    if (!tc_place(image, top, rel)) return 0;
+    tc_update_largest_free();
+    return 1;
+}
+
+// ---- Engine and game interface ----------------------------------------------------
+
+// 1 when every texel is white (0xFFFF).
+int tc_all_white(const unsigned short *pixels, int width, int height) {
+    if (!pixels) return 0;
+    for (int i = 0; i < width * height; ++i) if (pixels[i] != 0xFFFFu) return 0;
+    return 1;
+}
+
+// Registers a texture (RGB565, 1..1024 per side). Uses no VRAM until it is
+// preloaded or drawn. The pixels must stay alive and unchanged: evicted
+// textures upload again from them. Returns a handle or PF_NO_IMAGE.
+int eng_texture_create(const unsigned short *pixels, int width, int height) {
+    if (!tcReady) tc_init();
+    int image = pf_image_register(pixels, width, height);
+    if (image < 0 || image >= PF_MAX_IMAGES) return PF_NO_IMAGE;
+    struct TcTexture *t = &tcTex[image];
+    t->registered = 1;
+    t->resident = 0;
+    t->used = 0;
+    t->bytes = pf_image_bytes(width, height);
+    t->order = tc_order_for(t->bytes);
+    t->last_used = 0u;
+    t->pixels = pixels;
+    t->width = width;
+    t->height = height;
+    for (int k = 0; k < TC_COPY_KINDS; ++k) t->copies[k] = TC_NONE;
+    t->source = -1;
+    t->kind = 0;
+    t->key = TC_NO_KEY;
+    t->tpixels = 0;
+    t->tcapacity = 0u;
+    t->white = tc_all_white(pixels, width, height);
+    return image;
+}
+
+// Writes copy `kind` of texture t (transposed and/or mixed toward the fog
+// color) into the copy's pool space, taking new space when the copy has none
+// yet or the texture grew. Returns the pixels, or 0 when the pool is full.
+unsigned short *tc_fill_copy(struct TcTexture *t, struct TcTexture *copy, int kind) {
+#if ENG_TEXTURE_COPY_TEXELS > 0
+    unsigned n = (unsigned)(t->width * t->height);
+    unsigned short *out = copy ? copy->tpixels : 0;
+    if (!out || copy->tcapacity < n) {
+        if (tcStats.copy_texels + n > ENG_TEXTURE_COPY_TEXELS) return 0;
+        out = &tcCopyPool[tcStats.copy_texels];
+        tcStats.copy_texels += n;
+        if (copy) { copy->tpixels = out; copy->tcapacity = n; }
+    }
+    int w = t->width, h = t->height;
+    int transposed = kind & 1, level = kind >> 1;
+    int fr = (int)(tcFogRgb & 255u), fg = (int)((tcFogRgb >> 8) & 255u), fb = (int)((tcFogRgb >> 16) & 255u);
+    for (int y = 0; y < h; ++y) {
+        const unsigned short *row = &t->pixels[y * w];
+        for (int x = 0; x < w; ++x) {
+            unsigned p = row[x];
+            if (level && p != t->key) {
+                // RGB565 to 8-bit channels (bit replication), mix, back.
+                int r = (int)((p >> 11) & 31u), g = (int)((p >> 5) & 63u), b = (int)(p & 31u);
+                r = (r << 3) | (r >> 2); g = (g << 2) | (g >> 4); b = (b << 3) | (b >> 2);
+                r += ((fr - r) * level) >> 2;
+                g += ((fg - g) * level) >> 2;
+                b += ((fb - b) * level) >> 2;
+                p = ((unsigned)(r >> 3) << 11) | ((unsigned)(g >> 2) << 5) | (unsigned)(b >> 3);
+                if (p == t->key) p ^= 1u;   // Never turn into the key by chance
+            }
+            out[transposed ? x * h + y : y * w + x] = (unsigned short)p;
+        }
+    }
+    return out;
+#else
+    return 0;
+#endif
+}
+
+// Makes copy `kind` of `image`. Returns its handle or TC_NEVER.
+int tc_make_copy(int image, int kind) {
+    struct TcTexture *t = &tcTex[image];
+    unsigned short *pixels = tc_fill_copy(t, 0, kind);
+    if (!pixels) { t->copies[kind] = TC_NEVER; return TC_NEVER; }
+    unsigned n = (unsigned)(t->width * t->height);
+    int copy = (kind & 1) ? eng_texture_create(pixels, t->height, t->width)
+                          : eng_texture_create(pixels, t->width, t->height);
+    if (copy < 0) {
+        tcStats.copy_texels -= n;   // Taken last from the pool: give it back
+        t->copies[kind] = TC_NEVER;
+        return TC_NEVER;
+    }
+    struct TcTexture *c = &tcTex[copy];
+    for (int k = 0; k < TC_COPY_KINDS; ++k) c->copies[k] = TC_NEVER;
+    c->source = image;
+    c->kind = kind;
+    c->tpixels = pixels;
+    c->tcapacity = n;
+    t->copies[kind] = copy;
+    ++tcStats.copies;
+    return copy;
+}
+
+// Rebuilds a texture's existing copies from its pixels (after they or the fog
+// color changed); `fog_only` keeps the plain transposed copy.
+void tc_refresh_copies(int image, int fog_only) {
+    struct TcTexture *t = &tcTex[image];
+    for (int k = fog_only ? 2 : 1; k < TC_COPY_KINDS; ++k) {
+        int copy = t->copies[k];
+        if (copy < 0) continue;
+        struct TcTexture *c = &tcTex[copy];
+        tc_evict(copy);
+        unsigned short *pixels = tc_fill_copy(t, c, k);
+        int w = (k & 1) ? t->height : t->width, h = (k & 1) ? t->width : t->height;
+        if (pixels && pf_image_update(copy, pixels, w, h)) {
+            c->pixels = pixels;
+            c->width = w;
+            c->height = h;
+            c->bytes = pf_image_bytes(w, h);
+            c->order = tc_order_for(c->bytes);
+        } else {
+            c->registered = 0;          // Its handle stays unused
+            t->copies[k] = TC_NEVER;
+        }
+    }
+}
+
+// Uploads registered, non-resident textures in creation order while they fit,
+// without evicting. Call after creating a scene's textures so that frame 1
+// does not pay for the uploads. Returns how many did not fit (they load when
+// drawn, evicting then).
+int eng_texture_preload_all(void) {
+    if (!tcReady) tc_init();
+    int left = 0;
+    for (int i = 0; i < PF_MAX_IMAGES; ++i) {
+        struct TcTexture *t = &tcTex[i];
+        if (!t->registered || t->resident) continue;
+        int top = 0;
+        unsigned rel = 0u;
+        if (t->order > tcLargestOrder || !tc_alloc(t->order, &top, &rel) || !tc_place(i, top, rel)) ++left;
+    }
+    tc_update_largest_free();
+    // Preloading is not a frame's work.
+    tcStats.loads = 0u;
+    tcStats.load_bytes = 0u;
+    return left;
+}
+
+void tc_set_size(struct TcTexture *t, int width, int height) {
+    t->width = width;
+    t->height = height;
+    t->bytes = pf_image_bytes(width, height);
+    t->order = tc_order_for(t->bytes);
+}
+
+// New pixels and/or size for a texture (the editor's re-import, a texture a
+// game redraws): it and its copies upload again on their next use. Call
+// between frames. Returns 1, or 0 for a bad handle or size.
+int eng_texture_update(int image, const unsigned short *pixels, int width, int height) {
+    if (image < 0 || image >= PF_MAX_IMAGES || !tcTex[image].registered) return 0;
+    struct TcTexture *t = &tcTex[image];
+    tc_evict(image);
+    if (!pf_image_update(image, pixels, width, height)) return 0;
+    t->pixels = pixels;
+    tc_set_size(t, width, height);
+    t->white = tc_all_white(pixels, width, height);
+    tc_refresh_copies(image, 0);
+    tc_update_largest_free();
+    return 1;
+}
+
+// The color fog copies mix toward (0xBBGGRR). Existing fog copies are remade,
+// after a GPU wait (the GPU may still read them): change it between scenes,
+// not every frame.
+void tc_set_fog(unsigned rgb) {
+    rgb &= 0xffffffu;
+    if (rgb == tcFogRgb) return;
+    tcFogRgb = rgb;
+    int any = 0;
+    for (int i = 0; i < PF_MAX_IMAGES; ++i)
+        for (int k = 2; k < TC_COPY_KINDS; ++k)
+            if (tcTex[i].registered && tcTex[i].source < 0 && tcTex[i].copies[k] >= 0) any = 1;
+    if (!any) return;
+    tc_wait_for_gpu();
+    for (int i = 0; i < PF_MAX_IMAGES; ++i)
+        if (tcTex[i].registered && tcTex[i].source < 0) tc_refresh_copies(i, 1);
+    tc_update_largest_free();
+}
+
+unsigned tcGeneration;   // Counts eng_texture_reset_all(): handles made before are gone
+
+// Forgets every texture (the platform images must be reset too).
+void eng_texture_reset_all(void) {
+    ++tcGeneration;
+    for (int i = 0; i < PF_MAX_IMAGES; ++i) {
+        tcTex[i].registered = 0;
+        tcTex[i].resident = 0;
+        tcTex[i].used = 0;
+    }
+    tcStats.used = 0u;
+    tcStats.resident = 0u;
+    tcStats.copies = 0u;
+    tcStats.copy_texels = 0u;
+    tcReady = 0;
+}
+
+// Called by eng_frame_begin().
+ENG_HOT void tc_frame_begin(void) {
+    if (!tcReady) tc_init();
+    ++tcFrame;
+    tcStats.loads = 0u;
+    tcStats.load_bytes = 0u;
+    tcStats.misses = 0u;
+}
+
+// A mesh is about to draw with this texture. Returns 1 when it is resident.
+ENG_HOT int tc_use(int image) {
+    if (image < 0 || image >= PF_MAX_IMAGES) return 0;
+    struct TcTexture *t = &tcTex[image];
+    if (!t->registered) return 0;
+    if (!t->resident && !tc_make_resident(image)) {
+        ++tcStats.misses;
+        ++tcStats.total_misses;
+        return 0;
+    }
+    t->used = 1;
+    t->last_used = tcFrame;
+    t->use_seq = ++tcUseSeq;
+    return 1;
+}
+
+// Copy `kind` of a texture (see TC_COPY_KINDS), made resident and stamped
+// like tc_use(), or PF_NO_IMAGE when there is none (the caller then samples
+// the original). `key` is the mesh's RGB565 color key or TC_NO_KEY; fog
+// copies keep that value unmixed.
+ENG_HOT int tc_use_copy(int image, int kind, unsigned key) {
+    if (image < 0 || image >= PF_MAX_IMAGES || !tcTex[image].registered) return PF_NO_IMAGE;
+    if (kind <= 0 || kind >= TC_COPY_KINDS) return PF_NO_IMAGE;
+    struct TcTexture *src = &tcTex[image];
+    if (kind >= 2 && src->key == TC_NO_KEY && key != TC_NO_KEY) src->key = key;
+    int copy = src->copies[kind];
+    if (copy == TC_NONE) copy = tc_make_copy(image, kind);
+    if (copy < 0) return PF_NO_IMAGE;
+    struct TcTexture *t = &tcTex[copy];
+    if (!t->resident && !tc_make_resident(copy)) return PF_NO_IMAGE;
+    t->used = 1;
+    t->last_used = tcFrame;
+    t->use_seq = ++tcUseSeq;
+    return copy;
+}
+
+#endif

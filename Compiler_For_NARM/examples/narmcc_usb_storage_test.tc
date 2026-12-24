@@ -1,0 +1,11 @@
+#include "narm.tch"
+
+int main(void)
+{
+    int status = narm_usb_storage_status();
+    if (status == NARM_USB_STORAGE_DISABLED)
+        return narm_usb_storage_enable();
+    if (status == NARM_USB_STORAGE_EJECTED)
+        return narm_usb_storage_disable();
+    return status;
+}

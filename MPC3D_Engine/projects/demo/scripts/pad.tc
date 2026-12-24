@@ -1,0 +1,13 @@
+// pad.tc - a trigger pad: lights up green and plays a sound while the player
+// stands on it. Its collider is a trigger box (Inspector > Collision).
+
+void pad_touch(struct GameObject *self, struct GameObject *other) {
+    if (other != game_find("player")) return;
+    self->mesh.rgb = 0x40ff40u;            // 0xBBGGRR: green
+    pf_audio_play_wav("boing.wav");
+}
+
+void pad_untouch(struct GameObject *self, struct GameObject *other) {
+    if (other != game_find("player")) return;
+    self->mesh.rgb = 0xff8040u;            // Back to its blue
+}

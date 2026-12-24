@@ -1,0 +1,612 @@
+/* ncc_image.tch: runtime helpers, final link and the NARM format 2 image writer
+ * (MPC-2350_Firmware/native_image.h). */
+
+int entryMainFix;      /* text offset of the 'bl main' in the entry stub */
+
+/* ---- helpers emitted only when used ---- */
+int helper_type()
+{
+    int ft = new_type(TY_FUNC, 1, 1);
+    SET_TYBASE(ft, t_ptr(TY_VOID));
+    SET_TYNPARAMS(ft, -1);
+    return ft;
+}
+
+/* lsls r3, r3, #30 (sets Z when the low two bits are clear) */
+void h_low2_test() { emit16(0x079Bu); }
+
+void emit_memcpy_helper()
+{
+    int from = fxCount;
+    int lbytes = new_label();
+    int lword = new_label();
+    int ldone = new_label();
+    SET_SYMADDR(symMemcpy, nccTextLen);
+    a_mov(12, 0);
+    a_orr(3, 0, 1);
+    a_orr(3, 3, 2);
+    h_low2_test();
+    a_bcc(CC_NE, lbytes);
+    place_label(lword);
+    emit16(0x2A00u);                 /* cmp r2, #0 */
+    a_bcc(CC_EQ, ldone);
+    emit32(0xF851u, 0x3B04u);        /* ldr r3, [r1], #4 */
+    emit32(0xF84Cu, 0x3B04u);        /* str r3, [r12], #4 */
+    emit16(0x3A04u);                 /* subs r2, #4 */
+    a_b(lword);
+    place_label(lbytes);
+    emit16(0x2A00u);
+    a_bcc(CC_EQ, ldone);
+    emit32(0xF811u, 0x3B01u);        /* ldrb r3, [r1], #1 */
+    emit32(0xF80Cu, 0x3B01u);        /* strb r3, [r12], #1 */
+    emit16(0x3A01u);                 /* subs r2, #1 */
+    a_b(lbytes);
+    place_label(ldone);
+    a_bx(R_LR);
+    resolve_labels(from);
+}
+
+void emit_memset_helper()
+{
+    int from = fxCount;
+    int lbytes = new_label();
+    int lword = new_label();
+    int ldone = new_label();
+    SET_SYMADDR(symMemset, nccTextLen);
+    a_mov(12, 0);
+    a_uxtb(1, 1);
+    a_orr(3, 0, 2);
+    h_low2_test();
+    a_bcc(CC_NE, lbytes);
+    emit32(0xEA41u, 0x2101u);        /* orr r1, r1, r1, lsl #8 */
+    emit32(0xEA41u, 0x4101u);        /* orr r1, r1, r1, lsl #16 */
+    place_label(lword);
+    emit16(0x2A00u);
+    a_bcc(CC_EQ, ldone);
+    emit32(0xF84Cu, 0x1B04u);        /* str r1, [r12], #4 */
+    emit16(0x3A04u);
+    a_b(lword);
+    place_label(lbytes);
+    emit16(0x2A00u);
+    a_bcc(CC_EQ, ldone);
+    emit32(0xF80Cu, 0x1B01u);        /* strb r1, [r12], #1 */
+    emit16(0x3A01u);
+    a_b(lbytes);
+    place_label(ldone);
+    a_bx(R_LR);
+    resolve_labels(from);
+}
+
+void emit_memmove_helper()
+{
+    int from = fxCount;
+    int lback = new_label();
+    int lfwd = new_label();
+    int lbl = new_label();
+    int ldone = new_label();
+    SET_SYMADDR(symMemmove, nccTextLen);
+    a_cmp(0, 1);
+    a_bcc(CC_HI, lback);
+    a_mov(12, 0);
+    place_label(lfwd);
+    emit16(0x2A00u);
+    a_bcc(CC_EQ, ldone);
+    emit32(0xF811u, 0x3B01u);        /* ldrb r3, [r1], #1 */
+    emit32(0xF80Cu, 0x3B01u);        /* strb r3, [r12], #1 */
+    emit16(0x3A01u);
+    a_b(lfwd);
+    place_label(lback);
+    a_add(1, 1, 2);
+    a_add(12, 0, 2);
+    place_label(lbl);
+    emit16(0x2A00u);
+    a_bcc(CC_EQ, ldone);
+    emit32(0xF811u, 0x3D01u);        /* ldrb r3, [r1, #-1]! */
+    emit32(0xF80Cu, 0x3D01u);        /* strb r3, [r12, #-1]! */
+    emit16(0x3A01u);
+    a_b(lbl);
+    place_label(ldone);
+    a_bx(R_LR);
+    resolve_labels(from);
+}
+
+/* __ncc_num: r0:r1 = numeric service op r12 on a = r0:r1, b = r2:r3.
+ * Builds the six-word record on an 8-aligned stack; exits the program with
+ * the service status if the firmware refuses the call. */
+void emit_num_helper()
+{
+    int from = fxCount;
+    int lfail = new_label();
+    SET_SYMADDR(symNum, nccTextLen);
+    emit16(0xB510u);                 /* push {r4, lr} */
+    emit16(0x466Cu);                 /* mov r4, sp */
+    emit16(0x46E6u);                 /* mov lr, r12 (op) */
+    emit16(0x46ECu);                 /* mov r12, sp */
+    a_add_imm(12, 12, -32);
+    a_bic_imm(12, 12, 7);
+    emit16(0x46E5u);                 /* mov sp, r12 */
+    a_str(0, R_SP, 0);
+    a_str(1, R_SP, 4);
+    a_str(2, R_SP, 8);
+    a_str(3, R_SP, 12);
+    a_str(R_LR, R_SP, 24);
+    a_add_sp(0, 0);
+    a_str(0, R_SP, 28);
+    a_ldr(12, 10, 8);
+    a_ldr(12, 12, 16);
+    a_mov(0, 10);
+    a_mov_imm(1, 0x12u);
+    a_add_sp(2, 24);
+    a_mov_imm(3, 2);
+    a_blx(12);
+    a_cmp_imm(0, 0);
+    a_bcc(CC_NE, lfail);
+    a_ldr(0, R_SP, 16);
+    a_ldr(1, R_SP, 20);
+    emit16(0x46A5u);                 /* mov sp, r4 */
+    emit16(0xBD10u);                 /* pop {r4, pc} */
+    place_label(lfail);
+    a_mov(1, 0);
+    a_ldr(12, 10, 8);
+    a_ldr(12, 12, 24);
+    a_mov(0, 10);
+    a_blx(12);
+    resolve_labels(from);
+}
+
+/* ---- link ---- */
+/* Format 2 relocations, as (kind << 8) | target section. Every patch is in
+ * the data section (6); targets are the data section or flash code (1). */
+#define REL_DATA_ADDR 0x106
+#define REL_FUNC 0x201
+
+int bssBase()
+{
+    return (int)ncc_align((unsigned)nccDataLen, 8u);
+}
+
+/* Runtime offset (from the data base) of a global symbol, -1 if undefined. */
+int global_offset(int s)
+{
+    if (SYMSECT(s) == SEC_DATA) return SYMOFF(s);
+    if (SYMSECT(s) == SEC_BSS) return bssBase() + SYMOFF(s);
+    return -1;
+}
+
+void link_error(char *msg, int s)
+{
+    if (lexDead) return;
+    /* report at the first use of the symbol */
+    tokLine = SYMLINE(s);
+    tokFile = SYMFILE(s);
+    ncc_error_name(msg, SYMNAME(s));
+}
+
+void finalize()
+{
+    int i;
+    if (helperMemcpy) emit_memcpy_helper();
+    if (helperMemset) emit_memset_helper();
+    if (helperMemmove) emit_memmove_helper();
+    if (helperNum) emit_num_helper();
+    /* entry: bl main */
+    int mainId = intern_cstr("main");
+    int ms = IDFUNC(mainId);
+    if (ms < 0 || SYMADDR(ms) < 0) {
+        if (!lexDead) ncc_error_line("no 'main' function", 0, 0);
+        return;
+    }
+    patch_branch(entryMainFix, FX_BL_SYM, SYMADDR(ms));
+    set16(entryMainFix + 4, TYKIND(TYBASE(SYMTYPE(ms))) == TY_VOID ? 0x2000u : 0xBF00u);
+    /* the data section must hold at least the bss alignment */
+    for (i = 0; i < fxCount; i++) {
+        int k = fx_kind(i);
+        if (k == FX_BL_SYM) {
+            int s = fx_target(i);
+            if (SYMADDR(s) < 0) { link_error("undefined function", s); return; }
+            if (!patch_branch(fx_pos(i), FX_BL_SYM, SYMADDR(s))) { ncc_error("call out of range"); return; }
+        } else if (k == FX_ADDR) {
+            int sect = fx_sect(i);
+            int t = fx_target(i);
+            unsigned v = 0;
+            if (sect == SEC_DATA) v = (unsigned)t;
+            else if (sect == SEC_FUNC) {
+                if (SYMADDR(t) < 0) { link_error("undefined function", t); return; }
+                /* relative to the PC read by the add at fx_pos + 8 */
+                v = (unsigned)SYMADDR(t) + 1u - (unsigned)(fx_pos(i) + 12);
+            } else {
+                int off = global_offset(t);
+                if (off < 0) { link_error("undefined variable", t); return; }
+                v = (unsigned)off;
+            }
+            patch_movw(fx_pos(i), v & 0xFFFFu);
+            patch_movw(fx_pos(i) + 4, v >> 16);
+        } else if (k != 0) {
+            if (!lexDead) ncc_error("internal error: unresolved branch");
+            return;
+        }
+    }
+    /* data relocations: resolve to runtime addends */
+    for (i = 0; i < relCount; i++) {
+        int sect = rel_sect(i);
+        int t = rel_target(i);
+        int rs;
+        int ra;
+        if (sect == SEC_DATA) { rs = REL_DATA_ADDR; ra = t + rel_addend(i); }
+        else if (sect == SEC_FUNC) {
+            if (SYMADDR(t) < 0) { link_error("undefined function", t); return; }
+            rs = REL_FUNC;
+            ra = SYMADDR(t);
+        } else {
+            int off = global_offset(t);
+            if (off < 0) { link_error("undefined variable", t); return; }
+            rs = REL_DATA_ADDR;
+            ra = off + rel_addend(i);
+        }
+        vm_w32(SEG_REL, i * 16 + 4, rs);
+        vm_w32(SEG_REL, i * 16 + 12, ra);
+        vm_w32u(SEG_DATA, rel_patch(i), 0u);
+    }
+}
+
+/* ---- image writer ---- */
+unsigned crcTable[256];
+int crcReady;
+unsigned crcVal;
+
+void crc_init()
+{
+    unsigned i;
+    for (i = 0; i < 256u; i++) {
+        unsigned c = i;
+        int k;
+        for (k = 0; k < 8; k++) c = (c & 1u) ? (c >> 1) ^ 0xEDB88320u : c >> 1;
+        crcTable[i] = c;
+    }
+    crcReady = 1;
+}
+
+void crc_bytes(unsigned char *p, int n)
+{
+    unsigned c = crcVal;
+    int i;
+    for (i = 0; i < n; i++) c = crcTable[(c ^ (unsigned)p[i]) & 255u] ^ (c >> 8);
+    crcVal = c;
+}
+
+unsigned crc_of(unsigned char *p, int n)
+{
+    crcVal = 0xFFFFFFFFu;
+    crc_bytes(p, n);
+    return crcVal ^ 0xFFFFFFFFu;
+}
+
+/* image layout */
+unsigned char imgHeader[132];   /* 0x64 header + two section entries */
+int imgSections;
+unsigned imgText;
+unsigned imgData;
+unsigned imgReloc;
+unsigned imgImport;
+unsigned imgName;
+unsigned imgSize;
+unsigned imgDataMem;
+int imgNameLen;
+
+/* output state: pass 0 computes the CRC, pass 1 writes the file */
+int outPass;
+unsigned outPos;
+char *imgOutPath;
+unsigned outStorage;
+int outFailed;
+unsigned char outBuf[1024];
+int outBufLen;
+
+void out_flush()
+{
+    if (outBufLen == 0) return;
+    if (outPass == 1 && !outFailed) {
+        int w = narm_file_write(imgOutPath, outBuf, outPos - (unsigned)outBufLen, (unsigned)outBufLen, outStorage);
+        if (w != outBufLen) outFailed = 1;
+    }
+    outBufLen = 0;
+}
+
+void out_bytes(unsigned char *p, int n)
+{
+    if (outPass == 0) {
+        crc_bytes(p, n);
+        outPos += (unsigned)n;
+        return;
+    }
+    int i = 0;
+    while (i < n) {
+        int room = 1024 - outBufLen;
+        int k = n - i;
+        if (k > room) k = room;
+        int j;
+        for (j = 0; j < k; j++) outBuf[outBufLen + j] = p[i + j];
+        outBufLen += k;
+        outPos += (unsigned)k;
+        i += k;
+        if (outBufLen == 1024) out_flush();
+    }
+}
+
+/* a segment's first n bytes */
+void out_seg(int seg, int n)
+{
+    unsigned char b[512];
+    int off = 0;
+    while (off < n) {
+        int k = n - off;
+        if (k > 512) k = 512;
+        vm_read(seg, off, b, k);
+        out_bytes(b, k);
+        off += k;
+    }
+}
+
+void crc_seg(int seg, int n)
+{
+    unsigned char b[512];
+    int off = 0;
+    while (off < n) {
+        int k = n - off;
+        if (k > 512) k = 512;
+        vm_read(seg, off, b, k);
+        crc_bytes(b, k);
+        off += k;
+    }
+}
+
+void out_pad_to(unsigned pos)
+{
+    unsigned char z[4];
+    z[0] = 0; z[1] = 0; z[2] = 0; z[3] = 0;
+    while (outPos < pos) {
+        unsigned k = pos - outPos;
+        if (k > 4u) k = 4u;
+        out_bytes(z, (int)k);
+    }
+}
+
+void out_image()
+{
+    int i;
+    unsigned char rec[12];
+    outPos = 0;
+    outBufLen = 0;
+    out_bytes(imgHeader, 0x64 + imgSections * 16);
+    if (relCount) {
+        out_pad_to(imgReloc);
+        for (i = 0; i < relCount; i++) {
+            ncc_put32(rec, (unsigned)rel_patch(i));
+            ncc_put32(rec + 4, (unsigned)rel_addend(i));
+            rec[8] = 6;
+            rec[9] = (unsigned char)(rel_sect(i) & 255);
+            rec[10] = (unsigned char)(rel_sect(i) >> 8);
+            rec[11] = 0;
+            out_bytes(rec, 12);
+        }
+    }
+    if (impCount) {
+        out_pad_to(imgImport);
+        for (i = 0; i < impCount; i++) {
+            ncc_put32(rec, (unsigned)impId[i]);
+            ncc_put16(rec + 4, (unsigned)impVer[i]);
+            ncc_put16(rec + 6, 0u);
+            out_bytes(rec, 8);
+        }
+    }
+    if (imgNameLen) { out_pad_to(imgName); out_bytes((unsigned char *)nccName, imgNameLen); }
+    out_pad_to(imgText);
+    out_seg(SEG_TEXT, nccTextLen);
+    if (nccDataLen) { out_pad_to(imgData); out_seg(SEG_DATA, nccDataLen); }
+    out_flush();
+}
+
+/* section placement as NARMCC does it: empty sections take no space */
+unsigned place_section(unsigned *pos, unsigned size, unsigned align)
+{
+    if (size == 0u) return 0u;
+    unsigned at = ncc_align(*pos, align);
+    *pos = at + size;
+    return at;
+}
+
+int write_image(char *path, unsigned storage)
+{
+    if (!crcReady) crc_init();
+    if (nccTextLen & 1) { ncc_error_line("internal error: odd text size", 0, 0); return 0; }
+    if (nccStackBytes < 256u || (nccStackBytes & 7u) || nccStackBytes > 524288u) {
+        ncc_error_line("stack size must be a multiple of 8 from 256 to 524288", 0, 0);
+        return 0;
+    }
+    if (nccHeapBytes & 7u) nccHeapBytes = (nccHeapBytes + 7u) & ~7u;
+    imgNameLen = ncc_strlen(nccName);
+    if (imgNameLen > 63) imgNameLen = 63;
+    imgDataMem = (unsigned)bssBase() + (unsigned)nccBssLen;
+    if (nccBssLen == 0) imgDataMem = (unsigned)nccDataLen;
+    imgSections = imgDataMem ? 2 : 1;
+    unsigned pos = 0x64u + (unsigned)imgSections * 16u;
+    imgReloc = place_section(&pos, (unsigned)relCount * 12u, 4u);
+    imgImport = place_section(&pos, (unsigned)impCount * 8u, 4u);
+    imgName = place_section(&pos, (unsigned)imgNameLen, 1u);
+    imgText = place_section(&pos, (unsigned)nccTextLen, 4u);
+    imgData = place_section(&pos, (unsigned)nccDataLen, 4u);
+    imgSize = pos;
+    if (imgSize > 16u * 1024u * 1024u) { ncc_error_line("NARM image exceeds 16 MiB", 0, 0); return 0; }
+
+    unsigned char *h = imgHeader;
+    int i;
+    for (i = 0; i < 132; i++) h[i] = 0;
+    h[0] = 'N'; h[1] = 'A'; h[2] = 'R'; h[3] = 'M';
+    ncc_put16(h + 0x04, 0x64u);
+    h[0x06] = 2;
+    h[0x07] = 0;
+    ncc_put16(h + 0x08, 1u);
+    ncc_put16(h + 0x0A, 0u);
+    ncc_put32(h + 0x0C, 0x00080001u);
+    unsigned flags = 0x1Du;
+    if (usesFpu) flags |= 2u;
+    if (nccBackground) flags |= 0x20u;
+    ncc_put32(h + 0x10, flags);
+    ncc_put32(h + 0x14, imgSize);
+    ncc_put32(h + 0x18, 0u);                  /* entry: start of flash code */
+    ncc_put32(h + 0x1C, nccStackBytes);
+    ncc_put32(h + 0x20, nccHeapBytes);
+    ncc_put32(h + 0x24, 0x64u);               /* section table */
+    ncc_put32(h + 0x28, (unsigned)imgSections);
+    ncc_put32(h + 0x2C, imgReloc);
+    ncc_put32(h + 0x30, (unsigned)relCount);
+    ncc_put32(h + 0x34, imgImport);
+    ncc_put32(h + 0x38, (unsigned)impCount);
+    ncc_put16(h + 0x3C, 1u);
+    ncc_put16(h + 0x3E, (unsigned)apiMinor);
+    ncc_put32(h + 0x40, capsLow);
+    ncc_put32(h + 0x44, 0u);
+    ncc_put32(h + 0x48, 0u);                  /* CRC, filled below */
+    ncc_put32(h + 0x4C, imgName);
+    ncc_put32(h + 0x50, (unsigned)imgNameLen);
+    /* build id: crc of text, data and name; sizes; tag */
+    crcVal = 0xFFFFFFFFu;
+    crc_seg(SEG_TEXT, nccTextLen);
+    crc_seg(SEG_DATA, nccDataLen);
+    crc_bytes((unsigned char *)nccName, imgNameLen);
+    ncc_put32(h + 0x54, crcVal ^ 0xFFFFFFFFu);
+    ncc_put32(h + 0x58, (unsigned)nccTextLen);
+    ncc_put32(h + 0x5C, (unsigned)nccDataLen ^ (unsigned)nccBssLen);
+    ncc_put32(h + 0x60, 0x4E434332u);
+    /* sections: flash code, then data (+ bss) */
+    h[0x64] = 1;
+    ncc_put32(h + 0x68, imgText);
+    ncc_put32(h + 0x6C, (unsigned)nccTextLen);
+    ncc_put32(h + 0x70, (unsigned)nccTextLen);
+    if (imgSections == 2) {
+        h[0x74] = 6;
+        ncc_put32(h + 0x78, imgData);
+        ncc_put32(h + 0x7C, (unsigned)nccDataLen);
+        ncc_put32(h + 0x80, imgDataMem);
+    }
+
+    /* pass 0: CRC over the whole image */
+    outPass = 0;
+    crcVal = 0xFFFFFFFFu;
+    out_image();
+    ncc_put32(h + 0x48, crcVal ^ 0xFFFFFFFFu);
+
+    /* pass 1: write */
+    imgOutPath = path;
+    outStorage = storage;
+    outFailed = 0;
+    narm_file_delete(path, storage);
+    if (!narm_file_create(path, storage)) { ncc_error_line("cannot create the output file", 0, 0); return 0; }
+    outPass = 1;
+    out_image();
+    if (outFailed) { ncc_error_line("cannot write the output file", 0, 0); return 0; }
+    nccImageBytes = imgSize;
+    return 1;
+}
+
+/* ---- driver entry ---- */
+void ncc_reset()
+{
+    nccDiagLen = 0;
+    nccDiag[0] = 0;
+    nccErrors = 0;
+    nccWarnings = 0;
+    nccErrFile[0] = 0;
+    nccErrLine = 0;
+    nccImageBytes = 0;
+    vm_init();
+    initDirtyTop = 0;
+    nccTextLen = 0;
+    nccDataLen = 0;
+    nccBssLen = 0;
+    lex_init();
+    types_init();
+    symCount = 0;
+    scopeDepth = 0;
+    labCount = 0;
+    fxCount = 0;
+    relCount = 0;
+    stepTop = 0;
+    stepFxTop = 0;
+    impCount = 0;
+    capsLow = 0;
+    apiMinor = 20;
+    usesFpu = 0;
+    sdepth = 0;
+    constCtx = 0;
+    discardDepth = 0;
+    helperMemcpy = 0;
+    helperMemset = 0;
+    helperMemmove = 0;
+    helperNum = 0;
+    curFunc = -1;
+    staticCount = 0;
+    caseTop = 0;
+    switchActive = 0;
+    switchWide = 0;
+    brkLabel = -1;
+    contLabel = -1;
+    builtins_init();
+    int ht = helper_type();
+    symMemcpy = new_sym(SK_FUNC, intern_cstr("__ncc_memcpy"), ht);
+    symMemset = new_sym(SK_FUNC, intern_cstr("__ncc_memset"), ht);
+    symMemmove = new_sym(SK_FUNC, intern_cstr("__ncc_memmove"), ht);
+    symNum = new_sym(SK_FUNC, intern_cstr("__ncc_num"), ht);
+}
+
+int ncc_compile_inner(char *src, unsigned srcStorage, char *out, unsigned outStorage)
+{
+    ncc_reset();
+    /* entry stub: push {r7, lr}; bl main; movs r0, #0 or nop; pop {r7, pc} */
+    emit16(0xB580u);
+    entryMainFix = nccTextLen;
+    emit32(0xF000u, 0xD000u);
+    emit16(0xBF00u);
+    emit16(0xBD80u);
+    if (push_file(src, srcStorage) < 0) {
+        if (!lexDead) {
+            ncc_diag_str(src);
+            ncc_diag_str(": error: cannot open the source file\n");
+            nccErrors++;
+        }
+        return 0;
+    }
+    if (nccName[0] == 0) {
+        /* program name: the file name without directory and extension */
+        int i = ncc_strlen(src);
+        int e = i;
+        while (i > 0 && src[i - 1] != '/' && src[i - 1] != '\\') i--;
+        int j = i;
+        while (j < e && src[j] != '.') j++;
+        int n = 0;
+        while (i < j && n < 63) nccName[n++] = src[i++];
+        nccName[n] = 0;
+    }
+    next();
+    while (tok != T_EOF && !lexDead) parse_toplevel();
+    if (!lexDead && ifDepth != 0) ncc_error_at("unterminated #if");
+    if (nccErrors) return 0;
+    finalize();
+    if (nccErrors) return 0;
+    nccTextBytes = (unsigned)nccTextLen;
+    nccDataBytes = (unsigned)nccDataLen;
+    nccBssBytes = (unsigned)nccBssLen;
+    if (!write_image(out, outStorage)) return 0;
+    return 1;
+}
+
+/* Compiles `src` into the NARM image `out`. Returns 1 on success; on failure
+ * nccDiag holds the messages and nccErrFile/nccErrLine the first error.
+ * The swap files are deleted either way. */
+int ncc_compile(char *src, unsigned srcStorage, char *out, unsigned outStorage)
+{
+    int ok = ncc_compile_inner(src, srcStorage, out, outStorage);
+    vm_done();
+    if (vmFailed) ok = 0;
+    return ok;
+}

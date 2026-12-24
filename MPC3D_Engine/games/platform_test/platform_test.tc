@@ -1,0 +1,94 @@
+// platform_test.tc - checks the platform services (files, random, audio,
+// key edges) the same way on the MPC-2350 and in the PC player.
+//
+// Shows one box per check: green passed, red failed, grey not run yet. The
+// big number is the failure count; the program's exit status is the same.
+// On the PC: platform_test.exe --data DIR --frames 20 --fixed-step --hold 05:3:5
+// On the MPC-2350: run it from an SD folder; press and release B to run the
+// key check; Esc quits.
+
+#include "engine.tch"
+
+#define CHECKS 20
+int result[CHECKS];   // 0 not run, 1 pass, 2 fail
+
+void check(int index, int ok) { result[index] = ok ? 1 : 2; }
+
+unsigned char buf[16];
+unsigned char back[16];
+
+void run_file_checks(void) {
+    check(0, pf_file_exists("no_such_file.bin") == 0);
+    check(1, pf_file_size("no_such_file.bin") == PF_FILE_NOT_FOUND);
+    check(2, pf_file_read("../escape.bin", buf, 0, 4) == PF_FILE_BAD_ARGUMENT);
+    check(3, pf_file_read("/absolute.bin", buf, 0, 4) == PF_FILE_BAD_ARGUMENT);
+    check(4, pf_file_create("pt.bin") == 1);
+    for (int i = 0; i < 16; ++i) buf[i] = (unsigned char)(i * 7 + 1);
+    check(5, pf_file_write("pt.bin", buf, 0, 4) == 4);
+    check(6, pf_file_write("pt.bin", buf + 4, 4, 4) == 4);        // Append at the end
+    check(7, pf_file_write("pt.bin", buf, 100, 4) == PF_FILE_SEEK_FAILED);   // A gap
+    check(8, pf_file_size("pt.bin") == 8);
+    int same = pf_file_read("pt.bin", back, 0, 8) == 8;
+    for (int i = 0; i < 8; ++i) if (back[i] != buf[i]) same = 0;
+    check(9, same);
+    // Overwrite the start: no truncation.
+    check(10, pf_file_write("pt.bin", buf + 8, 0, 2) == 2 && pf_file_size("pt.bin") == 8);
+    check(11, pf_file_read("pt.bin", back, 8, 4) == 0 && pf_file_read("pt.bin", back, 9, 4) == PF_FILE_SEEK_FAILED);
+    check(12, pf_file_delete("pt.bin") == 1 && pf_file_exists("pt.bin") == 0);
+    // A subfolder (it may exist from an earlier run).
+    pf_dir_make("ptdir");
+    check(13, pf_file_create("ptdir/a.bin") == 1 && pf_file_write("ptdir/a.bin", buf, 0, 3) == 3 &&
+              pf_file_size("ptdir/a.bin") == 3 && pf_file_delete("ptdir/a.bin") == 1);
+}
+
+void run_other_checks(void) {
+    unsigned first = pf_random();
+    int differs = 0, inRange = 1;
+    for (int i = 0; i < 100; ++i) {
+        if (pf_random() != first) differs = 1;
+        float r = eng_random_range(2.0f, 3.0f);
+        if (!(r >= 2.0f && r < 3.0f)) inRange = 0;
+    }
+    check(14, differs && inRange);
+    short tone[64];
+    for (int i = 0; i < 64; ++i) tone[i] = (short)((i & 8) ? 3000 : -3000);
+    check(15, pf_audio_play_pcm(tone, 64, 8000, 3) < 0);          // Bad channel count
+    check(16, pf_audio_play_pcm(tone, 64, 1000, 1) < 0);          // Rate below 8000
+    int started = pf_audio_play_pcm(tone, 64, 8000, 1);
+    // 0 = playing; -4 = no audio output (allowed); anything else fails.
+    check(17, started == 0 || started == -4);
+    pf_audio_stop();
+}
+
+int main(void) {
+    if (!pf_init()) return 100;
+    run_file_checks();
+    run_other_checks();
+    int frame = 0, pressedAt = -1, releasedAt = -1;
+    int failures = 0;
+    while (1) {
+        int state = pf_poll();
+        if (state == PF_QUIT) break;
+        if (state == PF_PAUSED) continue;
+        if (pf_key_down(PF_KEY_ESCAPE)) break;
+        // Key edges: pressed once, then released later, while held between.
+        if (pf_key_pressed(PF_KEY_B)) pressedAt = frame;
+        if (pf_key_released(PF_KEY_B)) releasedAt = frame;
+        if (pressedAt >= 0) check(18, pf_key_down(PF_KEY_B) || releasedAt >= 0);
+        if (releasedAt >= 0) check(19, releasedAt > pressedAt && !pf_key_down(PF_KEY_B));
+
+        failures = 0;
+        for (int i = 0; i < CHECKS; ++i) if (result[i] == 2) ++failures;
+        pf_frame_begin(0x302020u);
+        for (int i = 0; i < CHECKS; ++i) {
+            uint color = result[i] == 1 ? 0x40d040u : (result[i] == 2 ? 0x4040e0u : 0x808080u);
+            int x = 40 + (i % 10) * 56, y = 140 + (i / 10) * 70;
+            pf_rect(x, y, x + 44, y + 50, color);
+            eng_draw_number(x + 40, y + 60, (uint)i, 1, 0xc0c0c0u);
+        }
+        eng_draw_number(600, 30, (uint)failures, 6, failures ? 0x4040ffu : 0x40ff40u);
+        if (!pf_frame_end()) return 101;
+        ++frame;
+    }
+    return failures;
+}
