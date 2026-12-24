@@ -1,0 +1,345 @@
+/* ncc_vm.tch: the compiler's paged memory.
+ *
+ * Everything that grows with the program being compiled (code, data,
+ * symbols, types, names, macros, fixups, ...) lives in a segment: a byte
+ * array addressed by offset, as large as needed. Segments are cut into
+ * 4 KB pages. A fixed number of pages is kept in RAM (NCC_VM_FRAMES); when
+ * they are all in use, the least recently used one is written to that
+ * segment's swap file (<nccTmpDir>/ncc_sNN.tmp) and its frame reused. So
+ * the size of the program only changes how much the swap files hold, and
+ * RAM only changes speed.
+ *
+ * Access is by value (vm_r32, vm_w32, ...): no caller ever holds a pointer
+ * into a frame, so evicting a page can never invalidate one.
+ *
+ * The IDE uses this file too (for its text), with its own NCC_VM_FRAMES and
+ * VM_FILE_PREFIX; it needs NCC_PATH_MAX and an ncc_error_line function.
+ */
+
+#define VM_PAGE 4096
+#define VM_SHIFT 12
+#ifndef NCC_VM_FRAMES
+#define NCC_VM_FRAMES 128        /* 512 KB of RAM */
+#endif
+#define VM_HASH 1024             /* power of two */
+#ifndef VM_FILE_PREFIX
+#define VM_FILE_PREFIX "/ncc_s"  /* swap files: <nccTmpDir><prefix>NN.tmp */
+#endif
+
+#define SEG_TEXT 0
+#define SEG_DATA 1
+#define SEG_FIX 2
+#define SEG_REL 3
+#define SEG_LAB 4
+#define SEG_INIT 5
+#define SEG_CASE 6
+#define SEG_SYM 7
+#define SEG_TY 8
+#define SEG_MEM 9
+#define SEG_PARAM 10
+#define SEG_ID 11
+#define SEG_NAME 12
+#define SEG_MAC 13
+#define SEG_MPARAM 14
+#define SEG_MPOOL 15
+#define SEG_FILE 16
+#define SEG_GOTO 17
+#define SEG_STEP 18
+#define SEG_STEPFX 19
+#define SEG_TAPE 20      /* tokens of the function body being compiled */
+#define SEG_ADDR 21      /* per identifier: address taken, weight, declared (ncc_decl.tch) */
+#define SEG_CAND 22      /* names declared in the function body being compiled */
+#define VM_SEGS 23
+
+int vmFrame[NCC_VM_FRAMES * 1024];
+int vmFSeg[NCC_VM_FRAMES];       /* -1: free */
+int vmFPage[NCC_VM_FRAMES];
+int vmFDirty[NCC_VM_FRAMES];
+unsigned vmFUse[NCC_VM_FRAMES];
+int vmFNext[NCC_VM_FRAMES];      /* hash chain */
+int vmHash[VM_HASH];
+unsigned vmClock;
+int vmLastPage[VM_SEGS];         /* the segment's last used page and its frame */
+int vmLastFrame[VM_SEGS];
+int vmFilePages[VM_SEGS];        /* pages held by the swap file */
+int vmFailed;
+int vmZero[1024];
+
+/* where the swap files go (set by the driver; default: the root of flash) */
+char nccTmpDir[NCC_PATH_MAX];
+unsigned nccTmpStorage;
+unsigned nccSwapReads;
+unsigned nccSwapWrites;
+
+void vm_path(int seg, char *out)
+{
+    int n = 0;
+    int i = 0;
+    while (nccTmpDir[i] && n < NCC_PATH_MAX - 16) out[n++] = nccTmpDir[i++];
+    char *t = VM_FILE_PREFIX;
+    i = 0;
+    while (t[i]) out[n++] = t[i++];
+    out[n++] = (char)('0' + seg / 10);
+    out[n++] = (char)('0' + seg % 10);
+    out[n++] = '.'; out[n++] = 't'; out[n++] = 'm'; out[n++] = 'p';
+    out[n] = 0;
+}
+
+void ncc_error_line(char *msg, int file, int line);
+
+void vm_fail()
+{
+    if (!vmFailed) ncc_error_line("cannot use the compiler's swap file (is the card full?)", 0, 0);
+    vmFailed = 1;
+}
+
+void vm_init()
+{
+    int i;
+    for (i = 0; i < NCC_VM_FRAMES; i++) { vmFSeg[i] = -1; vmFDirty[i] = 0; vmFUse[i] = 0; vmFNext[i] = -1; }
+    for (i = 0; i < VM_HASH; i++) vmHash[i] = -1;
+    for (i = 0; i < VM_SEGS; i++) { vmLastPage[i] = -1; vmLastFrame[i] = 0; vmFilePages[i] = 0; }
+    vmClock = 0;
+    vmFailed = 0;
+    nccSwapReads = 0;
+    nccSwapWrites = 0;
+}
+
+/* Deletes the swap files this compile created. */
+void vm_done()
+{
+    char p[NCC_PATH_MAX];
+    int s;
+    for (s = 0; s < VM_SEGS; s++) {
+        if (vmFilePages[s]) { vm_path(s, p); narm_file_delete(p, nccTmpStorage); }
+        vmFilePages[s] = 0;
+    }
+}
+
+int vm_hash_of(int seg, int page)
+{
+    return (seg * 977 + page) & (VM_HASH - 1);
+}
+
+void vm_unhash(int f)
+{
+    int h = vm_hash_of(vmFSeg[f], vmFPage[f]);
+    int *link = &vmHash[h];
+    while (*link >= 0) {
+        if (*link == f) { *link = vmFNext[f]; return; }
+        link = &vmFNext[*link];
+    }
+}
+
+/* Writes a frame's page to its swap file, extending the file with zero
+ * pages first if it is shorter. */
+void vm_write_back(int f)
+{
+    char p[NCC_PATH_MAX];
+    int seg = vmFSeg[f];
+    int page = vmFPage[f];
+    vm_path(seg, p);
+    if (vmFilePages[seg] == 0) {
+        narm_file_delete(p, nccTmpStorage);
+        if (!narm_file_create(p, nccTmpStorage)) { vm_fail(); return; }
+    }
+    while (vmFilePages[seg] < page) {
+        if (narm_file_write(p, vmZero, (unsigned)vmFilePages[seg] * VM_PAGE, VM_PAGE, nccTmpStorage) != VM_PAGE) { vm_fail(); return; }
+        vmFilePages[seg]++;
+    }
+    if (narm_file_write(p, vmFrame + f * 1024, (unsigned)page * VM_PAGE, VM_PAGE, nccTmpStorage) != VM_PAGE) { vm_fail(); return; }
+    if (page >= vmFilePages[seg]) vmFilePages[seg] = page + 1;
+    nccSwapWrites++;
+}
+
+/* Picks a frame: a free one, else the least recently used one that is not
+ * some segment's current page. */
+int vm_victim()
+{
+    int best = -1;
+    int f;
+    for (f = 0; f < NCC_VM_FRAMES; f++) {
+        if (vmFSeg[f] < 0) return f;
+        if (vmLastFrame[vmFSeg[f]] == f && vmLastPage[vmFSeg[f]] == vmFPage[f]) continue;
+        if (best < 0 || vmFUse[f] < vmFUse[best]) best = f;
+    }
+    if (best < 0) {
+        /* every frame is some segment's current page */
+        best = 0;
+        for (f = 1; f < NCC_VM_FRAMES; f++) if (vmFUse[f] < vmFUse[best]) best = f;
+    }
+    int seg = vmFSeg[best];
+    if (vmFDirty[best]) vm_write_back(best);
+    vm_unhash(best);
+    if (vmLastFrame[seg] == best) vmLastPage[seg] = -1;
+    vmFSeg[best] = -1;
+    vmFDirty[best] = 0;
+    return best;
+}
+
+/* The frame holding a page, loading it if needed. */
+int vm_frame(int seg, int page)
+{
+    int h = vm_hash_of(seg, page);
+    int f = vmHash[h];
+    while (f >= 0 && !(vmFSeg[f] == seg && vmFPage[f] == page)) f = vmFNext[f];
+    if (f < 0) {
+        f = vm_victim();
+        int *w = vmFrame + f * 1024;
+        int i;
+        if (page < vmFilePages[seg]) {
+            char p[NCC_PATH_MAX];
+            vm_path(seg, p);
+            if (narm_file_read(p, w, (unsigned)page * VM_PAGE, VM_PAGE, nccTmpStorage) != VM_PAGE) {
+                vm_fail();
+                for (i = 0; i < 1024; i++) w[i] = 0;
+            }
+            nccSwapReads++;
+        } else {
+            for (i = 0; i < 1024; i++) w[i] = 0;
+        }
+        vmFSeg[f] = seg;
+        vmFPage[f] = page;
+        vmFDirty[f] = 0;
+        vmFNext[f] = vmHash[h];
+        vmHash[h] = f;
+    }
+    vmFUse[f] = ++vmClock;
+    vmLastPage[seg] = page;
+    vmLastFrame[seg] = f;
+    return f;
+}
+
+int vm_frame_of(int seg, int off)
+{
+    int page = off >> VM_SHIFT;
+    if (vmLastPage[seg] == page) return vmLastFrame[seg];
+    return vm_frame(seg, page);
+}
+
+/* ---- access by value ---- */
+int vm_r32(int seg, int off)
+{
+    int f = vm_frame_of(seg, off);
+    return vmFrame[f * 1024 + ((off & (VM_PAGE - 1)) >> 2)];
+}
+
+void vm_w32(int seg, int off, int v)
+{
+    int f = vm_frame_of(seg, off);
+    vmFrame[f * 1024 + ((off & (VM_PAGE - 1)) >> 2)] = v;
+    vmFDirty[f] = 1;
+}
+
+unsigned vm_r8(int seg, int off)
+{
+    int f = vm_frame_of(seg, off);
+    unsigned char *b = (unsigned char *)(vmFrame + f * 1024);
+    return b[off & (VM_PAGE - 1)];
+}
+
+void vm_w8(int seg, int off, unsigned v)
+{
+    int f = vm_frame_of(seg, off);
+    unsigned char *b = (unsigned char *)(vmFrame + f * 1024);
+    b[off & (VM_PAGE - 1)] = (unsigned char)v;
+    vmFDirty[f] = 1;
+}
+
+/* 16-bit little-endian, offset even (never crosses a page) */
+unsigned vm_r16(int seg, int off)
+{
+    int f = vm_frame_of(seg, off);
+    unsigned char *b = (unsigned char *)(vmFrame + f * 1024) + (off & (VM_PAGE - 1));
+    return (unsigned)b[0] | ((unsigned)b[1] << 8);
+}
+
+void vm_w16(int seg, int off, unsigned v)
+{
+    int f = vm_frame_of(seg, off);
+    unsigned char *b = (unsigned char *)(vmFrame + f * 1024) + (off & (VM_PAGE - 1));
+    b[0] = (unsigned char)v;
+    b[1] = (unsigned char)(v >> 8);
+    vmFDirty[f] = 1;
+}
+
+/* byte ranges (any alignment) */
+void vm_read(int seg, int off, unsigned char *dst, int n)
+{
+    while (n > 0) {
+        int f = vm_frame_of(seg, off);
+        int o = off & (VM_PAGE - 1);
+        int k = VM_PAGE - o;
+        if (k > n) k = n;
+        memcpy(dst, (unsigned char *)(vmFrame + f * 1024) + o, k);
+        dst = dst + k;
+        off += k;
+        n -= k;
+    }
+}
+
+void vm_write(int seg, int off, unsigned char *src, int n)
+{
+    while (n > 0) {
+        int f = vm_frame_of(seg, off);
+        int o = off & (VM_PAGE - 1);
+        int k = VM_PAGE - o;
+        if (k > n) k = n;
+        memcpy((unsigned char *)(vmFrame + f * 1024) + o, src, k);
+        vmFDirty[f] = 1;
+        src = src + k;
+        off += k;
+        n -= k;
+    }
+}
+
+void vm_fill(int seg, int off, int n)
+{
+    while (n > 0) {
+        int f = vm_frame_of(seg, off);
+        int o = off & (VM_PAGE - 1);
+        int k = VM_PAGE - o;
+        if (k > n) k = n;
+        unsigned char *b = (unsigned char *)(vmFrame + f * 1024) + o;
+        int i;
+        for (i = 0; i < k; i++) b[i] = 0;
+        vmFDirty[f] = 1;
+        off += k;
+        n -= k;
+    }
+}
+
+/* little-endian 32-bit at any byte offset */
+void vm_w32u(int seg, int off, unsigned v)
+{
+    vm_w8(seg, off, v);
+    vm_w8(seg, off + 1, v >> 8);
+    vm_w8(seg, off + 2, v >> 16);
+    vm_w8(seg, off + 3, v >> 24);
+}
+
+/* copies within or between segments (ranges must not overlap) */
+void vm_copy(int dseg, int doff, int sseg, int soff, int n)
+{
+    unsigned char t[256];
+    while (n > 0) {
+        int k = n > 256 ? 256 : n;
+        vm_read(sseg, soff, t, k);
+        vm_write(dseg, doff, t, k);
+        soff += k;
+        doff += k;
+        n -= k;
+    }
+}
+
+/* C string from a segment into a buffer, at most cap - 1 characters */
+void vm_cstr(int seg, int off, char *out, int cap)
+{
+    int n = 0;
+    while (n < cap - 1) {
+        int c = (int)vm_r8(seg, off + n);
+        if (!c) break;
+        out[n++] = (char)c;
+    }
+    out[n] = 0;
+}

@@ -1,0 +1,20 @@
+// director.tc - the intro: a title over the camera-path flythrough; Space
+// starts the game (the "valley" scene).
+
+void director_update(struct GameObject *self, float dt) {
+    if (pf_key_pressed(PF_KEY_SPACE)) game_load_scene("valley");
+}
+
+void director_title(int x, int y, const char *text, int scale, uint rgb) {
+    eng_draw_text_centered(x + scale, y + scale, text, scale, 0x201010u);
+    eng_draw_text_centered(x, y, text, scale, rgb);
+}
+
+void director_draw(struct GameObject *self) {
+    director_title(320, 52, "MPC3D", 9, 0x60d8ffu);
+    director_title(320, 136, "a 3D engine for the MPC-2350", 2, 0xffffffu);
+    // Blinks: on for 0.7 s of every second.
+    float t = gameTime - (float)(int)gameTime;
+    if (t < 0.7f) director_title(320, 380, "Press SPACE to play", 3, 0xffffffu);
+    director_title(320, 450, "text  terrain  fog  sky  billboards  particles  camera paths", 1, 0xd0e0ffu);
+}

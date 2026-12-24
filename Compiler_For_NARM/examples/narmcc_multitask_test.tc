@@ -1,0 +1,15 @@
+#include "narm.tch"
+
+int main(void)
+{
+    unsigned pid = narm_get_pid();
+    int focused = narm_has_focus();
+    int selected = narm_get_run_mode();
+    int effective = narm_get_effective_run_mode();
+    int event = narm_poll_system_event();
+    if (pid == 0u) return 1;
+    if (focused < 0 || selected < NARM_RUN_MODE_AUTO ||
+        effective < NARM_RUN_MODE_FOREGROUND || event < NARM_EVENT_NONE)
+        return 2;
+    return 0;
+}

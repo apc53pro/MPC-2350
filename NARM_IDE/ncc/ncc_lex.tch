@@ -1,0 +1,2110 @@
+/* ncc_lex.tch: source loading, preprocessor and tokenizer.
+ *
+ * Files and macro expansions live in one character buffer. An input stack of
+ * "levels" walks it: a level is a file or a macro expansion. Tokens never
+ * span levels. Function-like macro arguments are not pre-expanded; instead
+ * function-like macros may re-expand inside their own expansion (depth
+ * limited), which handles nested calls such as MAX(MAX(a, b), c).
+ */
+
+/* token kinds: single characters use their ASCII code */
+#define T_EOF 0
+#define T_IDENT 256
+#define T_NUM 257
+#define T_FNUM 258
+#define T_STR 259
+#define T_NEWLINE 260
+#define T_ENDARG 261
+#define T_INC 262
+#define T_DEC 263
+#define T_ARROW 264
+#define T_SHL 265
+#define T_SHR 266
+#define T_LE 267
+#define T_GE 268
+#define T_EQ 269
+#define T_NE 270
+#define T_ANDAND 271
+#define T_OROR 272
+#define T_ADDEQ 273
+#define T_SUBEQ 274
+#define T_MULEQ 275
+#define T_DIVEQ 276
+#define T_MODEQ 277
+#define T_ANDEQ 278
+#define T_OREQ 279
+#define T_XOREQ 280
+#define T_SHLEQ 281
+#define T_SHREQ 282
+#define T_ELLIPSIS 283
+#define T_HASHHASH 284
+
+/* keywords: identifier ids below KW_COUNT */
+#define KW_VOID 1
+#define KW_CHAR 2
+#define KW_SHORT 3
+#define KW_INT 4
+#define KW_LONG 5
+#define KW_UNSIGNED 6
+#define KW_SIGNED 7
+#define KW_FLOAT 8
+#define KW_DOUBLE 9
+#define KW_STRUCT 10
+#define KW_UNION 11
+#define KW_ENUM 12
+#define KW_TYPEDEF 13
+#define KW_STATIC 14
+#define KW_EXTERN 15
+#define KW_CONST 16
+#define KW_VOLATILE 17
+#define KW_INLINE 18
+#define KW_REGISTER 19
+#define KW_AUTO 20
+#define KW_IF 21
+#define KW_ELSE 22
+#define KW_WHILE 23
+#define KW_DO 24
+#define KW_FOR 25
+#define KW_SWITCH 26
+#define KW_CASE 27
+#define KW_DEFAULT 28
+#define KW_BREAK 29
+#define KW_CONTINUE 30
+#define KW_RETURN 31
+#define KW_GOTO 32
+#define KW_SIZEOF 33
+#define KW_BOOL 34
+#define KW_BOOL2 35
+#define KW_PREFER_SRAM 36
+#define KW_INLINE2 37
+#define KW_RESTRICT 38
+#define KW_COUNT 39
+
+/* The character buffer: the source window first, macro expansions after.
+ * Source files are not loaded whole: the innermost file streams through
+ * the window (an #include suspends the including file, which is read again
+ * from its position when the include ends). */
+#define NCC_BUF_SIZE (NCC_SRC_WIN + 1 + NCC_EXPAND_MAX)
+char nccBuf[NCC_BUF_SIZE];
+int expTop;
+int srcKeep = -1;   /* window position a refill must keep (start of the token being read) */
+
+/* files: SEG_FILE records; the names are in SEG_NAME */
+#define FILENAME(i) vm_r32(SEG_FILE, (i) * 16 + 0)
+#define SET_FILENAME(i, v) vm_w32(SEG_FILE, (i) * 16 + 0, (v))
+#define FILESTORAGE(i) vm_r32(SEG_FILE, (i) * 16 + 4)
+#define SET_FILESTORAGE(i, v) vm_w32(SEG_FILE, (i) * 16 + 4, (v))
+#define FILEONCE(i) vm_r32(SEG_FILE, (i) * 16 + 8)
+#define SET_FILEONCE(i, v) vm_w32(SEG_FILE, (i) * 16 + 8, (v))
+#define FILESIZE(i) vm_r32(SEG_FILE, (i) * 16 + 12)
+#define SET_FILESIZE(i, v) vm_w32(SEG_FILE, (i) * 16 + 12, (v))
+int fileCount;
+
+/* input levels */
+int lvPos[NCC_MAX_LEVELS];
+int lvEnd[NCC_MAX_LEVELS];
+int lvFile[NCC_MAX_LEVELS];
+int lvMacro[NCC_MAX_LEVELS];
+int lvLine[NCC_MAX_LEVELS];
+int lvExpBase[NCC_MAX_LEVELS];
+int lvStop[NCC_MAX_LEVELS];
+int lvShow[NCC_MAX_LEVELS];           /* file levels: file id shown in messages and __FILE__ (#line) */
+unsigned lvFileOff[NCC_MAX_LEVELS];   /* file levels: file offset of window byte 0 */
+int lvTop;
+int lvFileTop;      /* index of the innermost file level */
+
+/* identifiers */
+int idHash[NCC_HASH_SIZE];
+/* SEG_ID: 32-byte records (paged memory, see ncc_vm.tch) */
+#define IDNAME(i) vm_r32(SEG_ID, (i) * 32 + 0)
+#define SET_IDNAME(i, v) vm_w32(SEG_ID, (i) * 32 + 0, (v))
+#define IDLEN(i) vm_r32(SEG_ID, (i) * 32 + 4)
+#define SET_IDLEN(i, v) vm_w32(SEG_ID, (i) * 32 + 4, (v))
+#define IDMACRO(i) vm_r32(SEG_ID, (i) * 32 + 8)
+#define SET_IDMACRO(i, v) vm_w32(SEG_ID, (i) * 32 + 8, (v))
+#define IDSYM(i) vm_r32(SEG_ID, (i) * 32 + 12)
+#define SET_IDSYM(i, v) vm_w32(SEG_ID, (i) * 32 + 12, (v))
+#define IDTAG(i) vm_r32(SEG_ID, (i) * 32 + 16)
+#define SET_IDTAG(i, v) vm_w32(SEG_ID, (i) * 32 + 16, (v))
+#define IDFUNC(i) vm_r32(SEG_ID, (i) * 32 + 20)
+#define SET_IDFUNC(i, v) vm_w32(SEG_ID, (i) * 32 + 20, (v))
+#define IDNEXT(i) vm_r32(SEG_ID, (i) * 32 + 24)
+#define SET_IDNEXT(i, v) vm_w32(SEG_ID, (i) * 32 + 24, (v))
+#define IDHASHVAL(i) vm_r32(SEG_ID, (i) * 32 + 28)
+#define SET_IDHASHVAL(i, v) vm_w32(SEG_ID, (i) * 32 + 28, (v))
+int idCount;
+int namePoolTop;           /* names: SEG_NAME, each followed by a 0 */
+
+/* macros */
+/* SEG_MAC: 24-byte records (paged memory, see ncc_vm.tch) */
+#define MACNAME(i) vm_r32(SEG_MAC, (i) * 24 + 0)
+#define SET_MACNAME(i, v) vm_w32(SEG_MAC, (i) * 24 + 0, (v))
+#define MACBODY(i) vm_r32(SEG_MAC, (i) * 24 + 4)
+#define SET_MACBODY(i, v) vm_w32(SEG_MAC, (i) * 24 + 4, (v))
+#define MACBODYLEN(i) vm_r32(SEG_MAC, (i) * 24 + 8)
+#define SET_MACBODYLEN(i, v) vm_w32(SEG_MAC, (i) * 24 + 8, (v))
+#define MACNPARAMS(i) vm_r32(SEG_MAC, (i) * 24 + 12)
+#define SET_MACNPARAMS(i, v) vm_w32(SEG_MAC, (i) * 24 + 12, (v))
+#define MACPARAM0(i) vm_r32(SEG_MAC, (i) * 24 + 16)
+#define SET_MACPARAM0(i, v) vm_w32(SEG_MAC, (i) * 24 + 16, (v))
+#define MACACTIVE(i) vm_r32(SEG_MAC, (i) * 24 + 20)
+#define SET_MACACTIVE(i, v) vm_w32(SEG_MAC, (i) * 24 + 20, (v))
+int macCount;
+/* SEG_MPARAM: 4-byte records (paged memory, see ncc_vm.tch) */
+#define MACPARAM(i) vm_r32(SEG_MPARAM, (i) * 4 + 0)
+#define SET_MACPARAM(i, v) vm_w32(SEG_MPARAM, (i) * 4 + 0, (v))
+int macParamTop;
+int macPoolTop;            /* macro bodies: SEG_MPOOL */
+
+/* conditional compilation */
+int ifTaken[NCC_MAX_IFDEPTH];
+int ifDepth;
+
+/* current token */
+int tok;
+unsigned tokVal;
+unsigned tokValHi;    /* high word: long long literals, double literal bits */
+int tokUnsigned;
+int tokLong;          /* T_NUM of type long long / unsigned long long */
+int tokF32;           /* T_FNUM of type float: tokVal holds its bits */
+int nccLegacyFloat;   /* unsuffixed float literals are float, not double */
+int tokId;
+int tokStart;
+int tokLen;
+int tokLine;
+int tokFile;
+int tokBol;
+char tokStr[NCC_STR_MAX];
+int tokStrLen;
+int tokWide;          /* T_STR: L"..." (tokStr holds 32-bit units, little-endian) */
+int lexEscUcn;        /* the last escape was \u or \U */
+
+/* Token tape: a function body is read once to record its tokens in SEG_TAPE
+ * (and see which locals have their address taken), then parsed from the tape. */
+int tapeMode;         /* 0 lexing, 1 recording, 2 replaying */
+int tapeLen;
+int tapePos;
+int tapeLine;         /* line and file of the last recorded token */
+int tapeFile;
+
+int ppLineMode;
+int ppNoExpand;
+int ppExpandDepth;
+int lexDead;          /* after an error: every token is T_EOF */
+int lexBol = 1;
+
+void ncc_error_at(char *msg);
+
+/* ---- identifiers ---- */
+unsigned id_hash_chars(char *s, int len)
+{
+    unsigned h = 2166136261u;
+    int i;
+    for (i = 0; i < len; i++) h = (h ^ (unsigned)(unsigned char)s[i]) * 16777619u;
+    return h;
+}
+
+/* Does identifier id spell s[0..len)? */
+int id_matches(int id, char *s, int len)
+{
+    if (IDLEN(id) != len) return 0;
+    int off = IDNAME(id);
+    int i;
+    for (i = 0; i < len; i++) if (vm_r8(SEG_NAME, off + i) != (unsigned)(unsigned char)s[i]) return 0;
+    return 1;
+}
+
+int id_is(int id, char *s)
+{
+    return id_matches(id, s, ncc_strlen(s));
+}
+
+/* Identifiers: hash buckets in RAM, chained through IDNEXT. */
+int intern(char *s, int len)
+{
+    unsigned hv = id_hash_chars(s, len);
+    int h = (int)(hv & (unsigned)(NCC_HASH_SIZE - 1));
+    int id = idHash[h];
+    while (id >= 0) {
+        if ((unsigned)IDHASHVAL(id) == hv && id_matches(id, s, len)) return id;
+        id = IDNEXT(id);
+    }
+    int nid = idCount++;
+    SET_IDNAME(nid, namePoolTop);
+    SET_IDLEN(nid, len);
+    SET_IDHASHVAL(nid, (int)hv);
+    SET_IDNEXT(nid, idHash[h]);
+    idHash[h] = nid;
+    vm_write(SEG_NAME, namePoolTop, (unsigned char *)s, len);
+    namePoolTop += len;
+    vm_w8(SEG_NAME, namePoolTop, 0u);
+    namePoolTop++;
+    SET_IDMACRO(nid, -1);
+    SET_IDSYM(nid, -1);
+    SET_IDTAG(nid, -1);
+    SET_IDFUNC(nid, -1);
+    return nid;
+}
+
+int intern_cstr(char *s)
+{
+    return intern(s, ncc_strlen(s));
+}
+
+/* The name of an identifier, for messages: a copy in one of four rotating
+ * buffers, cut at 255 characters. */
+char idStrBuf[4][256];
+int idStrNext;
+
+char *id_str(int id)
+{
+    char *b = idStrBuf[idStrNext];
+    idStrNext = (idStrNext + 1) & 3;
+    int len = IDLEN(id);
+    if (len > 255) len = 255;
+    vm_read(SEG_NAME, IDNAME(id), (unsigned char *)b, len);
+    b[len] = 0;
+    return b;
+}
+
+/* The path of source file f: a copy in one of four rotating buffers. */
+char fileStrBuf[4][NCC_PATH_MAX];
+int fileStrNext;
+
+char *file_str(int f)
+{
+    char *b = fileStrBuf[fileStrNext];
+    fileStrNext = (fileStrNext + 1) & 3;
+    vm_read(SEG_NAME, FILENAME(f), (unsigned char *)b, NCC_PATH_MAX);
+    b[NCC_PATH_MAX - 1] = 0;
+    return b;
+}
+
+/* ---- diagnostics ---- */
+int cur_line()
+{
+    if (tapeMode == 2) return tokLine;
+    if (lvFileTop >= 0 && lvFileTop < lvTop) return lvLine[lvFileTop];
+    return 0;
+}
+
+int cur_file()
+{
+    if (tapeMode == 2) return tokFile;
+    if (lvFileTop >= 0 && lvFileTop < lvTop) return lvShow[lvFileTop];
+    return 0;
+}
+
+void ncc_message(char *kind, char *msg, int file, int line)
+{
+    if (fileCount > 0) ncc_diag_str(file_str(file));
+    ncc_diag_str(":");
+    ncc_diag_int(line);
+    ncc_diag_str(": ");
+    ncc_diag_str(kind);
+    ncc_diag_str(msg);
+    ncc_diag_str("\n");
+}
+
+void ncc_error_line(char *msg, int file, int line)
+{
+    if (nccErrors == 0) {
+        if (fileCount > 0) ncc_strcpy(nccErrFile, file_str(file), NCC_PATH_MAX);
+        nccErrLine = line;
+        ncc_message("error: ", msg, file, line);
+    }
+    nccErrors++;
+    lexDead = 1;
+    tok = T_EOF;
+}
+
+void ncc_error_at(char *msg)
+{
+    ncc_error_line(msg, cur_file(), cur_line());
+}
+
+void ncc_error(char *msg)
+{
+    ncc_error_line(msg, tokFile, tokLine);
+}
+
+void ncc_error_name(char *msg, int id)
+{
+    char b[160];
+    int n = 0;
+    int i = 0;
+    while (msg[i] && n < 100) b[n++] = msg[i++];
+    b[n++] = ' ';
+    b[n++] = '\'';
+    i = 0;
+    char *s = id_str(id);
+    while (s[i] && n < 150) b[n++] = s[i++];
+    b[n++] = '\'';
+    b[n] = 0;
+    ncc_error(b);
+}
+
+void ncc_warning(char *msg)
+{
+    if (nccWarnings < 20) ncc_message("warning: ", msg, tokFile, tokLine);
+    nccWarnings++;
+}
+
+/* ---- source files ---- */
+#include "ncc_hdr.tch"
+
+int register_file(char *path, unsigned storage, unsigned size)
+{
+    int f = fileCount++;
+    int len = ncc_strlen(path);
+    SET_FILENAME(f, namePoolTop);
+    vm_write(SEG_NAME, namePoolTop, (unsigned char *)path, len);
+    namePoolTop += len;
+    vm_w8(SEG_NAME, namePoolTop, 0u);
+    namePoolTop++;
+    SET_FILESTORAGE(f, (int)storage);
+    SET_FILEONCE(f, 0);
+    SET_FILESIZE(f, (int)size);
+    return f;
+}
+
+void push_level(int start, int end, int file, int macro, int expBase)
+{
+    if (lvTop >= NCC_MAX_LEVELS) { ncc_error_at("macro or include nesting too deep"); return; }
+    lvPos[lvTop] = start;
+    lvEnd[lvTop] = end;
+    lvFile[lvTop] = file;
+    lvMacro[lvTop] = macro;
+    lvLine[lvTop] = 1;
+    lvExpBase[lvTop] = expBase;
+    lvStop[lvTop] = 0;
+    lvShow[lvTop] = file;
+    lvFileOff[lvTop] = 0;
+    if (file >= 0) lvFileTop = lvTop;
+    lvTop++;
+}
+
+/* After a level was removed: if it was a file, the including file becomes
+ * the innermost one, and its window is read again from where it stopped. */
+void level_removed(int l)
+{
+    if (lvFile[l] < 0) return;
+    int i = l - 1;
+    while (i >= 0 && lvFile[i] < 0) i--;
+    lvFileTop = i;
+    if (i >= 0) {
+        lvFileOff[i] += (unsigned)lvPos[i];
+        lvPos[i] = 0;
+        lvEnd[i] = 0;
+    }
+    srcKeep = -1;
+}
+
+void pop_level()
+{
+    lvTop--;
+    if (lvMacro[lvTop] >= 0) SET_MACACTIVE(lvMacro[lvTop], MACACTIVE(lvMacro[lvTop]) - 1);
+    if (lvExpBase[lvTop] >= 0) expTop = lvExpBase[lvTop];
+    level_removed(lvTop);
+}
+
+int push_file(char *path, unsigned storage)
+{
+    unsigned size = 0;
+    if (narm_file_size(path, storage, &size) < 0) return -1;
+    int f = register_file(path, storage, size);
+    push_level(0, 0, f, -1, -1);
+    lexBol = 1;
+    return f;
+}
+
+/* Reads more of file level l into the window, keeping the bytes from the
+ * current position (or srcKeep, if earlier) on. A file reads as its bytes
+ * plus one '\n'. Returns 0 at the end of the file. */
+int src_refill(int l)
+{
+    int f = lvFile[l];
+    unsigned size = (unsigned)FILESIZE(f);
+    unsigned loaded = lvFileOff[l] + (unsigned)lvEnd[l];
+    if (loaded >= size + 1u || lexDead) return 0;
+    int keep = lvPos[l];
+    if (srcKeep >= 0 && srcKeep < keep) keep = srcKeep;
+    if (keep > lvEnd[l]) keep = lvEnd[l];   /* a byte stepped over before it was read */
+    if (keep > 0) {
+        int i;
+        for (i = keep; i < lvEnd[l]; i++) nccBuf[i - keep] = nccBuf[i];
+        lvPos[l] -= keep;
+        lvEnd[l] -= keep;
+        lvFileOff[l] += (unsigned)keep;
+        if (srcKeep >= 0) { srcKeep -= keep; tokStart -= keep; }
+    }
+    unsigned room = (unsigned)(NCC_SRC_WIN - lvEnd[l]);
+    if (room == 0u) { ncc_error_at("token too long"); return 0; }
+    unsigned want = size + 1u - loaded;
+    if (want > room) want = room;
+    unsigned real = want;
+    if (loaded + real > size) real = size - loaded;
+    if (real > 0u && FILESTORAGE(f) >= NCC_HDR_STORAGE) {
+        /* a built-in header (ncc_hdr.tch) */
+        char *ht = hdr_text(FILESTORAGE(f) - NCC_HDR_STORAGE);
+        unsigned k;
+        for (k = 0; k < real; k++) nccBuf[lvEnd[l] + k] = ht[loaded + k];
+    } else if (real > 0u) {
+        char path[NCC_PATH_MAX];
+        vm_read(SEG_NAME, FILENAME(f), (unsigned char *)path, NCC_PATH_MAX);
+        path[NCC_PATH_MAX - 1] = 0;
+        unsigned done = 0;
+        while (done < real) {
+            int got = narm_file_read(path, nccBuf + lvEnd[l] + done, loaded + done, real - done, (unsigned)FILESTORAGE(f));
+            if (got <= 0) { ncc_error_at("cannot read source file"); return 0; }
+            done += (unsigned)got;
+        }
+    }
+    if (want > real) nccBuf[lvEnd[l] + real] = '\n';
+    lvEnd[l] += (int)want;
+    nccBuf[lvEnd[l]] = 0;
+    return 1;
+}
+
+/* ---- character access ---- */
+int peek_ch(int k);
+
+/* The character a trigraph ??x stands for, or 0. */
+int trigraph_char(int c)
+{
+    if (c == '=') return '#';
+    if (c == '(') return '[';
+    if (c == '/') return '\\';
+    if (c == ')') return ']';
+    if (c == '\'') return '^';
+    if (c == '<') return '{';
+    if (c == '!') return '|';
+    if (c == '>') return '}';
+    if (c == '-') return '~';
+    return 0;
+}
+
+int cur_ch()
+{
+    int l = lvTop - 1;
+    if (lvPos[l] >= lvEnd[l]) {
+        if (lvFile[l] < 0 || !src_refill(l)) return -1;
+    }
+    int c = (unsigned char)nccBuf[lvPos[l]];
+    if (c == '?' && lvFile[l] >= 0 && peek_ch(1) == '?') {
+        int t = trigraph_char(peek_ch(2));
+        if (t) return t;
+    }
+    return c;
+}
+
+int peek_ch(int k)
+{
+    int l = lvTop - 1;
+    while (lvPos[l] + k >= lvEnd[l]) {
+        if (lvFile[l] < 0 || !src_refill(l)) return -1;
+    }
+    return (unsigned char)nccBuf[lvPos[l] + k];
+}
+
+/* Is level l used up? (File levels read more first.) */
+int level_at_end(int l)
+{
+    if (lvPos[l] < lvEnd[l]) return 0;
+    if (lvFile[l] >= 0 && src_refill(l)) return 0;
+    return 1;
+}
+
+void adv_ch()
+{
+    int l = lvTop - 1;
+    if (nccBuf[lvPos[l]] == '\n' && lvFile[l] >= 0) lvLine[l]++;
+    if (nccBuf[lvPos[l]] == '?' && lvFile[l] >= 0 && peek_ch(1) == '?' && trigraph_char(peek_ch(2))) lvPos[l] += 2;
+    lvPos[l]++;
+}
+
+/* Skips spaces and comments; stops at a newline in line mode. */
+void skip_space()
+{
+    for (;;) {
+        int c = cur_ch();
+        if (c == ' ' || c == '\t' || c == '\r' || c == 12 || c == 11) { adv_ch(); continue; }
+        if (c == '\\' && (peek_ch(1) == '\n' || (peek_ch(1) == '\r' && peek_ch(2) == '\n'))) {
+            adv_ch();
+            if (cur_ch() == '\r') adv_ch();
+            adv_ch();
+            continue;
+        }
+        if (c == '\n') {
+            if (ppLineMode) return;
+            adv_ch();
+            lexBol = 1;
+            continue;
+        }
+        if (c == '/' && peek_ch(1) == '/') {
+            while (cur_ch() >= 0 && cur_ch() != '\n') adv_ch();
+            continue;
+        }
+        if (c == '/' && peek_ch(1) == '*') {
+            int startLine = cur_line();
+            adv_ch(); adv_ch();
+            while (cur_ch() >= 0 && !(cur_ch() == '*' && peek_ch(1) == '/')) adv_ch();
+            if (cur_ch() >= 0) { adv_ch(); adv_ch(); }
+            else if (lvFile[lvTop - 1] >= 0) { ncc_error_line("unterminated comment", cur_file(), startLine); return; }
+            continue;
+        }
+        return;
+    }
+}
+
+int is_ident_start(int c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+int is_ident_char(int c)
+{
+    return is_ident_start(c) || (c >= '0' && c <= '9');
+}
+
+int hex_val(int c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* Reads one escape sequence after the backslash. */
+int lex_escape()
+{
+    int c = cur_ch();
+    adv_ch();
+    if (c == 'n') return 10;
+    if (c == 't') return 9;
+    if (c == 'r') return 13;
+    /* octal and hex escapes are returned whole: narrow literals keep the low byte */
+    if (c == '0' || (c >= '1' && c <= '7')) {
+        int v = c - '0';
+        int k = 0;
+        while (k < 2 && cur_ch() >= '0' && cur_ch() <= '7') { v = v * 8 + cur_ch() - '0'; adv_ch(); k++; }
+        return v;
+    }
+    if (c == 'x') {
+        int v = 0;
+        while (hex_val(cur_ch()) >= 0) { v = v * 16 + hex_val(cur_ch()); adv_ch(); }
+        return v;
+    }
+    if (c == 'u' || c == 'U') {
+        /* universal character name */
+        int n = c == 'u' ? 4 : 8;
+        int v = 0;
+        while (n > 0 && hex_val(cur_ch()) >= 0) { v = v * 16 + hex_val(cur_ch()); adv_ch(); n--; }
+        if (n) ncc_error_at("incomplete universal character name");
+        lexEscUcn = 1;
+        return v;
+    }
+    if (c == 'a') return 7;
+    if (c == 'b') return 8;
+    if (c == 'f') return 12;
+    if (c == 'v') return 11;
+    if (c == 'e') return 27;
+    return c;
+}
+
+/* Converts a decimal float literal to IEEE binary64 bits in fltLo/fltHi.
+ * Exact (one rounding) when the significant digits fit 2^53 and the power of
+ * ten is at most 22, as in nearly every literal; otherwise close. */
+unsigned ncc_float_bits(float f);
+unsigned fltLo;
+unsigned fltHi;
+
+double lex_pow10(int e)
+{
+    double p = 1.0;
+    while (e > 0) { p = p * 10.0; e--; }
+    return p;
+}
+
+void lex_float_literal(char *s, int len)
+{
+    unsigned long long m = 0;
+    int exp10 = 0;
+    int i = 0;
+    int digits = 0;
+    while (i < len && s[i] >= '0' && s[i] <= '9') {
+        if (digits < 19) { m = m * 10 + (unsigned)(s[i] - '0'); if (m) digits++; }
+        else exp10++;
+        i++;
+    }
+    if (i < len && s[i] == '.') {
+        i++;
+        while (i < len && s[i] >= '0' && s[i] <= '9') {
+            if (digits < 19) { m = m * 10 + (unsigned)(s[i] - '0'); exp10--; if (m) digits++; }
+            i++;
+        }
+    }
+    if (i < len && (s[i] == 'e' || s[i] == 'E')) {
+        int neg = 0;
+        int e = 0;
+        i++;
+        if (i < len && (s[i] == '+' || s[i] == '-')) { neg = s[i] == '-'; i++; }
+        while (i < len && s[i] >= '0' && s[i] <= '9') { if (e < 100000) e = e * 10 + s[i] - '0'; i++; }
+        exp10 += neg ? -e : e;
+    }
+    double d = 0.0;
+    if (m) {
+        d = (double)m;
+        if (exp10 > 400) exp10 = 400;
+        if (exp10 < -450) exp10 = -450;
+        if (exp10 > 0) {
+            while (exp10 > 22) { d = d * 1e22; exp10 -= 22; }
+            d = d * lex_pow10(exp10);
+        } else if (exp10 < 0) {
+            int e2 = -exp10;
+            while (e2 > 22) { d = d / 1e22; e2 -= 22; }
+            d = d / lex_pow10(e2);
+        }
+    }
+    unsigned *p = (unsigned *)&d;
+    fltLo = p[0];
+    fltHi = p[1];
+}
+
+/* A string literal longer than NCC_STR_MAX is returned in pieces (adjacent
+ * T_STR tokens, which the parser joins); this is set between pieces. */
+int lexInStr;
+
+int lex_raw2();
+
+/* Lexes one token from the current level without macro expansion. */
+int lex_raw()
+{
+    lex_raw2();
+    srcKeep = -1;
+    return tok;
+}
+
+/* Appends code point v to tokStr: UTF-8, or a 32-bit unit in a wide literal. */
+void str_put_cp(int v)
+{
+    if (tokWide) {
+        tokStr[tokStrLen++] = (char)v;
+        tokStr[tokStrLen++] = (char)(v >> 8);
+        tokStr[tokStrLen++] = (char)(v >> 16);
+        tokStr[tokStrLen++] = (char)(v >> 24);
+        return;
+    }
+    if (v < 0x80) { tokStr[tokStrLen++] = (char)v; return; }
+    if (v < 0x800) {
+        tokStr[tokStrLen++] = (char)(0xC0 | (v >> 6));
+    } else if (v < 0x10000) {
+        tokStr[tokStrLen++] = (char)(0xE0 | (v >> 12));
+        tokStr[tokStrLen++] = (char)(0x80 | ((v >> 6) & 63));
+    } else {
+        tokStr[tokStrLen++] = (char)(0xF0 | ((v >> 18) & 7));
+        tokStr[tokStrLen++] = (char)(0x80 | ((v >> 12) & 63));
+        tokStr[tokStrLen++] = (char)(0x80 | ((v >> 6) & 63));
+    }
+    tokStr[tokStrLen++] = (char)(0x80 | (v & 63));
+}
+
+/* After a source byte c >= 0x80: the code point of its UTF-8 sequence. */
+int utf8_rest(int c)
+{
+    int n = 0;
+    int v = c;
+    if (c >= 0xF0) { n = 3; v = c & 7; }
+    else if (c >= 0xE0) { n = 2; v = c & 15; }
+    else if (c >= 0xC0) { n = 1; v = c & 31; }
+    while (n > 0 && (cur_ch() & 0xC0) == 0x80) { v = (v << 6) | (cur_ch() & 63); adv_ch(); n--; }
+    return v;
+}
+
+/* The rest of a string literal, from after the opening quote or the
+ * previous piece. */
+int lex_string_rest()
+{
+    tokStrLen = 0;
+    lexInStr = 0;
+    while (cur_ch() >= 0 && cur_ch() != '"' && cur_ch() != '\n') {
+        if (tokStrLen >= NCC_STR_MAX - 8) { lexInStr = 1; break; }
+        int v = cur_ch();
+        if (v == '\\' && (peek_ch(1) == '\n' || (peek_ch(1) == '\r' && peek_ch(2) == '\n'))) {
+            /* a line splice: the literal continues on the next line */
+            adv_ch();
+            if (cur_ch() == '\r') adv_ch();
+            adv_ch();
+            continue;
+        }
+        if (v == '\\') {
+            adv_ch();
+            lexEscUcn = 0;
+            v = lex_escape();
+            if (lexEscUcn || tokWide) str_put_cp(v);
+            else tokStr[tokStrLen++] = (char)v;
+            continue;
+        }
+        adv_ch();
+        if (tokWide) { if (v >= 0x80) v = utf8_rest(v); str_put_cp(v); }
+        else tokStr[tokStrLen++] = (char)v;
+    }
+    tokStr[tokStrLen] = 0;
+    tok = T_STR;
+    if (lexInStr) return tok;
+    if (cur_ch() != '"') { ncc_error_at("unterminated string"); return tok; }
+    adv_ch();
+    return tok;
+}
+
+/* A character constant, from its quote; wide: L'x' (type wchar_t). Several
+ * characters, or one that takes several bytes in UTF-8, make an int with
+ * the bytes in order, as gcc does. */
+int lex_char_const(int wide)
+{
+    int l2 = lvTop - 1;
+    int v = 0;
+    int n = 0;
+    adv_ch();
+    while (cur_ch() >= 0 && cur_ch() != '\'' && cur_ch() != '\n') {
+        int c = cur_ch();
+        int ucn = 0;
+        if (c == '\\') { adv_ch(); lexEscUcn = 0; c = lex_escape(); ucn = lexEscUcn; }
+        else { adv_ch(); if (wide && c >= 0x80) c = utf8_rest(c); }
+        if (wide) { v = c; n++; continue; }
+        if (ucn && c >= 0x80) {
+            /* the UTF-8 bytes */
+            int save = tokStrLen;
+            int saveW = tokWide;
+            int i;
+            tokWide = 0;
+            tokStrLen = 0;
+            str_put_cp(c);
+            for (i = 0; i < tokStrLen; i++) { v = (v << 8) | (tokStr[i] & 255); n++; }
+            tokStrLen = save;
+            tokWide = saveW;
+            continue;
+        }
+        if (n == 0) v = (int)(char)c;
+        else v = (v << 8) | (c & 255);
+        n++;
+    }
+    if (cur_ch() == '\'' && n > 0) adv_ch();
+    else { ncc_error_at("bad character literal"); return tok; }
+    tokVal = (unsigned)v;
+    tokValHi = 0;
+    tokUnsigned = wide;
+    tokLong = 0;
+    tokLen = lvPos[l2] - tokStart;
+    tok = T_NUM;
+    return tok;
+}
+
+int lex_raw2()
+{
+    srcKeep = -1;
+    if (lexInStr && !lexDead) {
+        /* tokLine and tokFile stay those of the literal's start */
+        tokLen = 0;
+        return lex_string_rest();
+    }
+    for (;;) {
+        if (lexDead) { tok = T_EOF; return tok; }
+        skip_space();
+        int l = lvTop - 1;
+        if (level_at_end(l)) {
+            if (lvStop[l]) { tok = T_ENDARG; return tok; }
+            if (ppLineMode && lvFile[l] >= 0) { tok = T_NEWLINE; return tok; }
+            if (lvTop == 1) { tok = T_EOF; return tok; }
+            pop_level();
+            continue;
+        }
+        break;
+    }
+    int l2 = lvTop - 1;
+    tokBol = lexBol && lvFile[l2] >= 0;
+    lexBol = 0;
+    tokLine = cur_line();
+    tokFile = cur_file();
+    tokStart = lvPos[l2];
+    if (lvFile[l2] >= 0) srcKeep = tokStart;
+    int c = cur_ch();
+    if (c == '\n') { tok = T_NEWLINE; tokLen = 0; return tok; }
+    if (is_ident_start(c) || (c == '\\' && (peek_ch(1) == 'u' || peek_ch(1) == 'U'))) {
+        /* universal character names stay spelled as written in the name */
+        for (;;) {
+            if (is_ident_char(cur_ch())) adv_ch();
+            else if (cur_ch() == '\\' && (peek_ch(1) == 'u' || peek_ch(1) == 'U')) {
+                int n = peek_ch(1) == 'u' ? 4 : 8;
+                adv_ch(); adv_ch();
+                while (n > 0 && hex_val(cur_ch()) >= 0) { adv_ch(); n--; }
+            } else break;
+        }
+        tokLen = lvPos[l2] - tokStart;
+        if (tokLen == 1 && nccBuf[tokStart] == 'L' && (cur_ch() == '"' || cur_ch() == '\'')) {
+            /* L"..." or L'x' */
+            if (cur_ch() == '\'') return lex_char_const(1);
+            adv_ch();
+            srcKeep = -1;
+            tokWide = 1;
+            tokLen = 0;
+            return lex_string_rest();
+        }
+        tokId = intern(nccBuf + tokStart, tokLen);
+        tok = T_IDENT;
+        return tok;
+    }
+    if ((c >= '0' && c <= '9') || (c == '.' && peek_ch(1) >= '0' && peek_ch(1) <= '9')) {
+        int isFloat = 0;
+        int decimal = 0;
+        unsigned long long v = 0;
+        if (c == '0' && (peek_ch(1) == 'x' || peek_ch(1) == 'X')) {
+            unsigned long long hm = 0;
+            int hexp = 0;
+            adv_ch(); adv_ch();
+            while (hex_val(cur_ch()) >= 0) {
+                v = (v << 4) | (unsigned)hex_val(cur_ch());
+                if (hm >> 60) hexp += 4; else hm = (hm << 4) | (unsigned)hex_val(cur_ch());
+                adv_ch();
+            }
+            if (cur_ch() == '.' || cur_ch() == 'p' || cur_ch() == 'P') {
+                /* hexadecimal float: value hm * 2^hexp */
+                isFloat = 1;
+                if (cur_ch() == '.') {
+                    adv_ch();
+                    while (hex_val(cur_ch()) >= 0) {
+                        if (!(hm >> 60)) { hm = (hm << 4) | (unsigned)hex_val(cur_ch()); hexp -= 4; }
+                        adv_ch();
+                    }
+                }
+                if (cur_ch() == 'p' || cur_ch() == 'P') {
+                    int neg = 0;
+                    int e = 0;
+                    adv_ch();
+                    if (cur_ch() == '+' || cur_ch() == '-') { neg = cur_ch() == '-'; adv_ch(); }
+                    while (cur_ch() >= '0' && cur_ch() <= '9') { if (e < 100000) e = e * 10 + cur_ch() - '0'; adv_ch(); }
+                    hexp += neg ? -e : e;
+                } else ncc_error_at("hexadecimal float needs an exponent (p)");
+                double hd = (double)hm;
+                if (hm) {
+                    if (hexp > 2200) hexp = 2200;
+                    if (hexp < -2200) hexp = -2200;
+                    while (hexp > 0) { hd = hd * 2.0; hexp--; }
+                    while (hexp < 0) { hd = hd * 0.5; hexp++; }
+                }
+                unsigned *hp = (unsigned *)&hd;
+                v = ((unsigned long long)hp[1] << 32) | hp[0];
+            }
+        } else if (c == '0' && (peek_ch(1) == 'b' || peek_ch(1) == 'B')) {
+            adv_ch(); adv_ch();
+            while (cur_ch() == '0' || cur_ch() == '1') { v = (v << 1) | (unsigned)(cur_ch() - '0'); adv_ch(); }
+        } else {
+            while ((cur_ch() >= '0' && cur_ch() <= '9') || cur_ch() == '.' ||
+                   ((cur_ch() == 'e' || cur_ch() == 'E') && 1) ||
+                   ((cur_ch() == '+' || cur_ch() == '-') && (nccBuf[lvPos[l2] - 1] == 'e' || nccBuf[lvPos[l2] - 1] == 'E') && isFloat)) {
+                if (cur_ch() == '.' || cur_ch() == 'e' || cur_ch() == 'E') isFloat = 1;
+                adv_ch();
+            }
+            int len = lvPos[l2] - tokStart;
+            if (isFloat) {
+                lex_float_literal(nccBuf + tokStart, len);
+                v = ((unsigned long long)fltHi << 32) | fltLo;
+            } else {
+                int i;
+                char *s = nccBuf + tokStart;
+                if (s[0] == '0') {
+                    for (i = 1; i < len; i++) {
+                        if (s[i] > '7') { ncc_error("invalid digit in octal constant"); break; }
+                        v = (v << 3) | (unsigned)(s[i] - '0');
+                    }
+                } else {
+                    decimal = 1;
+                    for (i = 0; i < len; i++) v = v * 10 + (unsigned)(s[i] - '0');
+                }
+            }
+        }
+        tokVal = (unsigned)v;
+        tokValHi = (unsigned)(v >> 32);
+        tokUnsigned = 0;
+        tokLong = 0;
+        tokF32 = 0;
+        int nl = 0;
+        int fsuf = 0;
+        for (;;) {
+            int s2 = cur_ch();
+            if (s2 == 'u' || s2 == 'U') { tokUnsigned = 1; adv_ch(); }
+            else if (s2 == 'l' || s2 == 'L') { nl++; adv_ch(); }
+            else if ((s2 == 'f' || s2 == 'F') && isFloat) { fsuf = 1; adv_ch(); }
+            else break;
+        }
+        if (isFloat) {
+            tokUnsigned = 0;
+            if (fsuf || nccLegacyFloat) {
+                double d = 0.0;
+                unsigned *dp = (unsigned *)&d;
+                dp[0] = tokVal;
+                dp[1] = tokValHi;
+                tokVal = ncc_float_bits((float)d);
+                tokValHi = 0;
+                tokF32 = 1;
+            }
+        } else {
+            /* C types for an integer constant, with 32-bit long */
+            if (nl >= 2 || tokValHi) tokLong = 1;
+            else if (!tokUnsigned && tokVal > 0x7fffffffu) {
+                if (decimal) tokLong = 1;
+                else tokUnsigned = 1;
+            }
+            if (tokLong && !tokUnsigned && (tokValHi & 0x80000000u)) tokUnsigned = 1;
+        }
+        tokLen = lvPos[l2] - tokStart;
+        tok = isFloat ? T_FNUM : T_NUM;
+        return tok;
+    }
+    if (c == '\'') return lex_char_const(0);
+    if (c == '"') {
+        adv_ch();
+        srcKeep = -1;   /* the text is copied to tokStr: the window may move on */
+        tokWide = 0;
+        tokLen = 0;
+        return lex_string_rest();
+    }
+    adv_ch();
+    int n = cur_ch();
+    tok = c;
+    if (c == '+') { if (n == '+') { adv_ch(); tok = T_INC; } else if (n == '=') { adv_ch(); tok = T_ADDEQ; } }
+    else if (c == '-') { if (n == '-') { adv_ch(); tok = T_DEC; } else if (n == '=') { adv_ch(); tok = T_SUBEQ; } else if (n == '>') { adv_ch(); tok = T_ARROW; } }
+    else if (c == '*') { if (n == '=') { adv_ch(); tok = T_MULEQ; } }
+    else if (c == '/') { if (n == '=') { adv_ch(); tok = T_DIVEQ; } }
+    else if (c == '%') {
+        if (n == '=') { adv_ch(); tok = T_MODEQ; }
+        else if (n == '>') { adv_ch(); tok = '}'; }           /* digraphs */
+        else if (n == ':') {
+            adv_ch();
+            tok = '#';
+            if (cur_ch() == '%' && peek_ch(1) == ':') { adv_ch(); adv_ch(); tok = T_HASHHASH; }
+        }
+    }
+    else if (c == ':' && n == '>') { adv_ch(); tok = ']'; }
+    else if (c == '&') { if (n == '&') { adv_ch(); tok = T_ANDAND; } else if (n == '=') { adv_ch(); tok = T_ANDEQ; } }
+    else if (c == '|') { if (n == '|') { adv_ch(); tok = T_OROR; } else if (n == '=') { adv_ch(); tok = T_OREQ; } }
+    else if (c == '^') { if (n == '=') { adv_ch(); tok = T_XOREQ; } }
+    else if (c == '=') { if (n == '=') { adv_ch(); tok = T_EQ; } }
+    else if (c == '!') { if (n == '=') { adv_ch(); tok = T_NE; } }
+    else if (c == '<') {
+        if (n == '<') { adv_ch(); if (cur_ch() == '=') { adv_ch(); tok = T_SHLEQ; } else tok = T_SHL; }
+        else if (n == '=') { adv_ch(); tok = T_LE; }
+        else if (n == ':') { adv_ch(); tok = '['; }
+        else if (n == '%') { adv_ch(); tok = '{'; }
+    }
+    else if (c == '>') {
+        if (n == '>') { adv_ch(); if (cur_ch() == '=') { adv_ch(); tok = T_SHREQ; } else tok = T_SHR; }
+        else if (n == '=') { adv_ch(); tok = T_GE; }
+    }
+    else if (c == '.') { if (n == '.' && peek_ch(1) == '.') { adv_ch(); adv_ch(); tok = T_ELLIPSIS; } }
+    else if (c == '#') { if (n == '#') { adv_ch(); tok = T_HASHHASH; } }
+    else if (c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' || c == ';' ||
+             c == ',' || c == ':' || c == '?' || c == '~' || c == '\\') { }
+    else { ncc_error_at("unexpected character in source"); }
+    tokLen = lvPos[l2] - tokStart;
+    return tok;
+}
+
+/* ---- macros ---- */
+int define_macro_text(int nameId, int nParams, int param0, char *body, int len)
+{
+    int m = IDMACRO(nameId);
+    if (m < 0) {
+        m = macCount++;
+        SET_IDMACRO(nameId, m);
+        SET_MACACTIVE(m, 0);
+    }
+    SET_MACNAME(m, nameId);
+    SET_MACNPARAMS(m, nParams);
+    SET_MACPARAM0(m, param0);
+    SET_MACBODY(m, macPoolTop);
+    SET_MACBODYLEN(m, len);
+    int i;
+    vm_write(SEG_MPOOL, macPoolTop, (unsigned char *)body, len);
+    macPoolTop += len;
+    vm_w8(SEG_MPOOL, macPoolTop, 0u);
+    macPoolTop++;
+    return m;
+}
+
+void define_simple(char *name, char *value)
+{
+    define_macro_text(intern_cstr(name), -1, 0, value, ncc_strlen(value));
+}
+
+void mp_put(int c)
+{
+    vm_w8(SEG_MPOOL, macPoolTop, (unsigned)c);
+    macPoolTop++;
+}
+
+/* Copies the rest of the directive line (comments removed) to SEG_MPOOL. */
+int read_directive_body(int *outLen)
+{
+    int start = macPoolTop;
+    int l = lvTop - 1;
+    int lastSpace = 1;
+    for (;;) {
+        int c = cur_ch();
+        if (c < 0 || c == '\n') break;
+        if (c == '\\' && (peek_ch(1) == '\n' || (peek_ch(1) == '\r' && peek_ch(2) == '\n'))) {
+            adv_ch(); if (cur_ch() == '\r') adv_ch(); adv_ch();
+            c = ' ';
+            if (!lastSpace) { mp_put(' '); lastSpace = 1; }
+            continue;
+        }
+        if (c == '/' && peek_ch(1) == '/') { while (cur_ch() >= 0 && cur_ch() != '\n') adv_ch(); break; }
+        if (c == '/' && peek_ch(1) == '*') {
+            adv_ch(); adv_ch();
+            while (cur_ch() >= 0 && !(cur_ch() == '*' && peek_ch(1) == '/')) adv_ch();
+            if (cur_ch() >= 0) { adv_ch(); adv_ch(); }
+            if (!lastSpace) { mp_put(' '); lastSpace = 1; }
+            continue;
+        }
+        if (c == '"' || c == '\'') {
+            int q = c;
+            mp_put(c);
+            adv_ch();
+            while (cur_ch() >= 0 && cur_ch() != q && cur_ch() != '\n') {
+                if (cur_ch() == '\\') { mp_put('\\'); adv_ch(); }
+                mp_put(cur_ch());
+                adv_ch();
+            }
+            if (cur_ch() == q) { mp_put(q); adv_ch(); }
+            lastSpace = 0;
+            continue;
+        }
+        if (c == ' ' || c == '\t' || c == '\r') {
+            if (!lastSpace) mp_put(' ');
+            lastSpace = 1;
+            adv_ch();
+            continue;
+        }
+        mp_put(c);
+        lastSpace = 0;
+        adv_ch();
+    }
+    if (l < 0) l = 0;
+    while (macPoolTop > start && vm_r8(SEG_MPOOL, macPoolTop - 1) == ' ') macPoolTop--;
+    *outLen = macPoolTop - start;
+    return start;
+}
+
+void skip_line()
+{
+    while (cur_ch() >= 0 && cur_ch() != '\n') adv_ch();
+}
+
+void do_define()
+{
+    ppLineMode = 1;
+    lex_raw();
+    ppLineMode = 0;
+    if (tok != T_IDENT) { ncc_error_at("macro name expected"); return; }
+    int name = tokId;
+    int nParams = -1;
+    int param0 = macParamTop;
+    if (cur_ch() == '(') {
+        adv_ch();
+        nParams = 0;
+        ppLineMode = 1;
+        lex_raw();
+        if (tok != ')') {
+            for (;;) {
+                if (tok == T_ELLIPSIS) {
+                    SET_MACPARAM(macParamTop, intern_cstr("__VA_ARGS__"));
+                    macParamTop++;
+                    nParams++;
+                    lex_raw();
+                    break;
+                }
+                if (tok != T_IDENT) { ppLineMode = 0; ncc_error_at("macro parameter name expected"); return; }
+                SET_MACPARAM(macParamTop, tokId);
+                macParamTop++;
+                nParams++;
+                lex_raw();
+                if (tok != ',') break;
+                lex_raw();
+            }
+            if (tok != ')') { ppLineMode = 0; ncc_error_at("')' expected in macro parameters"); return; }
+        }
+        ppLineMode = 0;
+    }
+    while (cur_ch() == ' ' || cur_ch() == '\t') adv_ch();
+    int len = 0;
+    int body = read_directive_body(&len);
+    /* move the body text into a macro record */
+    int m = IDMACRO(name);
+    if (m < 0) {
+        m = macCount++;
+        SET_IDMACRO(name, m);
+        SET_MACACTIVE(m, 0);
+    }
+    SET_MACNAME(m, name);
+    SET_MACNPARAMS(m, nParams);
+    SET_MACPARAM0(m, param0);
+    SET_MACBODY(m, body);
+    SET_MACBODYLEN(m, len);
+    mp_put(0);
+}
+
+/* Collects a macro argument list; the '(' is the current character. Raw
+ * argument texts go to nccBuf at expTop. Returns the argument count or -1. */
+int argStart[64];
+int argLen[64];
+
+int peek_lparen()
+{
+    for (;;) {
+        int saveMode = ppLineMode;
+        ppLineMode = 0;
+        skip_space();
+        ppLineMode = saveMode;
+        int l = lvTop - 1;
+        if (!level_at_end(l)) return cur_ch() == '(';
+        if (lvStop[l] || lvTop == 1 || lvFile[l] >= 0) return 0;
+        pop_level();
+    }
+    return 0;
+}
+
+void exp_put(int c);
+
+int collect_args(int expected)
+{
+    adv_ch(); /* '(' */
+    int n = 0;
+    int depth = 0;
+    int start = expTop;
+    argStart[0] = expTop;
+    for (;;) {
+        int l = lvTop - 1;
+        if (level_at_end(l)) {
+            if (lvStop[l] || lvTop == 1) { ncc_error_at("unterminated macro call"); return -1; }
+            /* argument text continues in the enclosing level */
+            lvTop--;
+            if (lvMacro[lvTop] >= 0) SET_MACACTIVE(lvMacro[lvTop], MACACTIVE(lvMacro[lvTop]) - 1);
+            level_removed(lvTop);
+            continue;
+        }
+        int c = cur_ch();
+        if (c == '/' && peek_ch(1) == '*') {
+            adv_ch(); adv_ch();
+            while (cur_ch() >= 0 && !(cur_ch() == '*' && peek_ch(1) == '/')) adv_ch();
+            if (cur_ch() >= 0) { adv_ch(); adv_ch(); }
+            c = ' ';
+        } else if (c == '/' && peek_ch(1) == '/') {
+            while (cur_ch() >= 0 && cur_ch() != '\n') adv_ch();
+            continue;
+        } else if (c == '"' || c == '\'') {
+            int q = c;
+            exp_put(c);
+            adv_ch();
+            while (cur_ch() >= 0 && cur_ch() != q) {
+                if (cur_ch() == '\\') { exp_put('\\'); adv_ch(); }
+                if (cur_ch() < 0) break;
+                exp_put(cur_ch());
+                adv_ch();
+            }
+            if (cur_ch() == q) { exp_put(q); adv_ch(); }
+            if (lexDead) return -1;
+            continue;
+        } else {
+            adv_ch();
+        }
+        if (c == '(') depth++;
+        else if (c == ')') {
+            if (depth == 0) {
+                argLen[n] = expTop - argStart[n];
+                n++;
+                break;
+            }
+            depth--;
+        } else if (c == ',' && depth == 0) {
+            argLen[n] = expTop - argStart[n];
+            n++;
+            if (n >= 63) { ncc_error_at("too many macro arguments"); return -1; }
+            argStart[n] = expTop;
+            continue;
+        }
+        if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+        if (expTop >= NCC_BUF_SIZE - 4) { ncc_error_at("macro expansion buffer full"); return -1; }
+        nccBuf[expTop++] = (char)c;
+    }
+    /* trim spaces */
+    int i;
+    for (i = 0; i < n; i++) {
+        while (argLen[i] > 0 && nccBuf[argStart[i]] == ' ') { argStart[i]++; argLen[i]--; }
+        while (argLen[i] > 0 && nccBuf[argStart[i] + argLen[i] - 1] == ' ') argLen[i]--;
+    }
+    if (n == 1 && argLen[0] == 0 && expected == 0) n = 0;
+    if (start < 0) return -1;
+    return n;
+}
+
+void exp_put(int c)
+{
+    if (expTop >= NCC_BUF_SIZE - 2) { ncc_error_at("macro expansion buffer full"); return; }
+    nccBuf[expTop++] = (char)c;
+}
+
+int macro_param_index(int m, char *s, int len)
+{
+    int i;
+    for (i = 0; i < MACNPARAMS(m); i++) {
+        int id = MACPARAM(MACPARAM0(m) + i);
+        if (id_matches(id, s, len)) return i;
+    }
+    return -1;
+}
+
+/* Pre-expansion of the common case: an argument that is just the name of an
+ * object-like macro (followed through chains of such names) is replaced by
+ * the macro body, so XSTR(N) and CAT(PREFIX, x) see the value. Full
+ * argument pre-expansion is not done. Returns 1 if it substituted. */
+int put_object_macro_arg(int start, int alen)
+{
+    if (alen <= 0 || !is_ident_start((unsigned char)nccBuf[start])) return 0;
+    int k;
+    for (k = 0; k < alen; k++) if (!is_ident_char((unsigned char)nccBuf[start + k])) return 0;
+    int id = intern(nccBuf + start, alen);
+    int m = -1;
+    int depth = 0;
+    while (id >= KW_COUNT && IDMACRO(id) >= 0 && MACNPARAMS(IDMACRO(id)) < 0 && MACACTIVE(IDMACRO(id)) == 0 && depth < 16) {
+        m = IDMACRO(id);
+        int bl = MACBODYLEN(m);
+        /* scratch copy past the expansion output */
+        if (expTop + bl + 1 >= NCC_BUF_SIZE) { ncc_error_at("macro expansion buffer full"); return 0; }
+        char *body = nccBuf + expTop;
+        vm_read(SEG_MPOOL, MACBODY(m), (unsigned char *)body, bl);
+        while (bl > 0 && body[bl - 1] == ' ') bl--;
+        while (bl > 0 && body[0] == ' ') { body++; bl--; }
+        int simple = bl > 0 && is_ident_start((unsigned char)body[0]);
+        for (k = 0; simple && k < bl; k++) if (!is_ident_char((unsigned char)body[k])) simple = 0;
+        if (!simple) break;
+        id = intern(body, bl);
+        m = -1;
+        depth++;
+    }
+    if (m < 0 && depth == 0) return 0;
+    if (m >= 0) {
+        int bl2 = MACBODYLEN(m);
+        int boff = MACBODY(m);
+        for (k = 0; k < bl2; k++) exp_put((int)vm_r8(SEG_MPOOL, boff + k));
+    } else {
+        int nl = IDLEN(id);
+        int noff = IDNAME(id);
+        for (k = 0; k < nl; k++) exp_put((int)vm_r8(SEG_NAME, noff + k));
+    }
+    return 1;
+}
+
+/* Expands macro m at the current position. Returns 1 if a level was pushed. */
+int expand_macro(int m)
+{
+    int nargs = 0;
+    int pastePrev = 0;
+    int pasteSeen = 0;
+    if (MACNPARAMS(m) >= 0 && !peek_lparen()) return 0;
+    int base = expTop;
+    if (MACNPARAMS(m) >= 0) {
+        nargs = collect_args(MACNPARAMS(m));
+        if (nargs < 0) return 0;
+        if (nargs != MACNPARAMS(m) && !(MACNPARAMS(m) > 0 && MACPARAM(MACPARAM0(m) + MACNPARAMS(m) - 1) == intern_cstr("__VA_ARGS__"))) {
+            ncc_error_name("wrong number of arguments for macro", MACNAME(m));
+            return 0;
+        }
+    }
+    /* a copy of the body in the expansion buffer, then the expansion after it
+     * (popping the level frees both, from base) */
+    int len = MACBODYLEN(m);
+    if (expTop + len + 4 >= NCC_BUF_SIZE) { ncc_error_at("macro expansion buffer full"); return 0; }
+    char *b = nccBuf + expTop;
+    vm_read(SEG_MPOOL, MACBODY(m), (unsigned char *)b, len);
+    expTop += len;
+    int bodyStart = expTop;
+    int i = 0;
+    if (MACNPARAMS(m) < 0) {
+        for (i = 0; i < len; i++) exp_put(b[i]);
+    } else {
+        while (i < len) {
+            int c = (unsigned char)b[i];
+            if (c != ' ' && c != '#' && pasteSeen) { pastePrev = 0; pasteSeen = 0; }
+            if (pastePrev) pasteSeen = 1;
+            if (c == '"' || c == '\'') {
+                int q = c;
+                exp_put(c); i++;
+                while (i < len && b[i] != q) { if (b[i] == '\\') { exp_put(b[i]); i++; } exp_put(b[i]); i++; }
+                if (i < len) { exp_put(b[i]); i++; }
+                continue;
+            }
+            if (c == '#' && i + 1 < len && b[i + 1] == '#') {
+                while (expTop > bodyStart && nccBuf[expTop - 1] == ' ') expTop--;
+                i += 2;
+                while (i < len && b[i] == ' ') i++;
+                pastePrev = 1;
+                continue;
+            }
+            if (c == '#') {
+                int j = i + 1;
+                while (j < len && b[j] == ' ') j++;
+                int k = j;
+                while (k < len && is_ident_char(b[k])) k++;
+                int p = macro_param_index(m, b + j, k - j);
+                if (p >= 0) {
+                    exp_put('"');
+                    int a;
+                    for (a = 0; a < argLen[p]; a++) {
+                        int ch = nccBuf[argStart[p] + a];
+                        if (ch == '"' || ch == '\\') exp_put('\\');
+                        exp_put(ch);
+                    }
+                    exp_put('"');
+                    i = k;
+                    continue;
+                }
+            }
+            if (is_ident_start(c)) {
+                int k = i;
+                while (k < len && is_ident_char(b[k])) k++;
+                int p = macro_param_index(m, b + i, k - i);
+                if (p >= 0) {
+                    int a;
+                    int j2 = k;
+                    while (j2 < len && b[j2] == ' ') j2++;
+                    int pasteNext = j2 + 1 < len && b[j2] == '#' && b[j2 + 1] == '#';
+                    if (p < nargs && !pastePrev && !pasteNext && put_object_macro_arg(argStart[p], argLen[p])) {
+                        /* argument was an object-like macro name: its body was substituted */
+                    } else if (p < nargs) {
+                        int va = MACPARAM(MACPARAM0(m) + p) == intern_cstr("__VA_ARGS__");
+                        for (a = 0; a < argLen[p]; a++) exp_put(nccBuf[argStart[p] + a]);
+                        if (va) {
+                            int q2;
+                            for (q2 = p + 1; q2 < nargs; q2++) {
+                                exp_put(',');
+                                for (a = 0; a < argLen[q2]; a++) exp_put(nccBuf[argStart[q2] + a]);
+                            }
+                        }
+                    }
+                } else {
+                    while (i < k) { exp_put(b[i]); i++; }
+                }
+                i = k;
+                continue;
+            }
+            if (c >= '0' && c <= '9') {
+                while (i < len && (is_ident_char(b[i]) || b[i] == '.')) { exp_put(b[i]); i++; }
+                continue;
+            }
+            exp_put(c);
+            i++;
+        }
+    }
+    exp_put(' ');
+    if (lexDead) return 0;
+    push_level(bodyStart, expTop, -1, m, base);
+    SET_MACACTIVE(m, MACACTIVE(m) + 1);
+    return 1;
+}
+
+/* ---- #if expressions ---- */
+int ppTok;
+int pp_next_tok();
+int pp_expr(int minPrec);
+
+int pp_primary()
+{
+    int v = 0;
+    if (tok == '(') {
+        pp_next_tok();
+        v = pp_expr(0);
+        if (tok == ')') pp_next_tok();
+        return v;
+    }
+    if (tok == '!') { pp_next_tok(); return !pp_primary(); }
+    if (tok == '-') { pp_next_tok(); return -pp_primary(); }
+    if (tok == '~') { pp_next_tok(); return ~pp_primary(); }
+    if (tok == '+') { pp_next_tok(); return pp_primary(); }
+    if (tok == T_NUM) { v = (int)tokVal; pp_next_tok(); return v; }
+    if (tok == T_IDENT) {
+        if (id_is(tokId, "defined")) {
+            int paren = 0;
+            ppNoExpand = 1;
+            pp_next_tok();
+            if (tok == '(') { paren = 1; ppNoExpand = 1; pp_next_tok(); }
+            ppNoExpand = 0;
+            if (tok == T_IDENT) v = IDMACRO(tokId) >= 0;
+            pp_next_tok();
+            if (paren && tok == ')') pp_next_tok();
+            return v;
+        }
+        pp_next_tok();
+        return 0;
+    }
+    ncc_error_at("bad #if expression");
+    return 0;
+}
+
+int pp_prec(int t)
+{
+    if (t == '*' || t == '/' || t == '%') return 10;
+    if (t == '+' || t == '-') return 9;
+    if (t == T_SHL || t == T_SHR) return 8;
+    if (t == '<' || t == '>' || t == T_LE || t == T_GE) return 7;
+    if (t == T_EQ || t == T_NE) return 6;
+    if (t == '&') return 5;
+    if (t == '^') return 4;
+    if (t == '|') return 3;
+    if (t == T_ANDAND) return 2;
+    if (t == T_OROR) return 1;
+    return -1;
+}
+
+int pp_expr(int minPrec)
+{
+    int lhs = pp_primary();
+    for (;;) {
+        if (tok == '?' && minPrec == 0) {
+            pp_next_tok();
+            int a = pp_expr(0);
+            if (tok == ':') pp_next_tok();
+            int b2 = pp_expr(0);
+            lhs = lhs ? a : b2;
+            continue;
+        }
+        int p = pp_prec(tok);
+        if (p < 0 || p < minPrec) return lhs;
+        int op = tok;
+        pp_next_tok();
+        int rhs = pp_expr(p + 1);
+        if (op == '*') lhs = lhs * rhs;
+        else if (op == '/') lhs = rhs ? lhs / rhs : 0;
+        else if (op == '%') lhs = rhs ? lhs % rhs : 0;
+        else if (op == '+') lhs = lhs + rhs;
+        else if (op == '-') lhs = lhs - rhs;
+        else if (op == T_SHL) lhs = lhs << rhs;
+        else if (op == T_SHR) lhs = lhs >> rhs;
+        else if (op == '<') lhs = lhs < rhs;
+        else if (op == '>') lhs = lhs > rhs;
+        else if (op == T_LE) lhs = lhs <= rhs;
+        else if (op == T_GE) lhs = lhs >= rhs;
+        else if (op == T_EQ) lhs = lhs == rhs;
+        else if (op == T_NE) lhs = lhs != rhs;
+        else if (op == '&') lhs = lhs & rhs;
+        else if (op == '^') lhs = lhs ^ rhs;
+        else if (op == '|') lhs = lhs | rhs;
+        else if (op == T_ANDAND) lhs = lhs && rhs;
+        else if (op == T_OROR) lhs = lhs || rhs;
+    }
+    return lhs;
+}
+
+/* Reads the next token of a #if line, expanding macros. */
+int pp_next_tok()
+{
+    for (;;) {
+        lex_raw();
+        if (tok == T_IDENT && !ppNoExpand) {
+            int m = IDMACRO(tokId);
+            if (m >= 0 && !id_is(tokId, "defined") && (MACACTIVE(m) == 0 || MACNPARAMS(m) >= 0) && ppExpandDepth < 200) {
+                ppExpandDepth++;
+                if (expand_macro(m)) continue;
+            }
+        }
+        return tok;
+    }
+    return tok;
+}
+
+int eval_if_line()
+{
+    ppLineMode = 1;
+    ppExpandDepth = 0;
+    int l = lvTop - 1;
+    pp_next_tok();
+    int v = pp_expr(0);
+    /* drop macro levels left over from the line */
+    while (lvTop - 1 > l) pop_level();
+    skip_line();
+    ppLineMode = 0;
+    return v != 0;
+}
+
+/* Skips lines until a matching #elif/#else/#endif. Returns 1 for #elif,
+ * 2 for #else, 3 for #endif, 0 at end of file. */
+int skip_conditional()
+{
+    int depth = 0;
+    for (;;) {
+        /* at line start */
+        while (cur_ch() == ' ' || cur_ch() == '\t' || cur_ch() == '\r') adv_ch();
+        if (cur_ch() < 0) return 0;
+        if (cur_ch() == '#') {
+            adv_ch();
+            while (cur_ch() == ' ' || cur_ch() == '\t') adv_ch();
+            srcKeep = lvPos[lvTop - 1];
+            while (is_ident_char(cur_ch())) adv_ch();
+            int n = lvPos[lvTop - 1] - srcKeep;
+            char w[8];
+            int k2;
+            for (k2 = 0; k2 < 8; k2++) w[k2] = k2 < n ? nccBuf[srcKeep + k2] : 0;
+            srcKeep = -1;
+            if ((n == 2 && w[0] == 'i' && w[1] == 'f') || (n == 5 && w[0] == 'i' && w[2] == 'd') || (n == 6 && w[0] == 'i' && w[2] == 'n')) {
+                depth++;
+            } else if (n == 5 && w[0] == 'e' && w[1] == 'n') {
+                if (depth == 0) { skip_line(); return 3; }
+                depth--;
+            } else if (depth == 0 && n == 4 && w[0] == 'e' && w[2] == 's') {
+                skip_line(); return 2;
+            } else if (depth == 0 && n == 4 && w[0] == 'e' && w[2] == 'i') {
+                return 1;
+            }
+        }
+        /* skip the rest of the line, respecting comments that span lines */
+        while (cur_ch() >= 0 && cur_ch() != '\n') {
+            if (cur_ch() == '/' && peek_ch(1) == '*') {
+                adv_ch(); adv_ch();
+                while (cur_ch() >= 0 && !(cur_ch() == '*' && peek_ch(1) == '/')) adv_ch();
+                if (cur_ch() >= 0) { adv_ch(); adv_ch(); }
+                continue;
+            }
+            if (cur_ch() == '/' && peek_ch(1) == '/') { skip_line(); break; }
+            adv_ch();
+        }
+        if (cur_ch() == '\n') adv_ch();
+    }
+    return 0;
+}
+
+/* Handles an #if family result: skip as needed. */
+void enter_conditional(int cond)
+{
+    if (ifDepth >= NCC_MAX_IFDEPTH) { ncc_error_at("#if nesting too deep"); return; }
+    ifTaken[ifDepth++] = cond;
+    while (!cond) {
+        int r = skip_conditional();
+        if (r == 0) { ncc_error_at("missing #endif"); return; }
+        if (r == 3) { ifDepth--; return; }
+        if (r == 2) { ifTaken[ifDepth - 1] = 1; return; }
+        /* #elif */
+        cond = eval_if_line();
+        if (cond) ifTaken[ifDepth - 1] = 1;
+    }
+}
+
+int path_is_dir_sep(int c)
+{
+    return c == '/' || c == '\\';
+}
+
+/* Resolves "." and ".." in a path, in place: the SD card library refuses
+ * them. A ".." with nothing before it stays (relative paths on the PC). */
+void path_collapse(char *p)
+{
+    int i = 0;
+    int o = 0;
+    while (p[i]) {
+        /* at the start of a component */
+        if (p[i] == '.' && path_is_dir_sep(p[i + 1])) { i += 2; continue; }
+        if (p[i] == '.' && p[i + 1] == '.' && path_is_dir_sep(p[i + 2]) && o > 1) {
+            int b = o - 1;
+            while (b > 0 && !path_is_dir_sep(p[b - 1])) b--;
+            if (!(o - b == 3 && p[b] == '.' && p[b + 1] == '.')) { o = b; i += 3; continue; }
+        }
+        while (p[i] && !path_is_dir_sep(p[i])) p[o++] = p[i++];
+        if (p[i]) p[o++] = p[i++];
+    }
+    p[o] = 0;
+}
+
+void do_include()
+{
+    while (cur_ch() == ' ' || cur_ch() == '\t') adv_ch();
+    int q = cur_ch();
+    char name[NCC_PATH_MAX];
+    int n = 0;
+    if (is_ident_start(q)) {
+        /* #include MACRO: the macro's text is "file" or <file> */
+        ppLineMode = 1; lex_raw(); ppLineMode = 0;
+        int m = IDMACRO(tokId);
+        skip_line();
+        if (m < 0 || MACNPARAMS(m) >= 0) { ncc_error_at("#include expects \"file\" or <file>"); return; }
+        int bl = MACBODYLEN(m);
+        int bo = MACBODY(m);
+        int i0 = 0;
+        while (i0 < bl && vm_r8(SEG_MPOOL, bo + i0) == ' ') i0++;
+        q = i0 < bl ? (int)vm_r8(SEG_MPOOL, bo + i0) : 0;
+        if (q != '"' && q != '<') { ncc_error_at("#include expects \"file\" or <file>"); return; }
+        int close2 = q == '"' ? '"' : '>';
+        i0++;
+        while (i0 < bl && (int)vm_r8(SEG_MPOOL, bo + i0) != close2) {
+            if (n < NCC_PATH_MAX - 1) name[n++] = (char)vm_r8(SEG_MPOOL, bo + i0);
+            i0++;
+        }
+        name[n] = 0;
+    } else {
+        if (q != '"' && q != '<') { ncc_error_at("#include expects \"file\" or <file>"); return; }
+        int close = q == '"' ? '"' : '>';
+        adv_ch();
+        while (cur_ch() >= 0 && cur_ch() != close && cur_ch() != '\n') {
+            if (n < NCC_PATH_MAX - 1) name[n++] = (char)cur_ch();
+            adv_ch();
+        }
+        name[n] = 0;
+        skip_line();
+    }
+    char path[NCC_PATH_MAX];
+    int f = lvFile[lvFileTop];
+    unsigned storage = (unsigned)FILESTORAGE(f);
+    int found = 0;
+    unsigned sz = 0;
+    if (q == '"' && name[0] != '/') {
+        /* relative to the including file */
+        char *cur = file_str(f);
+        int dl = ncc_strlen(cur);
+        while (dl > 0 && !path_is_dir_sep(cur[dl - 1])) dl--;
+        int k = 0;
+        int i;
+        for (i = 0; i < dl && k < NCC_PATH_MAX - 1; i++) path[k++] = cur[i];
+        for (i = 0; name[i] && k < NCC_PATH_MAX - 1; i++) path[k++] = name[i];
+        path[k] = 0;
+        path_collapse(path);
+        if (narm_file_size(path, storage, &sz) >= 0) found = 1;
+    }
+    if (!found && name[0] == '/') {
+        ncc_strcpy(path, name, NCC_PATH_MAX);
+        if (narm_file_size(path, storage, &sz) >= 0) found = 1;
+    }
+    int d;
+    for (d = 0; !found && d < nccIncCount; d++) {
+        int k = 0;
+        int i;
+        for (i = 0; nccIncDir[d][i] && k < NCC_PATH_MAX - 1; i++) path[k++] = nccIncDir[d][i];
+        if (k > 0 && !path_is_dir_sep(path[k - 1]) && k < NCC_PATH_MAX - 1) path[k++] = '/';
+        for (i = 0; name[i] && k < NCC_PATH_MAX - 1; i++) path[k++] = name[i];
+        path[k] = 0;
+        path_collapse(path);
+        storage = nccIncStorage[d];
+        if (narm_file_size(path, storage, &sz) >= 0) found = 1;
+    }
+    if (!found) {
+        /* the standard headers are built in (ncc_hdr.tch) */
+        int h = hdr_find(name);
+        if (h >= 0) {
+            char hp[NCC_PATH_MAX];
+            ncc_strcpy(hp, "<", NCC_PATH_MAX);
+            int k2 = 1;
+            int i3;
+            for (i3 = 0; name[i3] && k2 < NCC_PATH_MAX - 2; i3++) hp[k2++] = name[i3];
+            hp[k2++] = '>';
+            hp[k2] = 0;
+            for (i3 = 0; i3 < fileCount; i3++)
+                if (FILEONCE(i3) && FILESTORAGE(i3) == NCC_HDR_STORAGE + h) return;
+            int f2 = register_file(hp, (unsigned)(NCC_HDR_STORAGE + h), (unsigned)ncc_strlen(hdr_text(h)));
+            SET_FILEONCE(f2, 1);
+            push_level(0, 0, f2, -1, -1);
+            lexBol = 1;
+            return;
+        }
+        char msg[NCC_PATH_MAX + 32];
+        ncc_strcpy(msg, "cannot open include file ", 40);
+        int k = ncc_strlen(msg);
+        int i;
+        for (i = 0; name[i] && k < NCC_PATH_MAX + 30; i++) msg[k++] = name[i];
+        msg[k] = 0;
+        ncc_error_at(msg);
+        return;
+    }
+    int i2;
+    for (i2 = 0; i2 < fileCount; i2++)
+        if (FILEONCE(i2) && (unsigned)FILESTORAGE(i2) == storage && ncc_streq(file_str(i2), path)) return;
+    if (push_file(path, storage) < 0 && !lexDead) ncc_error_at("cannot read include file");
+}
+
+/* Processes a directive; the '#' has been read. */
+void do_directive()
+{
+    ppLineMode = 1;
+    lex_raw();
+    ppLineMode = 0;
+    if (tok == T_NEWLINE) return;
+    if (tok != T_IDENT) { ncc_error_at("bad preprocessor directive"); return; }
+    char *d = id_str(tokId);
+    if (ncc_streq(d, "define")) { do_define(); return; }
+    if (ncc_streq(d, "include")) { do_include(); return; }
+    if (ncc_streq(d, "undef")) {
+        ppLineMode = 1; lex_raw(); ppLineMode = 0;
+        if (tok == T_IDENT) SET_IDMACRO(tokId, -1);
+        skip_line();
+        return;
+    }
+    if (ncc_streq(d, "ifdef") || ncc_streq(d, "ifndef")) {
+        int neg = d[2] == 'n';
+        ppLineMode = 1; lex_raw(); ppLineMode = 0;
+        int defined = tok == T_IDENT && IDMACRO(tokId) >= 0;
+        skip_line();
+        enter_conditional(neg ? !defined : defined);
+        return;
+    }
+    if (ncc_streq(d, "if")) { enter_conditional(eval_if_line()); return; }
+    if (ncc_streq(d, "elif") || ncc_streq(d, "else")) {
+        if (ifDepth == 0) { ncc_error_at("#else or #elif without #if"); return; }
+        skip_line();
+        /* the active branch ended: skip to #endif */
+        for (;;) {
+            int r = skip_conditional();
+            if (r == 0) { ncc_error_at("missing #endif"); return; }
+            if (r == 3) break;
+            if (r == 1) skip_line();
+        }
+        ifDepth--;
+        return;
+    }
+    if (ncc_streq(d, "endif")) {
+        if (ifDepth == 0) { ncc_error_at("#endif without #if"); return; }
+        ifDepth--;
+        skip_line();
+        return;
+    }
+    if (ncc_streq(d, "error")) {
+        int len = 0;
+        int s = read_directive_body(&len);
+        char msg[200];
+        int k = 0;
+        ncc_strcpy(msg, "#error ", 10);
+        k = 7;
+        int i;
+        for (i = 0; i < len && k < 198; i++) msg[k++] = (char)vm_r8(SEG_MPOOL, s + i);
+        msg[k] = 0;
+        macPoolTop = s;
+        ncc_error_at(msg);
+        return;
+    }
+    if (ncc_streq(d, "pragma")) {
+        ppLineMode = 1; lex_raw(); ppLineMode = 0;
+        if (tok == T_IDENT && id_is(tokId, "once")) SET_FILEONCE(lvFile[lvFileTop], 1);
+        skip_line();
+        return;
+    }
+    if (ncc_streq(d, "line")) {
+        /* #line number ["file"]: numbers the next line, renames the file in messages */
+        ppLineMode = 1; lex_raw();
+        if (tok != T_NUM) { ppLineMode = 0; ncc_error_at("#line expects a line number"); return; }
+        int ln = (int)tokVal;
+        lex_raw();
+        ppLineMode = 0;
+        if (tok == T_STR) {
+            char fn[NCC_PATH_MAX];
+            int i4;
+            for (i4 = 0; i4 < tokStrLen && i4 < NCC_PATH_MAX - 1; i4++) fn[i4] = tokStr[i4];
+            fn[i4] = 0;
+            lvShow[lvFileTop] = register_file(fn, (unsigned)FILESTORAGE(lvFile[lvFileTop]), 0u);
+        }
+        skip_line();
+        lvLine[lvFileTop] = ln - 1;
+        return;
+    }
+    if (ncc_streq(d, "warning")) { skip_line(); return; }
+    ncc_error_at("unknown preprocessor directive");
+}
+
+/* ---- the token stream the parser uses, with one token of lookahead ---- */
+int laValid;
+int laTok;
+unsigned laVal;
+unsigned laValHi;
+int laUnsigned;
+int laLong;
+int laF32;
+int laId;
+int laWide;
+int laLine;
+int laFile;
+char laStr[NCC_STR_MAX];
+int laStrLen;
+
+int idLINE;
+int idFILE;
+int idPragma;
+
+int pp_token()
+{
+    for (;;) {
+        lex_raw();
+        if (tok == '#' && tokBol) { do_directive(); lexBol = 1; continue; }
+        if (tok == T_NEWLINE || tok == T_ENDARG) continue;
+        if (tok == T_IDENT && tokId >= KW_COUNT) {
+            if (tokId == idLINE) { tok = T_NUM; tokVal = (unsigned)tokLine; tokValHi = 0; tokUnsigned = 0; tokLong = 0; return tok; }
+            if (tokId == idPragma) {
+                /* _Pragma("...") works as #pragma ...; only "once" means something */
+                lex_raw();
+                if (tok == '(') lex_raw();
+                int once = tok == T_STR && tokStrLen == 4 && tokStr[0] == 'o' && tokStr[1] == 'n' && tokStr[2] == 'c' && tokStr[3] == 'e';
+                if (tok == T_STR) lex_raw();
+                if (tok != ')') { ncc_error_at("_Pragma expects (\"text\")"); return tok; }
+                if (once) SET_FILEONCE(lvFile[lvFileTop], 1);
+                continue;
+            }
+            if (tokId == idFILE) {
+                char *fn = file_str(tokFile);
+                tokStrLen = 0;
+                while (fn[tokStrLen] && tokStrLen < NCC_STR_MAX - 1) { tokStr[tokStrLen] = fn[tokStrLen]; tokStrLen++; }
+                tokStr[tokStrLen] = 0;
+                tokWide = 0;
+                tok = T_STR;
+                return tok;
+            }
+            int m = IDMACRO(tokId);
+            if (m >= 0 && (MACACTIVE(m) == 0 || (MACNPARAMS(m) >= 0 && MACACTIVE(m) < 32))) {
+                int saveId = tokId;
+                int saveLine = tokLine;
+                int saveFile = tokFile;
+                if (expand_macro(m)) continue;
+                tok = T_IDENT;
+                tokId = saveId;
+                tokLine = saveLine;
+                tokFile = saveFile;
+            }
+        }
+        return tok;
+    }
+    return tok;
+}
+
+/* ---- token tape ----
+ * Record: u16 kind; u8 flags (1 new line, 2 new file); [u32 line]; [u32 file];
+ * then T_IDENT: u32 id; T_NUM/T_FNUM: u32 val, u32 hi, u8 (unsigned | long << 1 | f32 << 2);
+ * T_STR: u16 length, u8 wide, the bytes. */
+/* the tape is byte-packed: every field goes a byte at a time */
+void tape_w8(unsigned v)
+{
+    vm_w8(SEG_TAPE, tapeLen, v);
+    tapeLen++;
+}
+
+void tape_w16(unsigned v)
+{
+    tape_w8(v);
+    tape_w8(v >> 8);
+}
+
+void tape_w32(unsigned v)
+{
+    tape_w16(v);
+    tape_w16(v >> 16);
+}
+
+unsigned tape_r8()
+{
+    unsigned v = vm_r8(SEG_TAPE, tapePos);
+    tapePos++;
+    return v;
+}
+
+unsigned tape_r16()
+{
+    unsigned v = tape_r8();
+    return v | (tape_r8() << 8);
+}
+
+unsigned tape_r32()
+{
+    unsigned v = tape_r16();
+    return v | (tape_r16() << 16);
+}
+
+void tape_put()
+{
+    int flags = 0;
+    if (tokLine != tapeLine) flags = flags | 1;
+    if (tokFile != tapeFile) flags = flags | 2;
+    tape_w16((unsigned)tok);
+    tape_w8((unsigned)flags);
+    if (flags & 1) { tape_w32((unsigned)tokLine); tapeLine = tokLine; }
+    if (flags & 2) { tape_w32((unsigned)tokFile); tapeFile = tokFile; }
+    if (tok == T_IDENT) tape_w32((unsigned)tokId);
+    else if (tok == T_NUM || tok == T_FNUM) {
+        tape_w32(tokVal);
+        tape_w32(tokValHi);
+        tape_w8((unsigned)((tokUnsigned ? 1 : 0) | (tokLong ? 2 : 0) | (tokF32 ? 4 : 0)));
+    } else if (tok == T_STR) {
+        tape_w16((unsigned)tokStrLen);
+        tape_w8((unsigned)tokWide);
+        vm_write(SEG_TAPE, tapeLen, (unsigned char *)tokStr, tokStrLen);
+        tapeLen += tokStrLen;
+    }
+}
+
+void tape_get()
+{
+    tok = (int)tape_r16();
+    int flags = (int)tape_r8();
+    if (flags & 1) tapeLine = (int)tape_r32();
+    if (flags & 2) tapeFile = (int)tape_r32();
+    tokLine = tapeLine;
+    tokFile = tapeFile;
+    if (tok == T_IDENT) tokId = (int)tape_r32();
+    else if (tok == T_NUM || tok == T_FNUM) {
+        tokVal = tape_r32();
+        tokValHi = tape_r32();
+        int f = (int)tape_r8();
+        tokUnsigned = f & 1;
+        tokLong = (f >> 1) & 1;
+        tokF32 = (f >> 2) & 1;
+    } else if (tok == T_STR) {
+        tokStrLen = (int)tape_r16();
+        tokWide = (int)tape_r8();
+        vm_read(SEG_TAPE, tapePos, (unsigned char *)tokStr, tokStrLen);
+        tokStr[tokStrLen] = 0;
+        tapePos += tokStrLen;
+    }
+}
+
+/* The next token from the tape, or from the source once the tape is used up. */
+void get_tok()
+{
+    if (lexDead) tapeMode = 0;
+    if (tapeMode == 2) {
+        if (tapePos < tapeLen) { tape_get(); return; }
+        tapeMode = 0;
+    }
+    pp_token();
+}
+
+void next()
+{
+    if (laValid) {
+        laValid = 0;
+        tok = laTok; tokVal = laVal; tokValHi = laValHi; tokUnsigned = laUnsigned; tokId = laId;
+        tokLong = laLong; tokF32 = laF32;
+        tokLine = laLine; tokFile = laFile;
+        if (tok == T_STR) {
+            int i;
+            for (i = 0; i < laStrLen; i++) tokStr[i] = laStr[i];
+            tokStrLen = laStrLen;
+            tokWide = laWide;
+            tokStr[tokStrLen] = 0;
+        }
+        if (tapeMode == 1) tape_put();
+        return;
+    }
+    get_tok();
+    if (tapeMode == 1) tape_put();
+}
+
+/* Returns the kind of the token after the current one. */
+int peek_tok()
+{
+    if (laValid) return laTok;
+    int sTok = tok;
+    unsigned sVal = tokVal;
+    unsigned sValHi = tokValHi;
+    int sUns = tokUnsigned;
+    int sLong = tokLong;
+    int sF32 = tokF32;
+    int sId = tokId;
+    int sLine = tokLine;
+    int sFile = tokFile;
+    char saveStr[NCC_STR_MAX];
+    int sLen = tokStrLen;
+    int sWide = tokWide;
+    int i;
+    if (sTok == T_STR) for (i = 0; i < sLen; i++) saveStr[i] = tokStr[i];
+    get_tok();
+    laTok = tok; laVal = tokVal; laUnsigned = tokUnsigned; laId = tokId; laLine = tokLine; laFile = tokFile;
+    laValHi = tokValHi; laLong = tokLong; laF32 = tokF32;
+    if (tok == T_STR) { for (i = 0; i < tokStrLen; i++) laStr[i] = tokStr[i]; laStrLen = tokStrLen; laWide = tokWide; }
+    laValid = 1;
+    tok = sTok; tokVal = sVal; tokUnsigned = sUns; tokId = sId; tokLine = sLine; tokFile = sFile;
+    tokValHi = sValHi; tokLong = sLong; tokF32 = sF32;
+    if (sTok == T_STR) { for (i = 0; i < sLen; i++) tokStr[i] = saveStr[i]; tokStrLen = sLen; tokStr[sLen] = 0; tokWide = sWide; }
+    return laTok;
+}
+
+int peek_id()
+{
+    peek_tok();
+    return laId;
+}
+
+void lex_init()
+{
+    int i;
+    for (i = 0; i < NCC_HASH_SIZE; i++) idHash[i] = -1;
+    idCount = 0;
+    namePoolTop = 0;
+    macCount = 0;
+    macParamTop = 0;
+    macPoolTop = 0;
+    expTop = NCC_SRC_WIN + 1;
+    srcKeep = -1;
+    lexInStr = 0;
+    fileCount = 0;
+    lvTop = 0;
+    lvFileTop = -1;
+    ifDepth = 0;
+    laValid = 0;
+    lexDead = 0;
+    lexBol = 1;
+    ppLineMode = 0;
+    ppNoExpand = 0;
+    intern_cstr("");          /* id 0 is unused */
+    intern_cstr("void");
+    intern_cstr("char");
+    intern_cstr("short");
+    intern_cstr("int");
+    intern_cstr("long");
+    intern_cstr("unsigned");
+    intern_cstr("signed");
+    intern_cstr("float");
+    intern_cstr("double");
+    intern_cstr("struct");
+    intern_cstr("union");
+    intern_cstr("enum");
+    intern_cstr("typedef");
+    intern_cstr("static");
+    intern_cstr("extern");
+    intern_cstr("const");
+    intern_cstr("volatile");
+    intern_cstr("inline");
+    intern_cstr("register");
+    intern_cstr("auto");
+    intern_cstr("if");
+    intern_cstr("else");
+    intern_cstr("while");
+    intern_cstr("do");
+    intern_cstr("for");
+    intern_cstr("switch");
+    intern_cstr("case");
+    intern_cstr("default");
+    intern_cstr("break");
+    intern_cstr("continue");
+    intern_cstr("return");
+    intern_cstr("goto");
+    intern_cstr("sizeof");
+    intern_cstr("_Bool");
+    intern_cstr("bool");
+    intern_cstr("__prefer_sram");
+    intern_cstr("__inline");
+    intern_cstr("restrict");
+    idLINE = intern_cstr("__LINE__");
+    idFILE = intern_cstr("__FILE__");
+    idPragma = intern_cstr("_Pragma");
+    define_simple("__STDC__", "1");
+    define_simple("__STDC_VERSION__", "199901L");
+    define_simple("__STDC_HOSTED__", "0");
+    define_simple("__DATE__", "\"Jan  1 1970\"");    /* the board has no clock to date a build */
+    define_simple("__TIME__", "\"00:00:00\"");
+    define_simple("__NARM__", "1");
+    define_simple("__NCC__", "1");
+    define_simple("__NARM_API_MAJOR__", "1");
+    define_simple("__NARM_API_MINOR__", "20");
+    define_simple("NULL", "((void*)0)");
+    define_simple("true", "1");
+    define_simple("false", "0");
+}

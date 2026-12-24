@@ -1,0 +1,13 @@
+__pycache__/
+# Old copies kept on the PC
+backup-*/
+*.bak-*
+*.exe.fixed
+# Written by the tests and the fuzzer
+fuzz_failures/
+numeric_fixture.cpp
+numeric_fixture.dll
+native_wide.tc
+wide_all.tc
+wide_edges.tc
+*.narm

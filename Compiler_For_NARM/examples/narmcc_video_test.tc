@@ -1,0 +1,24 @@
+#include "narm.tch"
+
+int main(void) {
+    int status = 0;
+    status = narm_clear(1);
+    if (status < 0) return status;
+
+    narm_fill_rect(24, 24, 295, 215, 4);
+    narm_fill_rect(344, 24, 615, 215, 9);
+    narm_fill_rect(24, 264, 295, 455, 12);
+    narm_fill_rect(344, 264, 615, 455, 8);
+    narm_line(0, 0, 639, 479, 0);
+    narm_line(0, 479, 639, 0, 0);
+
+    // A large white N makes successful native execution unmistakable.
+    narm_line(250, 155, 250, 325, 0);
+    narm_line(250, 155, 390, 325, 0);
+    narm_line(390, 155, 390, 325, 0);
+    status = narm_present();
+    if (status < 0) return status;
+
+    narm_sleep_ms(10000);
+    return 73;
+}

@@ -558,6 +558,26 @@ failed on the user's wired setup. `GPU_STATUS` prints the requested setting as
 the 20 MHz request gives approximately 19.70 MHz. The actual electrical
 timing is measured at the pins.
 
+## Compilers, 3D engine and IDE
+
+| Folder | Contents |
+|---|---|
+| [`Compiler_For_NARM`](Compiler_For_NARM/) | NARMCC, the PC compiler for NARM programs, with the built `narmcc.exe` |
+| [`NARM_IDE`](NARM_IDE/) | The on-board editor, and `ncc`, the C compiler that runs on the MPC-2350 (`NARM_IDE/ncc`) |
+| [`MPC3D_Engine`](MPC3D_Engine/) | The 3D engine, its PC editor and the demo projects |
+
+Clone this repository into a folder called `MPC-2350_Firmware`: the Arduino IDE
+needs the folder to have the sketch's name. The build scripts and tests look
+for the compiler and the engine beside that folder, so link them there once:
+
+```powershell
+git clone https://github.com/apc53pro/MPC-2350.git MPC-2350_Firmware
+cd MPC-2350_Firmware
+.\link_toolchain.ps1
+```
+
+The 3D editor also needs Dear ImGui 1.93.0 in `vendor-libraries\imgui`.
+
 ## Host checks
 
 `python tests/ps2/run_tests.py` runs nine input checks. For the actual firmware

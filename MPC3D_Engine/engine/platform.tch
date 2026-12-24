@@ -1,0 +1,304 @@
+#ifndef MPC3D_PLATFORM_TCH
+#define MPC3D_PLATFORM_TCH
+
+// platform.tch - the only interface between the engine and the machine.
+//
+// Two implementations exist:
+//   platform_narm.tch  MPC-2350 (NARMCC): the Nano GPU draw SDK and narm_* built-ins
+//   host/platform_pc.c Windows (MSVC x86): Win32 window, keyboard, mouse, files;
+//                      host/pc_render.c (OpenGL) and host/pc_audio.c (WinMM)
+// Engine and game code call only pf_* functions, never narm_* or gpu_draw_*,
+// so the same source compiles for both and behaves the same.
+//
+// The PC version implements this API on PC hardware: it is not an emulator of
+// the Nano GPU or of the RP2350. It applies the same acceptance rules as the
+// draw SDK (pf_triangle returns 0 for the same inputs) and the same color math
+// (RGB565 textures and framebuffer, nearest texels), so a scene that works in
+// the preview draws the same way on the device, give or take edge pixels.
+
+// ENG_HOT marks per-frame code and data: on the MPC-2350 it goes to the
+// firmware's on-chip SRAM pool (256 KiB for annotated sections) instead of
+// PSRAM, which runs code through a 16 KB cache. Build with -DENG_NO_SRAM to
+// compare. Nothing on the PC.
+#ifndef ENG_HOT
+#if defined(__NARM__) && !defined(ENG_NO_SRAM)
+#define ENG_HOT __prefer_sram
+#else
+#define ENG_HOT
+#endif
+#endif
+
+// Screen size in pixels on both platforms.
+#define PF_WIDTH 640
+#define PF_HEIGHT 480
+
+// pf_triangle() flags (values equal NARM_GPU_* and GPU_DRAW_CULL; checked in
+// platform_narm.tch).
+#define PF_COLOR_WRITE 0x4000u
+#define PF_DEPTH_TEST 0x8000u
+#define PF_DEPTH_WRITE 0x40000000u
+#define PF_COLOR_KEY 0x80000000u
+#define PF_CULL 1u
+
+// pf_triangle() shade modes (values equal NARM_GPU_SHADE_*).
+#define PF_SHADE_FLAT 0u
+#define PF_SHADE_GOURAUD 1u
+#define PF_SHADE_TEXTURE 2u
+#define PF_SHADE_TEXTURE_FLAT 3u
+#define PF_SHADE_TEXTURE_GOURAUD 4u
+
+// Texture addressing (values equal NARM_GPU_*). REPEAT on an axis needs a
+// power-of-two image size on that axis.
+#define PF_CLAMP 0u
+#define PF_U_REPEAT 1u
+#define PF_V_REPEAT 2u
+
+#define PF_NO_IMAGE (-1)
+#define PF_MAX_IMAGES 256
+
+// GPU memory for images (bytes [PF_VRAM_BASE, PF_VRAM_END) of the Nano GPU's
+// SDRAM). The device's draw SDK takes its image area from these, and the PC
+// uses the same numbers, so texture placement decisions match exactly. Below
+// the base: frame buffers, depth, records and the SDK's glyph mask cache
+// (512 entries of 1 KB from 0x2F0000, for pf_mask text).
+#define PF_VRAM_BASE 0x370000u
+#define PF_VRAM_END 0x7FFF00u
+
+// pf_poll() results.
+#define PF_QUIT 0
+#define PF_RUN 1
+#define PF_PAUSED 2    // Not focused: skip this frame (pf_poll already slept)
+
+// Key codes: USB HID usages (equal NARM_KEY_*).
+#define PF_KEY_A 0x04u
+#define PF_KEY_B 0x05u
+#define PF_KEY_C 0x06u
+#define PF_KEY_D 0x07u
+#define PF_KEY_E 0x08u
+#define PF_KEY_F 0x09u
+#define PF_KEY_G 0x0au
+#define PF_KEY_H 0x0bu
+#define PF_KEY_I 0x0cu
+#define PF_KEY_J 0x0du
+#define PF_KEY_K 0x0eu
+#define PF_KEY_L 0x0fu
+#define PF_KEY_M 0x10u
+#define PF_KEY_N 0x11u
+#define PF_KEY_O 0x12u
+#define PF_KEY_P 0x13u
+#define PF_KEY_Q 0x14u
+#define PF_KEY_R 0x15u
+#define PF_KEY_S 0x16u
+#define PF_KEY_T 0x17u
+#define PF_KEY_U 0x18u
+#define PF_KEY_V 0x19u
+#define PF_KEY_W 0x1au
+#define PF_KEY_X 0x1bu
+#define PF_KEY_Y 0x1cu
+#define PF_KEY_Z 0x1du
+#define PF_KEY_1 0x1eu
+#define PF_KEY_2 0x1fu
+#define PF_KEY_3 0x20u
+#define PF_KEY_4 0x21u
+#define PF_KEY_5 0x22u
+#define PF_KEY_6 0x23u
+#define PF_KEY_7 0x24u
+#define PF_KEY_8 0x25u
+#define PF_KEY_9 0x26u
+#define PF_KEY_0 0x27u
+#define PF_KEY_ENTER 0x28u
+#define PF_KEY_ESCAPE 0x29u
+#define PF_KEY_BACKSPACE 0x2au
+#define PF_KEY_TAB 0x2bu
+#define PF_KEY_SPACE 0x2cu
+#define PF_KEY_MINUS 0x2du
+#define PF_KEY_EQUALS 0x2eu
+#define PF_KEY_F1 0x3au
+#define PF_KEY_F2 0x3bu
+#define PF_KEY_F3 0x3cu
+#define PF_KEY_F4 0x3du
+#define PF_KEY_F5 0x3eu
+#define PF_KEY_F6 0x3fu
+#define PF_KEY_F7 0x40u
+#define PF_KEY_F8 0x41u
+#define PF_KEY_F9 0x42u
+#define PF_KEY_F10 0x43u
+#define PF_KEY_F11 0x44u
+#define PF_KEY_F12 0x45u
+#define PF_KEY_INSERT 0x49u
+#define PF_KEY_HOME 0x4au
+#define PF_KEY_PAGE_UP 0x4bu
+#define PF_KEY_DELETE 0x4cu
+#define PF_KEY_END 0x4du
+#define PF_KEY_PAGE_DOWN 0x4eu
+#define PF_KEY_RIGHT 0x4fu
+#define PF_KEY_LEFT 0x50u
+#define PF_KEY_DOWN 0x51u
+#define PF_KEY_UP 0x52u
+#define PF_KEY_LEFT_CONTROL 0xe0u
+#define PF_KEY_LEFT_SHIFT 0xe1u
+#define PF_KEY_LEFT_ALT 0xe2u
+#define PF_KEY_RIGHT_CONTROL 0xe4u
+#define PF_KEY_RIGHT_SHIFT 0xe5u
+#define PF_KEY_RIGHT_ALT 0xe6u
+
+// Mouse buttons (equal NARM_MOUSE_BUTTON_*).
+#define PF_MOUSE_LEFT 1u
+#define PF_MOUSE_RIGHT 2u
+#define PF_MOUSE_MIDDLE 4u
+#define PF_MOUSE_BACK 8u
+#define PF_MOUSE_FORWARD 16u
+
+// Mouse state for the current frame (pf_mouse).
+struct PfMouse {
+    int x;              // Pointer position in screen pixels, 0..639 / 0..479
+    int y;
+    unsigned buttons;   // PF_MOUSE_* held now
+    unsigned pressed;   // PF_MOUSE_* pressed since the previous frame
+    unsigned released;  // PF_MOUSE_* released since the previous frame
+    int dx;             // Movement since the previous frame (right/down
+    int dy;             // positive), also in relative mode
+    int wheel;          // Wheel steps since the previous frame
+    int connected;      // 0 when no mouse is attached
+};
+
+// File results (equal the firmware's file errors).
+#define PF_FILE_BAD_ARGUMENT (-1)
+#define PF_FILE_NO_STORAGE (-2)
+#define PF_FILE_NOT_FOUND (-3)
+#define PF_FILE_CANNOT_WRITE (-4)
+#define PF_FILE_SEEK_FAILED (-5)
+#define PF_FILE_IO_ERROR (-6)
+#define PF_PATH_MAX 255
+
+// One triangle vertex, laid out exactly like the SDK's GpuDrawVertex.
+struct PfVertex {
+    int x;      // Screen position in Q4: pixels * 16 (pixel centers at 16x+8)
+    int y;
+    uint z;     // D24 depth code * 256 (0 = nearest)
+    uint rgb;   // 0xBBGGRR, for the Gouraud shade modes
+    float u;    // Texture coordinates in texels: texel i covers [i, i+1)
+    float v;
+    float q;    // Perspective weight 1/w (> 0); weights of one triangle
+                // may differ by at most 64 times
+};
+
+// Opens the display. Returns 1, or 0 when the machine has no usable display.
+int pf_init(void);
+// Handles system events once per frame: input collected here is what the
+// "since the previous frame" queries report. Returns PF_RUN, PF_PAUSED or PF_QUIT.
+int pf_poll(void);
+unsigned pf_millis(void);
+unsigned pf_micros(void);
+// A pseudo-random 32-bit value.
+unsigned pf_random(void);
+float pf_sin(float x);
+float pf_cos(float x);
+float pf_sqrt(float x);
+
+// ---- Keyboard ---------------------------------------------------------------
+
+// 1 while the key is held.
+int pf_key_down(unsigned key);
+// 1 when the key went down / up since the previous frame.
+int pf_key_pressed(unsigned key);
+int pf_key_released(unsigned key);
+// The next character typed since the previous frame (key repeat included), or
+// 0 when none is left. Printable ASCII is the same on both machines; control
+// characters (Enter, Backspace) may differ, so test keys for those.
+unsigned pf_next_char(void);
+
+// ---- Mouse ------------------------------------------------------------------
+
+// Fills *m for this frame. Returns 1, or 0 when no mouse is connected.
+int pf_mouse(struct PfMouse *m);
+// Relative mode hides the pointer and freezes x/y; dx/dy keep reporting
+// movement (mouse look). Pass 1 or 0.
+void pf_mouse_relative(int enabled);
+void pf_mouse_cursor(int visible);
+
+// ---- Files ------------------------------------------------------------------
+// Names are relative to the game's data folder: on the MPC-2350 the folder the
+// .narm was launched from, in the PC player the project's data folder. Use '/'
+// between folders; ".." and absolute names are refused (PF_FILE_BAD_ARGUMENT).
+
+int pf_file_exists(const char *name);                  // 1 or 0
+int pf_file_size(const char *name);                    // Bytes, or a PF_FILE_* error
+// Reads up to `bytes` at `offset`. Returns the bytes read or a PF_FILE_* error.
+// An offset past the end is PF_FILE_SEEK_FAILED.
+int pf_file_read(const char *name, void *buffer, unsigned offset, unsigned bytes);
+// Writes at `offset`, creating the file if needed (no truncation). Returns the
+// bytes written or a PF_FILE_* error. The offset may be at most the current
+// size (append, overwrite); past the end is PF_FILE_SEEK_FAILED.
+int pf_file_write(const char *name, const void *buffer, unsigned offset, unsigned bytes);
+int pf_file_create(const char *name);                  // Create or truncate: 1 or 0
+int pf_file_delete(const char *name);                  // 1 or 0
+int pf_dir_make(const char *name);                     // 1 or 0
+
+// ---- Audio ------------------------------------------------------------------
+// One voice, as the firmware gives each program: starting a sound replaces the
+// one playing. Mix several sounds into one PCM buffer to layer them.
+
+// An uncompressed PCM WAV (8/16/24/32-bit, mono/stereo) from the data folder,
+// streamed while frames run. Returns 0, or a negative error.
+int pf_audio_play_wav(const char *name);
+// Signed 16-bit interleaved PCM, 1 or 2 channels, 8000..192000 Hz. The array
+// must stay valid and unchanged while it plays. Returns 0 or a negative error.
+int pf_audio_play_pcm(const short *samples, unsigned frames, unsigned rate, unsigned channels);
+void pf_audio_stop(void);
+void pf_audio_pause(int paused);
+int pf_audio_playing(void);                            // 1 while playing or paused
+// 1.0 = as recorded, 0 = silent, at most 4.0 (+12 dB).
+void pf_audio_volume(float volume);
+
+// ---- Images in GPU memory ---------------------------------------------------
+// Low-level: the engine's texture cache (texcache.tch) decides what is
+// resident where. Games use eng_texture_create(), not these.
+
+// Registers an RGB565 image (1..1024 on each side) without using GPU memory.
+// The caller keeps `pixels` alive and unchanged. Returns a handle or PF_NO_IMAGE.
+int pf_image_register(const unsigned short *pixels, int width, int height);
+// GPU bytes an image of this size occupies (padded to power-of-two sides).
+unsigned pf_image_bytes(int width, int height);
+// Uploads the whole image to GPU address `address` (64-byte aligned, inside
+// [PF_VRAM_BASE, PF_VRAM_END)) and makes it drawable. Returns 1, or 0 on a fault.
+int pf_image_load(int image, unsigned address);
+// The image is no longer in GPU memory: triangles using it are rejected.
+void pf_image_unload(int image);
+// New pixels and size for an unloaded image (load it again to use it).
+// Returns 1, or 0 for a bad handle or size.
+int pf_image_update(int image, const unsigned short *pixels, int width, int height);
+// Sends the draws staged so far in this frame and waits until the GPU has
+// finished all work, so no image memory is still being read. Costly (a
+// stall): only for when nothing else can make room.
+void pf_gpu_wait(void);
+
+// Starts a frame cleared to `rgb` (0xBBGGRR) with depth at its farthest.
+void pf_frame_begin(uint rgb);
+// Queues a triangle. Returns 1 when it will be drawn, 0 when the SDK would
+// reject it (zero area, culled, out of range, weight ratio over 64, ...).
+int pf_triangle(const struct PfVertex *a, const struct PfVertex *b, const struct PfVertex *c,
+                uint flags, uint shade, uint rgb, int image, uint addressing, uint key);
+// A flat rectangle with inclusive corners, no depth.
+void pf_rect(int x0, int y0, int x1, int y1, uint rgb);
+// A 1-bit mask such as a glyph, no depth: width x height bits (width * height
+// <= 160), row by row, most significant bit first in 32-bit words. Each set
+// bit is a scale x scale square of rgb at (x, y) + scale * (column, row);
+// clear bits draw nothing. The device keeps small masks (a 5x7 glyph up to
+// scale 3) in a GPU cache, one record each; larger ones become rectangles.
+void pf_mask(int x, int y, int width, int height, const uint *mask, int scale, uint rgb);
+// Image pixels (sx, sy)..(sx+width-1, sy+height-1) drawn 1:1 with their
+// top-left at screen (x, y), no depth: one GPU record (a sprite), the
+// cheapest way to show an image. Texels equal to `key` (RGB565) are left
+// out; PF_NO_KEY keeps all. The image must be in GPU memory (the engine's
+// texture cache: tc_use). Returns 1 when queued.
+#define PF_NO_KEY 0xFFFFFFFFu
+int pf_sprite(int image, int sx, int sy, int width, int height, int x, int y, uint key);
+// Shows the frame. Returns 1, or 0 after a display fault.
+int pf_frame_end(void);
+
+#ifdef __NARM__
+#include "platform_narm.tch"
+#endif
+
+#endif

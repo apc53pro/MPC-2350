@@ -1,0 +1,578 @@
+/* ncc_arm.tch: Thumb-2 / VFP instruction encoder, labels and fixups.
+ *
+ * Register use by generated code:
+ *   r0, r1, r2, r3  expression values and call arguments
+ *   r7              frame pointer
+ *   r8, r9, r10     NARM read-only data base (unused), data base, context
+ *                   (never written)
+ *   r12             scratch for calls and large constants
+ *   s0, s1          float arithmetic
+ */
+
+#define R_SP 13
+#define R_LR 14
+#define R_PC 15
+
+#define CC_EQ 0
+#define CC_NE 1
+#define CC_HS 2
+#define CC_LO 3
+#define CC_MI 4
+#define CC_PL 5
+#define CC_HI 8
+#define CC_LS 9
+#define CC_GE 10
+#define CC_LT 11
+#define CC_GT 12
+#define CC_LE 13
+#define CC_AL 14
+
+#define FX_B 1
+#define FX_BCC 2
+#define FX_BL_LABEL 3
+#define FX_BL_SYM 4
+#define FX_ADDR 5
+
+#define SEC_DATA 1
+#define SEC_BSS 2
+#define SEC_FUNC 3
+
+/* labels (per function): SEG_LAB, one position per label */
+int labCount;
+
+int lab_pos(int l) { return vm_r32(SEG_LAB, l * 4); }
+void lab_set(int l, int pos) { vm_w32(SEG_LAB, l * 4, pos); }
+
+/* fixups: SEG_FIX, 16 bytes each: text position, target, kind, section */
+#define FX_REC 16
+int fxCount;
+int usesFpu;
+
+int fx_pos(int i) { return vm_r32(SEG_FIX, i * FX_REC); }
+int fx_target(int i) { return vm_r32(SEG_FIX, i * FX_REC + 4); }
+int fx_kind(int i) { return vm_r32(SEG_FIX, i * FX_REC + 8); }
+int fx_sect(int i) { return vm_r32(SEG_FIX, i * FX_REC + 12); }
+void fx_set_kind(int i, int k) { vm_w32(SEG_FIX, i * FX_REC + 8, k); }
+
+void fx_set(int i, int pos, int kind, int target, int sect)
+{
+    vm_w32(SEG_FIX, i * FX_REC, pos);
+    vm_w32(SEG_FIX, i * FX_REC + 4, target);
+    vm_w32(SEG_FIX, i * FX_REC + 8, kind);
+    vm_w32(SEG_FIX, i * FX_REC + 12, sect);
+}
+
+int constCtx;
+int discardDepth;
+int labPlaced;         /* labels placed so far (a code shortcut must not cross one) */
+
+void emit16(unsigned h)
+{
+    if (constCtx && discardDepth == 0) {
+        if (!lexDead) ncc_error("expression is not constant");
+        return;
+    }
+    vm_w16(SEG_TEXT, nccTextLen, h);
+    nccTextLen += 2;
+}
+
+void emit32(unsigned h1, unsigned h2)
+{
+    emit16(h1);
+    emit16(h2);
+}
+
+unsigned get16(int pos)
+{
+    return vm_r16(SEG_TEXT, pos);
+}
+
+void set16(int pos, unsigned h)
+{
+    vm_w16(SEG_TEXT, pos, h);
+}
+
+/* ---- moves and constants ---- */
+void a_movw(int rd, unsigned imm)
+{
+    emit32(0xF240u | (((imm >> 11) & 1u) << 10) | ((imm >> 12) & 15u),
+           (((imm >> 8) & 7u) << 12) | ((unsigned)rd << 8) | (imm & 255u));
+}
+
+void a_movt(int rd, unsigned imm)
+{
+    emit32(0xF2C0u | (((imm >> 11) & 1u) << 10) | ((imm >> 12) & 15u),
+           (((imm >> 8) & 7u) << 12) | ((unsigned)rd << 8) | (imm & 255u));
+}
+
+void patch_movw(int pos, unsigned imm)
+{
+    unsigned h1 = get16(pos) & 0xFBF0u;
+    unsigned h2 = get16(pos + 2) & 0x0F00u;
+    set16(pos, h1 | (((imm >> 11) & 1u) << 10) | ((imm >> 12) & 15u));
+    set16(pos + 2, h2 | (((imm >> 8) & 7u) << 12) | (imm & 255u));
+}
+
+void a_mov_imm(int rd, unsigned v)
+{
+    if (rd < 8 && v < 256u) {
+        /* MOV.W does not touch flags, unlike the 16-bit MOVS */
+        a_movw(rd, v);
+        return;
+    }
+    a_movw(rd, v & 0xFFFFu);
+    if (v >> 16) a_movt(rd, v >> 16);
+}
+
+void a_mov(int rd, int rm)
+{
+    if (rd == rm) return;
+    emit16(0x4600u | (((unsigned)rd & 8u) << 4) | ((unsigned)rm << 3) | ((unsigned)rd & 7u));
+}
+
+/* ---- data processing (register) ---- */
+void a_dp(unsigned op, int rd, int rn, int rm)
+{
+    emit32(op | (unsigned)rn, ((unsigned)rd << 8) | (unsigned)rm);
+}
+
+void a_add(int rd, int rn, int rm) { a_dp(0xEB00u, rd, rn, rm); }
+void a_sub(int rd, int rn, int rm) { a_dp(0xEBA0u, rd, rn, rm); }
+void a_rsb(int rd, int rn, int rm) { a_dp(0xEBC0u, rd, rn, rm); }
+void a_and(int rd, int rn, int rm) { a_dp(0xEA00u, rd, rn, rm); }
+void a_orr(int rd, int rn, int rm) { a_dp(0xEA40u, rd, rn, rm); }
+void a_eor(int rd, int rn, int rm) { a_dp(0xEA80u, rd, rn, rm); }
+void a_bic(int rd, int rn, int rm) { a_dp(0xEA20u, rd, rn, rm); }
+void a_mvn(int rd, int rm) { a_dp(0xEA6Fu, rd, 0, rm); }
+
+void a_cmp(int rn, int rm)
+{
+    emit32(0xEBB0u | (unsigned)rn, 0x0F00u | (unsigned)rm);
+}
+
+void a_cmp_imm(int rn, unsigned imm)
+{
+    if (rn < 8 && imm < 256u) { emit16(0x2800u | ((unsigned)rn << 8) | imm); return; }
+    if (imm < 256u) { emit32(0xF1B0u | (unsigned)rn, 0x0F00u | imm); return; }
+    a_mov_imm(12, imm);
+    a_cmp(rn, 12);
+}
+
+void a_shift_reg(unsigned op, int rd, int rn, int rm)
+{
+    emit32(op | (unsigned)rn, 0xF000u | ((unsigned)rd << 8) | (unsigned)rm);
+}
+
+void a_lsl(int rd, int rn, int rm) { a_shift_reg(0xFA00u, rd, rn, rm); }
+void a_lsr(int rd, int rn, int rm) { a_shift_reg(0xFA20u, rd, rn, rm); }
+void a_asr(int rd, int rn, int rm) { a_shift_reg(0xFA40u, rd, rn, rm); }
+
+/* type: 0 LSL, 1 LSR, 2 ASR; amount 1..31 */
+void a_shift_imm(int type, int rd, int rm, int amount)
+{
+    unsigned a = (unsigned)amount & 31u;
+    if (a == 0u) { a_mov(rd, rm); return; }
+    emit32(0xEA4Fu, ((a >> 2) << 12) | ((unsigned)rd << 8) | ((a & 3u) << 6) | ((unsigned)type << 4) | (unsigned)rm);
+}
+
+void a_mul(int rd, int rn, int rm)
+{
+    emit32(0xFB00u | (unsigned)rn, 0xF000u | ((unsigned)rd << 8) | (unsigned)rm);
+}
+
+/* rd = ra - rn * rm */
+void a_mls(int rd, int rn, int rm, int ra)
+{
+    emit32(0xFB00u | (unsigned)rn, ((unsigned)ra << 12) | ((unsigned)rd << 8) | 0x10u | (unsigned)rm);
+}
+
+void a_sdiv(int rd, int rn, int rm)
+{
+    emit32(0xFB90u | (unsigned)rn, 0xF0F0u | ((unsigned)rd << 8) | (unsigned)rm);
+}
+
+void a_udiv(int rd, int rn, int rm)
+{
+    emit32(0xFBB0u | (unsigned)rn, 0xF0F0u | ((unsigned)rd << 8) | (unsigned)rm);
+}
+
+/* flag-setting and carry forms, for 64-bit pairs */
+void a_adds(int rd, int rn, int rm) { a_dp(0xEB10u, rd, rn, rm); }
+void a_adc(int rd, int rn, int rm) { a_dp(0xEB40u, rd, rn, rm); }
+void a_subs(int rd, int rn, int rm) { a_dp(0xEBB0u, rd, rn, rm); }
+void a_sbc(int rd, int rn, int rm) { a_dp(0xEB60u, rd, rn, rm); }
+void a_sbcs(int rd, int rn, int rm) { a_dp(0xEB70u, rd, rn, rm); }
+
+/* rd = rn op #imm8 (0..255), modified-immediate forms */
+void a_dp_imm8(unsigned op, int rd, int rn, unsigned imm)
+{
+    emit32(op | (unsigned)rn, ((unsigned)rd << 8) | (imm & 255u));
+}
+void a_adds_imm(int rd, int rn, unsigned imm) { a_dp_imm8(0xF110u, rd, rn, imm); }
+void a_subs_imm(int rd, int rn, unsigned imm) { a_dp_imm8(0xF1B0u, rd, rn, imm); }
+void a_adc_imm(int rd, int rn, unsigned imm) { a_dp_imm8(0xF140u, rd, rn, imm); }
+void a_sbc_imm(int rd, int rn, unsigned imm) { a_dp_imm8(0xF160u, rd, rn, imm); }
+void a_bic_imm(int rd, int rn, unsigned imm) { a_dp_imm8(0xF020u, rd, rn, imm); }
+
+/* rdlo:rdhi = rn * rm (unsigned 64-bit product) */
+void a_umull(int rdlo, int rdhi, int rn, int rm)
+{
+    emit32(0xFBA0u | (unsigned)rn, ((unsigned)rdlo << 12) | ((unsigned)rdhi << 8) | (unsigned)rm);
+}
+
+/* rd = ra + rn * rm */
+void a_mla(int rd, int rn, int rm, int ra)
+{
+    emit32(0xFB00u | (unsigned)rn, ((unsigned)ra << 12) | ((unsigned)rd << 8) | (unsigned)rm);
+}
+
+void a_clz(int rd, int rm) { emit32(0xFAB0u | (unsigned)rm, 0xF080u | ((unsigned)rd << 8) | (unsigned)rm); }
+
+/* bit-field instructions: lsb, width in bits */
+unsigned bf_low(int rd, int lsb, int last)
+{
+    return (((unsigned)lsb >> 2) << 12) | ((unsigned)rd << 8) | (((unsigned)lsb & 3u) << 6) | (unsigned)last;
+}
+void a_ubfx(int rd, int rn, int lsb, int width) { emit32(0xF3C0u | (unsigned)rn, bf_low(rd, lsb, width - 1)); }
+void a_sbfx(int rd, int rn, int lsb, int width) { emit32(0xF340u | (unsigned)rn, bf_low(rd, lsb, width - 1)); }
+/* bits lsb.. of rd = the low width bits of rn */
+void a_bfi(int rd, int rn, int lsb, int width) { emit32(0xF360u | (unsigned)rn, bf_low(rd, lsb, lsb + width - 1)); }
+void a_rbit(int rd, int rm) { emit32(0xFA90u | (unsigned)rm, 0xF0A0u | ((unsigned)rd << 8) | (unsigned)rm); }
+void a_rev(int rd, int rm) { emit32(0xFA90u | (unsigned)rm, 0xF080u | ((unsigned)rd << 8) | (unsigned)rm); }
+
+/* rd = rn + imm (any imm, may use r12) */
+void a_add_imm(int rd, int rn, int imm)
+{
+    if (imm == 0) { a_mov(rd, rn); return; }
+    if (imm > 0 && imm < 4096) {
+        unsigned u = (unsigned)imm;
+        emit32(0xF200u | (((u >> 11) & 1u) << 10) | (unsigned)rn, (((u >> 8) & 7u) << 12) | ((unsigned)rd << 8) | (u & 255u));
+        return;
+    }
+    if (imm < 0 && imm > -4096) {
+        unsigned u = (unsigned)(-imm);
+        emit32(0xF2A0u | (((u >> 11) & 1u) << 10) | (unsigned)rn, (((u >> 8) & 7u) << 12) | ((unsigned)rd << 8) | (u & 255u));
+        return;
+    }
+    a_mov_imm(12, (unsigned)imm);
+    a_add(rd, rn, 12);
+}
+
+/* sign/zero extension of low registers */
+void a_sxtb(int rd, int rm) { emit16(0xB240u | ((unsigned)rm << 3) | (unsigned)rd); }
+void a_sxth(int rd, int rm) { emit16(0xB200u | ((unsigned)rm << 3) | (unsigned)rd); }
+void a_uxtb(int rd, int rm) { emit16(0xB2C0u | ((unsigned)rm << 3) | (unsigned)rd); }
+void a_uxth(int rd, int rm) { emit16(0xB280u | ((unsigned)rm << 3) | (unsigned)rd); }
+
+/* rd = rm sign/zero extended from 8 or 16 bits (any registers); kind is the
+ * MEM_* load kind of the narrow type */
+void a_ext(int kind, int rd, int rm)
+{
+    unsigned op = 0xFA4Fu;                          /* sxtb.w */
+    if (kind == 1) op = 0xFA5Fu;                    /* MEM_B: uxtb.w */
+    else if (kind == 3) op = 0xFA1Fu;               /* MEM_H: uxth.w */
+    else if (kind == 4) op = 0xFA0Fu;               /* MEM_SH: sxth.w */
+    if (rd < 8 && rm < 8) {
+        unsigned b = 0xB240u;
+        if (kind == 1) b = 0xB2C0u;
+        else if (kind == 3) b = 0xB280u;
+        else if (kind == 4) b = 0xB200u;
+        emit16(b | ((unsigned)rm << 3) | (unsigned)rd);
+        return;
+    }
+    emit32(op, 0xF080u | ((unsigned)rd << 8) | (unsigned)rm);
+}
+
+/* rd = rn + (rm << sh) */
+int shAddPos = -1;             /* the last "add r0, rn, rm, lsl #sh" (a_mem may fold it) */
+int shAddLabs;
+unsigned shAddH1;
+unsigned shAddH2;
+
+void a_add_shift(int rd, int rn, int rm, int sh)
+{
+    if (rd == 0 && sh <= 3 && rn != 13 && rm != 13 && rn != 15 && rm != 15) {
+        shAddPos = nccTextLen;
+        shAddLabs = labPlaced;
+        shAddH1 = 0xEB00u | (unsigned)rn;
+        shAddH2 = (((unsigned)sh & 3u) << 6) | (unsigned)rm;
+    }
+    emit32(0xEB00u | (unsigned)rn, (((unsigned)sh >> 2) << 12) | ((unsigned)rd << 8) | (((unsigned)sh & 3u) << 6) | (unsigned)rm);
+}
+
+/* ---- memory ---- */
+#define MEM_W 0
+#define MEM_B 1
+#define MEM_SB 2
+#define MEM_H 3
+#define MEM_SH 4
+
+/* load/store rt, [rn, #off]; off in -255..4095 or via r12 */
+void a_mem(int store, int kind, int rt, int rn, int off)
+{
+    unsigned imm12op = 0;
+    unsigned imm8op = 0;
+    if (store) {
+        if (kind == MEM_W) { imm12op = 0xF8C0u; imm8op = 0xF840u; }
+        else if (kind == MEM_B || kind == MEM_SB) { imm12op = 0xF880u; imm8op = 0xF800u; }
+        else { imm12op = 0xF8A0u; imm8op = 0xF820u; }
+    } else {
+        if (kind == MEM_W) { imm12op = 0xF8D0u; imm8op = 0xF850u; }
+        else if (kind == MEM_B) { imm12op = 0xF890u; imm8op = 0xF810u; }
+        else if (kind == MEM_SB) { imm12op = 0xF990u; imm8op = 0xF910u; }
+        else if (kind == MEM_H) { imm12op = 0xF8B0u; imm8op = 0xF830u; }
+        else { imm12op = 0xF9B0u; imm8op = 0xF930u; }
+    }
+    /* "add r0, rn, rm, lsl #sh; ldr r0, [r0]" -> "ldr r0, [rn, rm, lsl #sh]" */
+    if (!store && rt == 0 && rn == 0 && off == 0 && shAddPos >= 0 && shAddPos == nccTextLen - 4
+        && shAddLabs == labPlaced && !discardDepth
+        && get16(shAddPos) == shAddH1 && get16(shAddPos + 2) == shAddH2) {
+        unsigned h1 = get16(shAddPos);
+        unsigned h2 = get16(shAddPos + 2);
+        set16(shAddPos, imm8op | (h1 & 15u));
+        set16(shAddPos + 2, (((h2 >> 6) & 3u) << 4) | (h2 & 15u));
+        shAddPos = -1;
+        return;
+    }
+    if (off >= 0 && off < 4096) {
+        emit32(imm12op | (unsigned)rn, ((unsigned)rt << 12) | (unsigned)off);
+        return;
+    }
+    if (off < 0 && off > -256) {
+        emit32(imm8op | (unsigned)rn, ((unsigned)rt << 12) | 0x0C00u | (unsigned)(-off));
+        return;
+    }
+    a_mov_imm(12, (unsigned)off);
+    a_add(12, rn, 12);
+    emit32(imm12op | 12u, ((unsigned)rt << 12));
+}
+
+void a_ldr(int rt, int rn, int off) { a_mem(0, MEM_W, rt, rn, off); }
+void a_str(int rt, int rn, int off) { a_mem(1, MEM_W, rt, rn, off); }
+
+void a_push(int r)
+{
+    if (r == R_LR) { emit16(0xB500u); return; }
+    emit16(0xB400u | (1u << (unsigned)r));
+}
+
+void a_pop(int r)
+{
+    if (r == R_PC) { emit16(0xBD00u); return; }
+    emit16(0xBC00u | (1u << (unsigned)r));
+}
+
+/* push/pop a set of r0..r7 (bit i = ri) */
+void a_push_mask(unsigned m) { emit16(0xB400u | m); }
+void a_pop_mask(unsigned m) { emit16(0xBC00u | m); }
+
+/* sp += imm (imm may be negative); multiples of 4 */
+void a_sp_adjust(int imm)
+{
+    if (imm == 0) return;
+    if (imm > 0 && imm <= 508) { emit16(0xB000u | (unsigned)(imm >> 2)); return; }
+    if (imm < 0 && imm >= -508) { emit16(0xB080u | (unsigned)((-imm) >> 2)); return; }
+    a_mov_imm(12, (unsigned)imm);
+    emit16(0x4485u | (12u << 3)); /* add sp, r12 */
+}
+
+/* rd = sp + imm */
+void a_add_sp(int rd, int imm)
+{
+    if (rd < 8 && imm >= 0 && imm <= 1020 && (imm & 3) == 0) { emit16(0xA800u | ((unsigned)rd << 8) | (unsigned)(imm >> 2)); return; }
+    a_add_imm(rd, R_SP, imm);
+}
+
+/* ---- control ---- */
+void a_blx(int rm) { emit16(0x4780u | ((unsigned)rm << 3)); }
+void a_bx(int rm) { emit16(0x4700u | ((unsigned)rm << 3)); }
+
+/* IT with one "then" and one "else" instruction */
+void a_ite(int cc)
+{
+    unsigned c = (unsigned)cc;
+    unsigned mask = (((c & 1u) ^ 1u) << 3) | 4u;
+    emit16(0xBF00u | (c << 4) | mask);
+}
+
+int new_label()
+{
+    lab_set(labCount, -1);
+    return labCount++;
+}
+
+
+void place_label(int l)
+{
+    lab_set(l, nccTextLen);
+    labPlaced++;
+}
+
+/* The last instruction, when it alone computed r0, can be made to write
+ * another register (retarget_r0): kind 0 has Rd in bits 8-11 of its second
+ * halfword, kind 1 in bits 12-15. */
+int r0DefPos = -1;
+int r0DefKind;
+int r0DefEnd;
+int r0DefLabs;
+unsigned r0DefH1;
+unsigned r0DefH2;
+
+void r0_def(int kind)
+{
+    r0DefPos = nccTextLen - 4;
+    r0DefKind = kind;
+    r0DefEnd = nccTextLen;
+    r0DefLabs = labPlaced;
+    r0DefH1 = get16(r0DefPos);
+    r0DefH2 = get16(r0DefPos + 2);
+}
+
+int retarget_r0(int r)
+{
+    if (r0DefPos < 0 || r0DefEnd != nccTextLen || r0DefLabs != labPlaced || discardDepth) return 0;
+    if (get16(r0DefPos) != r0DefH1 || get16(r0DefPos + 2) != r0DefH2) return 0;
+    unsigned h = r0DefH2;
+    if (r0DefKind == 0) {
+        if (h & 0x0F00u) return 0;
+        h = h | ((unsigned)r << 8);
+    } else {
+        if (h & 0xF000u) return 0;
+        h = h | ((unsigned)r << 12);
+    }
+    set16(r0DefPos + 2, h);
+    r0DefPos = -1;
+    return 1;
+}
+
+void add_fixup(int kind, int target, int sect)
+{
+    fx_set(fxCount, nccTextLen, kind, target, sect);
+    fxCount++;
+}
+
+void a_b(int label)
+{
+    add_fixup(FX_B, label, 0);
+    emit32(0xF000u, 0x9000u);
+}
+
+void a_bcc(int cc, int label)
+{
+    if (cc == CC_AL) { a_b(label); return; }
+    add_fixup(FX_BCC, label, 0);
+    emit32(0xF000u | ((unsigned)cc << 6), 0x8000u);
+}
+
+void a_bl_label(int label)
+{
+    add_fixup(FX_BL_LABEL, label, 0);
+    emit32(0xF000u, 0xD000u);
+}
+
+void a_bl_sym(int sym)
+{
+    add_fixup(FX_BL_SYM, sym, 0);
+    emit32(0xF000u, 0xD000u);
+}
+
+/* rd = address of a data/bss offset or a function symbol */
+void a_addr(int rd, int sect, int target)
+{
+    add_fixup(FX_ADDR, target, sect);
+    a_movw(rd, 0);
+    a_movt(rd, 0);
+    if (sect == SEC_FUNC) {
+        /* function addresses are PC-relative: add rd, pc; nop */
+        emit16(0x4478u | (((unsigned)rd & 8u) << 4) | ((unsigned)rd & 7u));
+        emit16(0xBF00u);
+    } else {
+        a_add(rd, rd, 9);
+    }
+}
+
+int patch_branch(int pos, int kind, int target)
+{
+    int off = target - (pos + 4);
+    unsigned u = (unsigned)off;
+    unsigned s = (u >> 31) & 1u;
+    if (kind == FX_BCC) {
+        if (off < -1048576 || off >= 1048576) return 0;
+        unsigned cond = (get16(pos) >> 6) & 15u;
+        unsigned j1 = (u >> 18) & 1u;
+        unsigned j2 = (u >> 19) & 1u;
+        set16(pos, 0xF000u | (s << 10) | (cond << 6) | ((u >> 12) & 63u));
+        set16(pos + 2, 0x8000u | (j1 << 13) | (j2 << 11) | ((u >> 1) & 2047u));
+        return 1;
+    }
+    if (off < -16777216 || off >= 16777216) return 0;
+    unsigned i1 = (u >> 23) & 1u;
+    unsigned i2 = (u >> 22) & 1u;
+    unsigned j1 = (~(i1 ^ s)) & 1u;
+    unsigned j2 = (~(i2 ^ s)) & 1u;
+    set16(pos, 0xF000u | (s << 10) | ((u >> 12) & 1023u));
+    set16(pos + 2, (kind == FX_B ? 0x9000u : 0xD000u) | (j1 << 13) | (j2 << 11) | ((u >> 1) & 2047u));
+    return 1;
+}
+
+/* Resolves label branches recorded since fixup index `from`. */
+void resolve_labels(int from)
+{
+    int i;
+    for (i = from; i < fxCount; i++) {
+        int k = fx_kind(i);
+        if (k == FX_B || k == FX_BCC || k == FX_BL_LABEL) {
+            int t = lab_pos(fx_target(i));
+            if (t < 0) { if (!lexDead) ncc_error("internal error: unplaced label"); return; }
+            if (!patch_branch(fx_pos(i), k == FX_BL_LABEL ? FX_BL_SYM : k, t)) { if (!lexDead) ncc_error("branch out of range"); return; }
+            fx_set_kind(i, 0);
+        }
+    }
+}
+
+/* ---- VFP (single precision, s0/s1 only) ---- */
+void v_to_s(int s, int r)   /* vmov s, r */
+{
+    usesFpu = 1;
+    emit32(0xEE00u | ((unsigned)s >> 1), ((unsigned)r << 12) | 0x0A10u | (((unsigned)s & 1u) << 7));
+}
+
+void v_from_s(int r, int s) /* vmov r, s */
+{
+    usesFpu = 1;
+    emit32(0xEE10u | ((unsigned)s >> 1), ((unsigned)r << 12) | 0x0A10u | (((unsigned)s & 1u) << 7));
+}
+
+/* s0 = s0 op s1; op: 0 add, 1 sub, 2 mul, 3 div */
+void v_arith(int op)
+{
+    usesFpu = 1;
+    unsigned h1 = 0xEE30u;
+    unsigned h2 = 0x0A20u; /* Vd=0, M=1 (s1), Vn=0 */
+    if (op == 1) h2 = h2 | 0x40u;
+    if (op == 2) h1 = 0xEE20u;
+    if (op == 3) h1 = 0xEE80u;
+    emit32(h1, h2);
+}
+
+void v_neg()  { usesFpu = 1; emit32(0xEEB1u, 0x0A40u); }   /* vneg s0, s0 */
+void v_sqrt() { usesFpu = 1; emit32(0xEEB1u, 0x0AC0u); }   /* vsqrt s0, s0 */
+
+void v_cmp()  /* vcmp s0, s1; vmrs APSR_nzcv, fpscr */
+{
+    usesFpu = 1;
+    emit32(0xEEB4u, 0x0A60u);
+    emit32(0xEEF1u, 0xFA10u);
+}
+
+void v_cvt_from_int(int isUnsigned)  /* s0 = (float)s0 bits as int */
+{
+    usesFpu = 1;
+    emit32(0xEEB8u, isUnsigned ? 0x0A40u : 0x0AC0u);
+}
+
+void v_cvt_to_int(int isUnsigned)    /* s0 = (int)s0, toward zero */
+{
+    usesFpu = 1;
+    emit32(isUnsigned ? 0xEEBCu : 0xEEBDu, 0x0AC0u);
+}

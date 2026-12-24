@@ -1,0 +1,134 @@
+// texcache_test.tc - checks the VRAM texture cache (engine/texcache.tch) the
+// same way on the MPC-2350 and in the PC player.
+//
+// 48 textures of 256x256 (128 KB each in GPU memory): about 38 fit in the
+// image area (the test counts them from the cache's VRAM blocks). Boxes: green passed, red failed, grey not run yet; the big number is
+// the failure count (also the exit status). Runs 140 frames, then stays.
+//   PC: texcache_test.exe --frames 150 --fixed-step
+
+#include "engine.tch"
+
+#define CHECKS 10
+#define TEXTURES 48
+#define WINDOW 6
+
+int result[CHECKS];
+void check(int index, int ok) {
+    if (result[index] != 2) result[index] = ok ? 1 : 2;   // A failure sticks
+}
+
+unsigned short pixels[256 * 256];
+int tex[TEXTURES];
+unsigned usedAt[TEXTURES];       // Our own record: frame each texture was last used
+int fit;                         // 128 KB textures the empty VRAM holds
+
+// A textured quad drawn through the engine each frame.
+float quadP[12] = { -1.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f, -1.0f, 0.0f, -1.0f, -1.0f, 0.0f };
+float quadT[8] = { 0.0f, 0.0f, 256.0f, 0.0f, 256.0f, 256.0f, 0.0f, 256.0f };
+unsigned short quadI[6] = { 0, 1, 2, 0, 2, 3 };
+struct EngMesh quad;
+struct EngCamera camera;
+float model[12];
+
+void setup(void) {
+    for (int i = 0; i < 256 * 256; ++i) pixels[i] = (unsigned short)(((i >> 4) ^ (i >> 12)) & 1 ? 0xffe0u : 0x001fu);
+    for (int i = 0; i < TEXTURES; ++i) tex[i] = eng_texture_create(pixels, 256, 256);
+    int created = 1;
+    for (int i = 0; i < TEXTURES; ++i) if (tex[i] < 0) created = 0;
+    check(0, created && pf_image_bytes(256, 256) == 131072u);
+    // As many as the top-level VRAM blocks hold fit; the rest are left for later.
+    fit = 0;
+    for (int i = 0; i < tcTopCount; ++i) if (tcTopOrder[i] >= 17) fit += 1 << (tcTopOrder[i] - 17);
+    int left = eng_texture_preload_all();
+    check(1, fit < 44 && left == TEXTURES - fit && tcStats.resident == (unsigned)fit &&
+             tcStats.used == (unsigned)fit * 131072u && tcStats.loads == 0u);
+
+    eng_mesh_init(&quad);
+    quad.vertex_count = 4; quad.positions = quadP; quad.uvs = quadT;
+    quad.triangle_count = 2; quad.indices = quadI;
+    quad.shade = PF_SHADE_TEXTURE; quad.cull = 0; quad.lit = 0;
+    eng_camera_default(&camera);
+    camera.x = 0.0f; camera.y = 0.0f; camera.z = -3.0f;
+}
+
+// Uses textures [first, first + count) modulo TEXTURES this frame.
+void use_window(int first, int count) {
+    for (int k = 0; k < count; ++k) {
+        int i = (first + k) % TEXTURES;
+        if (!tc_use(tex[i])) check(2, 0);
+        usedAt[i] = tcFrame;
+    }
+}
+
+// Every texture used this frame or the previous one must still be resident.
+void check_protected(int index) {
+    int ok = 1;
+    for (int i = 0; i < TEXTURES; ++i)
+        if (usedAt[i] && usedAt[i] + 1u >= tcFrame && !tcTex[tex[i]].resident) ok = 0;
+    check(index, ok && tcStats.used <= tcStats.capacity);
+}
+
+int main(void) {
+    if (!pf_init()) return 100;
+    setup();
+    int frame = 0, failures = 0;
+    unsigned stallsBefore = 0u;
+    while (1) {
+        int state = pf_poll();
+        if (state == PF_QUIT) break;
+        if (state == PF_PAUSED) continue;
+        if (pf_key_down(PF_KEY_ESCAPE)) break;
+        eng_camera_apply(&camera);
+        eng_frame_begin(0x202020u);
+        ++frame;
+        if (frame <= 100) {
+            // A sliding window: two new textures per frame, LRU evictions,
+            // never a stall (plenty of old textures to evict).
+            use_window(frame * 2, WINDOW);
+            check(2, tcStats.misses == 0u);
+            check_protected(3);
+            check(4, tcStats.total_stalls == 0u);
+            if (frame == 100) check(5, tcStats.total_evictions > 0u && tcStats.total_loads > 0u);
+        } else if (frame == 101) {
+            // One frame needs 44 textures: more than fit. The cache must wait
+            // for the GPU - once: after it, this frame's earlier draws are
+            // finished too - and evict this frame's own textures; no misses.
+            stallsBefore = tcStats.total_stalls;
+            use_window(0, 44);
+            check(6, tcStats.misses == 0u && tcStats.total_stalls == stallsBefore + 1u);
+        } else if (frame == 102) {
+            // Back to a small set: protection holds for it. (Frame 101 used
+            // more than fits, so it is not part of this check.)
+            for (int i = 0; i < TEXTURES; ++i) usedAt[i] = 0u;
+            use_window(10, WINDOW);
+            check_protected(7);
+        } else if (frame == 103) {
+            // Reset: buddies merge back into the full blocks.
+            eng_texture_reset_all();
+            for (int i = 0; i < TEXTURES; ++i) tex[i] = PF_NO_IMAGE;
+            tc_init();
+            check(8, tcStats.largest_free == 4194304u && tcStats.capacity >= 4718592u && tcStats.used == 0u);
+        }
+        // The engine path: a textured quad with the texture in use.
+        if (frame <= 102) {
+            quad.image = tex[(frame * 2) % TEXTURES];
+            eng_matrix_identity(model);
+            int drawn = eng_draw_mesh(&quad, model);
+            if (frame <= 100) check(9, drawn == 2);
+        }
+
+        for (int i = 0; i < CHECKS; ++i) {
+            uint color = result[i] == 1 ? 0x40d040u : (result[i] == 2 ? 0x4040e0u : 0x808080u);
+            int x = 40 + i * 48;
+            pf_rect(x, 360, x + 38, 400, color);
+            eng_draw_number(x + 36, 410, (uint)i, 1, 0xc0c0c0u);
+        }
+        failures = 0;
+        for (int i = 0; i < CHECKS; ++i) if (result[i] == 2) ++failures;
+        eng_draw_number(600, 20, (uint)failures, 6, failures ? 0x4040ffu : 0x40ff40u);
+        eng_draw_number(600, 120, tcStats.total_evictions, 2, 0xffffffu);
+        eng_draw_number(600, 150, tcStats.total_stalls, 2, 0xffffffu);
+        if (!eng_frame_end()) return 101;
+    }
+    return failures;
+}

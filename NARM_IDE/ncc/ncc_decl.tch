@@ -1,0 +1,2065 @@
+/* ncc_decl.tch: declarations, initializers, statements and functions. */
+
+#define ST_TYPEDEF 1
+#define ST_STATIC 2
+#define ST_EXTERN 4
+
+#define OP_PTR (1 << 24)
+#define OP_ARR (2 << 24)
+#define OP_FUNC (3 << 24)
+#define OP_VLA (4 << 24)       /* payload: frame slot (negated) holding the length */
+#define OP_PVLA (5 << 24)      /* run-time size in a parameter: only as the outer array */
+
+int alloc_local(int size, int align);
+int t_vla(int base, int lenSlot, int len);
+
+/* The value of the constant just parsed, as an int. */
+int parse_const_value()
+{
+    if (is_wide(vty)) { fold_convert64(vty, TY_INT, (unsigned)vval, (unsigned)vhi); return (int)fcLo; }
+    if (is_float(vty)) return (int)ncc_bits_float((unsigned)vval);
+    return vval;
+}
+
+int dsStorage;
+
+/* parameters of the declarator being defined */
+int dpName[64];
+int dpType[64];
+int dpCount;
+int dpFunc;
+int krFunc;            /* the last parameter list was a K&R identifier list: its type */
+int protoDepth;        /* inside a parameter list */
+
+/* function state */
+int retType;
+int retLabel;
+int retPtrSlot;       /* struct results: frame slot of the hidden pointer */
+int frameSize;
+int brkLabel;
+int contLabel;
+int brkScope;         /* block depth of the break and continue targets */
+int contScope;
+int staticCount;
+
+/* ---- register locals ----
+ * Scalar locals and parameters whose address is never taken live in r4-r6
+ * and r11 (r7 is the frame pointer; r8-r10 are the runtime's bases, and
+ * ncc images have no fast data, which would take r11). Before a body is
+ * parsed, its tokens are recorded on the token tape (scan_body), which also
+ * finds the names whose address is taken with a unary '&' (they stay in the
+ * frame) and weighs every name by its uses, a use counting 4 times more for
+ * each enclosing loop (a loop's header counts as inside it) and 4 times less
+ * for each enclosing braced block that is not a loop body (an if or a switch). The heaviest declared names are
+ * "hot": registers are kept for the hot names still to come, the others get
+ * what is left. A register comes back at the end of its block; the function
+ * saves the ones it used below its frame.
+ * SEG_ADDR holds 16 bytes per identifier: the serial of the last function
+ * that takes its address, of the one its weight belongs to, the weight, and
+ * the serial of the last function that declares it (listed in SEG_CAND). */
+#define NREGS 4
+#define PRO_MAX 20            /* bytes kept for the prologue; the unused part is cut out */
+int regUsed;                  /* registers held by the locals in scope */
+int regMax;                   /* registers used by the function */
+int funcVla;                  /* the function has a variable-length array */
+int funcSerial;               /* SEG_ADDR marks of the current function hold this */
+int scanParen[64];            /* body scan: whether a '(' starts a type name */
+char scanLoop[64];            /* body scan: whether the brace at this depth opens a loop body */
+int candCount;                /* names declared in the body (SEG_CAND) */
+int hotId[NREGS];             /* the hot names, heaviest first */
+int hotSeen[NREGS];           /* declared already */
+int hotCount;
+int hotPending;               /* hot names not declared yet */
+
+int reg_of(int i)
+{
+    if (i < 3) return 4 + i;
+    return 11;
+}
+
+int addr_taken(int id) { return vm_r32(SEG_ADDR, id * 16) == funcSerial; }
+
+int name_weight(int id)
+{
+    if (vm_r32(SEG_ADDR, id * 16 + 4) != funcSerial) return 0;
+    return vm_r32(SEG_ADDR, id * 16 + 8);
+}
+
+void add_weight(int id, int w)
+{
+    int b = id * 16;
+    if (vm_r32(SEG_ADDR, b + 4) != funcSerial) { vm_w32(SEG_ADDR, b + 4, funcSerial); vm_w32(SEG_ADDR, b + 8, 0); }
+    int v = vm_r32(SEG_ADDR, b + 8) + w;
+    if (v > 0x3FFFFFFF) v = 0x3FFFFFFF;
+    vm_w32(SEG_ADDR, b + 8, v);
+}
+
+void note_declared(int id)
+{
+    if (vm_r32(SEG_ADDR, id * 16 + 12) == funcSerial) return;
+    vm_w32(SEG_ADDR, id * 16 + 12, funcSerial);
+    vm_w32(SEG_CAND, candCount * 4, id);
+    candCount++;
+}
+
+/* Puts id among the hot names if it is heavy enough. */
+void consider_hot(int id)
+{
+    int i;
+    if (addr_taken(id)) return;
+    int w = name_weight(id);
+    if (w <= 0) return;
+    for (i = 0; i < hotCount; i++) if (hotId[i] == id) return;
+    int at = hotCount;
+    while (at > 0 && name_weight(hotId[at - 1]) < w) at--;
+    if (at >= NREGS) return;
+    if (hotCount < NREGS) hotCount++;
+    for (i = hotCount - 1; i > at; i--) hotId[i] = hotId[i - 1];
+    hotId[at] = id;
+}
+
+/* Picks the hot names from the body's declarations and the parameters. */
+void pick_hot(int *names, int np)
+{
+    int i;
+    hotCount = 0;
+    for (i = 0; i < candCount; i++) consider_hot(vm_r32(SEG_CAND, i * 4));
+    for (i = 0; i < np; i++) if (names[i]) consider_hot(names[i]);
+    for (i = 0; i < hotCount; i++) hotSeen[i] = 0;
+    hotPending = hotCount;
+}
+
+/* A local named id is being declared: a hot name stops holding a register
+ * in reserve. Returns whether id is hot. */
+int declare_seen(int id)
+{
+    int i;
+    for (i = 0; i < hotCount; i++) {
+        if (hotId[i] == id) {
+            if (!hotSeen[i]) { hotSeen[i] = 1; hotPending--; }
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* The register for a new local or parameter `name` of type t, or -1. */
+int alloc_reg(int name, int t)
+{
+    if (curFunc < 0 || funcSerial == 0) return -1;
+    int hot = declare_seen(name);
+    if (is_wide(t) || is_bitfield(t)) return -1;
+    if (!is_integer(t) && !is_ptr(t) && !is_float(t)) return -1;
+    if (addr_taken(name)) return -1;
+    if (regUsed >= NREGS) return -1;
+    if (!hot && NREGS - regUsed <= hotPending) return -1;
+    int r = reg_of(regUsed);
+    regUsed++;
+    if (regUsed > regMax) regMax = regUsed;
+    return r;
+}
+
+/* Records the function body (tok is its '{') on the token tape, marks the
+ * names whose address is taken, weighs the names and lists the declared
+ * ones; parsing then reads the tape.
+ * A '&' is binary after an operand: a name, a number, a string, ']' or the
+ * ')' of a parenthesized expression; after anything else, a cast included,
+ * it is unary. "&p[i]", "&p->m" and "&s.m" do not take the address of p.
+ * A declaration starts with a type name at the start of a statement (or of
+ * a 'for' header); its declarators are the names followed by '=', ',', ';'
+ * or '[' outside the initializers. */
+void scan_body()
+{
+    int line = tokLine;
+    int file = tokFile;
+    funcSerial++;
+    candCount = 0;
+    tapeLen = 0;
+    tapeLine = -1;
+    tapeFile = -1;
+    tapeMode = 1;
+    int depth = 1;
+    int pd = 0;               /* open parentheses */
+    int pendParen = -1;       /* the '(' whose first token comes next */
+    int prevOperand = 0;      /* the last token ends an operand */
+    int amp = 0;              /* after a unary '&' (and any '(') */
+    int cand = 0;             /* the name after a unary '&' */
+    int hasTypedef = 0;       /* local typedefs: any ')' may end a cast */
+    int prev = '{';
+    int loopKw = 0;           /* after 'for' or 'while' */
+    int headPd = -1;          /* parenthesis level of the loop header being read */
+    int forHead = 0;          /* the next token starts a 'for' header */
+    int loops = 0;            /* enclosing loop bodies in braces */
+    int conds = 0;            /* enclosing braced blocks that are not loop bodies */
+    int bodyNext = 0;         /* the next token starts a loop body */
+    int bareBody = 0;         /* in a loop body without braces, up to its ';' */
+    int decl = 0;             /* 1 in declarators, 2 in an initializer */
+    int declPd = 0;
+    int declDepth = 0;
+    int dname = 0;            /* a name in declarators: declared if what follows says so */
+    while (depth > 0 && !lexDead) {
+        next();
+        if (tok == T_EOF) break;
+        int t = tok;
+        int isName = t == T_IDENT && tokId >= KW_COUNT;
+        if (cand) {
+            if (t != '[' && t != '.' && t != T_ARROW) vm_w32(SEG_ADDR, cand * 16, funcSerial);
+            cand = 0;
+        }
+        if (dname) {
+            if (t == '=' || t == ',' || t == ';' || t == '[') note_declared(dname);
+            dname = 0;
+        }
+        if (pendParen >= 0) {
+            if (pendParen < 64) scanParen[pendParen] = is_type_start(t, tokId);
+            pendParen = -1;
+        }
+        if (amp) {
+            if (t != '(') { if (isName) cand = tokId; amp = 0; }
+        } else if (t == '&' && !prevOperand) amp = 1;
+        if (t == T_IDENT && tokId == KW_TYPEDEF) hasTypedef = 1;
+        /* declarations */
+        int stmtStart = prev == '{' || prev == '}' || prev == ';' || forHead;
+        forHead = 0;
+        if (decl == 0 && stmtStart && t == T_IDENT && is_type_start(t, tokId)) {
+            decl = 1;
+            declPd = pd;
+            declDepth = depth;
+        } else if (decl == 1) {
+            if (isName) dname = tokId;
+            else if (t == '=' && pd == declPd) decl = 2;
+            else if (t == ';' || t == '{' || t == '}' || (t == ')' && pd == declPd)) decl = 0;
+        } else if (decl == 2) {
+            if (t == ',' && pd == declPd && depth == declDepth) decl = 1;
+            else if (t == ';' || (t == ')' && pd == declPd)) decl = 0;
+        }
+        /* weights */
+        int opens = 0;
+        if (bodyNext) {
+            bodyNext = 0;
+            if (t == '{') opens = 1;
+            else if (t != ';') bareBody = 1;
+        }
+        if (isName) {
+            int e = 1 + loops + bareBody - conds;
+            if (headPd >= 0 && pd > headPd) e++;
+            if (e < 0) e = 0;
+            if (e > 6) e = 6;
+            add_weight(tokId, 1 << (2 * e));
+        }
+        if (t == T_IDENT && (tokId == KW_FOR || tokId == KW_WHILE)) loopKw = tokId;
+        if (t == T_IDENT && tokId == KW_DO) bodyNext = 1;
+        if (t == ';' && pd == 0) bareBody = 0;
+        if (t == '{') {
+            if (depth < 64) scanLoop[depth] = (char)opens;
+            if (opens) loops++;
+            else conds++;
+            depth++;
+        } else if (t == '}') {
+            depth--;
+            bareBody = 0;
+            if (depth < 64 && scanLoop[depth]) loops--;
+            else if (conds > 0) conds--;
+        }
+        if (t == '(') {
+            if (loopKw) { headPd = pd; forHead = loopKw == KW_FOR; loopKw = 0; }
+            pendParen = pd;
+            pd++;
+            prevOperand = 0;
+        } else if (t == ')') {
+            int cast = 1;
+            if (pd > 0) { pd--; if (pd < 64) cast = scanParen[pd]; }
+            if (pd == headPd) { headPd = -1; bodyNext = 1; }
+            prevOperand = !cast && !hasTypedef;
+        } else prevOperand = isName || t == T_NUM || t == T_FNUM || t == T_STR || t == ']';
+        if (t != T_IDENT || (tokId != KW_FOR && tokId != KW_WHILE)) { if (t != '(') loopKw = 0; }
+        prev = t;
+    }
+    if (cand) vm_w32(SEG_ADDR, cand * 16, funcSerial);
+    if (lexDead) { tapeMode = 0; tok = T_EOF; return; }
+    tapeMode = 2;
+    tapePos = 0;
+    tapeLine = -1;
+    tapeFile = -1;
+    tok = '{';
+    tokLine = line;
+    tokFile = file;
+}
+
+/* rd = value of type t arriving in register rs, kept in its type's range */
+void reg_take(int rd, int rs, int t)
+{
+    int k = TYKIND(t);
+    if (k == TY_CHAR || k == TY_UCHAR || k == TY_SHORT || k == TY_USHORT) a_ext(mem_kind(t), rd, rs);
+    else {
+        a_mov(rd, rs);
+        if (k == TY_BOOL) reg_norm(rd, t);
+    }
+}
+
+/* the register list of the first n registers: bit r = register r */
+unsigned reg_mask(int n)
+{
+    unsigned m = 0;
+    int i;
+    for (i = 0; i < n; i++) m = m | (1u << (unsigned)reg_of(i));
+    return m;
+}
+
+/* goto labels of the current function: SEG_GOTO, 12 bytes each
+ * (name, label, placed) */
+int glCount;
+int gl_name(int g) { return vm_r32(SEG_GOTO, g * 12); }
+int gl_label(int g) { return vm_r32(SEG_GOTO, g * 12 + 4); }
+int gl_placed(int g) { return vm_r32(SEG_GOTO, g * 12 + 8); }
+void gl_set_placed(int g) { vm_w32(SEG_GOTO, g * 12 + 8, 1); }
+
+/* switch cases: SEG_CASE, 12 bytes each (value, label, high word) */
+int caseTop;
+int switchActive;
+int switchWide;        /* type of a long long selector, else 0 */
+int defaultLab;
+
+/* global initializers write into SEG_DATA at initBase, or, for an array
+ * without a size, into SEG_INIT from 0 (copied to the data afterwards) */
+int initSeg;
+int initBase;
+int initMax;
+int initDirtyTop;          /* SEG_INIT bytes written since it was last cleared */
+
+void init_w8(int off, unsigned v)
+{
+    vm_w8(initSeg, initBase + off, v);
+    if (initSeg == SEG_INIT && off + 1 > initDirtyTop) initDirtyTop = off + 1;
+}
+
+/* relocations for initialized data: SEG_REL, 16 bytes each
+ * (patch offset, section, target, addend) */
+int relCount;
+int rel_patch(int i) { return vm_r32(SEG_REL, i * 16); }
+int rel_sect(int i) { return vm_r32(SEG_REL, i * 16 + 4); }
+int rel_target(int i) { return vm_r32(SEG_REL, i * 16 + 8); }
+int rel_addend(int i) { return vm_r32(SEG_REL, i * 16 + 12); }
+
+/* 'for' step code moved after the loop body: its code in SEG_STEP, its
+ * fixups in SEG_STEPFX (same records as SEG_FIX) */
+int stepTop;
+int stepFxTop;
+
+void parse_stmt();
+void parse_block();
+void parse_declaration(int isGlobal);
+
+void expect(int t)
+{
+    if (tok == t) { next(); return; }
+    if (lexDead) return;
+    char msg[32];
+    ncc_strcpy(msg, "'x' expected", 32);
+    if (t < 128) msg[1] = (char)t;
+    else if (t == T_IDENT) ncc_strcpy(msg, "identifier expected", 32);
+    else ncc_strcpy(msg, "token expected", 32);
+    ncc_error(msg);
+}
+
+int is_type_start(int t, int id)
+{
+    if (t != T_IDENT) return 0;
+    if (id < KW_COUNT) {
+        return id == KW_VOID || id == KW_CHAR || id == KW_SHORT || id == KW_INT || id == KW_LONG ||
+               id == KW_UNSIGNED || id == KW_SIGNED || id == KW_FLOAT || id == KW_DOUBLE ||
+               id == KW_STRUCT || id == KW_UNION || id == KW_ENUM || id == KW_TYPEDEF ||
+               id == KW_STATIC || id == KW_EXTERN || id == KW_CONST || id == KW_VOLATILE ||
+               id == KW_INLINE || id == KW_REGISTER || id == KW_AUTO || id == KW_BOOL ||
+               id == KW_BOOL2 || id == KW_PREFER_SRAM || id == KW_INLINE2 || id == KW_RESTRICT;
+    }
+    return is_typedef_name(id);
+}
+
+/* ---- struct, union and enum ---- */
+int parse_record(int isUnion)
+{
+    next();
+    int tag = 0;
+    if (tok == T_IDENT && tokId >= KW_COUNT) { tag = tokId; next(); }
+    if (tok != '{') {
+        if (!tag) { ncc_error("struct name or '{' expected"); return TY_INT; }
+        int s = IDTAG(tag);
+        if (s >= 0) return SYMTYPE(s);
+        int t = new_type(isUnion ? TY_UNION : TY_STRUCT, 0, 1);
+        SET_TYTAG(t, tag);
+        int ns = new_sym(SK_TAG, tag, t);
+        if (ns < 0) return t;
+        return t;
+    }
+    int t = -1;
+    if (tag) {
+        int s = IDTAG(tag);
+        if (s >= 0 && in_current_scope(s) && TYMEM(SYMTYPE(s)) < 0 && TYSIZE(SYMTYPE(s)) == 0) t = SYMTYPE(s);
+    }
+    if (t < 0) {
+        t = new_type(isUnion ? TY_UNION : TY_STRUCT, 0, 1);
+        SET_TYTAG(t, tag);
+        if (tag) new_sym(SK_TAG, tag, t);
+    }
+    next(); /* '{' */
+    int bits = 0;           /* struct: bits used so far (bit-fields need bit precision) */
+    int size = 0;
+    int align = 1;
+    int last = -1;
+    int flex = 0;
+    while (tok != '}' && tok != T_EOF) {
+        int base = parse_declspec();
+        if (tok == ';' && is_record(base)) {
+            /* anonymous struct or union member: its members join this one */
+            int a0 = TYALIGN(base);
+            if (a0 > align) align = a0;
+            int mo0 = isUnion ? 0 : (int)ncc_align((unsigned)((bits + 7) / 8), (unsigned)a0);
+            int sm = TYMEM(base);
+            while (sm >= 0) {
+                int m0 = memCount++;
+                SET_MEMNAME(m0, MEMNAME(sm));
+                SET_MEMTYPE(m0, MEMTYPE(sm));
+                SET_MEMOFF(m0, mo0 + MEMOFF(sm));
+                SET_MEMNEXT(m0, -1);
+                if (last < 0) SET_TYMEM(t, m0); else SET_MEMNEXT(last, m0);
+                last = m0;
+                sm = MEMNEXT(sm);
+            }
+            if (isUnion) { if (TYSIZE(base) > size) size = TYSIZE(base); }
+            else bits = (mo0 + TYSIZE(base)) * 8;
+            next();
+            continue;
+        }
+        for (;;) {
+            int name = 0;
+            int mt = base;
+            if (tok != ':') mt = parse_declarator(base, &name, 0);
+            if (flex) { ncc_error("a flexible array member must be the last member"); return t; }
+            if (is_vla(mt)) { ncc_error("variable-length array in a struct"); return t; }
+            if (tok == ':') {
+                /* bit-field: a type of its own, TYLEN the width, TYTAG the first bit */
+                next();
+                int width = parse_const_int();
+                int k = TYKIND(mt);
+                if (!is_integer(mt)) {
+                    if (is_llong(mt)) ncc_error("long long bit-fields are not supported");
+                    else ncc_error("bit-field of a non-integer type");
+                    return t;
+                }
+                int usz = TYSIZE(mt);
+                if (width < 0 || width > usz * 8 || (k == TY_BOOL && width > 1)) { ncc_error("invalid bit-field width"); return t; }
+                if (width == 0) {
+                    if (name) { ncc_error("a named bit-field needs a width"); return t; }
+                    if (!isUnion) bits = (bits + usz * 8 - 1) / (usz * 8) * (usz * 8);
+                } else {
+                    int pos = 0;
+                    int unitOff = 0;
+                    if (!isUnion) {
+                        if (bits / (usz * 8) != (bits + width - 1) / (usz * 8)) bits = (bits + usz * 8 - 1) / (usz * 8) * (usz * 8);
+                        unitOff = bits / (usz * 8) * usz;
+                        pos = bits - unitOff * 8;
+                        bits += width;
+                    } else if (usz > size) size = usz;
+                    if (name && TYALIGN(mt) > align) align = TYALIGN(mt);
+                    int bt = new_type(k, usz, TYALIGN(mt));
+                    SET_TYLEN(bt, width);
+                    SET_TYTAG(bt, pos);
+                    int bm = memCount++;
+                    SET_MEMNAME(bm, name);
+                    SET_MEMTYPE(bm, bt);
+                    SET_MEMOFF(bm, unitOff);
+                    SET_MEMNEXT(bm, -1);
+                    if (last < 0) SET_TYMEM(t, bm); else SET_MEMNEXT(last, bm);
+                    last = bm;
+                }
+                if (tok != ',') break;
+                next();
+                continue;
+            }
+            if (TYKIND(mt) == TY_ARRAY && TYLEN(mt) < 0) {
+                /* flexible array member */
+                if (isUnion || last < 0) { ncc_error("invalid flexible array member"); return t; }
+                flex = 1;
+            }
+            else if (TYKIND(mt) == TY_FUNC || TYKIND(mt) == TY_VOID) { ncc_error("invalid struct member type"); return t; }
+            else if (is_record(mt) && TYSIZE(mt) == 0 && TYMEM(mt) == -1) { ncc_error("member of an incomplete struct type"); return t; }
+            int a = TYALIGN(mt);
+            if (a > align) align = a;
+            int mo = isUnion ? 0 : (int)ncc_align((unsigned)((bits + 7) / 8), (unsigned)a);
+            int m = memCount++;
+            SET_MEMNAME(m, name);
+            SET_MEMTYPE(m, mt);
+            SET_MEMOFF(m, mo);
+            SET_MEMNEXT(m, -1);
+            if (last < 0) SET_TYMEM(t, m); else SET_MEMNEXT(last, m);
+            last = m;
+            int msz = flex ? 0 : TYSIZE(mt);
+            if (isUnion) { if (msz > size) size = msz; }
+            else bits = (mo + msz) * 8;
+            if (tok != ',') break;
+            next();
+        }
+        expect(';');
+    }
+    expect('}');
+    if (!isUnion) size = (bits + 7) / 8;
+    SET_TYSIZE(t, (int)ncc_align((unsigned)size, (unsigned)align));
+    SET_TYALIGN(t, align);
+    if (TYMEM(t) < 0) SET_TYMEM(t, -2); /* complete but empty */
+    return t;
+}
+
+int parse_enum()
+{
+    next();
+    if (tok == T_IDENT && tokId >= KW_COUNT) next();
+    if (tok != '{') return TY_INT;
+    next();
+    int v = 0;
+    while (tok == T_IDENT) {
+        int name = tokId;
+        next();
+        if (tok == '=') { next(); v = parse_const_int(); }
+        int s = new_sym(SK_ENUMC, name, TY_INT);
+        SET_SYMVAL(s, v);
+        v++;
+        if (tok != ',') break;
+        next();
+    }
+    expect('}');
+    return TY_INT;
+}
+
+/* ---- declaration specifiers ---- */
+int parse_declspec()
+{
+    int st = 0;
+    int base = -1;
+    int uns = 0;
+    int sgn = 0;
+    int nshort = 0;
+    int nlong = 0;
+    int sawInt = 0;
+    int sawChar = 0;
+    int any = 0;
+    for (;;) {
+        if (tok != T_IDENT) break;
+        int id = tokId;
+        if (id == KW_TYPEDEF) st |= ST_TYPEDEF;
+        else if (id == KW_STATIC) st |= ST_STATIC;
+        else if (id == KW_EXTERN) st |= ST_EXTERN;
+        else if (id == KW_INLINE || id == KW_INLINE2 || id == KW_REGISTER || id == KW_AUTO ||
+                 id == KW_CONST || id == KW_VOLATILE || id == KW_RESTRICT || id == KW_PREFER_SRAM) { }
+        else if (id == KW_VOID) base = TY_VOID;
+        else if (id == KW_CHAR) sawChar = 1;
+        else if (id == KW_SHORT) nshort++;
+        else if (id == KW_INT) sawInt = 1;
+        else if (id == KW_LONG) nlong++;
+        else if (id == KW_UNSIGNED) uns = 1;
+        else if (id == KW_SIGNED) sgn = 1;
+        else if (id == KW_FLOAT) base = TY_FLOAT;
+        else if (id == KW_DOUBLE) base = TY_DOUBLE;
+        else if (id == KW_BOOL || id == KW_BOOL2) base = TY_BOOL;
+        else if (id == KW_STRUCT || id == KW_UNION) { base = parse_record(id == KW_UNION); any = 1; continue; }
+        else if (id == KW_ENUM) { base = parse_enum(); any = 1; continue; }
+        else if (is_typedef_name(id) && base < 0 && !sawInt && !sawChar && !nshort && !nlong && !uns && !sgn) {
+            base = SYMTYPE(IDSYM(id));
+        }
+        else break;
+        any = 1;
+        next();
+    }
+    dsStorage = st;
+    if (!any) { ncc_error("type expected"); return TY_INT; }
+    if (base >= 0) {
+        if (base == TY_DOUBLE) return TY_DOUBLE;
+        return base;
+    }
+    if (sawChar) return uns ? TY_UCHAR : TY_CHAR;
+    if (nshort) return uns ? TY_USHORT : TY_SHORT;
+    if (nlong >= 2) return uns ? TY_ULLONG : TY_LLONG;
+    return uns ? TY_UINT : TY_INT;
+}
+
+/* ---- declarators ---- */
+int parse_param_list(int record)
+{
+    next(); /* '(' */
+    int ft = new_type(TY_FUNC, 1, 1);
+    int pt[64];
+    int psym[64];
+    int np = 0;
+    int unspecified = 0;
+    int i;
+    if (tok == ')') unspecified = 1;
+    else if (tok == T_IDENT && tokId == KW_VOID && peek_tok() == ')') next();
+    else if (tok == T_IDENT && tokId >= KW_COUNT && !is_typedef_name(tokId) && (peek_tok() == ',' || peek_tok() == ')')) {
+        /* K&R identifier list: the types follow the declarator */
+        for (;;) {
+            if (tok != T_IDENT || tokId < KW_COUNT) { ncc_error("parameter name expected"); return ft; }
+            if (np >= 64) { ncc_error("too many parameters"); return ft; }
+            pt[np] = TY_INT;
+            if (record) { dpName[np] = tokId; dpType[np] = TY_INT; }
+            np++;
+            next();
+            if (tok != ',') break;
+            next();
+        }
+        expect(')');
+        SET_TYPARAM0(ft, paramTop);
+        for (i = 0; i < np; i++) SET_PARAMTYPE(paramTop++, pt[i]);
+        SET_TYNPARAMS(ft, np);
+        if (record) { dpCount = np; dpFunc = ft; }
+        krFunc = ft;
+        return ft;
+    }
+    else {
+        /* the names are visible to later parameters (int n, int a[n]) */
+        protoDepth++;
+        for (;;) {
+            if (tok == T_ELLIPSIS) { SET_TYVARIADIC(ft, 1); next(); break; }
+            int base = parse_declspec();
+            int pname = 0;
+            int t = parse_declarator(base, &pname, 0);
+            if (TYKIND(t) == TY_ARRAY) t = t_ptr(TYBASE(t));
+            else if (TYKIND(t) == TY_FUNC) t = t_ptr(t);
+            if (np >= 64) { ncc_error("too many parameters"); protoDepth--; return ft; }
+            pt[np] = t;
+            psym[np] = -1;
+            if (pname) {
+                psym[np] = new_sym(SK_LOCAL, pname, t);
+                SET_SYMUSED(psym[np], 1);
+            }
+            if (record) { dpName[np] = pname; dpType[np] = t; }
+            np++;
+            if (tok != ',') break;
+            next();
+        }
+        protoDepth--;
+        for (i = np - 1; i >= 0; i--) if (psym[i] >= 0) SET_IDSYM(SYMNAME(psym[i]), SYMPREV(psym[i]));
+    }
+    expect(')');
+    SET_TYPARAM0(ft, paramTop);
+    for (i = 0; i < np; i++) SET_PARAMTYPE(paramTop++, pt[i]);
+    SET_TYNPARAMS(ft, unspecified ? -1 : np);
+    if (record) { dpCount = np; dpFunc = ft; }
+    return ft;
+}
+
+int is_nested_declarator()
+{
+    int p = peek_tok();
+    if (p == '*' || p == '(' || p == '[') return 1;
+    if (p == T_IDENT && !is_type_start(T_IDENT, laId)) return 1;
+    return 0;
+}
+
+int parse_decl_ops(int *out, int *name, int record)
+{
+    int n = 0;
+    int nptr = 0;
+    while (tok == '*') {
+        next();
+        while (tok == T_IDENT && (tokId == KW_CONST || tokId == KW_VOLATILE || tokId == KW_RESTRICT)) next();
+        nptr++;
+    }
+    int inner[32];
+    int ninner = 0;
+    int nested = 0;
+    if (tok == '(' && is_nested_declarator()) {
+        next();
+        ninner = parse_decl_ops(inner, name, record);
+        expect(')');
+        nested = 1;
+    } else if (tok == T_IDENT && tokId >= KW_COUNT) {
+        *name = tokId;
+        next();
+    }
+    int suf[32];
+    int nsuf = 0;
+    int first = 1;
+    for (;;) {
+        if (nsuf >= 30) { ncc_error("declarator too complex"); break; }
+        if (tok == '[') {
+            next();
+            /* [static n], [const n], [*] in parameters */
+            while (tok == T_IDENT && (tokId == KW_STATIC || tokId == KW_CONST || tokId == KW_VOLATILE || tokId == KW_RESTRICT)) next();
+            int len = -1;
+            int vslot = 0;
+            if (tok == '*' && peek_tok() == ']') next();
+            else if (tok != ']') {
+                if (protoDepth > 0) {
+                    /* a parameter: the size is not kept (the outer one; an inner
+                     * run-time size is refused when the declarator is built) */
+                    int saveText = nccTextLen;
+                    int saveFx = fxCount;
+                    int saveDepth = sdepth;
+                    discardDepth++;
+                    parse_assign();
+                    discardDepth--;
+                    nccTextLen = saveText;
+                    fxCount = saveFx;
+                    sdepth = saveDepth;
+                    if (vk == VK_CONST) len = parse_const_value();
+                    else len = -2;
+                } else if (curFunc >= 0 && constCtx == 0) {
+                    /* in a function: a run-time size makes a variable-length array */
+                    parse_assign();
+                    decay_const();
+                    if (vk == VK_CONST) len = parse_const_value();
+                    else {
+                        if (!is_arith(vty) || is_float(vty) || is_double(vty)) { ncc_error("array size must be an integer"); return n; }
+                        gen_convert(TY_UINT);
+                        rval();
+                        vslot = alloc_local(4, 4);
+                        a_str(0, 7, vslot);
+                    }
+                } else len = parse_const_int();
+            }
+            expect(']');
+            if (vslot) suf[nsuf++] = OP_VLA | (-vslot);
+            else if (len == -2) suf[nsuf++] = OP_PVLA;
+            else {
+                if (len < -1) { ncc_error("negative array size"); len = 0; }
+                suf[nsuf++] = OP_ARR | (len + 1);
+            }
+        } else if (tok == '(') {
+            int ft = parse_param_list(record && !nested && first && *name != 0);
+            suf[nsuf++] = OP_FUNC | ft;
+        } else break;
+        first = 0;
+    }
+    int i;
+    for (i = 0; i < nptr; i++) out[n++] = OP_PTR;
+    for (i = nsuf - 1; i >= 0; i--) out[n++] = suf[i];
+    for (i = 0; i < ninner; i++) out[n++] = inner[i];
+    return n;
+}
+
+int parse_declarator(int base, int *nameOut, int record)
+{
+    int ops[64];
+    *nameOut = 0;
+    int n = parse_decl_ops(ops, nameOut, record);
+    int t = base;
+    int i;
+    for (i = 0; i < n; i++) {
+        int op = ops[i] & 0x7F000000;
+        int pay = ops[i] & 0x00FFFFFF;
+        if (op == OP_PTR) t = t_ptr(t);
+        else if (op == OP_ARR || op == OP_VLA || op == OP_PVLA) {
+            if (TYKIND(t) == TY_VOID || TYKIND(t) == TY_FUNC) { ncc_error("invalid array element type"); return TY_INT; }
+            if (TYKIND(t) == TY_ARRAY && TYLEN(t) == -1) { ncc_error("array of arrays of unknown size"); return TY_INT; }
+            if (op == OP_PVLA) {
+                if (i != n - 1) { ncc_error("variably modified parameter types are not supported; pass a pointer and the sizes"); return TY_INT; }
+                t = t_array(t, -1);
+            }
+            else if (op == OP_VLA) t = t_vla(t, -pay, 0);
+            else if (is_vla(t)) t = t_vla(t, 0, pay - 1);
+            else t = t_array(t, pay - 1);
+        }
+        else { SET_TYBASE(pay, t); t = pay; }
+    }
+    return t;
+}
+
+int parse_typename()
+{
+    int base = parse_declspec();
+    int name = 0;
+    return parse_declarator(base, &name, 0);
+}
+
+/* ---- globals ---- */
+int alloc_bss(int size, int align)
+{
+    int off = (int)ncc_align((unsigned)nccBssLen, (unsigned)align);
+    nccBssLen = off + size;
+    return off;
+}
+
+void add_reloc(int patch, int sect, int target, int addend)
+{
+    vm_w32(SEG_REL, relCount * 16, patch);
+    vm_w32(SEG_REL, relCount * 16 + 4, sect);
+    vm_w32(SEG_REL, relCount * 16 + 8, target);
+    vm_w32(SEG_REL, relCount * 16 + 12, addend);
+    relCount++;
+}
+
+int initRelBase;
+int ginitDepth;           /* static objects being initialized (compound literals nest) */
+
+/* a relocation whose patch offset is relative to an object still being staged */
+#define REL_RELATIVE 0x40000000
+
+/* Merges v into the bit-field of type t in the unit at off of the init area. */
+void ginit_bits(int t, int off, unsigned v)
+{
+    int sz = TYSIZE(t);
+    unsigned w = 0;
+    int i;
+    for (i = 0; i < sz; i++) w |= (unsigned)vm_r8(initSeg, initBase + off + i) << (8 * i);
+    int pos = TYTAG(t);
+    int width = TYLEN(t);
+    unsigned mask = width >= 32 ? 0xFFFFFFFFu : ((1u << width) - 1u);
+    w = (w & ~(mask << pos)) | ((v & mask) << pos);
+    for (i = 0; i < sz; i++) init_w8(off + i, w >> (8 * i));
+}
+
+void ginit_scalar(int t, int off)
+{
+    int braces = 0;
+    while (tok == '{') { next(); braces++; }
+    constCtx++;
+    parse_assign();
+    constCtx--;
+    decay_const();
+    if (TYKIND(vty) == TY_FUNC && vk == VK_ADDRC) vty = t_ptr(vty);
+    if (vk == VK_ADDRC) {
+        if (TYSIZE(t) != 4 || is_bitfield(t)) { ncc_error("address in a non-pointer initializer"); return; }
+        int patch = initSeg == SEG_DATA ? initBase + off : (off | REL_RELATIVE);
+        add_reloc(patch, vsect, vsect == SEC_DATA ? vval : vsym, vsect == SEC_DATA ? 0 : vval);
+    } else if (vk == VK_CONST) {
+        fold_convert64(vty, t, (unsigned)vval, (unsigned)vhi);
+        unsigned v = fcLo;
+        unsigned h = fcHi;
+        int sz = TYSIZE(t);
+        if (off + sz > initMax) { ncc_error("initializer too large; give the array a size"); return; }
+        if (is_bitfield(t)) ginit_bits(t, off, v);
+        else {
+            init_w8(off, v);
+            if (sz > 1) init_w8(off + 1, v >> 8);
+            if (sz > 2) { init_w8(off + 2, v >> 16); init_w8(off + 3, v >> 24); }
+            if (sz > 4) { init_w8(off + 4, h); init_w8(off + 5, h >> 8); init_w8(off + 6, h >> 16); init_w8(off + 7, h >> 24); }
+        }
+    } else if (!lexDead) {
+        ncc_error("initializer is not constant");
+        return;
+    }
+    while (braces > 0) { if (tok == ',') next(); expect('}'); braces--; }
+}
+
+int ginit(int t, int off);
+
+/* The first member to initialize from m on: unnamed bit-fields are skipped. */
+int init_member(int m)
+{
+    while (m >= 0 && MEMNAME(m) == 0) m = MEMNEXT(m);
+    return m;
+}
+
+int is_flex_array(int t) { return TYKIND(t) == TY_ARRAY && TYLEN(t) == -1; }
+
+/* Initializes elements of an aggregate from a list. braced: the list is
+ * inside the aggregate's own braces; desig: an unbraced list that starts
+ * with a designator (the rest of a chain such as .a.b = 1). Designators in
+ * an unbraced list end it: they belong to the enclosing braces. Returns the
+ * array elements used (the highest index + 1). */
+int ginit_list(int t, int off, int braced, int desig)
+{
+    int arr = TYKIND(t) == TY_ARRAY;
+    int len = arr ? TYLEN(t) : 0;
+    int elem = arr ? TYBASE(t) : 0;
+    int esz = arr ? TYSIZE(elem) : 0;
+    int idx = 0;
+    int used = 0;
+    int m = arr ? -1 : init_member(TYMEM(t));
+    int first = 1;
+    while (tok != '}' && tok != T_EOF && !lexDead) {
+        if (tok == '[' || tok == '.') {
+            if (!braced && !(first && desig)) break;
+            int st;
+            int so;
+            if (arr) {
+                if (tok != '[') { ncc_error("'[index]' designator expected for an array"); return used; }
+                next();
+                idx = parse_const_int();
+                expect(']');
+                if (idx < 0 || (len >= 0 && idx >= len)) { ncc_error("designator index out of range"); return used; }
+                st = elem;
+                so = off + idx * esz;
+                if (so + esz > initMax) { ncc_error("initializer too large; give the array a size"); return used; }
+            } else {
+                if (tok != '.') { ncc_error("'.member' designator expected for a struct"); return used; }
+                next();
+                if (tok != T_IDENT) { ncc_error("member name expected"); return used; }
+                m = find_member(t, tokId);
+                if (m < 0) { ncc_error_name("no member named", tokId); return used; }
+                next();
+                st = MEMTYPE(m);
+                so = off + MEMOFF(m);
+            }
+            if (is_flex_array(st)) { ncc_error("a flexible array member cannot be initialized"); return used; }
+            if (tok == '[' || tok == '.') {
+                if (!is_aggregate(st)) { ncc_error("designator inside a member that is not an aggregate"); return used; }
+                ginit_list(st, so, 0, 1);
+            } else {
+                expect('=');
+                ginit(st, so);
+            }
+        } else if (arr) {
+            if (len >= 0 && idx >= len) { if (braced) { ncc_error("too many initializers"); return used; } break; }
+            if (off + (idx + 1) * esz > initMax) { ncc_error("initializer too large; give the array a size"); return used; }
+            ginit(elem, off + idx * esz);
+        } else {
+            if (m < 0) { if (braced) { ncc_error("too many initializers"); return used; } break; }
+            if (is_flex_array(MEMTYPE(m))) { ncc_error("a flexible array member cannot be initialized"); return used; }
+            ginit(MEMTYPE(m), off + MEMOFF(m));
+        }
+        first = 0;
+        if (arr) { idx++; if (idx > used) used = idx; }
+        else m = TYKIND(t) == TY_UNION ? -1 : init_member(MEMNEXT(m));
+        if (tok != ',') break;
+        if (!braced) {
+            int p = peek_tok();
+            if (p == '}' || p == '[' || p == '.') break;
+            if (arr && len >= 0 && idx >= len) break;
+            if (!arr && m < 0) break;
+        }
+        next();
+    }
+    return used;
+}
+
+/* Is the current token a string for an array of element kind ek? char
+ * arrays take narrow strings, wchar_t (int) arrays wide ones; {"..."} too. */
+int string_init_for(int t)
+{
+    if (TYKIND(t) != TY_ARRAY) return 0;
+    int ek = TYKIND(TYBASE(t));
+    int wideArr = ek == TY_INT || ek == TY_UINT;
+    if (ek != TY_CHAR && ek != TY_UCHAR && !wideArr) return 0;
+    if (tok == T_STR) return (tokWide != 0) == wideArr;
+    if (tok == '{' && peek_tok() == T_STR) return (laWide != 0) == wideArr;
+    return 0;
+}
+
+/* Returns the element count used (for arrays of unknown size). */
+int ginit(int t, int off)
+{
+    int k = TYKIND(t);
+    if (string_init_for(t)) {
+        int braced = 0;
+        int esz = TYSIZE(TYBASE(t));
+        if (tok == '{') { next(); braced = 1; }
+        int n = 0;
+        while (tok == T_STR) {
+            int i;
+            int units = tokWide ? tokStrLen / 4 : tokStrLen;
+            for (i = 0; i < units; i++) {
+                unsigned u;
+                if (tokWide) u = (unsigned)(tokStr[4 * i] & 255) | ((unsigned)(tokStr[4 * i + 1] & 255) << 8) |
+                                 ((unsigned)(tokStr[4 * i + 2] & 255) << 16) | ((unsigned)(tokStr[4 * i + 3] & 255) << 24);
+                else u = (unsigned char)tokStr[i];
+                if ((TYLEN(t) < 0 || n < TYLEN(t)) && off + (n + 1) * esz <= initMax) {
+                    int b;
+                    for (b = 0; b < esz; b++) init_w8(off + n * esz + b, u >> (8 * b));
+                }
+                n++;
+            }
+            next();
+        }
+        if (braced) { if (tok == ',') next(); expect('}'); }
+        if (TYLEN(t) >= 0 && n > TYLEN(t)) ncc_error("string too long for its array");
+        return n + 1;
+    }
+    if (k == TY_ARRAY || is_record(t)) {
+        if (tok == '{') {
+            next();
+            int n = ginit_list(t, off, 1, 0);
+            if (tok == ',') next();
+            expect('}');
+            return n;
+        }
+        return ginit_list(t, off, 0, 0);
+    }
+    ginit_scalar(t, off);
+    return 1;
+}
+
+/* Lays out a static object of type *tp in the data and initializes it from
+ * the initializer at the current token (an array without a size gets it
+ * here); returns its data offset. Used for globals, static locals and file
+ * scope compound literals, which may nest inside another initializer. */
+int ginit_object(int *tp)
+{
+    int t = *tp;
+    int saveSeg = initSeg;
+    int saveBase = initBase;
+    int saveMax = initMax;
+    int relStart = relCount;
+    int al = TYALIGN(t) < 4 ? 4 : TYALIGN(t);
+    int off;
+    int size;
+    int i;
+    if (TYKIND(t) == TY_ARRAY && TYLEN(t) < 0) {
+        /* size unknown: stage, then copy (string literals in the
+         * initializer are appended to the data section meanwhile) */
+        if (ginitDepth > 0 && saveSeg == SEG_INIT) { ncc_error("an array of unknown size inside the initializer of another one"); return 0; }
+        ginitDepth++;
+        vm_fill(SEG_INIT, 0, initDirtyTop);
+        initDirtyTop = 0;
+        initSeg = SEG_INIT;
+        initBase = 0;
+        initMax = 0x7FFFFFFF;
+        int n = ginit(t, 0);
+        t = t_array(TYBASE(t), n);
+        size = TYSIZE(t);
+        off = (int)ncc_align((unsigned)nccDataLen, (unsigned)al);
+        vm_fill(SEG_DATA, nccDataLen, off - nccDataLen);
+        vm_copy(SEG_DATA, off, SEG_INIT, 0, size);
+        nccDataLen = off + size;
+        for (i = relStart; i < relCount; i++)
+            if (rel_patch(i) & REL_RELATIVE) vm_w32(SEG_REL, i * 16, (rel_patch(i) & ~REL_RELATIVE) + off);
+    } else {
+        /* reserve the object in place, then fill it */
+        ginitDepth++;
+        size = TYSIZE(t);
+        off = (int)ncc_align((unsigned)nccDataLen, (unsigned)al);
+        vm_fill(SEG_DATA, nccDataLen, off + size - nccDataLen);
+        nccDataLen = off + size;
+        initSeg = SEG_DATA;
+        initBase = off;
+        initMax = size;
+        ginit(t, 0);
+    }
+    ginitDepth--;
+    initSeg = saveSeg;
+    initBase = saveBase;
+    initMax = saveMax;
+    *tp = t;
+    return off;
+}
+
+void define_global(int s, int t)
+{
+    if (tok == '=') {
+        next();
+        if (SYMSECT(s)) { ncc_error_name("redefinition of", SYMNAME(s)); return; }
+        if (is_vla(t)) { ncc_error("a variable-length array must be a local variable"); return; }
+        int t2 = t;
+        int off = ginit_object(&t2);
+        if (t2 != t) SET_SYMTYPE(s, t2);
+        SET_SYMSECT(s, SEC_DATA);
+        SET_SYMOFF(s, off);
+        return;
+    }
+    if (SYMSECT(s)) return;
+    if (is_vla(t)) { ncc_error("a variable-length array must be a local variable"); return; }
+    if (TYKIND(t) == TY_ARRAY && TYLEN(t) < 0) { ncc_error_name("array size missing for", SYMNAME(s)); return; }
+    if (TYKIND(t) == TY_VOID || (is_record(t) && TYSIZE(t) == 0 && TYMEM(t) == -1)) { ncc_error_name("incomplete type for", SYMNAME(s)); return; }
+    SET_SYMSECT(s, SEC_BSS);
+    SET_SYMOFF(s, alloc_bss(TYSIZE(t), TYALIGN(t) < 4 ? 4 : TYALIGN(t)));
+}
+
+/* Same type, allowing an array of unknown size to match a sized one. */
+int types_compatible(int a, int b)
+{
+    if (a == b) return 1;
+    if (TYKIND(a) != TYKIND(b)) return 0;
+    if (TYKIND(a) == TY_PTR) return types_compatible(TYBASE(a), TYBASE(b));
+    if (TYKIND(a) == TY_ARRAY) {
+        if (TYLEN(a) >= 0 && TYLEN(b) >= 0 && TYLEN(a) != TYLEN(b)) return 0;
+        return types_compatible(TYBASE(a), TYBASE(b));
+    }
+    if (TYKIND(a) == TY_FUNC) return types_compatible(TYBASE(a), TYBASE(b));
+    return TYKIND(a) < TY_PTR;
+}
+
+int declare_global(int name, int t)
+{
+    int s = IDSYM(name);
+    if (s >= 0 && in_current_scope(s) && SYMKIND(s) != SK_GLOBAL) {
+        ncc_error_name("redeclared as a different kind of symbol:", name);
+        return s;
+    }
+    if (s >= 0 && SYMKIND(s) == SK_GLOBAL && in_current_scope(s)) {
+        if (!types_compatible(SYMTYPE(s), t)) { ncc_error_name("conflicting types for", name); return s; }
+        if (TYKIND(SYMTYPE(s)) == TY_ARRAY && TYLEN(SYMTYPE(s)) < 0) SET_SYMTYPE(s, t);
+        return s;
+    }
+    s = new_sym(SK_GLOBAL, name, t);
+    return s;
+}
+
+int implicit_function(int name)
+{
+    int ft = new_type(TY_FUNC, 1, 1);
+    SET_TYBASE(ft, TY_INT);
+    SET_TYNPARAMS(ft, -1);
+    int saveDepth = scopeDepth;
+    /* implicit declarations have file scope */
+    int s = IDFUNC(name);
+    if (s < 0) {
+        s = new_sym(SK_FUNC, name, ft);
+        SET_IDFUNC(name, s);
+        SET_SYMIMPLICIT(s, 1);
+    } else {
+        SET_SYMPREV(s, IDSYM(name));
+        SET_IDSYM(name, s);
+    }
+    if (saveDepth < 0) return s;
+    return s;
+}
+
+int declare_function(int name, int ft, int hasBody)
+{
+    int s = IDSYM(name);
+    if (s >= 0 && in_current_scope(s) && SYMKIND(s) != SK_FUNC && SYMKIND(s) != SK_BUILTIN) {
+        ncc_error_name("redeclared as a different kind of symbol:", name);
+        return s;
+    }
+    if (s >= 0 && SYMKIND(s) == SK_BUILTIN && !hasBody) return s;
+    if (s >= 0 && SYMKIND(s) == SK_FUNC) {
+        if (hasBody && SYMIMPLICIT(s) && (is_float(TYBASE(ft)) || is_wide(TYBASE(ft)) || is_record(TYBASE(ft))))
+            ncc_error_name("function used before its declaration has a non-int return type:", name);
+        SET_SYMTYPE(s, ft);
+        SET_SYMIMPLICIT(s, 0);
+        return s;
+    }
+    /* functions declared inside blocks still have global linkage */
+    if (IDFUNC(name) >= 0) {
+        int f = IDFUNC(name);
+        SET_SYMTYPE(f, ft);
+        if (hasBody) SET_SYMIMPLICIT(f, 0);
+        if (scopeDepth == 0) {
+            /* rebind at file scope */
+            SET_SYMPREV(f, IDSYM(name));
+            SET_IDSYM(name, f);
+        }
+        return f;
+    }
+    s = new_sym(SK_FUNC, name, ft);
+    SET_IDFUNC(name, s);
+    return s;
+}
+
+/* ---- functions ---- */
+int alloc_local(int size, int align)
+{
+    if (align < 4) align = 4;
+    frameSize = (int)ncc_align((unsigned)(frameSize + size), (unsigned)align);
+    return -frameSize;
+}
+
+/* The type of an array whose length is in the frame slot lenSlot, or is the
+ * constant len when lenSlot is 0 (an array of variable-length arrays). Its
+ * byte size is computed now into a new slot. */
+int t_vla(int base, int lenSlot, int len)
+{
+    int t = new_type(TY_ARRAY, 0, TYALIGN(base));
+    SET_TYBASE(t, base);
+    SET_TYLEN(t, -2);
+    int slot = alloc_local(4, 4);
+    if (lenSlot) a_ldr(0, 7, lenSlot);
+    else a_mov_imm(0, (unsigned)len);
+    if (is_vla(base)) { a_ldr(1, 7, TYMEM(base)); a_mul(0, 0, 1); }
+    else gen_scale(0, TYSIZE(base));
+    a_str(0, 7, slot);
+    SET_TYMEM(t, slot);
+    return t;
+}
+
+int goto_label(int name)
+{
+    int i;
+    for (i = 0; i < glCount; i++) if (gl_name(i) == name) return i;
+    int l = new_label();
+    vm_w32(SEG_GOTO, glCount * 12, name);
+    vm_w32(SEG_GOTO, glCount * 12 + 4, l);
+    vm_w32(SEG_GOTO, glCount * 12 + 8, 0);
+    return glCount++;
+}
+
+void define_function(int s, int ft)
+{
+    if (SYMADDR(s) >= 0) { ncc_error_name("redefinition of function", SYMNAME(s)); return; }
+    if (dpFunc != ft) { ncc_error("function definition needs a parameter list"); return; }
+    int rt = TYBASE(ft);
+    int i;
+    curFunc = s;
+    retType = rt;
+    SET_SYMADDR(s, nccTextLen);
+    int fxStart = fxCount;
+    /* Spill mode, for variadic functions and struct parameters: r0-r3 go
+     * next to the caller's stack words, so that every argument word lies in
+     * memory in order at r7 + 8 + 4 * word. */
+    int spill = TYVARIADIC(ft);
+    for (i = 0; i < dpCount; i++) if (is_record(dpType[i])) spill = 1;
+    /* The prologue is written when the frame and the saved registers are
+     * known: [push {r0-r3}] push {r7, lr}; mov r7, sp; [sub sp, #frame];
+     * [push {saved}]. Room is kept for the longest one. */
+    int fstart = nccTextLen;
+    for (i = 0; i < PRO_MAX; i += 2) emit16(0xBF00u);
+    scan_body();
+    regUsed = 0;
+    regMax = 0;
+    funcVla = 0;
+    incMovPos = -1;
+    frameSize = 0;
+    sdepth = 0;
+    glCount = 0;
+    labCount = 0;          /* labels are per function */
+    push_scope();
+    int np = dpCount;
+    int names[64];
+    int types[64];
+    for (i = 0; i < np; i++) { names[i] = dpName[i]; types[i] = dpType[i]; }
+    pick_hot(names, spill ? 0 : np);
+    funcNameOff = -1;
+    /* parameters are argument words: r0..r3, then the caller's stack at
+     * r7 + 8; a 64-bit one takes two (low first), the pair may straddle */
+    int aw = 0;
+    /* a struct result is stored through a hidden pointer, argument word 0 */
+    retPtrSlot = 0;
+    if (is_record(rt)) {
+        if (TYSIZE(rt) == 0) { ncc_error("function returns an incomplete struct"); return; }
+        if (spill) retPtrSlot = 8;
+        else { retPtrSlot = alloc_local(4, 4); a_str(0, 7, retPtrSlot); }
+        aw = 1;
+    }
+    for (i = 0; i < np; i++) {
+        int t = types[i];
+        int nw = is_wide(t) ? 2 : 1;
+        if (is_record(t)) {
+            if (TYSIZE(t) == 0) { ncc_error("parameter of an incomplete struct type"); return; }
+            nw = (TYSIZE(t) + 3) / 4;
+        }
+        if (!names[i]) { aw += nw; continue; }
+        int ls = new_sym(SK_LOCAL, names[i], t);
+        declare_seen(names[i]);
+        int pr = spill || nw != 1 || is_record(t) ? -1 : alloc_reg(names[i], t);
+        if (pr >= 0) {
+            SET_SYMOFF(ls, SYM_REG + pr);
+            if (aw < 4) reg_take(pr, aw, t);
+            else { a_ldr(pr, 7, 8 + 4 * (aw - 4)); reg_take(pr, pr, t); }
+        }
+        else if (spill) SET_SYMOFF(ls, 8 + 4 * aw);
+        else if (nw == 2 && aw < 4) {
+            SET_SYMOFF(ls, alloc_local(8, 8));
+            a_str(aw, 7, SYMOFF(ls));
+            if (aw < 3) a_str(aw + 1, 7, SYMOFF(ls) + 4);
+            else { a_ldr(12, 7, 8); a_str(12, 7, SYMOFF(ls) + 4); }
+        } else if (aw < 4) {
+            SET_SYMOFF(ls, alloc_local(4, 4));
+            a_str(aw, 7, SYMOFF(ls));
+        } else {
+            SET_SYMOFF(ls, 8 + 4 * (aw - 4));
+        }
+        aw += nw;
+    }
+    retLabel = new_label();
+    brkLabel = -1;
+    contLabel = -1;
+    caseTop = 0;
+    switchActive = 0;
+    parse_block();
+    /* falling off the end of main returns 0 */
+    if (id_is(SYMNAME(s), "main") && TYKIND(rt) == TY_INT) a_mov_imm(0, 0);
+    place_label(retLabel);
+    /* the saved registers lie below the frame, which keeps sp 8-aligned: an
+     * odd count of low registers takes r3 along instead of a padding word */
+    int nsave = regMax;
+    unsigned smask = reg_mask(nsave);
+    int nslot = nsave;
+    if ((nsave & 1) && nsave < 4) { smask = smask | 8u; nslot++; }
+    int frame = (int)ncc_align((unsigned)(frameSize + 4 * nslot), 8u) - 4 * nslot;
+    if (nsave) {
+        if (funcVla) {
+            /* sp moved: load them relative to the frame */
+            a_add_imm(12, 7, -frame);
+            emit32(0xE91Cu, smask);        /* ldmdb r12, {saved} */
+        }
+        else if (nsave <= 3) emit16(0xBC00u | smask);   /* pop {saved} */
+        else emit32(0xE8BDu, smask);       /* pop.w {saved} */
+    }
+    emit16(0x46BDu);           /* mov sp, r7 */
+    if (spill) {
+        emit32(0xE8BDu, 0x4080u);  /* pop {r7, lr} */
+        emit16(0xB004u);       /* add sp, #16 */
+        emit16(0x4770u);       /* bx lr */
+    }
+    else emit16(0xBD80u);      /* pop {r7, pc} */
+    for (i = 0; i < glCount; i++)
+        if (!gl_placed(i)) { ncc_error_name("undefined goto label", gl_name(i)); break; }
+    if (!lexDead) resolve_labels(fxStart);
+    /* keep only the fixups the final link needs */
+    int w = fxStart;
+    for (i = fxStart; i < fxCount; i++) {
+        if (fx_kind(i) == 0) continue;
+        if (w != i) fx_set(w, fx_pos(i), fx_kind(i), fx_target(i), fx_sect(i));
+        w++;
+    }
+    fxCount = w;
+    /* write the prologue at the start and close up the room left over */
+    int pe = nccTextLen;
+    if (spill) emit16(0xB40Fu);    /* push {r0-r3} */
+    emit16(0xB580u);               /* push {r7, lr} */
+    emit16(0x466Fu);               /* mov r7, sp */
+    a_sp_adjust(-frame);
+    if (nsave > 3) emit32(0xE92Du, smask);         /* push.w {saved} */
+    else if (nsave) emit16(0xB400u | smask);       /* push {saved} */
+    int plen = nccTextLen - pe;
+    unsigned char pro[PRO_MAX];
+    vm_read(SEG_TEXT, pe, pro, plen);
+    nccTextLen = pe;
+    vm_write(SEG_TEXT, fstart, pro, plen);
+    int cut = PRO_MAX - plen;
+    if (cut > 0 && !lexDead) {
+        vm_copy(SEG_TEXT, fstart + plen, SEG_TEXT, fstart + PRO_MAX, nccTextLen - (fstart + PRO_MAX));
+        nccTextLen -= cut;
+        for (i = fxStart; i < fxCount; i++)
+            if (fx_pos(i) >= fstart + PRO_MAX) fx_set(i, fx_pos(i) - cut, fx_kind(i), fx_target(i), fx_sect(i));
+    }
+    tapeMode = 0;
+    pop_scope();
+    curFunc = -1;
+}
+
+/* ---- local initializers ---- */
+int liBase = 7;       /* base register of the object being initialized: r7, or -1 */
+int liSlot;           /* liBase -1: the frame slot holding the object's address */
+
+void linit(int t, int off);
+
+/* The base register for an initializer store: r7, or rd loaded with the
+ * address of an object whose place is not known yet. */
+int li_base(int rd)
+{
+    if (liBase >= 0) return liBase;
+    a_ldr(rd, 7, liSlot);
+    return rd;
+}
+
+/* Stores r0 (r0:r1) into a scalar of type t at [liBase + off]; a bit-field
+ * is merged into its unit. */
+void linit_store(int t, int off)
+{
+    int b = li_base(2);
+    if (is_bitfield(t)) {
+        int ck = TYSIZE(t) == 1 ? MEM_B : TYSIZE(t) == 2 ? MEM_H : MEM_W;
+        a_mem(0, ck, 1, b, off);
+        a_bfi(1, 0, TYTAG(t), TYLEN(t));
+        a_mem(1, ck, 1, b, off);
+        return;
+    }
+    a_mem(1, mem_kind(t), 0, b, off);
+    if (is_wide(t)) a_str(1, b, off + 4);
+}
+
+/* As ginit_list, for an object in the frame (the parts it does not name were
+ * zeroed before). */
+int linit_list(int t, int off, int braced, int desig)
+{
+    int arr = TYKIND(t) == TY_ARRAY;
+    int len = arr ? TYLEN(t) : 0;
+    int elem = arr ? TYBASE(t) : 0;
+    int esz = arr ? TYSIZE(elem) : 0;
+    int idx = 0;
+    int used = 0;
+    int m = arr ? -1 : init_member(TYMEM(t));
+    int first = 1;
+    while (tok != '}' && tok != T_EOF && !lexDead) {
+        if (tok == '[' || tok == '.') {
+            if (!braced && !(first && desig)) break;
+            int st;
+            int so;
+            if (arr) {
+                if (tok != '[') { ncc_error("'[index]' designator expected for an array"); return used; }
+                next();
+                idx = parse_const_int();
+                expect(']');
+                if (idx < 0 || (len >= 0 && idx >= len)) { ncc_error("designator index out of range"); return used; }
+                st = elem;
+                so = off + idx * esz;
+            } else {
+                if (tok != '.') { ncc_error("'.member' designator expected for a struct"); return used; }
+                next();
+                if (tok != T_IDENT) { ncc_error("member name expected"); return used; }
+                m = find_member(t, tokId);
+                if (m < 0) { ncc_error_name("no member named", tokId); return used; }
+                next();
+                st = MEMTYPE(m);
+                so = off + MEMOFF(m);
+            }
+            if (is_flex_array(st)) { ncc_error("a flexible array member cannot be initialized"); return used; }
+            if (tok == '[' || tok == '.') {
+                if (!is_aggregate(st)) { ncc_error("designator inside a member that is not an aggregate"); return used; }
+                linit_list(st, so, 0, 1);
+            } else {
+                expect('=');
+                linit(st, so);
+            }
+        } else if (arr) {
+            if (len >= 0 && idx >= len) { if (braced) { ncc_error("too many initializers"); return used; } break; }
+            linit(elem, off + idx * esz);
+        } else {
+            if (m < 0) { if (braced) { ncc_error("too many initializers"); return used; } break; }
+            if (is_flex_array(MEMTYPE(m))) { ncc_error("a flexible array member cannot be initialized"); return used; }
+            linit(MEMTYPE(m), off + MEMOFF(m));
+        }
+        first = 0;
+        if (arr) { idx++; if (idx > used) used = idx; }
+        else m = TYKIND(t) == TY_UNION ? -1 : init_member(MEMNEXT(m));
+        if (tok != ',') break;
+        if (!braced) {
+            int p = peek_tok();
+            if (p == '}' || p == '[' || p == '.') break;
+            if (arr && len >= 0 && idx >= len) break;
+            if (!arr && m < 0) break;
+        }
+        next();
+    }
+    return used;
+}
+
+void linit(int t, int off)
+{
+    int k = TYKIND(t);
+    if (string_init_for(t)) {
+        int braced = 0;
+        if (tok == '{') { next(); braced = 1; }
+        int n = string_literal();
+        int esz = TYSIZE(TYBASE(t));
+        if (n > TYLEN(t)) { if (n - 1 > TYLEN(t)) ncc_error("string too long for its array"); n = TYLEN(t); }
+        a_addr(1, SEC_DATA, vval);
+        a_add_imm(0, li_base(0), off);
+        a_mov_imm(2, (unsigned)(n * esz));
+        gen_memcpy_call();
+        if (braced) { if (tok == ',') next(); expect('}'); }
+        return;
+    }
+    if (k == TY_ARRAY || is_record(t)) {
+        if (tok == '{') {
+            next();
+            linit_list(t, off, 1, 0);
+            if (tok == ',') next();
+            expect('}');
+            return;
+        }
+        if (is_record(t)) {
+            /* struct initialized from an expression */
+            parse_assign();
+            if (is_record(vty) && TYSIZE(vty) == TYSIZE(t)) {
+                rval();
+                a_mov(1, 0);
+                a_add_imm(0, li_base(0), off);
+                a_mov_imm(2, (unsigned)TYSIZE(t));
+                gen_memcpy_call();
+                return;
+            }
+            ncc_error("struct initializer expected");
+            return;
+        }
+        linit_list(t, off, 0, 0);
+        return;
+    }
+    int braces = 0;
+    while (tok == '{') { next(); braces++; }
+    parse_assign();
+    gen_assign_convert(t);
+    rval();
+    linit_store(t, off);
+    while (braces > 0) { if (tok == ',') next(); expect('}'); braces--; }
+}
+
+void zero_local(int off, int size)
+{
+    a_add_imm(0, 7, off);
+    a_mov_imm(1, 0);
+    a_mov_imm(2, (unsigned)size);
+    helperMemset = 1;
+    a_bl_sym(symMemset);
+}
+
+/* An array of unknown size in the frame, initialized from a braced list: its
+ * address (patched in once the size is known) waits in a frame slot, which
+ * each store reads. Returns the frame offset; *tp gets the size. */
+int linit_unsized(int *tp)
+{
+    int t = *tp;
+    if (tok != '{') { ncc_error("'{' expected: an array of unknown size needs a list"); return 0; }
+    int save = alloc_local(4, 4);
+    int basePos = nccTextLen;
+    a_movw(0, 0);
+    a_movt(0, 0);
+    a_sub(0, 7, 0);
+    a_str(0, 7, save);
+    int sizePos = nccTextLen;
+    a_movw(2, 0);
+    a_movt(2, 0);
+    a_mov_imm(1, 0);
+    helperMemset = 1;
+    a_bl_sym(symMemset);
+    int oldBase = liBase;
+    int oldSlot = liSlot;
+    liBase = -1;
+    liSlot = save;
+    next();
+    int n = linit_list(t, 0, 1, 0);
+    if (tok == ',') next();
+    expect('}');
+    liBase = oldBase;
+    liSlot = oldSlot;
+    t = t_array(TYBASE(t), n);
+    int off = alloc_local(TYSIZE(t), TYALIGN(t));
+    unsigned neg = (unsigned)(-off);
+    unsigned size = (unsigned)TYSIZE(t);
+    patch_movw(basePos, neg & 0xFFFFu);
+    patch_movw(basePos + 4, neg >> 16);
+    patch_movw(sizePos, size & 0xFFFFu);
+    patch_movw(sizePos + 4, size >> 16);
+    *tp = t;
+    return off;
+}
+
+/* A compound literal (type){...}, after the ')': at file scope a static
+ * object, in a function one in the frame; leaves its lvalue. */
+void compound_literal(int t)
+{
+    if (is_vla(t)) { ncc_error("a variable-length array cannot be initialized"); return; }
+    if (TYKIND(t) == TY_FUNC || TYKIND(t) == TY_VOID) { ncc_error("invalid compound literal type"); return; }
+    if (curFunc < 0) {
+        int t2 = t;
+        int goff = ginit_object(&t2);
+        vk = VK_LGLOBAL;
+        vty = t2;
+        vsect = SEC_DATA;
+        vval = goff;
+        vsym = 0;
+        return;
+    }
+    int off;
+    if (TYKIND(t) == TY_ARRAY && TYLEN(t) < 0) {
+        off = linit_unsized(&t);
+    } else {
+        if (is_record(t) && TYSIZE(t) == 0) { ncc_error("incomplete struct type"); return; }
+        off = alloc_local(TYSIZE(t), TYALIGN(t));
+        int oldBase = liBase;
+        liBase = 7;
+        if (is_aggregate(t)) zero_local(off, TYSIZE(t));
+        linit(t, off);
+        liBase = oldBase;
+    }
+    vk = VK_LLOCAL;
+    vty = t;
+    vval = off;
+}
+
+/* ---- variable-length arrays ---- */
+int vlaSp[256];       /* per block depth: frame slot keeping sp from before the block's first one, or 0 */
+
+/* Makes room for local s (type t) on the stack; its frame slot gets the address. */
+void alloc_vla(int s, int t)
+{
+    funcVla = 1;
+    if (!vlaSp[scopeDepth]) {
+        vlaSp[scopeDepth] = alloc_local(4, 4);
+        emit16(0x4669u);                 /* mov r1, sp */
+        a_str(1, 7, vlaSp[scopeDepth]);
+    }
+    a_ldr(0, 7, TYMEM(t));
+    a_add_imm(0, 0, 7);
+    a_bic_imm(0, 0, 7);
+    emit32(0xEBADu, 0x0D00u);            /* sub sp, sp, r0 */
+    emit16(0x4668u);                     /* mov r0, sp */
+    int slot = alloc_local(4, 4);
+    a_str(0, 7, slot);
+    SET_SYMOFF(s, slot);
+}
+
+/* Gives back the stack of the variable-length arrays of blocks deeper than
+ * depth (at the end of a block, or when break or continue leaves them). */
+void vla_release(int depth)
+{
+    int d;
+    for (d = depth + 1; d <= scopeDepth; d++) {
+        if (vlaSp[d]) {
+            a_ldr(1, 7, vlaSp[d]);
+            emit16(0x468Du);             /* mov sp, r1 */
+            return;
+        }
+    }
+}
+
+/* ---- declarations ---- */
+void parse_declaration(int isGlobal)
+{
+    int base = parse_declspec();
+    int st = dsStorage;
+    if (tok == ';') { next(); return; }
+    for (;;) {
+        int name = 0;
+        dpCount = 0;
+        dpFunc = -1;
+        krFunc = -1;
+        int t = parse_declarator(base, &name, 1);
+        if (lexDead) return;
+        if (!name) { ncc_error("declaration needs a name"); return; }
+        if (!isGlobal) declare_seen(name);
+        if (TYKIND(t) == TY_FUNC && krFunc == t && dpFunc == t && isGlobal && is_type_start(tok, tokId)) {
+            /* K&R definition: the parameter declarations */
+            while (is_type_start(tok, tokId)) {
+                int kb = parse_declspec();
+                for (;;) {
+                    int kn = 0;
+                    int kt = parse_declarator(kb, &kn, 0);
+                    if (TYKIND(kt) == TY_ARRAY) kt = t_ptr(TYBASE(kt));
+                    else if (TYKIND(kt) == TY_FUNC) kt = t_ptr(kt);
+                    int k;
+                    int found = -1;
+                    for (k = 0; k < dpCount; k++) if (dpName[k] == kn) found = k;
+                    if (found < 0) { ncc_error_name("no parameter named", kn); return; }
+                    dpType[found] = kt;
+                    SET_PARAMTYPE(TYPARAM0(t) + found, kt);
+                    if (tok != ',') break;
+                    next();
+                }
+                expect(';');
+            }
+            if (tok != '{') { ncc_error("'{' expected"); return; }
+        }
+        if (st & ST_TYPEDEF) {
+            new_sym(SK_TYPEDEF, name, t);
+        } else if (TYKIND(t) == TY_FUNC) {
+            int hasBody = isGlobal && tok == '{';
+            int s = declare_function(name, t, hasBody);
+            if (hasBody) {
+                if (SYMKIND(s) == SK_BUILTIN) s = new_sym(SK_FUNC, name, t);
+                define_function(s, t);
+                return;
+            }
+        } else if (isGlobal || (st & (ST_STATIC | ST_EXTERN))) {
+            int s;
+            if (!isGlobal && (st & ST_STATIC)) {
+                s = new_sym(SK_GLOBAL, name, t);
+                staticCount++;
+            } else {
+                s = declare_global(name, t);
+            }
+            if (!(st & ST_EXTERN) || tok == '=') define_global(s, t);
+        } else {
+            if (TYKIND(t) == TY_VOID) { ncc_error("variable of type void"); return; }
+            int s = new_sym(SK_LOCAL, name, t);
+            int lr = is_vla(t) ? -1 : alloc_reg(name, t);
+            if (lr >= 0) {
+                SET_SYMOFF(s, SYM_REG + lr);
+                if (tok == '=') {
+                    next();
+                    int braces = 0;
+                    while (tok == '{') { next(); braces++; }
+                    parse_assign();
+                    if (vk == VK_BUILTIN) { ncc_error("built-in function used as a value"); return; }
+                    gen_assign_convert(t);
+                    if (vk == VK_CONST) a_mov_imm(lr, (unsigned)vval);
+                    else if (vk == VK_ADDRC) gen_global_addr(lr);
+                    else if (v_reg() >= 0) a_mov(lr, vval);
+                    else { rval(); move_r0_to(lr); }
+                    while (braces > 0) { if (tok == ',') next(); expect('}'); braces--; }
+                }
+            }
+            else if (is_vla(t)) {
+                if (tok == '=') { ncc_error("a variable-length array cannot be initialized"); return; }
+                alloc_vla(s, t);
+            }
+            else if (TYKIND(t) == TY_ARRAY && TYLEN(t) < 0) {
+                if (tok != '=') { ncc_error("local array needs a size or an initializer"); return; }
+                next();
+                if (string_init_for(t)) {
+                    /* size from the string literal */
+                    int braced = 0;
+                    if (tok == '{') { next(); braced = 1; }
+                    int n = string_literal();
+                    t = t_array(TYBASE(t), n);
+                    SET_SYMTYPE(s, t);
+                    SET_SYMOFF(s, alloc_local(TYSIZE(t), TYALIGN(t)));
+                    a_addr(1, SEC_DATA, vval);
+                    a_add_imm(0, 7, SYMOFF(s));
+                    a_mov_imm(2, (unsigned)TYSIZE(t));
+                    gen_memcpy_call();
+                    if (braced) { if (tok == ',') next(); expect('}'); }
+                } else {
+                    int uo = linit_unsized(&t);
+                    SET_SYMTYPE(s, t);
+                    SET_SYMOFF(s, uo);
+                }
+            }
+            else if (tok == '=') {
+                next();
+                {
+                    if (is_record(t) && TYSIZE(t) == 0) { ncc_error("incomplete struct type"); return; }
+                    SET_SYMOFF(s, alloc_local(TYSIZE(t), TYALIGN(t)));
+                    if (is_aggregate(t) && tok == '{') zero_local(SYMOFF(s), TYSIZE(t));
+                    else if (TYKIND(t) == TY_ARRAY) zero_local(SYMOFF(s), TYSIZE(t));
+                    linit(t, SYMOFF(s));
+                }
+            } else {
+                if (is_record(t) && TYSIZE(t) == 0) { ncc_error("incomplete struct type"); return; }
+                SET_SYMOFF(s, alloc_local(TYSIZE(t), TYALIGN(t)));
+            }
+        }
+        if (tok != ',') break;
+        next();
+    }
+    expect(';');
+}
+
+/* ---- statements ---- */
+void parse_block()
+{
+    int saveRegs = regUsed;
+    expect('{');
+    push_scope();
+    while (tok != '}' && tok != T_EOF && !lexDead) {
+        if (is_type_start(tok, tokId) && !(is_typedef_name(tokId) && peek_tok() == ':')) parse_declaration(0);
+        else parse_stmt();
+        if (sdepth != 0 && !lexDead) { ncc_error("internal error: unbalanced stack"); sdepth = 0; }
+    }
+    if (vlaSp[scopeDepth]) {
+        /* give back the stack of the block's variable-length arrays */
+        a_ldr(1, 7, vlaSp[scopeDepth]);
+        emit16(0x468Du);                 /* mov sp, r1 */
+        vlaSp[scopeDepth] = 0;
+    }
+    pop_scope();
+    regUsed = saveRegs;
+    expect('}');
+}
+
+void paren_cond_branch_false(int label)
+{
+    expect('(');
+    parse_expr();
+    expect(')');
+    gen_branch(0, label);
+}
+
+void parse_for()
+{
+    int saveRegs = regUsed;
+    next();
+    expect('(');
+    push_scope();
+    if (tok != ';') {
+        if (is_type_start(tok, tokId)) parse_declaration(0);
+        else { parse_expr(); drop_unused_value(); vk = VK_VOID; expect(';'); }
+    } else next();
+    int ltop = new_label();
+    int lend = new_label();
+    int lcont = new_label();
+    place_label(ltop);
+    if (tok != ';') {
+        parse_expr();
+        gen_branch(0, lend);
+    }
+    expect(';');
+    /* the step: emit, then cut it out to paste after the body */
+    int s = nccTextLen;
+    int fs = fxCount;
+    int ls = labCount;
+    if (tok != ')') { parse_expr(); drop_unused_value(); vk = VK_VOID; }
+    expect(')');
+    int e = nccTextLen;
+    int fe = fxCount;
+    int len = e - s;
+    int nfx = fe - fs;
+    int saved = 0;
+    int sbBase = stepTop;
+    int sfBase = stepFxTop;
+    int i;
+    if (len > 0) {
+        vm_copy(SEG_STEP, stepTop, SEG_TEXT, s, len);
+        stepTop += len;
+        for (i = 0; i < nfx; i++)
+            vm_copy(SEG_STEPFX, (stepFxTop + i) * FX_REC, SEG_FIX, (fs + i) * FX_REC, FX_REC);
+        for (i = 0; i < nfx; i++)
+            vm_w32(SEG_STEPFX, (stepFxTop + i) * FX_REC, fx_pos(fs + i) - s);
+        stepFxTop += nfx;
+        for (i = ls; i < labCount; i++) {
+            int lp = lab_pos(i);
+            if (lp >= s && lp <= e) lab_set(i, -1000000 - (lp - s));
+        }
+        nccTextLen = s;
+        fxCount = fs;
+        saved = 1;
+    }
+    int oldBrk = brkLabel;
+    int oldBrkS = brkScope;
+    int oldCont = contLabel;
+    int oldContS = contScope;
+    brkLabel = lend; brkScope = scopeDepth;
+    contLabel = lcont; contScope = scopeDepth;
+    parse_stmt();
+    brkLabel = oldBrk; brkScope = oldBrkS;
+    contLabel = oldCont; contScope = oldContS;
+    place_label(lcont);
+    if (saved) {
+        int base = nccTextLen;
+        for (i = 0; i < len; i += 2) emit16(0);
+        vm_copy(SEG_TEXT, base, SEG_STEP, sbBase, len);
+        for (i = 0; i < nfx; i++) {
+            vm_copy(SEG_FIX, fxCount * FX_REC, SEG_STEPFX, (sfBase + i) * FX_REC, FX_REC);
+            vm_w32(SEG_FIX, fxCount * FX_REC, vm_r32(SEG_STEPFX, (sfBase + i) * FX_REC) + base);
+            fxCount++;
+        }
+        for (i = ls; i < labCount; i++) {
+            int lp = lab_pos(i);
+            if (lp <= -1000000) lab_set(i, base + (-1000000 - lp));
+        }
+        stepTop = sbBase;
+        stepFxTop = sfBase;
+    }
+    a_b(ltop);
+    place_label(lend);
+    pop_scope();
+    regUsed = saveRegs;
+}
+
+void parse_switch()
+{
+    next();
+    expect('(');
+    parse_expr();
+    expect(')');
+    int wideSel = is_llong(vty) ? vty : 0;
+    if (!is_integer(vty) && !wideSel && vk != VK_CONST) { ncc_error("switch needs an integer"); return; }
+    int slot;
+    if (wideSel) {
+        rval();
+        slot = alloc_local(8, 8);
+        a_str(0, 7, slot);
+        a_str(1, 7, slot + 4);
+    } else {
+        gen_convert(TY_INT);
+        rval();
+        slot = alloc_local(4, 4);
+        a_str(0, 7, slot);
+    }
+    int ldispatch = new_label();
+    int lend = new_label();
+    a_b(ldispatch);
+    int oldBrk = brkLabel;
+    int oldBrkS = brkScope;
+    int oldActive = switchActive;
+    int oldDefault = defaultLab;
+    int caseBase = caseTop;
+    int oldWide = switchWide;
+    brkLabel = lend; brkScope = scopeDepth;
+    switchActive = 1;
+    switchWide = wideSel;
+    defaultLab = -1;
+    parse_stmt();
+    a_b(lend);
+    place_label(ldispatch);
+    a_ldr(0, 7, slot);
+    int i;
+    if (wideSel) {
+        a_ldr(1, 7, slot + 4);
+        for (i = caseBase; i < caseTop; i++) {
+            a_mov_imm(2, (unsigned)vm_r32(SEG_CASE, i * 12));
+            a_mov_imm(3, (unsigned)vm_r32(SEG_CASE, i * 12 + 8));
+            a_cmp(1, 3);
+            emit16(0xBF08u);         /* it eq */
+            emit16(0x4290u);         /* cmpeq r0, r2 */
+            a_bcc(CC_EQ, vm_r32(SEG_CASE, i * 12 + 4));
+        }
+    } else {
+        for (i = caseBase; i < caseTop; i++) {
+            a_cmp_imm(0, (unsigned)vm_r32(SEG_CASE, i * 12));
+            a_bcc(CC_EQ, vm_r32(SEG_CASE, i * 12 + 4));
+        }
+    }
+    a_b(defaultLab >= 0 ? defaultLab : lend);
+    place_label(lend);
+    caseTop = caseBase;
+    brkLabel = oldBrk; brkScope = oldBrkS;
+    switchActive = oldActive;
+    switchWide = oldWide;
+    defaultLab = oldDefault;
+}
+
+void parse_stmt()
+{
+    if (lexDead) return;
+    if (tok == '{') { parse_block(); return; }
+    if (tok == ';') { next(); return; }
+    if (tok == T_IDENT) {
+        int id = tokId;
+        if (id == KW_IF) {
+            next();
+            int lelse = new_label();
+            paren_cond_branch_false(lelse);
+            parse_stmt();
+            if (tok == T_IDENT && tokId == KW_ELSE) {
+                int lend = new_label();
+                next();
+                a_b(lend);
+                place_label(lelse);
+                parse_stmt();
+                place_label(lend);
+            } else place_label(lelse);
+            return;
+        }
+        if (id == KW_WHILE) {
+            next();
+            int ltop = new_label();
+            int lend = new_label();
+            place_label(ltop);
+            paren_cond_branch_false(lend);
+            int oldBrk = brkLabel;
+    int oldBrkS = brkScope;
+            int oldCont = contLabel;
+    int oldContS = contScope;
+            brkLabel = lend; brkScope = scopeDepth;
+            contLabel = ltop; contScope = scopeDepth;
+            parse_stmt();
+            brkLabel = oldBrk; brkScope = oldBrkS;
+            contLabel = oldCont; contScope = oldContS;
+            a_b(ltop);
+            place_label(lend);
+            return;
+        }
+        if (id == KW_DO) {
+            next();
+            int ltop = new_label();
+            int lcond = new_label();
+            int lend = new_label();
+            place_label(ltop);
+            int oldBrk = brkLabel;
+    int oldBrkS = brkScope;
+            int oldCont = contLabel;
+    int oldContS = contScope;
+            brkLabel = lend; brkScope = scopeDepth;
+            contLabel = lcond; contScope = scopeDepth;
+            parse_stmt();
+            brkLabel = oldBrk; brkScope = oldBrkS;
+            contLabel = oldCont; contScope = oldContS;
+            place_label(lcond);
+            if (!(tok == T_IDENT && tokId == KW_WHILE)) { ncc_error("'while' expected after do body"); return; }
+            next();
+            expect('(');
+            parse_expr();
+            expect(')');
+            gen_branch(1, ltop);
+            expect(';');
+            place_label(lend);
+            return;
+        }
+        if (id == KW_FOR) { parse_for(); return; }
+        if (id == KW_SWITCH) { parse_switch(); return; }
+        if (id == KW_CASE) {
+            next();
+            if (!switchActive) { ncc_error("'case' outside a switch"); return; }
+            int v;
+            int vh = 0;
+            if (switchWide) {
+                constCtx++;
+                parse_cond();
+                constCtx--;
+                if (vk != VK_CONST) ncc_error("constant expression expected");
+                fold_convert64(vty, switchWide, (unsigned)vval, (unsigned)vhi);
+                v = (int)fcLo;
+                vh = (int)fcHi;
+            } else v = parse_const_int();
+            expect(':');
+            int l = new_label();
+            place_label(l);
+            vm_w32(SEG_CASE, caseTop * 12, v);
+            vm_w32(SEG_CASE, caseTop * 12 + 4, l);
+            vm_w32(SEG_CASE, caseTop * 12 + 8, vh);
+            caseTop++;
+            if (tok != '}') parse_stmt();
+            return;
+        }
+        if (id == KW_DEFAULT) {
+            next();
+            expect(':');
+            if (!switchActive) { ncc_error("'default' outside a switch"); return; }
+            defaultLab = new_label();
+            place_label(defaultLab);
+            if (tok != '}') parse_stmt();
+            return;
+        }
+        if (id == KW_BREAK) {
+            next();
+            if (brkLabel < 0) { ncc_error("'break' outside a loop or switch"); return; }
+            vla_release(brkScope);
+            a_b(brkLabel);
+            expect(';');
+            return;
+        }
+        if (id == KW_CONTINUE) {
+            next();
+            if (contLabel < 0) { ncc_error("'continue' outside a loop"); return; }
+            vla_release(contScope);
+            a_b(contLabel);
+            expect(';');
+            return;
+        }
+        if (id == KW_RETURN) {
+            next();
+            if (is_record(retType)) {
+                if (tok == ';') { ncc_error("return needs a value"); return; }
+                parse_expr();
+                if (vk == VK_R0) vk = VK_LADDR;
+                if (!is_record(vty) || TYSIZE(vty) != TYSIZE(retType)) { ncc_error("incompatible struct return"); return; }
+                rval();
+                a_mov(1, 0);
+                a_ldr(0, 7, retPtrSlot);
+                a_mov_imm(2, (unsigned)TYSIZE(retType));
+                gen_memcpy_call();      /* r0 stays the destination */
+            }
+            else if (tok != ';') {
+                parse_expr();
+                if (TYKIND(retType) == TY_VOID) {
+                    if (vk != VK_VOID) rval();
+                } else {
+                    gen_assign_convert(retType);
+                    rval();
+                }
+            }
+            a_b(retLabel);
+            expect(';');
+            return;
+        }
+        if (id == KW_GOTO) {
+            next();
+            if (tok != T_IDENT) { ncc_error("label name expected"); return; }
+            int g = goto_label(tokId);
+            next();
+            a_b(gl_label(g));
+            expect(';');
+            return;
+        }
+        if (id >= KW_COUNT && peek_tok() == ':') {
+            int g = goto_label(id);
+            if (gl_placed(g)) { ncc_error_name("duplicate label", id); return; }
+            place_label(gl_label(g));
+            gl_set_placed(g);
+            next();
+            next();
+            if (tok != '}') parse_stmt();
+            return;
+        }
+    }
+    parse_expr();
+    drop_unused_value();
+    vk = VK_VOID;
+    expect(';');
+}
+
+void parse_toplevel()
+{
+    if (tok == ';') { next(); return; }
+    if (!is_type_start(tok, tokId)) {
+        if (tok == T_IDENT && peek_tok() == '(') {
+            ncc_error_name("missing return type for function", tokId);
+            return;
+        }
+        ncc_error("declaration expected");
+        return;
+    }
+    parse_declaration(1);
+}

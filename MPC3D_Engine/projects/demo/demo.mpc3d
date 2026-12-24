@@ -1,0 +1,188 @@
+mpc3d 1
+sky 0.227 0.416 0.541
+ambient 0.35
+light -0.4 0.9 -0.6
+player 0 2.2 -6.5 0 12.6 90 2 3.5 1 0
+body 1 1.8 0.35 1.6 5.5 16 45 0.35
+
+texture checker builtin:checker
+texture crate builtin:crate
+texture brick builtin:brick
+texture grid builtin:grid
+texture white builtin:white
+mesh cube builtin:cube
+mesh plane builtin:plane
+mesh sphere builtin:sphere
+mesh cylinder builtin:cylinder
+mesh pyramid builtin:pyramid
+mesh ramp builtin:ramp
+mesh stairs builtin:stairs
+mesh arch builtin:arch
+
+object floor
+  mesh plane
+  texture checker
+  script -
+  pos 0 0 0
+  rot 0 0 0
+  scale 24 1 24
+  color 1 1 1
+  tiling 12 12
+  flags 1 1 1
+  behaviour 0 0 0 0 0
+  collider 5 0 1 0 0 0 1 1 1 24 32 12 0.02 -
+end
+
+object spinner
+  mesh cube
+  texture crate
+  script -
+  pos 0 1.6 0
+  rot 0 0 0
+  scale 2 2 2
+  color 1 1 1
+  tiling 1 1
+  flags 1 1 1
+  behaviour 1 52 31 0 0
+  collider 1 0 1 0 0 0 1 1 1 24 32 12 0.02 -
+end
+
+object crate_left
+  mesh cube
+  texture crate
+  script -
+  pos -3.5 0.75 2
+  rot 17 0 0
+  scale 1.5 1.5 1.5
+  color 1 1 1
+  tiling 1 1
+  flags 1 1 1
+  behaviour 0 0 0 0 0
+  collider 1 0 1 0 0 0 1 1 1 24 32 12 0.02 -
+end
+
+object crate_right
+  mesh cube
+  texture crate
+  script -
+  pos 3.2 0.5 1
+  rot -29 0 0
+  scale 1 1 1
+  color 1 1 1
+  tiling 1 1
+  flags 1 1 1
+  behaviour 0 0 0 0 0
+  collider 1 0 1 0 0 0 1 1 1 24 32 12 0.02 -
+end
+
+object crate_top
+  mesh cube
+  texture crate
+  script -
+  pos 3.2 1.35 1
+  rot -11 0 0
+  scale 0.7 0.7 0.7
+  color 1 1 1
+  tiling 1 1
+  flags 1 1 1
+  behaviour 0 0 0 0 0
+  collider 1 0 1 0 0 0 1 1 1 24 32 12 0.02 -
+end
+
+object pillar
+  mesh cylinder
+  texture brick
+  script -
+  pos -6 1.5 6
+  rot 0 0 0
+  scale 1.2 3 1.2
+  color 1 1 1
+  tiling 2 2
+  flags 1 1 1
+  behaviour 0 0 0 0 0
+  collider 3 0 1 0 0 0 1 1 1 24 32 12 0.02 -
+end
+
+object ball
+  mesh sphere
+  texture -
+  script ball
+  pos 0 3.6 5
+  rot 0 0 0
+  scale 1.2 1.2 1.2
+  color 1 0.55 0.15
+  tiling 1 1
+  flags 1 1 1
+  behaviour 2 0.6 120 0 0
+  collider 2 0 1 0 0 0 1 1 1 24 32 12 0.02 -
+end
+
+object orbiter
+  mesh pyramid
+  texture white
+  script orbit
+  pos 5 0.6 0
+  rot 0 0 0
+  scale 1.2 1.2 1.2
+  color 0.6 1 0.8
+  tiling 1 1
+  flags 1 1 1
+  behaviour 0 0 0 0 0
+  collider 4 0 1 0 0 0 1 1 1 24 32 12 0.02 -
+end
+
+object ramp
+  mesh ramp
+  texture grid
+  script -
+  pos 7 0.75 4
+  rot 0 0 0
+  scale 3 1.5 3
+  color 0.8 0.9 1
+  tiling 3 3
+  flags 1 1 1
+  behaviour 0 0 0 0 0
+  collider 5 0 1 0 0 0 1 1 1 24 32 12 0.02 -
+end
+
+object stairs
+  mesh stairs
+  texture brick
+  script -
+  pos -7 0.6 1
+  rot 0 0 0
+  scale 3 1.2 3
+  color 1 1 1
+  tiling 1 1
+  flags 1 1 1
+  behaviour 0 0 0 0 0
+  collider 5 0 1 0 0 0 1 1 1 24 32 12 0.02 -
+end
+
+object arch
+  mesh arch
+  texture brick
+  script -
+  pos 0 1.5 9
+  rot 0 0 0
+  scale 4 3 2
+  color 1 0.9 0.8
+  tiling 2 2
+  flags 1 1 1
+  behaviour 0 0 0 0 0
+  collider 6 0 1 0 0 0 1 1 1 24 32 12 0.02 -
+end
+
+object pad
+  mesh plane
+  texture white
+  script pad
+  pos 3 0.02 -3
+  rot 0 0 0
+  scale 2 1 2
+  color 0.25 0.5 1
+  tiling 1 1
+  flags 1 1 1
+  behaviour 0 0 0 0 0
+  collider 1 1 0 0 0.5 0 1 1 1 24 32 12 0.02 -
+end

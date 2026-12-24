@@ -1,0 +1,21 @@
+{
+  "name": "stage1-return-data",
+  "text_hex": "484600687047",
+  "data_hex": "2a000000",
+  "entry_text_offset": 0,
+  "text_alignment": 16,
+  "rodata_alignment": 1,
+  "data_alignment": 4,
+  "bss_bytes": 4,
+  "bss_alignment": 4,
+  "stack_bytes": 4096,
+  "heap_bytes": 256,
+  "flags": [
+    "position_independent",
+    "cooperative_safepoints",
+    "has_crc32",
+    "trusted_privileged"
+  ],
+  "relocations": [],
+  "imports": []
+}

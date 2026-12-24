@@ -1,0 +1,298 @@
+#ifndef NARM_TCH
+#define NARM_TCH
+
+// Stable NARMCC source-level runtime surface.  These are compiler built-ins;
+// programs do not link against firmware symbols or an RP2350 SDK.
+int narm_yield(void);
+unsigned narm_millis(void);
+unsigned narm_micros(void);
+unsigned narm_random_u32(void);
+int narm_sleep_ms(unsigned milliseconds);
+void narm_exit(int status);
+int narm_run_program(const char *path, unsigned storage);
+// Starts a focused child and preserves this process. Returns child PID or a
+// negative load/service error. Requires firmware API 1.11 or newer.
+int narm_spawn_program(const char *path, unsigned storage);
+// Starts a child in background run mode without switching focus to it: the
+// caller keeps the screen and keyboard, and the child runs unfocused. Returns
+// child PID or a negative load/service error. Requires firmware API 1.21+.
+int narm_spawn_background(const char *path, unsigned storage);
+// Copies this program's absolute launch path and reports its storage
+// (0 flash, 1 SD). Capacity includes the trailing NUL. Returns path bytes
+// excluding NUL, or a negative error without truncation. API 1.14+.
+int narm_get_program_path(char *out, unsigned capacity, unsigned *storage_out);
+float narm_sin(float value);
+float narm_cos(float value);
+// Generic binary64 square root (firmware numeric service, API 1.17+).
+double narm_sqrt(double value);
+
+// Compiler intrinsics. These emit Cortex-M33 instructions and require no
+// additional firmware services. Wide results store low word then high word.
+void narm_umul32(unsigned a, unsigned b, unsigned *lo, unsigned *hi);
+void narm_smul32(int a, int b, unsigned *lo, unsigned *hi);
+// Multiplication modulo 2^64, independent of signed interpretation.
+void narm_mul_u64(unsigned a_lo, unsigned a_hi, unsigned b_lo, unsigned b_hi,
+                  unsigned *lo, unsigned *hi);
+unsigned narm_bswap32(unsigned value);
+unsigned narm_rbit32(unsigned value);
+// Both zero-count operations return 32 for zero.
+unsigned narm_clz32(unsigned value);
+unsigned narm_ctz32(unsigned value);
+// Hardware binary32 square root, using the runtime floating-point mode.
+// This is not a replacement for a source-required binary64 calculation.
+float narm_sqrtf(float value);
+// Aligned word copies/fills with bounded scheduler polls. memcpy requires
+// nonoverlapping spans; memmove permits overlap. Return the original dst.
+#ifdef __NARM__
+double sqrt(double value);
+float sqrtf(float value);
+void *memcpy(void *dst, const void *src, unsigned bytes);
+void *memmove(void *dst, const void *src, unsigned bytes);
+void *memset(void *dst, int value, unsigned bytes);
+#else
+#include <math.h>
+#include <string.h>
+#endif
+
+// Process identity, focus and scheduler state (firmware API 1.10+).
+#define NARM_RUN_MODE_AUTO 0
+#define NARM_RUN_MODE_FOREGROUND 1
+#define NARM_RUN_MODE_BACKGROUND 2
+#define NARM_EVENT_NONE 0
+#define NARM_EVENT_FOCUS_GAINED 1
+#define NARM_EVENT_FOCUS_LOST 2
+#define NARM_EVENT_CLOSE_REQUESTED 3
+#define NARM_EVENT_MODE_CHANGED 4
+// The firmware overlay banner (focus, mode, volume) left the top of the
+// screen. Repaint the whole frame if you only redraw changed areas.
+#define NARM_EVENT_REDRAW_REQUESTED 5
+unsigned narm_get_pid(void);
+int narm_has_focus(void);
+int narm_get_run_mode(void);
+int narm_get_effective_run_mode(void);
+int narm_poll_system_event(void);
+
+// Explicit foreground USB mass-storage mode (firmware API 1.12+). Enabling
+// disconnects firmware access to the internal flash volume and exposes it to
+// the PC. Disable only succeeds after the PC has safely ejected the drive.
+#define NARM_USB_STORAGE_DISABLED 0
+#define NARM_USB_STORAGE_ENABLED 1
+#define NARM_USB_STORAGE_HOST_OWNED 2
+#define NARM_USB_STORAGE_EJECTED 3
+#define NARM_USB_STORAGE_ERROR 4
+int narm_usb_storage_enable(void);
+int narm_usb_storage_disable(void);
+int narm_usb_storage_status(void);
+
+// Audio (API 1.20, audio interface 2.0). A program owns its voices: it
+// registers an array of NarmAudioVoice in its own memory, and the firmware's
+// Core-1 mixer plays them at 48 kHz, reading each voice at every 128-frame
+// block (2.67 ms). Change rate and gains by writing them; the mixer ramps
+// gains across a block. Start a sound by setting samples, frames, channels,
+// the loop fields and start_frame, then incrementing `start`; increment
+// `stop` to stop it (it fades out over one block). Samples are signed 16-bit,
+// interleaved when stereo, in the program's code or data; they must stay
+// valid while the voice plays. Output reaches the DAC about 20-25 ms after a
+// change. The program's volume (Alt+F5/F6, AUDIO_VOLUME) scales all voices.
+// sdk/narm_audio.tch has helpers and an SD WAV streamer.
+#define NARM_AUDIO_RATE_HZ 48000
+#define NARM_AUDIO_MAX_VOICES 64
+#define NARM_AUDIO_RUNTIME_READY 1
+#define NARM_AUDIO_OUTPUT_READY 2
+#define NARM_AUDIO_VOICE_IDLE 0
+#define NARM_AUDIO_VOICE_PLAYING 1
+#define NARM_AUDIO_VOICE_ENDED 2
+#define NARM_AUDIO_VOICE_REJECTED 3
+struct NarmAudioVoice {
+    // Set by the program.
+    const short *samples;    // PCM, interleaved when stereo
+    unsigned frames;         // frames in samples, 1..2^24
+    unsigned channels;       // 1 or 2
+    unsigned loop_start;     // loop region [loop_start, loop_end) in frames;
+    unsigned loop_end;       //   0 = no loop: play once to `frames`
+    float rate;              // source frames per output frame: source_hz / 48000 (0..8)
+    float gain_left;         // 0..4
+    float gain_right;
+    unsigned start;          // increment to start at start_frame
+    unsigned start_frame;
+    unsigned stop;           // increment to stop
+    // Written by the mixer.
+    unsigned state;          // NARM_AUDIO_VOICE_*
+    unsigned position;       // current frame
+    unsigned fraction;       // sub-frame position (Q32)
+    unsigned seen_start;     // last `start` applied
+    unsigned seen_stop;      // last `stop` applied
+    float applied_left;      // gains applied at the end of the last block
+    float applied_right;
+};
+unsigned narm_audio_status(void);
+int narm_audio_ready(void);
+// Registers the voice table (in the program's data), or unregisters it with
+// count 0. At most NARM_AUDIO_MAX_VOICES. Returns 0 or a negative error.
+int narm_audio_voices(struct NarmAudioVoice *table, unsigned count);
+// Output blocks the mixer missed while something was playing.
+unsigned narm_audio_underruns(void);
+
+// Runtime-neutral file I/O. Storage 0 is the FAT flash volume and storage 1
+// is SD. The old LITTLEFS spelling remains as a source-compatibility alias.
+#define NARM_STORAGE_FLASH 0
+#define NARM_STORAGE_LITTLEFS NARM_STORAGE_FLASH
+#define NARM_STORAGE_SD 1
+#define NARM_FILE_ENTRY 0
+#define NARM_DIRECTORY_ENTRY 1
+int narm_storage_mount(unsigned storage);
+int narm_file_exists(const char *path, unsigned storage);
+int narm_file_create(const char *path, unsigned storage);
+int narm_file_delete(const char *path, unsigned storage);
+int narm_file_rename(const char *from, const char *to, unsigned storage);
+int narm_file_size(const char *path, unsigned storage, unsigned *size_out);
+int narm_file_read(const char *path, void *buffer, unsigned file_offset,
+                   unsigned byte_count, unsigned storage);
+int narm_file_write(const char *path, const void *buffer, unsigned file_offset,
+                    unsigned byte_count, unsigned storage);
+int narm_dir_make(const char *path, unsigned storage);
+int narm_dir_delete(const char *path, unsigned storage);
+int narm_dir_entry(const char *path, unsigned index, char *name_out,
+                   unsigned name_capacity, unsigned *name_length_out,
+                   unsigned *type_out, unsigned storage);
+
+#define sin(value) narm_sin((value))
+#define cos(value) narm_cos((value))
+
+// VMCC-compatible explicit-byte spellings. NARM pointers are ordinary byte
+// addresses, so the VM-only packed-memory address variants are unnecessary.
+#define sdMount() narm_storage_mount(NARM_STORAGE_SD)
+#define sdFileExists(path) narm_file_exists((path), NARM_STORAGE_SD)
+#define sdFileMake(path) narm_file_create((path), NARM_STORAGE_SD)
+#define sdFileCreate(path) narm_file_create((path), NARM_STORAGE_SD)
+#define sdFileDelete(path) narm_file_delete((path), NARM_STORAGE_SD)
+#define sdFileSize(path, out) narm_file_size((path), NARM_STORAGE_SD, (out))
+#define sdFileReadBytes(path, ptr, off, len) narm_file_read((path), (ptr), (off), (len), NARM_STORAGE_SD)
+#define sdFileWriteBytes(path, ptr, off, len) narm_file_write((path), (ptr), (off), (len), NARM_STORAGE_SD)
+#define sdDirMake(path) narm_dir_make((path), NARM_STORAGE_SD)
+#define sdDirDelete(path) narm_dir_delete((path), NARM_STORAGE_SD)
+#define fsFileExists(path) narm_file_exists((path), NARM_STORAGE_LITTLEFS)
+#define fsFileMake(path) narm_file_create((path), NARM_STORAGE_LITTLEFS)
+#define fsFileCreate(path) narm_file_create((path), NARM_STORAGE_LITTLEFS)
+#define fsFileDelete(path) narm_file_delete((path), NARM_STORAGE_LITTLEFS)
+#define fsFileSize(path, out) narm_file_size((path), NARM_STORAGE_LITTLEFS, (out))
+#define fsFileReadBytes(path, ptr, off, len) narm_file_read((path), (ptr), (off), (len), NARM_STORAGE_LITTLEFS)
+#define fsFileWriteBytes(path, ptr, off, len) narm_file_write((path), (ptr), (off), (len), NARM_STORAGE_LITTLEFS)
+#define fsDirMake(path) narm_dir_make((path), NARM_STORAGE_LITTLEFS)
+#define fsDirDelete(path) narm_dir_delete((path), NARM_STORAGE_LITTLEFS)
+
+// Keyboard key IDs are the stable USB HID Keyboard/Keypad usage values. They
+// are independent of the physical keyboard transport used by the firmware.
+#define NARM_KEY_A 0x04
+#define NARM_KEY_B 0x05
+#define NARM_KEY_C 0x06
+#define NARM_KEY_D 0x07
+#define NARM_KEY_E 0x08
+#define NARM_KEY_F 0x09
+#define NARM_KEY_G 0x0a
+#define NARM_KEY_H 0x0b
+#define NARM_KEY_I 0x0c
+#define NARM_KEY_J 0x0d
+#define NARM_KEY_K 0x0e
+#define NARM_KEY_L 0x0f
+#define NARM_KEY_M 0x10
+#define NARM_KEY_N 0x11
+#define NARM_KEY_O 0x12
+#define NARM_KEY_P 0x13
+#define NARM_KEY_Q 0x14
+#define NARM_KEY_R 0x15
+#define NARM_KEY_S 0x16
+#define NARM_KEY_T 0x17
+#define NARM_KEY_U 0x18
+#define NARM_KEY_V 0x19
+#define NARM_KEY_W 0x1a
+#define NARM_KEY_X 0x1b
+#define NARM_KEY_Y 0x1c
+#define NARM_KEY_Z 0x1d
+#define NARM_KEY_ENTER 0x28
+#define NARM_KEY_ESCAPE 0x29
+#define NARM_KEY_BACKSPACE 0x2a
+#define NARM_KEY_TAB 0x2b
+#define NARM_KEY_SPACE 0x2c
+#define NARM_KEY_F1 0x3a
+#define NARM_KEY_F2 0x3b
+#define NARM_KEY_F3 0x3c
+#define NARM_KEY_F4 0x3d
+#define NARM_KEY_F5 0x3e
+#define NARM_KEY_F6 0x3f
+#define NARM_KEY_F7 0x40
+#define NARM_KEY_F8 0x41
+#define NARM_KEY_F9 0x42
+#define NARM_KEY_F10 0x43
+#define NARM_KEY_F11 0x44
+#define NARM_KEY_F12 0x45
+#define NARM_KEY_RIGHT 0x4f
+#define NARM_KEY_LEFT 0x50
+#define NARM_KEY_DOWN 0x51
+#define NARM_KEY_UP 0x52
+#define NARM_KEY_LEFT_CONTROL 0xe0
+#define NARM_KEY_LEFT_SHIFT 0xe1
+#define NARM_KEY_LEFT_ALT 0xe2
+#define NARM_KEY_RIGHT_CONTROL 0xe4
+#define NARM_KEY_RIGHT_SHIFT 0xe5
+#define NARM_KEY_RIGHT_ALT 0xe6
+
+#define NARM_KEY_ACTION_PRESS 1
+#define NARM_KEY_ACTION_RELEASE 2
+#define NARM_KEY_ACTION_REPEAT 3
+#define NARM_KEY_MOD_SHIFT 0x01
+#define NARM_KEY_MOD_CONTROL 0x02
+#define NARM_KEY_MOD_ALT 0x04
+#define NARM_KEY_MOD_GUI 0x08
+#define NARM_KEY_MOD_CAPS_LOCK 0x10
+#define NARM_KEY_MOD_NUM_LOCK 0x20
+
+// State queries are immediate. Event polling returns one normalized event,
+// zero when the queue is empty, or a negative service error.
+int narm_key_down(unsigned key);
+int narm_ps2_key_down(unsigned scan_code, unsigned extended);
+int narm_next_key_event(unsigned *key, unsigned *action,
+                        unsigned *modifiers, unsigned *character);
+
+// Mouse interface v1.0 (firmware API 1.13+). Screen coordinates are physical
+// 640x480 pixels. Raw deltas use right/down positive, before screen clamping.
+#define NARM_MOUSE_BUTTON_LEFT 1
+#define NARM_MOUSE_BUTTON_RIGHT 2
+#define NARM_MOUSE_BUTTON_MIDDLE 4
+#define NARM_MOUSE_BUTTON_BACK 8
+#define NARM_MOUSE_BUTTON_FORWARD 16
+#define NARM_MOUSE_CONNECTED 1
+#define NARM_MOUSE_FOCUSED 2
+#define NARM_MOUSE_RELATIVE 4
+#define NARM_MOUSE_CURSOR_VISIBLE 8
+#define NARM_MOUSE_EVENT_MOVE 1
+#define NARM_MOUSE_EVENT_PRESS 2
+#define NARM_MOUSE_EVENT_RELEASE 4
+#define NARM_MOUSE_EVENT_WHEEL 8
+#define NARM_MOUSE_EVENT_CONNECT 16
+#define NARM_MOUSE_EVENT_DISCONNECT 32
+#define NARM_MOUSE_EVENT_RESYNC 64
+struct NarmMouseState { int x; int y; unsigned buttons; unsigned flags; };
+struct NarmMouseMotion { int dx; int dy; int wheel; };
+struct NarmMouseEvent {
+    unsigned type;
+    int x; int y; int dx; int dy; int wheel;
+    unsigned buttons; unsigned changed_buttons; unsigned timestamp_us;
+};
+// get_state/read_motion return 0 on success. poll_event returns 1 for an
+// event, 0 if empty. All three can return a negative service error.
+int narm_mouse_get_state(struct NarmMouseState *state);
+int narm_mouse_poll_event(struct NarmMouseEvent *event);
+// Reading clears accumulated motion, independently of the event queue.
+int narm_mouse_read_motion(struct NarmMouseMotion *motion);
+// Focused applications only; pass 0 or 1. Relative mode freezes the screen
+// position and hides the cursor. Focus loss restores normal cursor policy.
+int narm_mouse_set_cursor_visible(unsigned visible);
+int narm_mouse_set_relative_mode(unsigned enabled);
+// Consecutive movement-only events coalesce. RESYNC signals queue overflow;
+// cancel gestures and reconcile event.buttons. Counter resets on focus change.
+unsigned narm_mouse_dropped_events(void);
+
+#include "narm_gpu.tch"
+
+#endif

@@ -1,0 +1,32 @@
+#include "narm.tch"
+
+unsigned char written[16] = {
+    'N', 'A', 'R', 'M', ' ', 'F', 'I', 'L', 'E', ' ', 'I', 'O', '\n', 0, 0, 0
+};
+unsigned char read_back[16];
+char entry_name[64];
+
+int main(void)
+{
+    unsigned size = 0;
+    unsigned name_length = 0;
+    unsigned entry_type = 0;
+    unsigned i;
+
+    narm_file_delete("/narm_io_test.tmp", NARM_STORAGE_LITTLEFS);
+    narm_file_delete("/narm_io_test.ok", NARM_STORAGE_LITTLEFS);
+    if (!narm_file_create("/narm_io_test.tmp", NARM_STORAGE_LITTLEFS)) return 10;
+    if (narm_file_write("/narm_io_test.tmp", written, 0, 13,
+                        NARM_STORAGE_LITTLEFS) != 13) return 11;
+    if (narm_file_size("/narm_io_test.tmp", NARM_STORAGE_LITTLEFS, &size) != 0 ||
+        size != 13) return 12;
+    if (narm_file_read("/narm_io_test.tmp", read_back, 0, 13,
+                       NARM_STORAGE_LITTLEFS) != 13) return 13;
+    for (i = 0; i < 13; ++i) if (read_back[i] != written[i]) return 14;
+    if (!narm_file_rename("/narm_io_test.tmp", "/narm_io_test.ok",
+                          NARM_STORAGE_LITTLEFS)) return 15;
+    narm_dir_entry("/", 0, entry_name, sizeof(entry_name), &name_length,
+                   &entry_type, NARM_STORAGE_LITTLEFS);
+    if (!narm_file_delete("/narm_io_test.ok", NARM_STORAGE_LITTLEFS)) return 16;
+    return 0;
+}

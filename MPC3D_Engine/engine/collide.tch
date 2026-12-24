@@ -1,0 +1,932 @@
+#ifndef MPC3D_COLLIDE_TCH
+#define MPC3D_COLLIDE_TCH
+
+// collide.tch - collision geometry: shapes, intersection with penetration
+// depth, raycasts and triangle-mesh grids. Plain Tiny-C shared by the
+// MPC-2350 and the PC player (same results on both).
+//
+// Shapes live in an object's local space with its scale already applied (the
+// editor bakes the scale in); at run time an object moves rigidly (rotation
+// + translation). Tests between two objects run in the second object's local
+// frame, so a moving triangle mesh costs the same as a static one.
+//
+//   COL_SPHERE    center c, radius h[0]
+//   COL_BOX       center c, half extents h (along the object's axes)
+//   COL_CAPSULE   center c, radius h[0], half segment h[1] along local y
+//   COL_HULL      convex vertices + outward planes (for raycasts)
+//   COL_MESH      triangles + a uniform grid of triangle lists (static or
+//                 script-moved objects only: two triangle meshes never test
+//                 each other)
+//
+// Convex pairs (including a convex shape against one mesh triangle) use GJK
+// to detect overlap and EPA for the penetration normal and depth.
+
+#include "platform.tch"
+
+#define COL_SPHERE 1
+#define COL_BOX 2
+#define COL_CAPSULE 3
+#define COL_HULL 4
+#define COL_MESH 5
+#define COL_TRIANGLE 6          // Internal: one mesh triangle
+
+#define COL_MAX_CANDIDATES 512  // Mesh triangles near one query
+#define COL_MAX_MESH_TRIANGLES 16384
+
+struct ColMesh {
+    int vertex_count;
+    const float *vertices;          // x, y, z (object space, scaled)
+    int triangle_count;
+    const unsigned short *triangles;
+    float bmin[3];
+    float bmax[3];
+    float cell;                     // Grid: cubic cells from bmin
+    int nx;
+    int ny;
+    int nz;
+    const unsigned *cell_start;     // nx*ny*nz + 1 offsets into cell_tris
+    const unsigned short *cell_tris;
+};
+
+struct ColShape {
+    int type;
+    float c[3];
+    float h[3];
+    const float *verts;             // Hull vertices
+    int vert_count;
+    const float *planes;            // Hull planes: nx, ny, nz, d (inside: n.p <= d)
+    int plane_count;
+    const struct ColMesh *mesh;
+    float bound_c[3];               // Bounding sphere in object space
+    float bound_r;
+};
+
+// A convex shape placed in a test frame: p_test = r * p_shape + t.
+struct ColConvex {
+    int type;
+    float r[9];
+    float t[3];
+    const struct ColShape *s;
+    float tri[9];                   // COL_TRIANGLE: its corners in the test frame
+};
+
+// ---- Vectors and 3x3 matrices (row-major) ---------------------------------------
+
+ENG_HOT float col_dot(const float *a, const float *b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+ENG_HOT void col_set(float *o, float x, float y, float z) { o[0] = x; o[1] = y; o[2] = z; }
+ENG_HOT void col_copy(float *o, const float *a) { o[0] = a[0]; o[1] = a[1]; o[2] = a[2]; }
+ENG_HOT void col_neg(float *o, const float *a) { o[0] = -a[0]; o[1] = -a[1]; o[2] = -a[2]; }
+ENG_HOT void col_sub(float *o, const float *a, const float *b) { o[0] = a[0] - b[0]; o[1] = a[1] - b[1]; o[2] = a[2] - b[2]; }
+ENG_HOT void col_add(float *o, const float *a, const float *b) { o[0] = a[0] + b[0]; o[1] = a[1] + b[1]; o[2] = a[2] + b[2]; }
+// o = a + b * s
+ENG_HOT void col_madd(float *o, const float *a, const float *b, float s) {
+    o[0] = a[0] + b[0] * s; o[1] = a[1] + b[1] * s; o[2] = a[2] + b[2] * s;
+}
+ENG_HOT void col_cross(float *o, const float *a, const float *b) {
+    float x = a[1] * b[2] - a[2] * b[1], y = a[2] * b[0] - a[0] * b[2], z = a[0] * b[1] - a[1] * b[0];
+    o[0] = x; o[1] = y; o[2] = z;
+}
+ENG_HOT float col_len2(const float *a) { return col_dot(a, a); }
+// Normalizes a; returns 0 (a unchanged) when it is too short.
+ENG_HOT int col_normalize(float *a) {
+    float l2 = col_len2(a);
+    if (!(l2 > 1e-20f)) return 0;
+    float k = 1.0f / pf_sqrt(l2);
+    a[0] *= k; a[1] *= k; a[2] *= k;
+    return 1;
+}
+ENG_HOT void col_mat_vec(float *o, const float *r, const float *v) {
+    float x = r[0] * v[0] + r[1] * v[1] + r[2] * v[2];
+    float y = r[3] * v[0] + r[4] * v[1] + r[5] * v[2];
+    float z = r[6] * v[0] + r[7] * v[1] + r[8] * v[2];
+    o[0] = x; o[1] = y; o[2] = z;
+}
+// o = r^T v
+ENG_HOT void col_mat_tvec(float *o, const float *r, const float *v) {
+    float x = r[0] * v[0] + r[3] * v[1] + r[6] * v[2];
+    float y = r[1] * v[0] + r[4] * v[1] + r[7] * v[2];
+    float z = r[2] * v[0] + r[5] * v[1] + r[8] * v[2];
+    o[0] = x; o[1] = y; o[2] = z;
+}
+// o = a^T * b (o must not alias a or b)
+ENG_HOT void col_mat_tmul(float *o, const float *a, const float *b) {
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            o[i * 3 + j] = a[i] * b[j] + a[3 + i] * b[3 + j] + a[6 + i] * b[6 + j];
+}
+ENG_HOT void col_identity(float *r) {
+    for (int i = 0; i < 9; ++i) r[i] = 0.0f;
+    r[0] = 1.0f; r[4] = 1.0f; r[8] = 1.0f;
+}
+ENG_HOT float col_absf(float x) { return x < 0.0f ? -x : x; }
+
+// ---- Shapes ---------------------------------------------------------------------
+
+void col_shape_init(struct ColShape *s, int type) {
+    s->type = type;
+    col_set(s->c, 0.0f, 0.0f, 0.0f);
+    col_set(s->h, 0.0f, 0.0f, 0.0f);
+    s->verts = 0; s->vert_count = 0;
+    s->planes = 0; s->plane_count = 0;
+    s->mesh = 0;
+    col_set(s->bound_c, 0.0f, 0.0f, 0.0f);
+    s->bound_r = 0.0f;
+}
+
+// Fills bound_c / bound_r from the shape's data.
+void col_shape_bound(struct ColShape *s) {
+    if (s->type == COL_SPHERE) {
+        col_copy(s->bound_c, s->c); s->bound_r = s->h[0];
+    } else if (s->type == COL_CAPSULE) {
+        col_copy(s->bound_c, s->c); s->bound_r = s->h[0] + s->h[1];
+    } else if (s->type == COL_BOX) {
+        col_copy(s->bound_c, s->c); s->bound_r = pf_sqrt(col_len2(s->h));
+    } else if (s->type == COL_HULL || s->type == COL_MESH) {
+        const float *v = s->type == COL_HULL ? s->verts : s->mesh->vertices;
+        int n = s->type == COL_HULL ? s->vert_count : s->mesh->vertex_count;
+        float lo[3], hi[3];
+        col_copy(lo, v); col_copy(hi, v);
+        for (int i = 1; i < n; ++i)
+            for (int k = 0; k < 3; ++k) {
+                if (v[i * 3 + k] < lo[k]) lo[k] = v[i * 3 + k];
+                if (v[i * 3 + k] > hi[k]) hi[k] = v[i * 3 + k];
+            }
+        for (int k = 0; k < 3; ++k) s->bound_c[k] = 0.5f * (lo[k] + hi[k]);
+        float r2 = 0.0f, d[3];
+        for (int i = 0; i < n; ++i) {
+            col_sub(d, &v[i * 3], s->bound_c);
+            if (col_len2(d) > r2) r2 = col_len2(d);
+        }
+        s->bound_r = pf_sqrt(r2);
+    }
+}
+
+// Core mode: spheres and capsules as their core (center point / segment),
+// without the radius. Used by col_gjk_distance.
+ENG_HOT int colCoreMode;
+
+ENG_HOT float col_radius(const struct ColConvex *x) {
+    if (x->type == COL_SPHERE || x->type == COL_CAPSULE) return x->s->h[0];
+    return 0.0f;
+}
+
+// The farthest point of convex x along d (test frame).
+ENG_HOT void col_support(const struct ColConvex *x, const float *d, float *out) {
+    if (x->type == COL_TRIANGLE) {
+        float d0 = d[0] * x->tri[0] + d[1] * x->tri[1] + d[2] * x->tri[2];
+        float d1 = d[0] * x->tri[3] + d[1] * x->tri[4] + d[2] * x->tri[5];
+        float d2 = d[0] * x->tri[6] + d[1] * x->tri[7] + d[2] * x->tri[8];
+        int k = 0;
+        if (d1 > d0) { k = 1; d0 = d1; }
+        if (d2 > d0) k = 2;
+        col_copy(out, &x->tri[k * 3]);
+        return;
+    }
+    const struct ColShape *s = x->s;
+    float ld[3], p[3];
+    col_mat_tvec(ld, x->r, d);
+    if (s->type == COL_SPHERE || s->type == COL_CAPSULE) {
+        float n[3];
+        col_copy(n, ld);
+        if (!col_normalize(n)) col_set(n, 0.0f, 1.0f, 0.0f);
+        col_copy(p, s->c);
+        if (s->type == COL_CAPSULE) p[1] += ld[1] >= 0.0f ? s->h[1] : -s->h[1];
+        if (!colCoreMode) col_madd(p, p, n, s->h[0]);
+    } else if (s->type == COL_BOX) {
+        for (int k = 0; k < 3; ++k) p[k] = s->c[k] + (ld[k] >= 0.0f ? s->h[k] : -s->h[k]);
+    } else {
+        int best = 0;
+        float bestDot = col_dot(s->verts, ld);
+        for (int i = 1; i < s->vert_count; ++i) {
+            float dd = col_dot(&s->verts[i * 3], ld);
+            if (dd > bestDot) { bestDot = dd; best = i; }
+        }
+        col_copy(p, &s->verts[best * 3]);
+    }
+    col_mat_vec(out, x->r, p);
+    col_add(out, out, x->t);
+}
+
+ENG_HOT void col_convex_center(const struct ColConvex *x, float *out) {
+    if (x->type == COL_TRIANGLE) {
+        for (int k = 0; k < 3; ++k) out[k] = (x->tri[k] + x->tri[3 + k] + x->tri[6 + k]) * (1.0f / 3.0f);
+        return;
+    }
+    col_mat_vec(out, x->r, x->s->bound_c);
+    col_add(out, out, x->t);
+}
+
+// ---- GJK (overlap) and EPA (penetration) -------------------------------------------
+// After Kevin Moran's GJK/EPA. Minkowski difference B - A; a returned contact
+// pushes A out of B: move A by colNormal * colDepth.
+
+const struct ColConvex *colGjkA;
+const struct ColConvex *colGjkB;
+ENG_HOT float colSa[3], colSb[3], colSc[3], colSd[3], colDir[3];
+ENG_HOT int colDim;
+ENG_HOT float colNormal[3];             // Contact normal: out of B, toward A
+ENG_HOT float colDepth;
+
+ENG_HOT void col_md(float *out, const float *d) {
+    float nd[3], sa[3], sb[3];
+    col_support(colGjkB, d, sb);
+    col_neg(nd, d);
+    col_support(colGjkA, nd, sa);
+    col_sub(out, sb, sa);
+}
+
+ENG_HOT void col_simplex3(void) {
+    float ab[3], ac[3], ao[3], n[3], t[3];
+    col_sub(ab, colSb, colSa);
+    col_sub(ac, colSc, colSa);
+    col_neg(ao, colSa);
+    col_cross(n, ab, ac);
+    colDim = 2;
+    col_cross(t, ab, n);
+    if (col_dot(t, ao) > 0.0f) {
+        col_copy(colSc, colSa);
+        col_cross(t, ab, ao);
+        col_cross(colDir, t, ab);
+        return;
+    }
+    col_cross(t, n, ac);
+    if (col_dot(t, ao) > 0.0f) {
+        col_copy(colSb, colSa);
+        col_cross(t, ac, ao);
+        col_cross(colDir, t, ac);
+        return;
+    }
+    colDim = 3;
+    if (col_dot(n, ao) > 0.0f) {
+        col_copy(colSd, colSc);
+        col_copy(colSc, colSb);
+        col_copy(colSb, colSa);
+        col_copy(colDir, n);
+        return;
+    }
+    col_copy(colSd, colSb);
+    col_copy(colSb, colSa);
+    col_neg(colDir, n);
+}
+
+ENG_HOT int col_simplex4(void) {
+    float ab[3], ac[3], ad[3], ao[3], abc[3], acd[3], adb[3];
+    col_sub(ab, colSb, colSa);
+    col_sub(ac, colSc, colSa);
+    col_sub(ad, colSd, colSa);
+    col_neg(ao, colSa);
+    col_cross(abc, ab, ac);
+    col_cross(acd, ac, ad);
+    col_cross(adb, ad, ab);
+    colDim = 3;
+    if (col_dot(abc, ao) > 0.0f) {
+        col_copy(colSd, colSc);
+        col_copy(colSc, colSb);
+        col_copy(colSb, colSa);
+        col_copy(colDir, abc);
+        return 0;
+    }
+    if (col_dot(acd, ao) > 0.0f) {
+        col_copy(colSb, colSa);
+        col_copy(colDir, acd);
+        return 0;
+    }
+    if (col_dot(adb, ao) > 0.0f) {
+        col_copy(colSc, colSd);
+        col_copy(colSd, colSb);
+        col_copy(colSb, colSa);
+        col_copy(colDir, adb);
+        return 0;
+    }
+    return 1;   // The tetrahedron encloses the origin
+}
+
+// 1 when a and b overlap (a final tetrahedron is left in colSa..colSd).
+ENG_HOT int col_gjk(const struct ColConvex *a, const struct ColConvex *b) {
+    float ca[3], cb[3], t[3], u[3];
+    colGjkA = a;
+    colGjkB = b;
+    col_convex_center(a, ca);
+    col_convex_center(b, cb);
+    col_sub(colDir, ca, cb);
+    if (col_len2(colDir) < 1e-12f) col_set(colDir, 1.0f, 0.0f, 0.0f);
+    col_md(colSc, colDir);
+    col_neg(colDir, colSc);
+    if (col_len2(colDir) < 1e-12f) return 0;          // Touching at a point
+    col_md(colSb, colDir);
+    if (col_dot(colSb, colDir) < 0.0f) return 0;
+    col_sub(t, colSc, colSb);
+    col_neg(u, colSb);
+    col_cross(u, t, u);
+    col_cross(colDir, u, t);
+    if (col_len2(colDir) < 1e-12f) {
+        col_set(u, 1.0f, 0.0f, 0.0f);
+        col_cross(colDir, t, u);
+        if (col_len2(colDir) < 1e-12f) {
+            col_set(u, 0.0f, 0.0f, -1.0f);
+            col_cross(colDir, t, u);
+        }
+    }
+    colDim = 2;
+    for (int iteration = 0; iteration < 64; ++iteration) {
+        if (col_len2(colDir) < 1e-20f) return 0;
+        col_md(colSa, colDir);
+        if (col_dot(colSa, colDir) < 0.0f) return 0;
+        ++colDim;
+        if (colDim == 3) col_simplex3();
+        else if (col_simplex4()) return 1;
+    }
+    return 0;
+}
+
+#define COL_EPA_FACES 64
+#define COL_EPA_EDGES 48
+ENG_HOT float colFace[COL_EPA_FACES * 12];   // a, b, c, normal
+ENG_HOT float colEdge[COL_EPA_EDGES * 6];
+ENG_HOT int colFaceCount, colEdgeCount;
+
+ENG_HOT void col_epa_face(float *f, const float *a, const float *b, const float *c) {
+    float ab[3], ac[3];
+    col_copy(f, a); col_copy(f + 3, b); col_copy(f + 6, c);
+    col_sub(ab, b, a);
+    col_sub(ac, c, a);
+    col_cross(f + 9, ab, ac);
+    if (!col_normalize(f + 9)) col_set(f + 9, 0.0f, 0.0f, 0.0f);
+}
+
+ENG_HOT int col_same(const float *a, const float *b) { return a[0] == b[0] && a[1] == b[1] && a[2] == b[2]; }
+
+// Penetration of the overlap col_gjk just found: colNormal, colDepth.
+ENG_HOT void col_epa(void) {
+    col_epa_face(&colFace[0], colSa, colSb, colSc);
+    col_epa_face(&colFace[12], colSa, colSc, colSd);
+    col_epa_face(&colFace[24], colSa, colSd, colSb);
+    col_epa_face(&colFace[36], colSb, colSd, colSc);
+    colFaceCount = 4;
+    // Outward normals: the origin is inside, so each face must face away from it.
+    for (int i = 0; i < 4; ++i) {
+        float *f = &colFace[i * 12];
+        if (col_dot(f, f + 9) < 0.0f) {
+            float tmp[3];
+            col_copy(tmp, f);
+            col_copy(f, f + 3);
+            col_copy(f + 3, tmp);
+            col_neg(f + 9, f + 9);
+        }
+    }
+    int closest = 0;
+    float minDist = 0.0f;
+    for (int iteration = 0; iteration < 64; ++iteration) {
+        closest = -1;
+        for (int i = 0; i < colFaceCount; ++i) {
+            float *f = &colFace[i * 12];
+            if (col_len2(f + 9) == 0.0f) continue;
+            float dist = col_dot(f, f + 9);
+            if (closest < 0 || dist < minDist) { minDist = dist; closest = i; }
+        }
+        if (closest < 0) break;
+        float dir[3], p[3];
+        col_copy(dir, &colFace[closest * 12 + 9]);
+        col_md(p, dir);
+        if (col_dot(p, dir) - minDist < 1e-4f) break;   // Converged
+        colEdgeCount = 0;
+        for (int i = 0; i < colFaceCount; ++i) {
+            float *f = &colFace[i * 12];
+            float pf[3];
+            col_sub(pf, p, f);
+            if (col_dot(f + 9, pf) <= 0.0f) continue;
+            // Remove face i; keep its edges unless shared with another removed face.
+            for (int j = 0; j < 3; ++j) {
+                float *e0 = f + j * 3, *e1 = f + ((j + 1) % 3) * 3;
+                int found = 0;
+                for (int k = 0; k < colEdgeCount; ++k) {
+                    if (col_same(&colEdge[k * 6 + 3], e0) && col_same(&colEdge[k * 6], e1)) {
+                        --colEdgeCount;
+                        for (int m = 0; m < 6; ++m) colEdge[k * 6 + m] = colEdge[colEdgeCount * 6 + m];
+                        found = 1;
+                        break;
+                    }
+                }
+                if (!found && colEdgeCount < COL_EPA_EDGES) {
+                    col_copy(&colEdge[colEdgeCount * 6], e0);
+                    col_copy(&colEdge[colEdgeCount * 6 + 3], e1);
+                    ++colEdgeCount;
+                }
+            }
+            --colFaceCount;
+            for (int m = 0; m < 12; ++m) f[m] = colFace[colFaceCount * 12 + m];
+            --i;
+        }
+        for (int i = 0; i < colEdgeCount && colFaceCount < COL_EPA_FACES; ++i) {
+            float *f = &colFace[colFaceCount * 12];
+            col_epa_face(f, &colEdge[i * 6], &colEdge[i * 6 + 3], p);
+            if (col_dot(f, f + 9) + 1e-6f < 0.0f) {
+                float tmp[3];
+                col_copy(tmp, f);
+                col_copy(f, f + 3);
+                col_copy(f + 3, tmp);
+                col_neg(f + 9, f + 9);
+            }
+            ++colFaceCount;
+        }
+    }
+    if (closest < 0) {
+        col_set(colNormal, 0.0f, 1.0f, 0.0f);
+        colDepth = 0.0f;
+        return;
+    }
+    // The closest face of B - A is at n * dist: moving A by +n * dist makes
+    // the shapes touch.
+    col_copy(colNormal, &colFace[closest * 12 + 9]);
+    colDepth = minDist > 0.0f ? minDist : 0.0f;
+}
+
+// ---- GJK distance (closest points of the cores) -------------------------------------
+// The closest point to the origin of A - B (cores), as in Ericson's
+// Real-Time Collision Detection: v = a - b for the closest a on A, b on B.
+
+ENG_HOT float colSimplex[12];
+ENG_HOT int colSimplexCount;
+ENG_HOT float colDistV[3];
+// A tetrahedron's faces (three vertices) and the vertex opposite each.
+ENG_HOT int colTetFaces[16] = { 0, 1, 2, 3, 0, 2, 3, 1, 0, 3, 1, 2, 1, 3, 2, 0 };
+
+ENG_HOT void col_keep(int i0, int i1, int i2) {
+    float tmp[9];
+    int n = 0;
+    if (i0 >= 0) { col_copy(&tmp[n * 3], &colSimplex[i0 * 3]); ++n; }
+    if (i1 >= 0) { col_copy(&tmp[n * 3], &colSimplex[i1 * 3]); ++n; }
+    if (i2 >= 0) { col_copy(&tmp[n * 3], &colSimplex[i2 * 3]); ++n; }
+    for (int i = 0; i < n * 3; ++i) colSimplex[i] = tmp[i];
+    colSimplexCount = n;
+}
+
+// Closest point of triangle (a, b, c) to the origin into out; returns the
+// vertices it lies on as bits (1 = a, 2 = b, 4 = c).
+ENG_HOT int col_closest_triangle(const float *a, const float *b, const float *c, float *out) {
+    float ab[3], ac[3], ap[3], bp[3], cp[3];
+    col_sub(ab, b, a); col_sub(ac, c, a); col_neg(ap, a);
+    float d1 = col_dot(ab, ap), d2 = col_dot(ac, ap);
+    if (d1 <= 0.0f && d2 <= 0.0f) { col_copy(out, a); return 1; }
+    col_neg(bp, b);
+    float d3 = col_dot(ab, bp), d4 = col_dot(ac, bp);
+    if (d3 >= 0.0f && d4 <= d3) { col_copy(out, b); return 2; }
+    float vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
+        float v = d1 / (d1 - d3);
+        col_madd(out, a, ab, v);
+        return 3;
+    }
+    col_neg(cp, c);
+    float d5 = col_dot(ab, cp), d6 = col_dot(ac, cp);
+    if (d6 >= 0.0f && d5 <= d6) { col_copy(out, c); return 4; }
+    float vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
+        float w = d2 / (d2 - d6);
+        col_madd(out, a, ac, w);
+        return 5;
+    }
+    float va = d3 * d6 - d5 * d4;
+    if (va <= 0.0f && d4 - d3 >= 0.0f && d5 - d6 >= 0.0f) {
+        float w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        float bc[3];
+        col_sub(bc, c, b);
+        col_madd(out, b, bc, w);
+        return 6;
+    }
+    float denom = va + vb + vc;
+    if (col_absf(denom) < 1e-30f) { col_copy(out, a); return 1; }
+    float v = vb / denom, w = vc / denom;
+    col_madd(out, a, ab, v);
+    col_madd(out, out, ac, w);
+    return 7;
+}
+
+ENG_HOT void col_keep_bits(int bits, int i0, int i1, int i2) {
+    col_keep((bits & 1) ? i0 : -1, (bits & 2) ? i1 : -1, (bits & 4) ? i2 : -1);
+}
+
+// Reduces the simplex to the features nearest the origin; colDistV = that
+// nearest point. Returns 0 when the origin is inside (a tetrahedron).
+ENG_HOT int col_simplex_closest(void) {
+    float *p = colSimplex;
+    if (colSimplexCount == 1) { col_copy(colDistV, p); return 1; }
+    if (colSimplexCount == 2) {
+        float ab[3], ao[3];
+        col_sub(ab, p + 3, p);
+        col_neg(ao, p);
+        float len2 = col_len2(ab);
+        float t = len2 > 0.0f ? col_dot(ao, ab) / len2 : 0.0f;
+        if (t <= 0.0f) { col_keep(0, -1, -1); col_copy(colDistV, colSimplex); return 1; }
+        if (t >= 1.0f) { col_keep(1, -1, -1); col_copy(colDistV, colSimplex); return 1; }
+        col_madd(colDistV, p, ab, t);
+        return 1;
+    }
+    if (colSimplexCount == 3) {
+        int bits = col_closest_triangle(p, p + 3, p + 6, colDistV);
+        col_keep_bits(bits, 0, 1, 2);
+        return 1;
+    }
+    // Tetrahedron: the origin is outside a face if it lies on the other side
+    // of it from the fourth vertex.
+    int bestFace = -1, bestBits = 0;
+    float best = 1e30f, q[3], bestQ[3];
+    int outsideAny = 0;
+    for (int f = 0; f < 4; ++f) {
+        int i0 = colTetFaces[f * 4], i1 = colTetFaces[f * 4 + 1], i2 = colTetFaces[f * 4 + 2], i3 = colTetFaces[f * 4 + 3];
+        float e1[3], e2[3], n[3], ao[3], ad[3];
+        col_sub(e1, p + i1 * 3, p + i0 * 3);
+        col_sub(e2, p + i2 * 3, p + i0 * 3);
+        col_cross(n, e1, e2);
+        col_neg(ao, p + i0 * 3);
+        col_sub(ad, p + i3 * 3, p + i0 * 3);
+        float so = col_dot(ao, n), sd = col_dot(ad, n);
+        if (so * sd >= 0.0f && col_absf(sd) > 1e-20f) continue;   // Same side as the fourth vertex
+        outsideAny = 1;
+        int bits = col_closest_triangle(p + i0 * 3, p + i1 * 3, p + i2 * 3, q);
+        if (col_len2(q) < best) {
+            best = col_len2(q);
+            bestFace = f;
+            bestBits = bits;
+            col_copy(bestQ, q);
+        }
+    }
+    if (!outsideAny) return 0;
+    col_keep_bits(bestBits, colTetFaces[bestFace * 4], colTetFaces[bestFace * 4 + 1], colTetFaces[bestFace * 4 + 2]);
+    col_copy(colDistV, bestQ);
+    return 1;
+}
+
+// The support of A - B along d.
+ENG_HOT void col_md_ab(const struct ColConvex *a, const struct ColConvex *b, const float *d, float *out) {
+    float nd[3], sa[3], sb[3];
+    col_support(a, d, sa);
+    col_neg(nd, d);
+    col_support(b, nd, sb);
+    col_sub(out, sa, sb);
+}
+
+// Distance between the cores of a and b. Returns 1 with colDistV (= a - b of
+// the closest points), or 0 when the cores overlap.
+ENG_HOT int col_gjk_distance(const struct ColConvex *a, const struct ColConvex *b) {
+    float d[3], w[3];
+    colCoreMode = 1;
+    col_set(d, 1.0f, 0.0f, 0.0f);
+    col_md_ab(a, b, d, colSimplex);
+    colSimplexCount = 1;
+    col_copy(colDistV, colSimplex);
+    int separated = 1;
+    for (int iteration = 0; iteration < 32; ++iteration) {
+        float v2 = col_len2(colDistV);
+        if (v2 < 1e-12f) { separated = 0; break; }
+        col_neg(d, colDistV);
+        col_md_ab(a, b, d, w);
+        if (v2 - col_dot(colDistV, w) <= 1e-6f * v2) break;   // Converged
+        int duplicate = 0;
+        for (int i = 0; i < colSimplexCount; ++i)
+            if (col_same(&colSimplex[i * 3], w)) duplicate = 1;
+        if (duplicate || colSimplexCount >= 4) break;
+        col_copy(&colSimplex[colSimplexCount * 3], w);
+        ++colSimplexCount;
+        if (!col_simplex_closest()) { separated = 0; break; }
+    }
+    colCoreMode = 0;
+    return separated;
+}
+
+// Overlap with penetration: 1 and colNormal / colDepth when a and b overlap;
+// moving a by colNormal * colDepth separates them. Spheres and capsules use
+// the exact distance between their cores; flat shapes (and deep overlaps,
+// where a core is inside) use GJK + EPA.
+ENG_HOT int col_contact(const struct ColConvex *a, const struct ColConvex *b) {
+    float radius = col_radius(a) + col_radius(b);
+    if (radius > 0.0f && col_gjk_distance(a, b)) {
+        float d2 = col_len2(colDistV);
+        if (d2 >= radius * radius) return 0;
+        float d = pf_sqrt(d2);
+        if (d > 1e-6f) {
+            colNormal[0] = colDistV[0] / d; colNormal[1] = colDistV[1] / d; colNormal[2] = colDistV[2] / d;
+            colDepth = radius - d;
+            return 1;
+        }
+    }
+    if (!col_gjk(a, b)) return 0;
+    col_epa();
+    return colDepth > 0.0f;
+}
+
+// ---- Triangle meshes ------------------------------------------------------------
+
+ENG_HOT unsigned short colCandidates[COL_MAX_CANDIDATES];
+ENG_HOT int colCandidateCount;
+unsigned colStamp[COL_MAX_MESH_TRIANGLES];
+unsigned colStampValue;
+
+ENG_HOT int col_clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+ENG_HOT int col_cell_index(const struct ColMesh *m, float v, int axis) {
+    int n = axis == 0 ? m->nx : (axis == 1 ? m->ny : m->nz);
+    float f = (v - m->bmin[axis]) / m->cell;
+    int i = f < 0.0f ? -1 : (int)f;
+    return col_clampi(i, 0, n - 1);
+}
+
+// The triangles whose grid cells touch the box [lo, hi] (mesh space), once each.
+ENG_HOT int col_mesh_candidates(const struct ColMesh *m, const float *lo, const float *hi) {
+    colCandidateCount = 0;
+    for (int k = 0; k < 3; ++k)
+        if (lo[k] > m->bmax[k] || hi[k] < m->bmin[k]) return 0;
+    if (++colStampValue == 0u) {
+        for (int i = 0; i < COL_MAX_MESH_TRIANGLES; ++i) colStamp[i] = 0u;
+        colStampValue = 1u;
+    }
+    int x0 = col_cell_index(m, lo[0], 0), x1 = col_cell_index(m, hi[0], 0);
+    int y0 = col_cell_index(m, lo[1], 1), y1 = col_cell_index(m, hi[1], 1);
+    int z0 = col_cell_index(m, lo[2], 2), z1 = col_cell_index(m, hi[2], 2);
+    for (int z = z0; z <= z1; ++z)
+        for (int y = y0; y <= y1; ++y)
+            for (int x = x0; x <= x1; ++x) {
+                int cell = (z * m->ny + y) * m->nx + x;
+                for (unsigned i = m->cell_start[cell]; i < m->cell_start[cell + 1]; ++i) {
+                    unsigned t = m->cell_tris[i];
+                    if (t >= COL_MAX_MESH_TRIANGLES || colStamp[t] == colStampValue) continue;
+                    colStamp[t] = colStampValue;
+                    if (colCandidateCount < COL_MAX_CANDIDATES) colCandidates[colCandidateCount++] = (unsigned short)t;
+                }
+            }
+    return colCandidateCount;
+}
+
+// Builds a mesh's grid at run time (the editor does this ahead of time for
+// scene meshes). `starts` holds cells + 1 entries, `list` the cell triangle
+// lists. Returns 1, or 0 when the buffers are too small.
+int col_mesh_build(struct ColMesh *m, const float *vertices, int vertex_count,
+                   const unsigned short *triangles, int triangle_count, float cell,
+                   unsigned *starts, int starts_capacity, unsigned short *list, int list_capacity) {
+    m->vertex_count = vertex_count; m->vertices = vertices;
+    m->triangle_count = triangle_count; m->triangles = triangles;
+    col_copy(m->bmin, vertices); col_copy(m->bmax, vertices);
+    for (int i = 1; i < vertex_count; ++i)
+        for (int k = 0; k < 3; ++k) {
+            if (vertices[i * 3 + k] < m->bmin[k]) m->bmin[k] = vertices[i * 3 + k];
+            if (vertices[i * 3 + k] > m->bmax[k]) m->bmax[k] = vertices[i * 3 + k];
+        }
+    m->cell = cell;
+    m->nx = 1 + (int)((m->bmax[0] - m->bmin[0]) / cell);
+    m->ny = 1 + (int)((m->bmax[1] - m->bmin[1]) / cell);
+    m->nz = 1 + (int)((m->bmax[2] - m->bmin[2]) / cell);
+    int cells = m->nx * m->ny * m->nz;
+    if (cells + 1 > starts_capacity) return 0;
+    for (int i = 0; i <= cells; ++i) starts[i] = 0u;
+    // Two passes: count, then fill.
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int t = 0; t < triangle_count; ++t) {
+            float lo[3], hi[3];
+            const float *a = &vertices[triangles[t * 3] * 3];
+            col_copy(lo, a); col_copy(hi, a);
+            for (int j = 1; j < 3; ++j)
+                for (int k = 0; k < 3; ++k) {
+                    float v = vertices[triangles[t * 3 + j] * 3 + k];
+                    if (v < lo[k]) lo[k] = v;
+                    if (v > hi[k]) hi[k] = v;
+                }
+            int x0 = col_cell_index(m, lo[0], 0), x1 = col_cell_index(m, hi[0], 0);
+            int y0 = col_cell_index(m, lo[1], 1), y1 = col_cell_index(m, hi[1], 1);
+            int z0 = col_cell_index(m, lo[2], 2), z1 = col_cell_index(m, hi[2], 2);
+            for (int z = z0; z <= z1; ++z)
+                for (int y = y0; y <= y1; ++y)
+                    for (int x = x0; x <= x1; ++x) {
+                        int c = (z * m->ny + y) * m->nx + x;
+                        if (pass == 0) {
+                            ++starts[c + 1];
+                        } else {
+                            if (starts[c] >= (unsigned)list_capacity) return 0;
+                            list[starts[c]++] = (unsigned short)t;
+                        }
+                    }
+        }
+        if (pass == 0) {
+            for (int i = 0; i < cells; ++i) starts[i + 1] += starts[i];
+            if (starts[cells] > (unsigned)list_capacity) return 0;
+        } else {
+            // The fill advanced each start to the next cell's; shift back.
+            for (int i = cells; i > 0; --i) starts[i] = starts[i - 1];
+            starts[0] = 0u;
+        }
+    }
+    m->cell_start = starts;
+    m->cell_tris = list;
+    return 1;
+}
+
+ENG_HOT void col_triangle_convex(struct ColConvex *x, const struct ColMesh *m, int t) {
+    x->type = COL_TRIANGLE;
+    for (int k = 0; k < 3; ++k) col_copy(&x->tri[k * 3], &m->vertices[m->triangles[t * 3 + k] * 3]);
+}
+
+// ---- Raycasts (shape space; |d| = 1) ----------------------------------------------
+
+ENG_HOT float colRayT;
+ENG_HOT float colRayN[3];
+
+ENG_HOT int col_ray_sphere(const float *o, const float *d, const float *c, float r, float max_t) {
+    float oc[3];
+    col_sub(oc, o, c);
+    float b = col_dot(oc, d), cc = col_dot(oc, oc) - r * r;
+    if (cc <= 0.0f) { colRayT = 0.0f; col_neg(colRayN, d); return 1; }   // Starts inside
+    if (b > 0.0f) return 0;
+    float disc = b * b - cc;
+    if (disc < 0.0f) return 0;
+    float t = -b - pf_sqrt(disc);
+    if (t > max_t) return 0;
+    colRayT = t;
+    float p[3];
+    col_madd(p, o, d, t);
+    col_sub(colRayN, p, c);
+    if (!col_normalize(colRayN)) col_neg(colRayN, d);
+    return 1;
+}
+
+ENG_HOT int col_ray_capsule(const float *o, const float *d, const struct ColShape *s, float max_t) {
+    float r = s->h[0], half = s->h[1], best = max_t, n[3];
+    int hit = 0;
+    // Inside: distance to the segment below the radius.
+    float rel = o[1] - s->c[1];
+    float cy = rel < -half ? -half : (rel > half ? half : rel);
+    float q[3];
+    col_set(q, o[0] - s->c[0], rel - cy, o[2] - s->c[2]);
+    if (col_len2(q) <= r * r) { colRayT = 0.0f; col_neg(colRayN, d); return 1; }
+    // The side.
+    float ox = o[0] - s->c[0], oz = o[2] - s->c[2];
+    float a = d[0] * d[0] + d[2] * d[2];
+    if (a > 1e-12f) {
+        float b = ox * d[0] + oz * d[2], cc = ox * ox + oz * oz - r * r;
+        float disc = b * b - a * cc;
+        if (disc >= 0.0f) {
+            float t = (-b - pf_sqrt(disc)) / a;
+            float y = rel + d[1] * t;
+            if (t >= 0.0f && t <= best && y >= -half && y <= half) {
+                best = t; hit = 1;
+                col_set(n, (ox + d[0] * t) / r, 0.0f, (oz + d[2] * t) / r);
+            }
+        }
+    }
+    // The end spheres.
+    for (int e = 0; e < 2; ++e) {
+        float c[3];
+        col_copy(c, s->c);
+        c[1] += e ? half : -half;
+        if (col_ray_sphere(o, d, c, r, best) && colRayT <= best) {
+            best = colRayT; hit = 1;
+            col_copy(n, colRayN);
+        }
+    }
+    if (!hit) return 0;
+    colRayT = best;
+    col_copy(colRayN, n);
+    return 1;
+}
+
+ENG_HOT int col_ray_box(const float *o, const float *d, const float *c, const float *h, float max_t) {
+    float tmin = 0.0f, tmax = max_t;
+    int axis = -1;
+    float sign = 0.0f;
+    for (int k = 0; k < 3; ++k) {
+        float lo = c[k] - h[k], hi = c[k] + h[k];
+        if (col_absf(d[k]) < 1e-12f) {
+            if (o[k] < lo || o[k] > hi) return 0;
+            continue;
+        }
+        float inv = 1.0f / d[k];
+        float t0 = (lo - o[k]) * inv, t1 = (hi - o[k]) * inv;
+        float s = -1.0f;
+        if (t0 > t1) { float tt = t0; t0 = t1; t1 = tt; s = 1.0f; }
+        if (t0 > tmin) { tmin = t0; axis = k; sign = s; }
+        if (t1 < tmax) tmax = t1;
+        if (tmin > tmax) return 0;
+    }
+    colRayT = tmin;
+    if (axis < 0) { col_neg(colRayN, d); return 1; }   // Starts inside
+    col_set(colRayN, 0.0f, 0.0f, 0.0f);
+    colRayN[axis] = sign;
+    return 1;
+}
+
+ENG_HOT int col_ray_hull(const float *o, const float *d, const struct ColShape *s, float max_t) {
+    float tnear = 0.0f, tfar = max_t;
+    int entering = -1;
+    for (int i = 0; i < s->plane_count; ++i) {
+        const float *pl = &s->planes[i * 4];
+        float denom = col_dot(pl, d), dist = pl[3] - col_dot(pl, o);
+        if (col_absf(denom) < 1e-12f) {
+            if (dist < 0.0f) return 0;
+            continue;
+        }
+        float t = dist / denom;
+        if (denom < 0.0f) {
+            if (t > tnear) { tnear = t; entering = i; }
+        } else if (t < tfar) {
+            tfar = t;
+        }
+        if (tnear > tfar) return 0;
+    }
+    colRayT = tnear;
+    if (entering < 0) col_neg(colRayN, d);
+    else col_copy(colRayN, &s->planes[entering * 4]);
+    return 1;
+}
+
+// Moller-Trumbore, both sides; the normal faces the ray.
+ENG_HOT int col_ray_triangle(const float *o, const float *d, const float *a, const float *b, const float *c, float max_t) {
+    float e1[3], e2[3], p[3], q[3], s[3];
+    col_sub(e1, b, a);
+    col_sub(e2, c, a);
+    col_cross(p, d, e2);
+    float det = col_dot(e1, p);
+    if (col_absf(det) < 1e-12f) return 0;
+    float inv = 1.0f / det;
+    col_sub(s, o, a);
+    float u = col_dot(s, p) * inv;
+    if (u < 0.0f || u > 1.0f) return 0;
+    col_cross(q, s, e1);
+    float v = col_dot(d, q) * inv;
+    if (v < 0.0f || u + v > 1.0f) return 0;
+    float t = col_dot(e2, q) * inv;
+    if (t < 0.0f || t > max_t) return 0;
+    colRayT = t;
+    col_cross(colRayN, e1, e2);
+    if (col_dot(colRayN, d) > 0.0f) col_neg(colRayN, colRayN);
+    col_normalize(colRayN);
+    return 1;
+}
+
+// Walks the mesh grid along the ray (Amanatides-Woo), testing each triangle once.
+ENG_HOT int col_ray_mesh(const float *o, const float *d, const struct ColMesh *m, float max_t) {
+    float c[3], h[3];
+    for (int k = 0; k < 3; ++k) { c[k] = 0.5f * (m->bmin[k] + m->bmax[k]); h[k] = 0.5f * (m->bmax[k] - m->bmin[k]) + 1e-4f; }
+    if (!col_ray_box(o, d, c, h, max_t)) return 0;
+    float t0 = colRayT, best = max_t, bestN[3];
+    int hit = 0;
+    float p[3];
+    col_madd(p, o, d, t0);
+    int cell[3], step[3], dims[3];
+    float tNext[3], tDelta[3];
+    dims[0] = m->nx; dims[1] = m->ny; dims[2] = m->nz;
+    for (int k = 0; k < 3; ++k) {
+        cell[k] = col_cell_index(m, p[k], k);
+        if (d[k] > 1e-12f) {
+            step[k] = 1;
+            tNext[k] = t0 + (m->bmin[k] + (float)(cell[k] + 1) * m->cell - p[k]) / d[k];
+            tDelta[k] = m->cell / d[k];
+        } else if (d[k] < -1e-12f) {
+            step[k] = -1;
+            tNext[k] = t0 + (m->bmin[k] + (float)cell[k] * m->cell - p[k]) / d[k];
+            tDelta[k] = -m->cell / d[k];
+        } else {
+            step[k] = 0;
+            tNext[k] = 1e30f;
+            tDelta[k] = 1e30f;
+        }
+    }
+    if (++colStampValue == 0u) {
+        for (int i = 0; i < COL_MAX_MESH_TRIANGLES; ++i) colStamp[i] = 0u;
+        colStampValue = 1u;
+    }
+    for (int guard = 0; guard < 4096; ++guard) {
+        int index = (cell[2] * m->ny + cell[1]) * m->nx + cell[0];
+        for (unsigned i = m->cell_start[index]; i < m->cell_start[index + 1]; ++i) {
+            unsigned t = m->cell_tris[i];
+            if (t >= COL_MAX_MESH_TRIANGLES || colStamp[t] == colStampValue) continue;
+            colStamp[t] = colStampValue;
+            const unsigned short *tri = &m->triangles[t * 3];
+            if (col_ray_triangle(o, d, &m->vertices[tri[0] * 3], &m->vertices[tri[1] * 3], &m->vertices[tri[2] * 3], best)) {
+                best = colRayT; hit = 1;
+                col_copy(bestN, colRayN);
+            }
+        }
+        int axis = 0;
+        if (tNext[1] < tNext[axis]) axis = 1;
+        if (tNext[2] < tNext[axis]) axis = 2;
+        if (hit && best <= tNext[axis]) break;      // Nothing nearer in later cells
+        if (tNext[axis] > max_t || step[axis] == 0) break;
+        cell[axis] += step[axis];
+        if (cell[axis] < 0 || cell[axis] >= dims[axis]) break;
+        tNext[axis] += tDelta[axis];
+    }
+    if (!hit) return 0;
+    colRayT = best;
+    col_copy(colRayN, bestN);
+    return 1;
+}
+
+// A ray in shape space against one shape: colRayT, colRayN (shape space).
+ENG_HOT int col_ray_shape(const struct ColShape *s, const float *o, const float *d, float max_t) {
+    if (s->type == COL_SPHERE) return col_ray_sphere(o, d, s->c, s->h[0], max_t);
+    if (s->type == COL_CAPSULE) return col_ray_capsule(o, d, s, max_t);
+    if (s->type == COL_BOX) return col_ray_box(o, d, s->c, s->h, max_t);
+    if (s->type == COL_HULL) return col_ray_hull(o, d, s, max_t);
+    if (s->type == COL_MESH) return col_ray_mesh(o, d, s->mesh, max_t);
+    return 0;
+}
+
+#endif

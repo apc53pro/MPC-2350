@@ -1,0 +1,78 @@
+#include "narm.tch"
+
+unsigned texture[64];
+unsigned mask[8];
+unsigned glyph[8];
+float transform[18];
+unsigned mesh_p0[1];
+unsigned mesh_p1[1];
+int mesh_next[1];
+float mesh_config[6];
+unsigned *texture_table[16];
+
+int main(void)
+{
+    narm_half_clear(0);
+    narm_half_pixel(0, 0xe0);
+    narm_half_fill_rect(1, 2, 10, 20, 0x1c);
+    narm_half_line(0, 0, 319, 239, 0xff);
+    narm_half_fill_triangle(0, 0, 20, 0, 10, 20, 0x03);
+    narm_half_blit(0, 0, 16, 16, texture);
+    narm_half_blit_masked(0, 0, 16, 16, texture, mask);
+    narm_half_glyph(0, 0, 16, 16, glyph, 0xff);
+    narm_half_present();
+
+    clearVga4(0);
+    putPixelVga4(2, 3, 4);
+    fillRectVga4(4, 5, 20, 30, 6);
+    drawLineVga4(0, 0, 639, 479, 7);
+    putGlyphVga4(0, 0, 16, 16, glyph, 15);
+    presentVga4();
+
+    clearBuffer(0);
+    putPixel(100, 0xe0);
+    fillRect2D(0, 0, 5, 5, 0x1c);
+    fillRect2DTex(0, 0, 16, 16, texture);
+    fillRect2DTexMasking(0, 0, 16, 16, texture, mask);
+    putGlyph(0, 0, 16, 16, glyph, 0xff);
+    drawLine(0, 0, 319, 239, 0xff);
+    fillTri(0, 0, 10, 0, 5, 10, 0xe0);
+    fillTriGouraud(0, 0, 0, 0xe0, 10, 0, 1, 0x1c, 5, 10, 2, 0x03);
+
+    fillTri3DZ(-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 1.0, 0.0,
+                0xe0, transform);
+    fillQuad3DZ(-1.0, -1.0, 0.0, 1.0, -1.0, 0.0,
+                 1.0, 1.0, 0.0, -1.0, 1.0, 0.0, 0x1c, transform);
+    fillTri3DGouraudZ(-1.0, -1.0, 0.0, 0xe0,
+                       1.0, -1.0, 0.0, 0x1c,
+                       0.0, 1.0, 0.0, 0x03, transform);
+    fillQuad3DGouraudZ(-1.0, -1.0, 0.0, 0xe0,
+                        1.0, -1.0, 0.0, 0x1c,
+                        1.0, 1.0, 0.0, 0x03,
+                       -1.0, 1.0, 0.0, 0xff, transform);
+    fillTri3DTexZ(-1.0, -1.0, 0.0, 0.0, 0.0,
+                   1.0, -1.0, 0.0, 15.0, 0.0,
+                   0.0, 1.0, 0.0, 8.0, 15.0,
+                   texture, 16, 16, 3, transform);
+    fillTri3DTexZMask(-1.0, -1.0, 0.0, 0.0, 0.0,
+                       1.0, -1.0, 0.0, 15.0, 0.0,
+                       0.0, 1.0, 0.0, 8.0, 15.0,
+                       texture, 16, 16, 3, transform, mask);
+    fillQuad3DTexZTiled(-1.0, -1.0, 0.0, 0.0, 0.0,
+                         1.0, -1.0, 0.0, 2.0, 0.0,
+                         1.0, 1.0, 0.0, 2.0, 2.0,
+                        -1.0, 1.0, 0.0, 0.0, 2.0,
+                        texture, 16, 16, 3, transform);
+    fillQuad3DTexZMask(-1.0, -1.0, 0.0, 0.0, 0.0,
+                        1.0, -1.0, 0.0, 15.0, 0.0,
+                        1.0, 1.0, 0.0, 15.0, 15.0,
+                       -1.0, 1.0, 0.0, 0.0, 15.0,
+                       texture, 16, 16, 3, transform, mask);
+
+    texture_table[0] = texture;
+    fillPackedTerrainMeshList(-1, mesh_p0, mesh_p1, mesh_next, 1,
+                              mesh_config, texture_table, texture_table,
+                              texture_table, transform);
+    renderStats(1);
+    return (int)renderStat(0);
+}

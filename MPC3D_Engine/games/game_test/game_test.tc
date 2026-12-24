@@ -1,0 +1,188 @@
+// game_test.tc - checks the game layer's cameras and spawning (engine/game.tch)
+// the same way on the MPC-2350 and in the PC player: the third-person camera
+// and avatar, camera paths, and game_spawn / game_destroy with templates.
+//
+// Boxes: green passed, red failed. The big number is the failure count (also
+// the exit status). PC: game_test.exe --frames 5 --fixed-step
+
+#include "game.tch"
+
+#define CHECKS 14
+int result[CHECKS];
+void check(int index, int ok) {
+    if (result[index] != 2) result[index] = ok ? 1 : 2;
+}
+int near(float a, float b, float tolerance) { return a - b < tolerance && b - a < tolerance; }
+
+#define DT (1.0f / 60.0f)
+
+void game_setup(void) {}   // game_main is not used here
+
+float floorV[12] = { -50.0f, 0.0f, -50.0f, 50.0f, 0.0f, -50.0f, 50.0f, 0.0f, 50.0f, -50.0f, 0.0f, 50.0f };
+unsigned short quadT[6] = { 0, 1, 2, 0, 2, 3 };
+unsigned starts[256];
+unsigned short lists[1024];
+struct ColMesh floorMesh;
+
+int starts_called, touches, untouches;
+void bullet_start(struct GameObject *self) { ++starts_called; self->param[0] = 1.0f; }
+void bullet_update(struct GameObject *self, float dt) {
+    self->z += 10.0f * dt;
+    self->timer += dt;
+    if (self->timer > 0.5f) game_destroy(self);   // Destroys itself mid-update
+}
+void pad_touch(struct GameObject *self, struct GameObject *other) { if (other != &gamePlayer) ++touches; }
+void pad_untouch(struct GameObject *self, struct GameObject *other) { if (other != &gamePlayer) ++untouches; }
+
+struct GameObject *wallBehind, *avatar, *bullet, *pad;
+
+void build_world(void) {
+    gamePlayerCollides = 1;
+    col_mesh_build(&floorMesh, floorV, 4, quadT, 2, 10.0f, starts, 256, lists, 1024);
+    struct GameObject *o = game_add("floor");
+    game_collider_begin(o, GAME_SOLID); game_collider_mesh(o, &floorMesh); game_collider_end(o);
+    // A wall that can stand behind the player (moved away for the first check).
+    wallBehind = game_add("wall");
+    wallBehind->z = 100.0f;
+    game_collider_begin(wallBehind, GAME_SOLID);
+    game_collider_box(wallBehind, 0.0f, 2.0f, 0.0f, 4.0f, 2.0f, 0.2f);
+    game_collider_end(wallBehind);
+    wallBehind->col_dynamic = 1;
+    avatar = game_add("avatar");
+    gamePlayerAvatar = avatar;
+    // A bullet template: a small solid box with a script.
+    bullet = game_add("bullet");
+    game_collider_begin(bullet, GAME_SOLID);
+    game_collider_box(bullet, 0.0f, 0.0f, 0.0f, 0.1f, 0.1f, 0.1f);
+    game_collider_end(bullet);
+    bullet->col_dynamic = 1;
+    bullet->start = bullet_start;
+    bullet->update = bullet_update;
+    game_make_template(bullet);
+    // A trigger pad the bullets fly through.
+    pad = game_add("pad");
+    game_collider_begin(pad, GAME_TRIGGER);
+    game_collider_box(pad, 20.0f, 1.0f, 3.0f, 0.5f, 1.0f, 0.5f);
+    game_collider_end(pad);
+    pad->touch = pad_touch;
+    pad->untouch = pad_untouch;
+}
+
+void step(void) { game_update(DT); }
+
+void camera_checks(void) {
+    gameController = GAME_CONTROLLER_THIRD;
+    gameThirdDistance = 4.0f;
+    gameThirdHeight = 1.4f;
+    eng_camera_default(&gameCamera);
+    gameCamera.yaw = 0.0f;
+    gameCamera.pitch = 0.3f;     // Looking down a little
+    game_player_start();
+    gamePlayer.x = 0.0f; gamePlayer.y = 0.0f; gamePlayer.z = 0.0f;
+    game_player_convex();
+    game_collision_frame();
+    // 0: nothing behind - the camera is gameThirdDistance back, above the target.
+    game_third_camera(0.0f, 0.0f, DT);
+    float dx = gameCamera.x - gamePlayer.x, dy = gameCamera.y - (gamePlayer.y + 1.4f), dz = gameCamera.z - gamePlayer.z;
+    check(0, near(pf_sqrt(dx * dx + dy * dy + dz * dz), 4.0f, 0.01f) && gameCamera.z < -3.0f && gameCamera.y > 1.4f);
+    // 1: a wall 2 units behind pulls the camera in front of it.
+    wallBehind->z = -2.0f;
+    game_collision_frame();
+    game_third_camera(0.0f, 0.0f, DT);
+    check(1, gameCamera.z > -2.0f && gameCamera.z < 0.0f);
+    wallBehind->z = 100.0f;
+    game_collision_frame();
+    // 2: the avatar stands on the player and turns toward movement (+x: yaw pi/2).
+    for (int i = 0; i < 60; ++i) game_third_camera(0.05f, 0.0f, DT);
+    check(2, avatar->visible && near(avatar->yaw, 1.5707963f, 0.01f) && near(avatar->x, gamePlayer.x, 1e-4f));
+    // 3: eng_atan2 matches the yaw convention (forward = (sin yaw, cos yaw)).
+    check(3, near(eng_atan2(0.0f, 1.0f), 0.0f, 1e-3f) && near(eng_atan2(-1.0f, 0.0f), -1.5707963f, 1e-3f) &&
+             near(eng_atan2(0.0f, -1.0f), 3.1415927f, 1e-3f) && near(eng_atan2(1.0f, 1.0f), 0.7853982f, 1e-3f));
+    // 4: other controllers hide the avatar.
+    gameController = GAME_CONTROLLER_WALK;
+    game_player_update(DT);
+    check(4, !avatar->visible);
+}
+
+void path_checks(void) {
+    game_camera_path_clear();
+    game_camera_path_add(0.0f, 2.0f, 0.0f, 0.0f, 0.0f, 1.0f);
+    game_camera_path_add(10.0f, 2.0f, 0.0f, 1.0f, 0.0f, 1.0f);
+    game_camera_path_add(10.0f, 2.0f, 10.0f, 2.0f, 0.0f, 1.0f);
+    game_camera_path_play(0, GAME_CONTROLLER_WALK);
+    // 5: playing switches the controller; at t = 0 the camera is at key 0.
+    game_player_update(0.0f);
+    check(5, gameController == GAME_CONTROLLER_PATH && near(gameCamera.x, 0.0f, 1e-3f) && near(gameCamera.z, 0.0f, 1e-3f));
+    // 6: after 1 s it passes key 1 (the curve goes through the keys).
+    for (int i = 0; i < 60; ++i) game_player_update(DT);
+    check(6, near(gameCamera.x, 10.0f, 0.05f) && near(gameCamera.z, 0.0f, 0.05f) && near(gameCamera.yaw, 1.0f, 0.05f));
+    // 7: halfway between keys 1 and 2 it is between them, yaw eased halfway.
+    for (int i = 0; i < 30; ++i) game_player_update(DT);
+    check(7, gameCamera.z > 3.0f && gameCamera.z < 7.0f && near(gameCamera.yaw, 1.5f, 0.05f));
+    // 8: at the end it holds the last key and hands over to the walk controller.
+    for (int i = 0; i < 60; ++i) game_player_update(DT);
+    check(8, gameController == GAME_CONTROLLER_WALK && near(gameCamera.x, 10.0f, 1e-3f) && near(gameCamera.z, 10.0f, 1e-3f) &&
+             !gamePathPlaying);
+}
+
+void spawn_checks(void) {
+    gameController = GAME_CONTROLLER_NONE;
+    // 9: a template is not active: invisible, no colliders, not found by raycasts.
+    struct GameHit hit;
+    check(9, bullet->is_template && !bullet->visible && bullet->col_count == 0 &&
+             !game_raycast(0.0f, 0.0f, -5.0f, 0.0f, 0.0f, 1.0f, 10.0f, &hit));
+    // 10: spawning copies it, calls start, and the copy collides.
+    int countBefore = gameObjectCount;
+    struct GameObject *b = game_spawn(bullet, 20.0f, 1.0f, 0.0f);
+    check(10, b && b != bullet && starts_called == 1 && b->param[0] == 1.0f && b->col_count == 1 && b->visible &&
+              gameObjectCount == countBefore + 1 &&
+              game_raycast(20.0f, 1.0f, -5.0f, 0.0f, 0.0f, 1.0f, 10.0f, &hit) && hit.object == b);
+    // 11: it flies through the trigger pad (touch, then untouch): out of it
+    // (z > 3.6) after 0.36 s.
+    for (int i = 0; i < 25; ++i) step();
+    check(11, touches == 1 && untouches == 1);
+    // 12: it destroys itself after 0.5 s; its slot is free and reused by the next spawn.
+    int slot = b->id;
+    for (int i = 0; i < 20; ++i) step();
+    struct GameObject *c = game_spawn(bullet, 0.0f, 1.0f, 0.0f);
+    check(12, gameDestroyed == 1 && c && c->id == slot && gameObjectCount == countBefore + 1 && starts_called == 2);
+    // 13: destroying an object inside a trigger calls its untouch at once.
+    struct GameObject *d = game_spawn(bullet, 20.0f, 1.0f, 3.0f);
+    d->update = 0;
+    step();
+    int touchedNow = touches == 2;
+    game_destroy(d);
+    step();
+    check(13, touchedNow && untouches == 2 && d->dead && !game_find("nothing"));
+}
+
+int main(void) {
+    if (!pf_init()) return 100;
+    eng_camera_default(&gameCamera);
+    build_world();
+    camera_checks();
+    path_checks();
+    spawn_checks();
+    int failures = 0;
+    for (int i = 0; i < CHECKS; ++i) if (result[i] == 2) ++failures;
+    struct EngCamera view;
+    eng_camera_default(&view);
+    while (1) {
+        int state = pf_poll();
+        if (state == PF_QUIT) break;
+        if (state == PF_PAUSED) continue;
+        if (pf_key_down(PF_KEY_ESCAPE)) break;
+        eng_camera_apply(&view);
+        eng_frame_begin(0x202020u);
+        for (int i = 0; i < CHECKS; ++i) {
+            uint color = result[i] == 1 ? 0x40d040u : (result[i] == 2 ? 0x4040e0u : 0x808080u);
+            int x = 40 + (i % 10) * 56, y = 140 + (i / 10) * 70;
+            pf_rect(x, y, x + 44, y + 50, color);
+            eng_draw_number(x + 40, y + 60, (uint)i, 1, 0xc0c0c0u);
+        }
+        eng_draw_number(600, 30, (uint)failures, 6, failures ? 0x4040ffu : 0x40ff40u);
+        eng_draw_text(40, 40, "game_test: cameras and spawning", 2, 0xffffffu);
+        if (!eng_frame_end()) return 101;
+    }
+    return failures;
+}

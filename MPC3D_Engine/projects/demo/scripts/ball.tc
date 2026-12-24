@@ -1,0 +1,73 @@
+// ball.tc - an MPC3D script showing the platform services: keys, mouse, files,
+// sound and HUD drawing. It runs on the MPC-2350 and in the PC player.
+//
+//   Space       hop, and play boing.wav from the data folder
+//   B           count a press; the count is saved in presses.dat
+//   T           play a tone the script generates (PCM)
+//   Left click  give the ball a random color
+//
+// HUD (top left): saved press count, mouse x and y, a green light while a
+// sound plays, and a cross at the mouse position.
+
+#define BALL_TONE_FRAMES 8000
+#define BALL_TONE_RATE 16000
+
+short ballTone[BALL_TONE_FRAMES];
+unsigned ballPresses;
+struct PfMouse ballMouse;
+float ballBaseY;
+
+void ball_start(struct GameObject *self) {
+    ballBaseY = self->y;
+    // The saved count, if there is one (4 bytes, little-endian on both machines).
+    if (pf_file_read("presses.dat", &ballPresses, 0, 4) != 4) ballPresses = 0;
+    // Half a second of square wave falling from 880 Hz, fading out.
+    float phase = 0.0f;
+    for (int i = 0; i < BALL_TONE_FRAMES; ++i) {
+        float t = (float)i / (float)BALL_TONE_FRAMES;
+        phase += (880.0f - 600.0f * t) / (float)BALL_TONE_RATE;
+        if (phase >= 1.0f) phase -= 1.0f;
+        ballTone[i] = (short)((phase < 0.5f ? 9000.0f : -9000.0f) * (1.0f - t));
+    }
+}
+
+void ball_update(struct GameObject *self, float dt) {
+    self->timer += dt;
+    // Hop with gravity on Space; otherwise bob gently.
+    if (pf_key_pressed(PF_KEY_SPACE) && self->state == 0) {
+        self->state = 1;
+        self->vy = 4.0f;
+        pf_audio_play_wav("boing.wav");
+    }
+    if (self->state == 1) {
+        self->vy -= 9.8f * dt;
+        self->y += self->vy * dt;
+        if (self->y <= ballBaseY) {
+            self->y = ballBaseY;
+            self->vy = 0.0f;
+            self->state = 0;
+        }
+    } else {
+        self->y = ballBaseY + 0.3f * pf_sin(self->timer * 2.0f);
+    }
+
+    if (pf_key_pressed(PF_KEY_B)) {
+        ++ballPresses;
+        pf_file_write("presses.dat", &ballPresses, 0, 4);
+    }
+    if (pf_key_pressed(PF_KEY_T)) pf_audio_play_pcm(ballTone, BALL_TONE_FRAMES, BALL_TONE_RATE, 1);
+
+    pf_mouse(&ballMouse);
+    if (ballMouse.pressed & PF_MOUSE_LEFT)
+        self->mesh.rgb = eng_rgb(64u + (uint)eng_random_int(192), 64u + (uint)eng_random_int(192),
+                                 64u + (uint)eng_random_int(192));
+}
+
+void ball_draw(struct GameObject *self) {
+    eng_draw_number(80, 8, ballPresses, 2, 0x40e0ffu);
+    eng_draw_number(80, 34, (uint)ballMouse.x, 1, 0xffffffu);
+    eng_draw_number(124, 34, (uint)ballMouse.y, 1, 0xffffffu);
+    if (pf_audio_playing()) pf_rect(8, 52, 20, 64, 0x40ff40u);
+    pf_rect(ballMouse.x - 4, ballMouse.y, ballMouse.x + 4, ballMouse.y, 0x00ffffu);
+    pf_rect(ballMouse.x, ballMouse.y - 4, ballMouse.x, ballMouse.y + 4, 0x00ffffu);
+}

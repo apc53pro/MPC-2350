@@ -1,0 +1,50 @@
+#include "narm.tch"
+
+int main(void) {
+    unsigned key = 0;
+    unsigned action = 0;
+    unsigned modifiers = 0;
+    unsigned character = 0;
+    int x = 296;
+    int y = 216;
+    unsigned background = 1;
+    unsigned square_color = 15;
+    int event_status = 0;
+
+    while (1) {
+        event_status = narm_next_key_event(&key, &action, &modifiers, &character);
+        if (event_status < 0) return event_status;
+        if (event_status == 1 && action != NARM_KEY_ACTION_RELEASE) {
+            if (key == NARM_KEY_ESCAPE) return 27;
+            background = (key % 14) + 1;
+            square_color = ((key + 7) % 14) + 1;
+        }
+
+        // The square moves continuously while an arrow is held, exercising
+        // the global key-state bitmap independently of the event queue.
+        if (narm_key_down(NARM_KEY_LEFT) && x > 8) x = x - 4;
+        if (narm_key_down(NARM_KEY_RIGHT) && x < 600) x = x + 4;
+        if (narm_key_down(NARM_KEY_UP) && y > 8) y = y - 4;
+        if (narm_key_down(NARM_KEY_DOWN) && y < 440) y = y + 4;
+
+        narm_clear(background);
+        narm_line(0, 0, 639, 0, 15);
+        narm_line(639, 0, 639, 479, 15);
+        narm_line(639, 479, 0, 479, 15);
+        narm_line(0, 479, 0, 0, 15);
+        narm_fill_rect(x, y, x + 31, y + 31, square_color);
+
+        // Modifier bars make normalized modifier state visible.
+        if (modifiers & NARM_KEY_MOD_SHIFT) narm_fill_rect(0, 0, 159, 11, 15);
+        if (modifiers & NARM_KEY_MOD_CONTROL) narm_fill_rect(160, 0, 319, 11, 10);
+        if (modifiers & NARM_KEY_MOD_ALT) narm_fill_rect(320, 0, 479, 11, 13);
+        if (modifiers & NARM_KEY_MOD_CAPS_LOCK) narm_fill_rect(480, 0, 559, 11, 14);
+        if (modifiers & NARM_KEY_MOD_NUM_LOCK) narm_fill_rect(560, 0, 639, 11, 11);
+
+        if (character != 0) {
+            narm_fill_rect(40, 456, 40 + (character % 560), 469, 15);
+        }
+        narm_present();
+        narm_sleep_ms(16);
+    }
+}

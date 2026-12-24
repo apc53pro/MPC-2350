@@ -1,0 +1,1550 @@
+#ifndef MPC3D_ENGINE_TCH
+#define MPC3D_ENGINE_TCH
+
+// engine.tch - MPC3D engine core: camera, mesh transform, culling, clipping,
+// projection and a tiny HUD. Plain Tiny-C that NARMCC and MSVC both compile;
+// everything machine-specific goes through platform.tch.
+//
+// Tiny-C rules this file (and game code) keeps so both compilers accept it:
+//   - float literals carry the f suffix (double is a slow software service
+//     on the RP2350);
+//   - no struct assignment, struct pass/return by value, C library calls,
+//     nested aggregate initializers or va_list;
+//   - pointer fields are set at run time, not in static initializers.
+//
+// Coordinates: x right, y up, z forward (into the screen). A front face lists
+// its vertices clockwise as seen from the camera.
+
+#include "platform.tch"
+#include "texcache.tch"
+
+#ifndef ENG_MAX_VERTICES
+#define ENG_MAX_VERTICES 2048
+#endif
+// Largest ratio between the depths of one triangle's vertices. The GPU
+// supports 64 between perspective weights; keep a margin. Deeper triangles
+// are cut at the depth planes near * ENG_DEPTH_SLAB^k, shared by every
+// triangle (as demo_3d_engine9 splits its ground at fixed depths).
+#define ENG_MAX_DEPTH_RATIO 32.0f
+#define ENG_DEPTH_SLAB 16.0f
+#define ENG_DEPTH_MAX_CODE 16777000.0f
+
+// ---- Math -------------------------------------------------------------------
+
+#define ENG_PI 3.14159265f
+
+ENG_HOT float eng_absf(float x) { return x < 0.0f ? -x : x; }
+ENG_HOT float eng_minf(float a, float b) { return a < b ? a : b; }
+ENG_HOT float eng_maxf(float a, float b) { return a > b ? a : b; }
+ENG_HOT float eng_clampf(float x, float lo, float hi) { return x < lo ? lo : (x > hi ? hi : x); }
+
+// The angle of (x, y) from the +x axis toward +y, in radians (-pi..pi), to
+// about 1e-4. A yaw from a direction (dx, dz): eng_atan2(dx, dz).
+float eng_atan2(float y, float x) {
+    float ax = eng_absf(x), ay = eng_absf(y);
+    if (ax == 0.0f && ay == 0.0f) return 0.0f;
+    float a = ax < ay ? ax / ay : ay / ax;
+    float s = a * a;
+    float r = ((-0.0464964749f * s + 0.15931422f) * s - 0.327622764f) * s * a + a;
+    if (ay > ax) r = 1.57079637f - r;
+    if (x < 0.0f) r = 3.14159274f - r;
+    if (y < 0.0f) r = -r;
+    return r;
+}
+
+// Round to nearest, ties to even (the draw SDK's rounding).
+ENG_HOT int eng_round(float value) {
+    int integer = (int)value;
+    float remainder = value - (float)integer;
+    if (remainder > 0.5f || (remainder == 0.5f && (integer & 1))) ++integer;
+    if (remainder < -0.5f || (remainder == -0.5f && (integer & 1))) --integer;
+    return integer;
+}
+
+// A random float in [lo, hi).
+float eng_random_range(float lo, float hi) {
+    return lo + (hi - lo) * (float)(pf_random() >> 8) * (1.0f / 16777216.0f);
+}
+
+// A random integer in [0, n), or 0 for n <= 0.
+int eng_random_int(int n) {
+    return n > 0 ? (int)(pf_random() % (unsigned)n) : 0;
+}
+
+ENG_HOT uint eng_rgb(uint r, uint g, uint b) { return (r & 255u) | ((g & 255u) << 8) | ((b & 255u) << 16); }
+
+// Scales a 0xBBGGRR color by k (0..1).
+ENG_HOT uint eng_rgb_scale(uint rgb, float k) {
+    uint r = (uint)((float)(rgb & 255u) * k);
+    uint g = (uint)((float)((rgb >> 8) & 255u) * k);
+    uint b = (uint)((float)((rgb >> 16) & 255u) * k);
+    return eng_rgb(r > 255u ? 255u : r, g > 255u ? 255u : g, b > 255u ? 255u : b);
+}
+
+unsigned short eng_rgb565(uint rgb) {
+    return (unsigned short)(((rgb & 0xf8u) << 8) | ((rgb & 0xfc00u) >> 5) | ((rgb & 0xf80000u) >> 19));
+}
+
+// A 3x4 affine matrix, row-major: [r00 r01 r02 tx, r10 r11 r12 ty, r20 r21 r22 tz].
+void eng_matrix_identity(float *m) {
+    for (int i = 0; i < 12; ++i) m[i] = 0.0f;
+    m[0] = 1.0f; m[5] = 1.0f; m[10] = 1.0f;
+}
+
+// m = translate(x, y, z) * rotateY(yaw) * rotateX(pitch) * scale(s).
+ENG_HOT void eng_matrix_transform(float *m, float x, float y, float z, float yaw, float pitch, float s) {
+    float ca = pf_cos(yaw), sa = pf_sin(yaw), cb = pf_cos(pitch), sb = pf_sin(pitch);
+    m[0] = ca * s;  m[1] = sa * sb * s; m[2] = sa * cb * s;  m[3] = x;
+    m[4] = 0.0f;    m[5] = cb * s;      m[6] = -sb * s;      m[7] = y;
+    m[8] = -sa * s; m[9] = ca * sb * s; m[10] = ca * cb * s; m[11] = z;
+}
+
+// m = translate(x, y, z) * rotateY(yaw) * rotateX(pitch) * rotateZ(roll) * scale(sx, sy, sz).
+// Angles in radians. This is the editor's object transform.
+ENG_HOT void eng_matrix_trs(float *m, float x, float y, float z, float yaw, float pitch, float roll,
+                    float sx, float sy, float sz) {
+    float ca = pf_cos(yaw), sa = pf_sin(yaw), cb = pf_cos(pitch), sb = pf_sin(pitch);
+    float cc = pf_cos(roll), sc = pf_sin(roll);
+    // rotateY * rotateX
+    float r00 = ca, r01 = sa * sb, r02 = sa * cb;
+    float r10 = 0.0f, r11 = cb, r12 = -sb;
+    float r20 = -sa, r21 = ca * sb, r22 = ca * cb;
+    // * rotateZ: columns 0 and 1 mix.
+    m[0] = (r00 * cc + r01 * sc) * sx; m[1] = (r01 * cc - r00 * sc) * sy; m[2] = r02 * sz;  m[3] = x;
+    m[4] = (r10 * cc + r11 * sc) * sx; m[5] = (r11 * cc - r10 * sc) * sy; m[6] = r12 * sz;  m[7] = y;
+    m[8] = (r20 * cc + r21 * sc) * sx; m[9] = (r21 * cc - r20 * sc) * sy; m[10] = r22 * sz; m[11] = z;
+}
+
+// out = a * b (both 3x4 affine). out must not alias a or b.
+ENG_HOT void eng_matrix_multiply(float *out, const float *a, const float *b) {
+    for (int r = 0; r < 3; ++r) {
+        const float *row = &a[r * 4];
+        for (int c = 0; c < 3; ++c)
+            out[r * 4 + c] = row[0] * b[c] + row[1] * b[4 + c] + row[2] * b[8 + c];
+        out[r * 4 + 3] = row[0] * b[3] + row[1] * b[7] + row[2] * b[11] + row[3];
+    }
+}
+
+// ---- Camera -----------------------------------------------------------------
+
+struct EngCamera {
+    float x;
+    float y;
+    float z;
+    float yaw;      // Radians; positive turns right
+    float pitch;    // Radians; positive looks down
+    float fov;      // Horizontal field of view in radians
+    float near_z;
+    float far_z;
+};
+
+ENG_HOT float engView[12];        // World to camera
+float engFocal;           // Pixels per unit at depth 1
+float engNear, engFar;
+float engViewX, engViewY;     // Clip and cull planes: the screen edges (x <= engViewX * z, ...)
+float engCullX, engCullY;     // 1 / length of those planes' normals
+float engDepthScale;     // Depth code per unit of (1/near - 1/z)
+float engLight[3];        // Toward the light, camera space
+float engLightWorld[3];
+float engAmbient = 0.35f;
+
+// Distance fog (eng_set_fog): off when engFogOn is 0.
+int engFogOn;
+uint engFogRgb;
+float engFogStart, engFogEnd, engFogInv;
+float engFogR, engFogG, engFogB;
+float engCullFar;         // Far plane for culling: engFar, or the fog's end when nearer
+
+// Sky gradient (eng_set_sky): bands from the horizon color up to the zenith.
+int engSkyOn;
+uint engSkyHorizon, engSkyZenith;
+
+// Fog from `start` to `end` units in front of the camera, toward `rgb`
+// (0xBBGGRR). Beyond `end` surfaces are the fog color and are culled, so make
+// the sky (the frame's clear color, or the gradient's horizon) the same color.
+// end <= start turns fog off. Textured surfaces use fog copies of their
+// textures (texcache.tch): change the color between scenes, not every frame.
+void eng_set_fog(uint rgb, float start, float end) {
+    if (end <= start) { engFogOn = 0; return; }
+    engFogOn = 1;
+    engFogRgb = rgb & 0xffffffu;
+    engFogR = (float)(rgb & 255u); engFogG = (float)((rgb >> 8) & 255u); engFogB = (float)((rgb >> 16) & 255u);
+    engFogStart = start;
+    engFogEnd = end;
+    engFogInv = 1.0f / (end - start);
+    tc_set_fog(engFogRgb);
+}
+
+// A sky gradient from `horizon` up to `zenith` (0xBBGGRR), drawn by
+// eng_frame_begin() above the horizon line. It costs GPU time for every sky
+// pixel (a plain clear costs none); on = 0 turns it off.
+void eng_set_sky(int on, uint horizon, uint zenith) {
+    engSkyOn = on;
+    engSkyHorizon = horizon & 0xffffffu;
+    engSkyZenith = zenith & 0xffffffu;
+}
+
+void eng_camera_default(struct EngCamera *c) {
+    c->x = 0.0f; c->y = 1.6f; c->z = -5.0f;
+    c->yaw = 0.0f; c->pitch = 0.0f;
+    c->fov = 1.5707963f;
+    c->near_z = 0.1f; c->far_z = 100.0f;
+}
+
+void eng_set_light(float x, float y, float z) {
+    float len = pf_sqrt(x * x + y * y + z * z);
+    if (len <= 0.0f) return;
+    engLightWorld[0] = x / len; engLightWorld[1] = y / len; engLightWorld[2] = z / len;
+}
+
+// The camera's forward and right vectors in the world (for movement).
+void eng_camera_forward(const struct EngCamera *c, float *out) {
+    out[0] = pf_sin(c->yaw) * pf_cos(c->pitch);
+    out[1] = -pf_sin(c->pitch);
+    out[2] = pf_cos(c->yaw) * pf_cos(c->pitch);
+}
+
+void eng_camera_right(const struct EngCamera *c, float *out) {
+    out[0] = pf_cos(c->yaw);
+    out[1] = 0.0f;
+    out[2] = -pf_sin(c->yaw);
+}
+
+// Call once per frame before drawing.
+void eng_camera_apply(const struct EngCamera *c) {
+    float ca = pf_cos(c->yaw), sa = pf_sin(c->yaw), cb = pf_cos(c->pitch), sb = pf_sin(c->pitch);
+    // Inverse of rotateY(yaw) * rotateX(pitch): its transpose.
+    engView[0] = ca;      engView[1] = 0.0f; engView[2] = -sa;
+    engView[4] = sa * sb; engView[5] = cb;   engView[6] = ca * sb;
+    engView[8] = sa * cb; engView[9] = -sb;  engView[10] = ca * cb;
+    for (int r = 0; r < 3; ++r)
+        engView[r * 4 + 3] = -(engView[r * 4] * c->x + engView[r * 4 + 1] * c->y + engView[r * 4 + 2] * c->z);
+    float half = c->fov * 0.5f;
+    engFocal = (float)(PF_WIDTH / 2) * pf_cos(half) / pf_sin(half);
+    engNear = c->near_z;
+    engFar = c->far_z;
+    // Triangles are clipped to the screen here, in 3D, so the platform never
+    // clips them again (on the MPC-2350 that is the draw SDK's slower path).
+    engViewX = (float)(PF_WIDTH / 2) / engFocal;
+    engViewY = (float)(PF_HEIGHT / 2) / engFocal;
+    engCullX = 1.0f / pf_sqrt(engViewX * engViewX + 1.0f);
+    engCullY = 1.0f / pf_sqrt(engViewY * engViewY + 1.0f);
+    engDepthScale = ENG_DEPTH_MAX_CODE / (1.0f / engNear - 1.0f / engFar);
+    engCullFar = engFogOn && engFogEnd < engFar ? engFogEnd : engFar;
+    for (int r = 0; r < 3; ++r)
+        engLight[r] = engView[r * 4] * engLightWorld[0] + engView[r * 4 + 1] * engLightWorld[1] +
+                      engView[r * 4 + 2] * engLightWorld[2];
+}
+
+// ---- Statistics -------------------------------------------------------------
+
+struct EngStats {
+    uint triangles;    // Mesh triangles considered
+    uint culled;       // Back faces and triangles outside the view
+    uint clipped;      // Triangles cut by the near plane or guard band
+    uint subdivided;   // Depth-plane cuts for the depth-ratio limit
+    uint submitted;    // pf_triangle calls
+    uint accepted;     // pf_triangle calls that will draw
+    uint meshes;       // eng_draw_mesh calls
+    uint meshes_culled;   // Whole meshes outside the view
+    uint transposed;   // Triangles drawn from a texture's transposed copy (texcache.tch)
+    uint fogged;       // Triangles drawn from a fog copy, or as flat fog
+};
+struct EngStats engStats;
+
+// ---- Frame ------------------------------------------------------------------
+
+ENG_HOT uint eng_mix_rgb(uint a, uint b, float t) {
+    float r = (float)(a & 255u), g = (float)((a >> 8) & 255u), bl = (float)((a >> 16) & 255u);
+    r += ((float)(b & 255u) - r) * t;
+    g += ((float)((b >> 8) & 255u) - g) * t;
+    bl += ((float)((b >> 16) & 255u) - bl) * t;
+    return eng_rgb((uint)(r + 0.5f), (uint)(g + 0.5f), (uint)(bl + 0.5f));
+}
+
+// The sky gradient for the current camera (eng_camera_apply first): rows of
+// the screen by the elevation of their view ray, in 8-pixel bands; bands of
+// equal RGB565 color merge into one rectangle. Below the horizon the clear
+// color (the horizon color) shows.
+void eng_draw_sky(void) {
+    int bandTop = -1;
+    unsigned short bandColor = 0;
+    uint bandRgb = 0u;
+    for (int y = 0; y <= PF_HEIGHT; y += 8) {
+        int ok = 0;
+        uint rgb = 0u;
+        if (y < PF_HEIGHT) {
+            // The view ray through the band's middle, in camera space (0, cy, 1);
+            // its world height per unit length is the sine of its elevation.
+            float cy = ((float)(PF_HEIGHT / 2) - ((float)y + 4.0f)) / engFocal;
+            float up = (engView[5] * cy + engView[9]) / pf_sqrt(cy * cy + 1.0f);
+            if (up > 0.0f) {
+                ok = 1;
+                rgb = eng_mix_rgb(engSkyHorizon, engSkyZenith, pf_sqrt(up));
+            }
+        }
+        unsigned short c565 = ok ? eng_rgb565(rgb) : (unsigned short)0;
+        if (bandTop >= 0 && (!ok || c565 != bandColor)) {
+            pf_rect(0, bandTop, PF_WIDTH - 1, y - 1, bandRgb);
+            bandTop = -1;
+        }
+        if (ok && bandTop < 0) { bandTop = y; bandColor = c565; bandRgb = rgb; }
+    }
+}
+
+unsigned engLastMs;
+int engTimeStarted;
+
+// Seconds since the previous call, at most 0.1.
+float eng_frame_time(void) {
+    unsigned now = pf_millis();
+    if (!engTimeStarted) { engTimeStarted = 1; engLastMs = now; return 0.0f; }
+    unsigned elapsed = now - engLastMs;
+    engLastMs = now;
+    if (elapsed > 100u) elapsed = 100u;
+    return (float)elapsed * 0.001f;
+}
+
+void eng_frame_begin(uint clear_rgb) {
+    engStats.triangles = 0; engStats.culled = 0; engStats.clipped = 0;
+    engStats.subdivided = 0; engStats.submitted = 0; engStats.accepted = 0;
+    engStats.meshes = 0; engStats.meshes_culled = 0; engStats.transposed = 0; engStats.fogged = 0;
+    tc_frame_begin();
+    pf_frame_begin(engSkyOn ? engSkyHorizon : clear_rgb);
+    if (engSkyOn) eng_draw_sky();
+}
+
+int eng_frame_end(void) { return pf_frame_end(); }
+
+// ---- Meshes -----------------------------------------------------------------
+
+struct EngMesh {
+    int vertex_count;
+    const float *positions;         // x, y, z per vertex
+    const float *uvs;               // u, v per vertex in texels, or 0
+    const uint *colors;             // 0xBBGGRR per vertex (Gouraud), or 0
+    int triangle_count;
+    const unsigned short *indices;  // Three per triangle, front faces clockwise
+    int image;                      // PF_NO_IMAGE for untextured shades
+    uint shade;                     // PF_SHADE_*
+    uint flags;                     // PF_COLOR_WRITE | PF_DEPTH_TEST | ...
+    uint addressing;                // PF_CLAMP, PF_U_REPEAT | PF_V_REPEAT
+    uint key;                       // RGB565 color key (with PF_COLOR_KEY)
+    uint rgb;                       // Base color for the flat shades
+    int lit;                        // 1: scale the flat color by face lighting
+    int cull;                       // 1: drop back faces
+    float uv_scale_u;               // uvs are multiplied by these (1 = as stored)
+    float uv_scale_v;
+    float bound[4];                 // Bounding sphere (x, y, z, r); r < 0: not yet computed.
+                                    // Set bound[3] = -1 again after changing positions.
+    const float *normals;           // x, y, z per vertex, or 0. With `lit`: smooth
+                                    // (per-vertex) lighting instead of per face
+};
+// m->image is a handle from eng_texture_create().
+
+void eng_mesh_init(struct EngMesh *m) {
+    m->vertex_count = 0; m->positions = 0; m->uvs = 0; m->colors = 0;
+    m->triangle_count = 0; m->indices = 0; m->image = PF_NO_IMAGE;
+    m->shade = PF_SHADE_FLAT;
+    m->flags = PF_COLOR_WRITE | PF_DEPTH_TEST | PF_DEPTH_WRITE;
+    m->addressing = PF_CLAMP; m->key = 0u; m->rgb = 0xffffffu; m->lit = 1; m->cull = 1;
+    m->uv_scale_u = 1.0f; m->uv_scale_v = 1.0f;
+    m->bound[0] = 0.0f; m->bound[1] = 0.0f; m->bound[2] = 0.0f; m->bound[3] = -1.0f;
+    m->normals = 0;
+}
+
+// Smooth vertex normals for a mesh made at run time: each vertex gets the
+// area-weighted average of the faces that use it. `out` holds 3 floats per
+// vertex; set m->normals = out afterwards. (The editor computes normals for
+// its meshes, with hard edges kept by angle.)
+void eng_mesh_compute_normals(const struct EngMesh *m, float *out) {
+    for (int i = 0; i < m->vertex_count * 3; ++i) out[i] = 0.0f;
+    for (int t = 0; t < m->triangle_count; ++t) {
+        int ia = m->indices[t * 3], ib = m->indices[t * 3 + 1], ic = m->indices[t * 3 + 2];
+        const float *a = &m->positions[ia * 3], *b = &m->positions[ib * 3], *c = &m->positions[ic * 3];
+        float ex = b[0] - a[0], ey = b[1] - a[1], ez = b[2] - a[2];
+        float fx = c[0] - a[0], fy = c[1] - a[1], fz = c[2] - a[2];
+        // Clockwise front faces: (b - a) x (c - a) points out (as in eng_draw_mesh).
+        float nx = ey * fz - ez * fy, ny = ez * fx - ex * fz, nz = ex * fy - ey * fx;
+        int idx[3];
+        idx[0] = ia; idx[1] = ib; idx[2] = ic;
+        for (int k = 0; k < 3; ++k) {
+            out[idx[k] * 3] += nx; out[idx[k] * 3 + 1] += ny; out[idx[k] * 3 + 2] += nz;
+        }
+    }
+    for (int i = 0; i < m->vertex_count; ++i) {
+        float *n = &out[i * 3];
+        float len = pf_sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        if (len > 0.0f) { n[0] /= len; n[1] /= len; n[2] /= len; }
+    }
+}
+
+// A camera-space vertex with its attributes.
+struct EngV {
+    float x;
+    float y;
+    float z;
+    float u;
+    float v;
+    float r;
+    float g;
+    float b;
+    float f;    // Fog: 0 clear .. 1 fully fogged
+};
+
+// Per mesh draw, per vertex: camera space, the projection (valid when the
+// vertex is inside the view) and outcodes. Bits 0-4: outside clip plane 0-4
+// (near, right, left, bottom, top: the screen edges); bit 5: beyond far.
+struct EngV engCam[ENG_MAX_VERTICES];
+struct PfVertex engProj[ENG_MAX_VERTICES];
+unsigned char engCode[ENG_MAX_VERTICES];
+#define ENG_POLY_MAX 12
+ENG_HOT struct EngV engPoly[2][ENG_POLY_MAX];      // Clipping
+ENG_HOT struct EngV engSlab[2][ENG_POLY_MAX];      // Depth-plane cuts
+ENG_HOT struct PfVertex engFanProj[ENG_POLY_MAX];  // A polygon's projected vertices
+
+// The draw state of the triangles being emitted.
+ENG_HOT uint engCurFlags, engCurShade, engCurRgb, engCurAddressing, engCurKey;
+ENG_HOT int engCurImage;
+// Vertex colors: in "vertex mode" (smooth lighting or fog) every vertex has
+// its color, the shade is Gouraud (or texture x Gouraud), and eng_project
+// mixes each vertex toward engCurFogTarget by its fog factor (the fog color
+// untextured; white textured, where the fog copy carries the fog color).
+ENG_HOT int engCurVertexMode;
+ENG_HOT int engCurTextured;
+ENG_HOT float engCurFogTR, engCurFogTG, engCurFogTB;
+// The texture's copies (texcache.tch), by kind: a handle, PF_NO_IMAGE (none)
+// or ENG_NOT_YET (made or fetched on first need). Kind = transposed + 2 * fog level.
+#define ENG_NOT_YET -3
+ENG_HOT int engCurCopy[TC_COPY_KINDS];
+ENG_HOT int engCurCopies;           // 0 when this mesh uses no copies
+ENG_HOT int engCurFogLevel;         // Of the triangle being emitted (0..4)
+ENG_HOT uint engCurAddressingT;     // engCurAddressing with U and V swapped
+ENG_HOT struct PfVertex engSwap[3];
+ENG_HOT struct PfVertex engTri[3];  // Corner copies with per-face colors
+
+ENG_HOT void eng_copy_v(struct EngV *o, const struct EngV *a) {
+    o->x = a->x; o->y = a->y; o->z = a->z; o->u = a->u; o->v = a->v;
+    o->r = a->r; o->g = a->g; o->b = a->b; o->f = a->f;
+}
+
+ENG_HOT void eng_lerp_v(struct EngV *o, const struct EngV *a, const struct EngV *b, float t) {
+    o->x = a->x + (b->x - a->x) * t;
+    o->y = a->y + (b->y - a->y) * t;
+    o->z = a->z + (b->z - a->z) * t;
+    o->u = a->u + (b->u - a->u) * t;
+    o->v = a->v + (b->v - a->v) * t;
+    o->r = a->r + (b->r - a->r) * t;
+    o->g = a->g + (b->g - a->g) * t;
+    o->b = a->b + (b->b - a->b) * t;
+    o->f = a->f + (b->f - a->f) * t;
+}
+
+// Signed distance inside clip plane p: near, right, left, bottom, top edge.
+ENG_HOT float eng_plane_distance(const struct EngV *v, int p) {
+    if (p == 0) return v->z - engNear;
+    if (p == 1) return engViewX * v->z - v->x;
+    if (p == 2) return engViewX * v->z + v->x;
+    if (p == 3) return engViewY * v->z - v->y;
+    return engViewY * v->z + v->y;
+}
+
+// The outcode of a camera-space vertex (see engCode).
+ENG_HOT unsigned eng_outcode(const struct EngV *v) {
+    unsigned code = 0u;
+    if (v->z - engNear < 0.0f) code |= 0x1u;
+    if (engViewX * v->z - v->x < 0.0f) code |= 0x2u;
+    if (engViewX * v->z + v->x < 0.0f) code |= 0x4u;
+    if (engViewY * v->z - v->y < 0.0f) code |= 0x8u;
+    if (engViewY * v->z + v->y < 0.0f) code |= 0x10u;
+    if (v->z > engCullFar) code |= 0x20u;
+    return code;
+}
+
+// Clip to the depth plane z = depth, keeping the far side (far != 0) or the
+// near side. The cut vertex is interpolated from the edge's nearer endpoint
+// whichever side is kept, so both pieces of a cut edge get the same vertex.
+ENG_HOT int eng_clip_depth(const struct EngV *in, int count, struct EngV *out, float depth, int far) {
+    int used = 0;
+    const struct EngV *prev = &in[count - 1];
+    for (int i = 0; i < count; ++i) {
+        const struct EngV *next = &in[i];
+        int nextIn = far ? next->z >= depth : next->z <= depth;
+        if ((prev->z < depth && next->z > depth) || (prev->z > depth && next->z < depth)) {
+            const struct EngV *a = prev->z < next->z ? prev : next;
+            const struct EngV *b = prev->z < next->z ? next : prev;
+            eng_lerp_v(&out[used], a, b, (depth - a->z) / (b->z - a->z));
+            out[used].z = depth;
+            ++used;
+        }
+        if (nextIn) eng_copy_v(&out[used++], next);
+        prev = next;
+    }
+    return used;
+}
+
+ENG_HOT int eng_clip(const struct EngV *in, int count, struct EngV *out, int plane) {
+    int used = 0;
+    const struct EngV *prev = &in[count - 1];
+    float before = eng_plane_distance(prev, plane);
+    for (int i = 0; i < count; ++i) {
+        const struct EngV *next = &in[i];
+        float after = eng_plane_distance(next, plane);
+        if ((before < 0.0f && after > 0.0f) || (before > 0.0f && after < 0.0f)) {
+            // Interpolate from the inside endpoint, so a shared edge gets the
+            // same new vertex in both triangles.
+            if (before < 0.0f) eng_lerp_v(&out[used++], next, prev, after / (after - before));
+            else eng_lerp_v(&out[used++], prev, next, before / (before - after));
+        }
+        if (after >= 0.0f) eng_copy_v(&out[used++], next);
+        prev = next;
+        before = after;
+    }
+    return used;
+}
+
+ENG_HOT void eng_project(const struct EngV *v, struct PfVertex *o) {
+    float q = 1.0f / v->z;
+    float sx = (float)(PF_WIDTH / 2) + engFocal * v->x * q;
+    float sy = (float)(PF_HEIGHT / 2) - engFocal * v->y * q;
+    // Vertices are inside the screen planes; the clamp only absorbs rounding.
+    o->x = eng_round(eng_clampf(sx, 0.0f, (float)PF_WIDTH) * 16.0f);
+    o->y = eng_round(eng_clampf(sy, 0.0f, (float)PF_HEIGHT) * 16.0f);
+    float code = (1.0f / engNear - q) * engDepthScale;
+    if (code < 0.0f) code = 0.0f;
+    if (code > ENG_DEPTH_MAX_CODE) code = ENG_DEPTH_MAX_CODE;
+    o->z = (uint)code << 8;
+    float r = v->r, g = v->g, b = v->b;
+    if (engCurVertexMode && v->f > 0.0f) {
+        r += (engCurFogTR - r) * v->f;
+        g += (engCurFogTG - g) * v->f;
+        b += (engCurFogTB - b) * v->f;
+    }
+    o->rgb = eng_rgb((uint)eng_clampf(r, 0.0f, 255.0f), (uint)eng_clampf(g, 0.0f, 255.0f),
+                     (uint)eng_clampf(b, 0.0f, 255.0f));
+    o->u = v->u;
+    o->v = v->v;
+    o->q = q;
+}
+
+ENG_HOT void eng_swap_uv(struct PfVertex *o, const struct PfVertex *a) {
+    o->x = a->x; o->y = a->y; o->z = a->z; o->rgb = a->rgb;
+    o->u = a->v; o->v = a->u; o->q = a->q;
+}
+
+// The GPU rasterizes along screen rows and caches 16-texel runs of a texture
+// row. When a triangle's v changes faster than its u along the screen rows
+// (its texture turned sideways on screen), nearly every pixel would need a
+// new cache line; its transposed copy turns that around (texcache.tch). The
+// comparison uses the screen-x gradients of u and v, both times the area.
+ENG_HOT int eng_wants_transposed(const struct PfVertex *a, const struct PfVertex *b, const struct PfVertex *c) {
+    float ey1 = (float)(b->y - a->y), ey2 = (float)(c->y - a->y);
+    float du = (b->u - a->u) * ey2 - (c->u - a->u) * ey1;
+    float dv = (b->v - a->v) * ey2 - (c->v - a->v) * ey1;
+    return eng_absf(dv) > eng_absf(du);
+}
+
+// The handle for texture copy `kind` of the current mesh, made on first need.
+ENG_HOT int eng_copy_handle(int kind) {
+    int h = engCurCopy[kind];
+    if (h == ENG_NOT_YET) {
+        h = tc_use_copy(engCurImage, kind, (engCurFlags & PF_COLOR_KEY) ? (engCurKey & 0xffffu) : TC_NO_KEY);
+        engCurCopy[kind] = h;
+    }
+    return h;
+}
+
+ENG_HOT void eng_submit(const struct PfVertex *a, const struct PfVertex *b, const struct PfVertex *c) {
+    // A triangle that covers no pixel center (small and far away) draws
+    // nothing: drop it here with integer tests, as demo_3d_engine9 does,
+    // instead of in the platform's setup (the SDK's slower 64-bit path).
+    int minx = a->x < b->x ? a->x : b->x, maxx = a->x > b->x ? a->x : b->x;
+    int miny = a->y < b->y ? a->y : b->y, maxy = a->y > b->y ? a->y : b->y;
+    if (c->x < minx) minx = c->x;
+    if (c->x > maxx) maxx = c->x;
+    if (c->y < miny) miny = c->y;
+    if (c->y > maxy) maxy = c->y;
+    if ((minx + 7) / 16 >= (maxx + 8) / 16 || (miny + 7) / 16 >= (maxy + 8) / 16) {
+        ++engStats.culled;
+        return;
+    }
+    ++engStats.submitted;
+    if (engCurCopies) {
+        int level = engCurFogLevel;
+        if (level >= 4 && !(engCurFlags & PF_COLOR_KEY)) {
+            // Fully fogged: a flat triangle in the fog color (the GPU sets
+            // these up itself, cheaply).
+            ++engStats.fogged;
+            if (pf_triangle(a, b, c, engCurFlags, PF_SHADE_FLAT, engFogRgb, PF_NO_IMAGE, 0u, 0u))
+                ++engStats.accepted;
+            return;
+        }
+        int transposed = eng_wants_transposed(a, b, c);
+        int kind = transposed + 2 * level;
+        int handle = kind ? eng_copy_handle(kind) : engCurImage;
+        if (handle < 0 && transposed) {
+            // No transposed copy: the same fog level, untransposed.
+            transposed = 0;
+            kind = 2 * level;
+            handle = kind ? eng_copy_handle(kind) : engCurImage;
+        }
+        if (handle < 0) { handle = engCurImage; transposed = 0; kind = 0; }
+        if (kind >= 2) ++engStats.fogged;
+        if (transposed) {
+            eng_swap_uv(&engSwap[0], a);
+            eng_swap_uv(&engSwap[1], b);
+            eng_swap_uv(&engSwap[2], c);
+            ++engStats.transposed;
+            if (pf_triangle(&engSwap[0], &engSwap[1], &engSwap[2], engCurFlags, engCurShade, engCurRgb,
+                            handle, engCurAddressingT, engCurKey)) ++engStats.accepted;
+            return;
+        }
+        if (pf_triangle(a, b, c, engCurFlags, engCurShade, engCurRgb, handle, engCurAddressing, engCurKey))
+            ++engStats.accepted;
+        return;
+    }
+    if (pf_triangle(a, b, c, engCurFlags, engCurShade, engCurRgb, engCurImage, engCurAddressing, engCurKey))
+        ++engStats.accepted;
+}
+
+// A convex polygon inside the view: each vertex projected once, then a fan.
+ENG_HOT void eng_fan(const struct EngV *poly, int count) {
+    for (int i = 0; i < count; ++i) eng_project(&poly[i], &engFanProj[i]);
+    for (int i = 1; i + 1 < count; ++i) eng_submit(&engFanProj[0], &engFanProj[i], &engFanProj[i + 1]);
+}
+
+// A convex polygon inside the view, cut at the shared depth planes when its
+// depth range is more than the GPU allows in one triangle.
+ENG_HOT void eng_polygon(const struct EngV *poly, int count) {
+    float zmin = poly[0].z, zmax = poly[0].z;
+    for (int i = 1; i < count; ++i) {
+        zmin = eng_minf(zmin, poly[i].z);
+        zmax = eng_maxf(zmax, poly[i].z);
+    }
+    if (zmax <= zmin * ENG_MAX_DEPTH_RATIO) {
+        eng_fan(poly, count);
+        return;
+    }
+    // Slab k spans [lo, lo * ENG_DEPTH_SLAB], lo = engNear * ENG_DEPTH_SLAB^k.
+    float lo = engNear;
+    while (lo * ENG_DEPTH_SLAB <= zmin) lo *= ENG_DEPTH_SLAB;
+    while (lo < zmax) {
+        float hi = lo * ENG_DEPTH_SLAB;
+        int n = eng_clip_depth(poly, count, engSlab[0], lo, 1);
+        if (n >= 3) n = eng_clip_depth(engSlab[0], n, engSlab[1], hi, 0);
+        if (n >= 3) {
+            ++engStats.subdivided;
+            eng_fan(engSlab[1], n);
+        }
+        lo = hi;
+    }
+}
+
+// The mesh's bounding sphere in its own space (computed on its first draw).
+void eng_mesh_bound(struct EngMesh *m) {
+    float lo[3], hi[3];
+    for (int k = 0; k < 3; ++k) { lo[k] = m->positions[k]; hi[k] = m->positions[k]; }
+    for (int i = 1; i < m->vertex_count; ++i)
+        for (int k = 0; k < 3; ++k) {
+            float v = m->positions[i * 3 + k];
+            if (v < lo[k]) lo[k] = v;
+            if (v > hi[k]) hi[k] = v;
+        }
+    for (int k = 0; k < 3; ++k) m->bound[k] = 0.5f * (lo[k] + hi[k]);
+    float r2 = 0.0f;
+    for (int i = 0; i < m->vertex_count; ++i) {
+        float dx = m->positions[i * 3] - m->bound[0];
+        float dy = m->positions[i * 3 + 1] - m->bound[1];
+        float dz = m->positions[i * 3 + 2] - m->bound[2];
+        float d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 > r2) r2 = d2;
+    }
+    // A little margin for rounding; never 0, which means "not computed".
+    m->bound[3] = pf_sqrt(r2) * 1.001f + 0.0001f;
+}
+
+// Whether a mesh drawn with transform mv (model to camera) can be on screen.
+ENG_HOT int eng_mesh_visible(const struct EngMesh *m, const float *mv) {
+    float scale2 = 0.0f;
+    for (int j = 0; j < 3; ++j) {
+        float l2 = mv[j] * mv[j] + mv[4 + j] * mv[4 + j] + mv[8 + j] * mv[8 + j];
+        if (l2 > scale2) scale2 = l2;
+    }
+    float r = m->bound[3] * pf_sqrt(scale2);
+    const float *b = m->bound;
+    float x = mv[0] * b[0] + mv[1] * b[1] + mv[2] * b[2] + mv[3];
+    float y = mv[4] * b[0] + mv[5] * b[1] + mv[6] * b[2] + mv[7];
+    float z = mv[8] * b[0] + mv[9] * b[1] + mv[10] * b[2] + mv[11];
+    if (z - engNear < -r || z - engCullFar > r) return 0;
+    if ((engViewX * z - x) * engCullX < -r || (engViewX * z + x) * engCullX < -r) return 0;
+    if ((engViewY * z - y) * engCullY < -r || (engViewY * z + y) * engCullY < -r) return 0;
+    return 1;
+}
+
+// Lighting factor for a camera-space direction n (any length).
+ENG_HOT float eng_light_factor(float nx, float ny, float nz) {
+    float len = pf_sqrt(nx * nx + ny * ny + nz * nz);
+    float d = len > 0.0f ? (nx * engLight[0] + ny * engLight[1] + nz * engLight[2]) / len : 0.0f;
+    return engAmbient + (1.0f - engAmbient) * eng_maxf(d, 0.0f);
+}
+
+// Draws a mesh with model matrix `model` (3x4). Returns the triangles queued.
+// A mesh wholly outside the view costs a few multiplies. Each vertex is
+// transformed and projected once, however many triangles share it; only
+// triangles crossing the screen edges or too deep for the GPU take the
+// clip/cut path. These follow demo_3d_engine9's renderer.
+//
+// Color: without smooth lighting or fog, as before (flat shades use the
+// face-lit mesh color; Gouraud shades the vertex colors). With smooth
+// lighting (m->lit and m->normals) or fog, each vertex gets its color (base
+// color x light) and fog factor, and the mesh draws Gouraud or texture x
+// Gouraud; per-face lighting then scales the corner colors per triangle.
+ENG_HOT int eng_draw_mesh(const struct EngMesh *m, const float *model) {
+    if (m->vertex_count > ENG_MAX_VERTICES || m->vertex_count <= 0) return 0;
+    ++engStats.meshes;
+    if (m->bound[3] <= 0.0f) eng_mesh_bound((struct EngMesh *)m);
+    float mv[12];
+    eng_matrix_multiply(mv, engView, model);
+    if (!eng_mesh_visible(m, mv)) {
+        ++engStats.meshes_culled;
+        return 0;
+    }
+    engCurFlags = m->flags; engCurShade = m->shade; engCurImage = m->image;
+    engCurAddressing = m->addressing; engCurKey = m->key;
+    // An all-white texture multiplied by a color is that color: such meshes
+    // (the editor's "white" texture with a tint) draw untextured, the same
+    // pixels for less GPU work (no texture planes or sampling, and flat
+    // triangles take 28 bytes instead of 68). With fog they get
+    // the untextured per-vertex fog.
+    if ((m->shade == PF_SHADE_TEXTURE_FLAT || m->shade == PF_SHADE_TEXTURE_GOURAUD) &&
+        !(m->flags & PF_COLOR_KEY) && m->image >= 0 && m->image < PF_MAX_IMAGES &&
+        tcTex[m->image].registered && tcTex[m->image].white) {
+        engCurImage = PF_NO_IMAGE;
+        engCurShade = m->shade == PF_SHADE_TEXTURE_GOURAUD ? PF_SHADE_GOURAUD : PF_SHADE_FLAT;
+    }
+    // The texture must be in GPU memory (texcache.tch). If it cannot be, the
+    // mesh draws in its color instead of disappearing.
+    if (engCurShade >= PF_SHADE_TEXTURE && !tc_use(m->image)) {
+        engCurImage = PF_NO_IMAGE;
+        engCurShade = m->shade == PF_SHADE_TEXTURE_GOURAUD ? PF_SHADE_GOURAUD : PF_SHADE_FLAT;
+        engCurFlags &= ~PF_COLOR_KEY;
+    }
+    engCurTextured = engCurShade >= PF_SHADE_TEXTURE;
+    // Texture replace is never lit; the other shades are when m->lit.
+    int lit = m->lit && engCurShade != PF_SHADE_TEXTURE;
+    int smooth = lit && m->normals != 0;
+    int vertexColors = (engCurShade == PF_SHADE_GOURAUD || engCurShade == PF_SHADE_TEXTURE_GOURAUD) && m->colors;
+    engCurVertexMode = smooth || engFogOn;
+    // A vertex's base color: its own (Gouraud shades), white (texture
+    // replace), or the mesh color.
+    float baseR = 255.0f, baseG = 255.0f, baseB = 255.0f;
+    if (engCurShade != PF_SHADE_TEXTURE && !vertexColors) {
+        baseR = (float)(m->rgb & 255u); baseG = (float)((m->rgb >> 8) & 255u); baseB = (float)((m->rgb >> 16) & 255u);
+    }
+    if (engCurVertexMode) {
+        engCurShade = engCurTextured ? PF_SHADE_TEXTURE_GOURAUD : PF_SHADE_GOURAUD;
+        if (engCurTextured) { engCurFogTR = 255.0f; engCurFogTG = 255.0f; engCurFogTB = 255.0f; }
+        else { engCurFogTR = engFogR; engCurFogTG = engFogG; engCurFogTB = engFogB; }
+    }
+    // Normals go to camera space by the inverse transpose of mv's 3x3 (its
+    // cofactors), so scaled objects light correctly; length does not matter.
+    float nm[9];
+    if (smooth) {
+        nm[0] = mv[5] * mv[10] - mv[6] * mv[9]; nm[1] = mv[6] * mv[8] - mv[4] * mv[10]; nm[2] = mv[4] * mv[9] - mv[5] * mv[8];
+        nm[3] = mv[9] * mv[2] - mv[10] * mv[1]; nm[4] = mv[10] * mv[0] - mv[8] * mv[2]; nm[5] = mv[8] * mv[1] - mv[9] * mv[0];
+        nm[6] = mv[1] * mv[6] - mv[2] * mv[5]; nm[7] = mv[2] * mv[4] - mv[0] * mv[6]; nm[8] = mv[0] * mv[5] - mv[1] * mv[4];
+        // A mirroring scale (negative determinant) flips them.
+        float det = mv[0] * nm[0] + mv[1] * nm[1] + mv[2] * nm[2];
+        if (det < 0.0f) for (int k = 0; k < 9; ++k) nm[k] = -nm[k];
+    }
+    for (int i = 0; i < m->vertex_count; ++i) {
+        const float *p = &m->positions[i * 3];
+        struct EngV *v = &engCam[i];
+        v->x = mv[0] * p[0] + mv[1] * p[1] + mv[2] * p[2] + mv[3];
+        v->y = mv[4] * p[0] + mv[5] * p[1] + mv[6] * p[2] + mv[7];
+        v->z = mv[8] * p[0] + mv[9] * p[1] + mv[10] * p[2] + mv[11];
+        if (m->uvs) { v->u = m->uvs[i * 2] * m->uv_scale_u; v->v = m->uvs[i * 2 + 1] * m->uv_scale_v; }
+        else { v->u = 0.0f; v->v = 0.0f; }
+        if (m->colors) {
+            uint c = m->colors[i];
+            v->r = (float)(c & 255u); v->g = (float)((c >> 8) & 255u); v->b = (float)((c >> 16) & 255u);
+        } else {
+            v->r = 255.0f; v->g = 255.0f; v->b = 255.0f;
+        }
+        v->f = 0.0f;
+        if (engCurVertexMode) {
+            if (!vertexColors) { v->r = baseR; v->g = baseG; v->b = baseB; }
+            if (smooth) {
+                const float *n = &m->normals[i * 3];
+                float k = eng_light_factor(nm[0] * n[0] + nm[1] * n[1] + nm[2] * n[2],
+                                           nm[3] * n[0] + nm[4] * n[1] + nm[5] * n[2],
+                                           nm[6] * n[0] + nm[7] * n[1] + nm[8] * n[2]);
+                v->r *= k; v->g *= k; v->b *= k;
+            }
+            if (engFogOn) v->f = eng_clampf((v->z - engFogStart) * engFogInv, 0.0f, 1.0f);
+        }
+        unsigned code = eng_outcode(v);
+        engCode[i] = (unsigned char)code;
+        if (!(code & 0x1fu)) eng_project(v, &engProj[i]);
+    }
+    // Texture copies: transposed (texture cache orientation) and fog levels.
+    engCurCopies = engCurTextured && ENG_TEXTURE_COPY_TEXELS > 0;
+    for (int k = 0; k < TC_COPY_KINDS; ++k) engCurCopy[k] = ENG_NOT_YET;
+    engCurFogLevel = 0;
+    engCurAddressingT = ((engCurAddressing & PF_U_REPEAT) ? PF_V_REPEAT : 0u) |
+                        ((engCurAddressing & PF_V_REPEAT) ? PF_U_REPEAT : 0u);
+    // Per-face lighting in vertex mode scales the corner colors per triangle.
+    int faceScale = engCurVertexMode && lit && !smooth;
+    uint before = engStats.accepted;
+    for (int t = 0; t < m->triangle_count; ++t) {
+        ++engStats.triangles;
+        int ia = m->indices[t * 3], ib = m->indices[t * 3 + 1], ic = m->indices[t * 3 + 2];
+        unsigned ca = engCode[ia], cb = engCode[ib], cc = engCode[ic];
+        // Outside the view: all three beyond one plane (screen edge, near, far or fog).
+        if (ca & cb & cc) { ++engStats.culled; continue; }
+        const struct EngV *a = &engCam[ia];
+        const struct EngV *b = &engCam[ib];
+        const struct EngV *c = &engCam[ic];
+        // Face normal; it points toward the camera for a front face.
+        float ex = b->x - a->x, ey = b->y - a->y, ez = b->z - a->z;
+        float fx = c->x - a->x, fy = c->y - a->y, fz = c->z - a->z;
+        float nx = ey * fz - ez * fy, ny = ez * fx - ex * fz, nz = ex * fy - ey * fx;
+        if (m->cull && nx * a->x + ny * a->y + nz * a->z >= 0.0f) { ++engStats.culled; continue; }
+        float faceK = 1.0f;
+        engCurRgb = m->rgb;
+        if (lit && !smooth) {
+            faceK = eng_light_factor(nx, ny, nz);
+            engCurRgb = eng_rgb_scale(m->rgb, faceK);
+        }
+        if (engCurCopies && engFogOn) {
+            float fm = (a->f + b->f + c->f) * (1.0f / 3.0f);
+            engCurFogLevel = (int)(fm * 4.0f + 0.5f);
+        }
+        unsigned planes = (ca | cb | cc) & 0x1fu;
+        if (!planes) {
+            // Inside the view: the projections are ready, unless the depth
+            // range needs cutting.
+            float zmin = eng_minf(a->z, eng_minf(b->z, c->z));
+            float zmax = eng_maxf(a->z, eng_maxf(b->z, c->z));
+            if (zmax <= zmin * ENG_MAX_DEPTH_RATIO) {
+                if (faceScale) {
+                    // Corner colors x the face's light, fogged: project again.
+                    eng_copy_v(&engPoly[0][0], a); eng_copy_v(&engPoly[0][1], b); eng_copy_v(&engPoly[0][2], c);
+                    for (int k = 0; k < 3; ++k) {
+                        engPoly[0][k].r *= faceK; engPoly[0][k].g *= faceK; engPoly[0][k].b *= faceK;
+                    }
+                    engTri[0].x = engProj[ia].x; engTri[0].y = engProj[ia].y; engTri[0].z = engProj[ia].z;
+                    engTri[0].u = engProj[ia].u; engTri[0].v = engProj[ia].v; engTri[0].q = engProj[ia].q;
+                    engTri[1].x = engProj[ib].x; engTri[1].y = engProj[ib].y; engTri[1].z = engProj[ib].z;
+                    engTri[1].u = engProj[ib].u; engTri[1].v = engProj[ib].v; engTri[1].q = engProj[ib].q;
+                    engTri[2].x = engProj[ic].x; engTri[2].y = engProj[ic].y; engTri[2].z = engProj[ic].z;
+                    engTri[2].u = engProj[ic].u; engTri[2].v = engProj[ic].v; engTri[2].q = engProj[ic].q;
+                    for (int k = 0; k < 3; ++k) {
+                        const struct EngV *w = &engPoly[0][k];
+                        float r = w->r + (engCurFogTR - w->r) * w->f;
+                        float g = w->g + (engCurFogTG - w->g) * w->f;
+                        float bl = w->b + (engCurFogTB - w->b) * w->f;
+                        engTri[k].rgb = eng_rgb((uint)eng_clampf(r, 0.0f, 255.0f), (uint)eng_clampf(g, 0.0f, 255.0f),
+                                                (uint)eng_clampf(bl, 0.0f, 255.0f));
+                    }
+                    eng_submit(&engTri[0], &engTri[1], &engTri[2]);
+                } else {
+                    eng_submit(&engProj[ia], &engProj[ib], &engProj[ic]);
+                }
+                continue;
+            }
+            eng_copy_v(&engPoly[0][0], a);
+            eng_copy_v(&engPoly[0][1], b);
+            eng_copy_v(&engPoly[0][2], c);
+            if (faceScale)
+                for (int k = 0; k < 3; ++k) {
+                    engPoly[0][k].r *= faceK; engPoly[0][k].g *= faceK; engPoly[0][k].b *= faceK;
+                }
+            eng_polygon(engPoly[0], 3);
+            continue;
+        }
+        ++engStats.clipped;
+        eng_copy_v(&engPoly[0][0], a);
+        eng_copy_v(&engPoly[0][1], b);
+        eng_copy_v(&engPoly[0][2], c);
+        if (faceScale)
+            for (int k = 0; k < 3; ++k) {
+                engPoly[0][k].r *= faceK; engPoly[0][k].g *= faceK; engPoly[0][k].b *= faceK;
+            }
+        int count = 3, src = 0;
+        for (int p = 0; p < 5 && count >= 3; ++p) {
+            if (!(planes & (1u << p))) continue;   // No vertex outside this plane
+            count = eng_clip(engPoly[src], count, engPoly[src ^ 1], p);
+            src ^= 1;
+        }
+        if (count >= 3) eng_polygon(engPoly[src], count);
+    }
+    engCurVertexMode = 0;
+    return (int)(engStats.accepted - before);
+}
+
+// ---- Images on screen, billboards and particles -----------------------------------
+
+// The color key the editor gives transparent texels (RGB565 magenta), and
+// "no key" for the functions below.
+#define ENG_KEY565 0xF81Fu
+#define ENG_NO_KEY 0xFFFFFFFFu
+
+// Part (sx, sy, sw, sh in texels) of a texture drawn into the screen
+// rectangle (x, y, w, h in pixels), tinted by rgb (0xffffff = as is), texels
+// equal to `key` left out (ENG_NO_KEY: none). No depth: for HUDs and menus,
+// after the 3D scene. Returns 1 when drawn.
+int eng_draw_image_part(int image, float sx, float sy, float sw, float sh,
+                        float x, float y, float w, float h, uint rgb, uint key) {
+    if (!tc_use(image)) return 0;
+    struct PfVertex v[4];
+    float px[4], py[4], tu[4], tv[4];
+    px[0] = x; py[0] = y; tu[0] = sx; tv[0] = sy;
+    px[1] = x + w; py[1] = y; tu[1] = sx + sw; tv[1] = sy;
+    px[2] = x + w; py[2] = y + h; tu[2] = sx + sw; tv[2] = sy + sh;
+    px[3] = x; py[3] = y + h; tu[3] = sx; tv[3] = sy + sh;
+    for (int i = 0; i < 4; ++i) {
+        v[i].x = eng_round(px[i] * 16.0f); v[i].y = eng_round(py[i] * 16.0f);
+        v[i].z = 0u; v[i].rgb = rgb; v[i].u = tu[i]; v[i].v = tv[i]; v[i].q = 1.0f;
+    }
+    uint flags = PF_COLOR_WRITE | (key != ENG_NO_KEY ? PF_COLOR_KEY : 0u);
+    uint shade = (rgb & 0xffffffu) == 0xffffffu ? PF_SHADE_TEXTURE : PF_SHADE_TEXTURE_FLAT;
+    uint k = key != ENG_NO_KEY ? key & 0xffffu : 0u;
+    int a = pf_triangle(&v[0], &v[1], &v[2], flags, shade, rgb, image, PF_CLAMP, k);
+    int b = pf_triangle(&v[0], &v[2], &v[3], flags, shade, rgb, image, PF_CLAMP, k);
+    return a | b;
+}
+
+// A whole texture drawn into the screen rectangle (x, y, w, h).
+int eng_draw_image(int image, float x, float y, float w, float h, uint rgb, uint key) {
+    if (image < 0 || image >= PF_MAX_IMAGES || !tcTex[image].registered) return 0;
+    return eng_draw_image_part(image, 0.0f, 0.0f, (float)tcTex[image].width, (float)tcTex[image].height,
+                               x, y, w, h, rgb, key);
+}
+
+// Camera right and up vectors in the world (rows of the view matrix), and
+// the horizontal right vector for upright billboards.
+void eng_camera_axes(float *right, float *up, int upright) {
+    right[0] = engView[0]; right[1] = engView[1]; right[2] = engView[2];
+    if (upright) {
+        float len = pf_sqrt(right[0] * right[0] + right[2] * right[2]);
+        if (len > 0.0f) { right[0] /= len; right[2] /= len; }
+        right[1] = 0.0f;
+        up[0] = 0.0f; up[1] = 1.0f; up[2] = 0.0f;
+    } else {
+        up[0] = engView[4]; up[1] = engView[5]; up[2] = engView[6];
+    }
+}
+
+float engBillboardPos[12];
+float engBillboardUv[8];
+unsigned short engBillboardIndex[6] = { 0, 1, 2, 0, 2, 3 };
+struct EngMesh engBillboard;
+float engIdentity[12] = { 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f };
+
+// A quad facing the camera, centered on world point (x, y, z), w x h units,
+// textured with `image` (PF_NO_IMAGE: flat rgb) tinted by rgb, `key` texels
+// left out. upright = 1 keeps it vertical (trees, characters); 0 faces the
+// camera fully (sparks, smoke). Depth tested, fogged and clipped like meshes.
+int eng_draw_billboard(int image, float x, float y, float z, float w, float h, uint rgb, uint key, int upright) {
+    float right[3], up[3];
+    eng_camera_axes(right, up, upright);
+    float hw = 0.5f * w, hh = 0.5f * h;
+    float cx[4], cy[4];
+    cx[0] = -hw; cy[0] = hh; cx[1] = hw; cy[1] = hh; cx[2] = hw; cy[2] = -hh; cx[3] = -hw; cy[3] = -hh;
+    for (int i = 0; i < 4; ++i)
+        for (int k = 0; k < 3; ++k)
+            engBillboardPos[i * 3 + k] = (k == 0 ? x : (k == 1 ? y : z)) + right[k] * cx[i] + up[k] * cy[i];
+    eng_mesh_init(&engBillboard);
+    engBillboard.vertex_count = 4;
+    engBillboard.positions = engBillboardPos;
+    engBillboard.triangle_count = 2;
+    engBillboard.indices = engBillboardIndex;
+    engBillboard.rgb = rgb;
+    engBillboard.lit = 0;
+    engBillboard.cull = 0;
+    if (image >= 0 && image < PF_MAX_IMAGES && tcTex[image].registered) {
+        float tw = (float)tcTex[image].width, th = (float)tcTex[image].height;
+        engBillboardUv[0] = 0.0f; engBillboardUv[1] = 0.0f; engBillboardUv[2] = tw; engBillboardUv[3] = 0.0f;
+        engBillboardUv[4] = tw; engBillboardUv[5] = th; engBillboardUv[6] = 0.0f; engBillboardUv[7] = th;
+        engBillboard.uvs = engBillboardUv;
+        engBillboard.image = image;
+        engBillboard.shade = (rgb & 0xffffffu) == 0xffffffu ? PF_SHADE_TEXTURE : PF_SHADE_TEXTURE_FLAT;
+        if (key != ENG_NO_KEY) { engBillboard.flags |= PF_COLOR_KEY; engBillboard.key = key & 0xffffu; }
+    }
+    return eng_draw_mesh(&engBillboard, engIdentity);
+}
+
+// A particle system: up to ENG_PARTICLES_MAX camera-facing quads moving under
+// gravity and drag, growing or shrinking and changing color over their life.
+// The whole system draws as one mesh. Without blending, use a color-keyed
+// texture (round sparks, puffs) or plain squares (image PF_NO_IMAGE).
+#ifndef ENG_PARTICLES_MAX
+#define ENG_PARTICLES_MAX 64
+#endif
+
+struct EngParticles {
+    int image;                       // Texture, or PF_NO_IMAGE for flat squares
+    uint key;                        // Color key or ENG_NO_KEY
+    float gravity;                   // Units/s^2 downward
+    float drag;                      // Fraction of speed lost per second (0..1)
+    float size_start;                // Quad size at birth and at death
+    float size_end;
+    uint color_start;                // 0xBBGGRR at birth and at death
+    uint color_end;
+    int upright;                     // 1: quads stay vertical
+    int count;
+    float px[ENG_PARTICLES_MAX];
+    float py[ENG_PARTICLES_MAX];
+    float pz[ENG_PARTICLES_MAX];
+    float vx[ENG_PARTICLES_MAX];
+    float vy[ENG_PARTICLES_MAX];
+    float vz[ENG_PARTICLES_MAX];
+    float age[ENG_PARTICLES_MAX];
+    float life[ENG_PARTICLES_MAX];
+    float positions[ENG_PARTICLES_MAX * 12];
+    float uvs[ENG_PARTICLES_MAX * 8];
+    uint colors[ENG_PARTICLES_MAX * 4];
+    unsigned short indices[ENG_PARTICLES_MAX * 6];
+    struct EngMesh mesh;
+};
+
+void eng_particles_init(struct EngParticles *ps, int image, uint key) {
+    ps->image = image;
+    ps->key = key;
+    ps->gravity = 9.8f;
+    ps->drag = 0.5f;
+    ps->size_start = 0.3f;
+    ps->size_end = 0.05f;
+    ps->color_start = 0xffffffu;
+    ps->color_end = 0x404040u;
+    ps->upright = 0;
+    ps->count = 0;
+}
+
+// Adds one particle (dropped when the system is full). Returns 1 when added.
+int eng_particles_emit(struct EngParticles *ps, float x, float y, float z, float vx, float vy, float vz, float life) {
+    if (ps->count >= ENG_PARTICLES_MAX || life <= 0.0f) return 0;
+    int i = ps->count++;
+    ps->px[i] = x; ps->py[i] = y; ps->pz[i] = z;
+    ps->vx[i] = vx; ps->vy[i] = vy; ps->vz[i] = vz;
+    ps->age[i] = 0.0f; ps->life[i] = life;
+    return 1;
+}
+
+// n particles from (x, y, z) in random directions: horizontal speed up to
+// `spread`, upward speed between up_min and up_max, life life_min..life_max.
+void eng_particles_burst(struct EngParticles *ps, int n, float x, float y, float z, float spread,
+                         float up_min, float up_max, float life_min, float life_max) {
+    for (int i = 0; i < n; ++i)
+        eng_particles_emit(ps, x, y, z, eng_random_range(-spread, spread), eng_random_range(up_min, up_max),
+                           eng_random_range(-spread, spread), eng_random_range(life_min, life_max));
+}
+
+// Moves and ages the particles; dead ones are removed.
+ENG_HOT void eng_particles_update(struct EngParticles *ps, float dt) {
+    float keep = 1.0f - ps->drag * dt;
+    if (keep < 0.0f) keep = 0.0f;
+    int i = 0;
+    while (i < ps->count) {
+        ps->age[i] += dt;
+        if (ps->age[i] >= ps->life[i]) {
+            int last = --ps->count;
+            ps->px[i] = ps->px[last]; ps->py[i] = ps->py[last]; ps->pz[i] = ps->pz[last];
+            ps->vx[i] = ps->vx[last]; ps->vy[i] = ps->vy[last]; ps->vz[i] = ps->vz[last];
+            ps->age[i] = ps->age[last]; ps->life[i] = ps->life[last];
+            continue;
+        }
+        ps->vy[i] -= ps->gravity * dt;
+        ps->vx[i] *= keep; ps->vy[i] *= keep; ps->vz[i] *= keep;
+        ps->px[i] += ps->vx[i] * dt; ps->py[i] += ps->vy[i] * dt; ps->pz[i] += ps->vz[i] * dt;
+        ++i;
+    }
+}
+
+// Draws the live particles as one mesh. Returns the triangles queued.
+ENG_HOT int eng_particles_draw(struct EngParticles *ps) {
+    if (ps->count <= 0) return 0;
+    float right[3], up[3];
+    eng_camera_axes(right, up, ps->upright);
+    int textured = ps->image >= 0 && ps->image < PF_MAX_IMAGES && tcTex[ps->image].registered;
+    float tw = textured ? (float)tcTex[ps->image].width : 0.0f, th = textured ? (float)tcTex[ps->image].height : 0.0f;
+    for (int i = 0; i < ps->count; ++i) {
+        float t = ps->age[i] / ps->life[i];
+        float h = 0.5f * (ps->size_start + (ps->size_end - ps->size_start) * t);
+        uint color = eng_mix_rgb(ps->color_start, ps->color_end, t);
+        float *p = &ps->positions[i * 12];
+        for (int c = 0; c < 4; ++c) {
+            float sx = (c == 1 || c == 2) ? h : -h, sy = c < 2 ? h : -h;
+            p[c * 3] = ps->px[i] + right[0] * sx + up[0] * sy;
+            p[c * 3 + 1] = ps->py[i] + right[1] * sx + up[1] * sy;
+            p[c * 3 + 2] = ps->pz[i] + right[2] * sx + up[2] * sy;
+            ps->colors[i * 4 + c] = color;
+        }
+        float *uv = &ps->uvs[i * 8];
+        uv[0] = 0.0f; uv[1] = 0.0f; uv[2] = tw; uv[3] = 0.0f; uv[4] = tw; uv[5] = th; uv[6] = 0.0f; uv[7] = th;
+        unsigned short *ix = &ps->indices[i * 6];
+        unsigned short b = (unsigned short)(i * 4);
+        ix[0] = b; ix[1] = (unsigned short)(b + 1); ix[2] = (unsigned short)(b + 2);
+        ix[3] = b; ix[4] = (unsigned short)(b + 2); ix[5] = (unsigned short)(b + 3);
+    }
+    struct EngMesh *m = &ps->mesh;
+    eng_mesh_init(m);
+    m->vertex_count = ps->count * 4;
+    m->positions = ps->positions;
+    m->colors = ps->colors;
+    m->triangle_count = ps->count * 2;
+    m->indices = ps->indices;
+    m->lit = 0;
+    m->cull = 0;
+    if (textured) {
+        m->uvs = ps->uvs;
+        m->image = ps->image;
+        m->shade = PF_SHADE_TEXTURE_GOURAUD;
+        if (ps->key != ENG_NO_KEY) { m->flags |= PF_COLOR_KEY; m->key = ps->key & 0xffffu; }
+    } else {
+        m->shade = PF_SHADE_GOURAUD;
+    }
+    return eng_draw_mesh(m, engIdentity);
+}
+
+// ---- HUD: seven-segment numbers drawn with rectangles -------------------------
+
+// Segments a..g as bits 0..6.
+uint engDigitSegments[10] = { 0x3f, 0x06, 0x5b, 0x4f, 0x66, 0x6d, 0x7d, 0x07, 0x7f, 0x6f };
+
+// One digit, 3*s wide and 5*s tall plus the stroke s.
+void eng_draw_digit(int x, int y, int digit, int s, uint rgb) {
+    uint seg = engDigitSegments[digit % 10];
+    int w = 3 * s, h = 2 * s;
+    if (seg & 1u) pf_rect(x, y, x + w + s - 1, y + s - 1, rgb);                       // a
+    if (seg & 2u) pf_rect(x + w, y, x + w + s - 1, y + h + s - 1, rgb);              // b
+    if (seg & 4u) pf_rect(x + w, y + h, x + w + s - 1, y + 2 * h + s - 1, rgb);      // c
+    if (seg & 8u) pf_rect(x, y + 2 * h, x + w + s - 1, y + 2 * h + s - 1, rgb);      // d
+    if (seg & 16u) pf_rect(x, y + h, x + s - 1, y + 2 * h + s - 1, rgb);             // e
+    if (seg & 32u) pf_rect(x, y, x + s - 1, y + h + s - 1, rgb);                     // f
+    if (seg & 64u) pf_rect(x, y + h, x + w + s - 1, y + h + s - 1, rgb);             // g
+}
+
+// A right-aligned decimal number ending at x_right. Returns its left edge.
+int eng_draw_number(int x_right, int y, uint value, int s, uint rgb) {
+    int x = x_right;
+    do {
+        x -= 4 * s + s;
+        eng_draw_digit(x, y, (int)(value % 10u), s, rgb);
+        value /= 10u;
+    } while (value);
+    return x;
+}
+
+// ---- Text -------------------------------------------------------------------
+// A 5x8 font (engine/font5x7.tch, from tools/font5x7.txt) for ASCII 32..126:
+// 7 rows above the baseline and a descender row. Screen space, no depth:
+// draw text after the 3D scene. '\n' starts a new line.
+//
+// Text images: a string drawn the same way (text, scale, colors, shadow) in
+// two consecutive frames is rendered once into a texture (ENG_TEXT_TEXELS
+// texels of RAM, an ordinary cached texture in VRAM) and from then on drawn
+// as one sprite: one GPU record instead of one per glyph (two with a
+// shadow), and one texture instead of one per glyph. Text that changes every
+// frame keeps the per-glyph path, so it never uploads a new image each frame.
+// The pixels are exactly the glyphs' pixels. Per glyph, each one is a
+// pf_mask: on the MPC-2350 a cached GPU mask, one record, for scales 1-3
+// (larger scales draw as rectangles, and get no image).
+
+#include "font5x7.tch"
+
+#define ENG_TEXT_ADVANCE 6   // Cell columns per character (5 + 1 space)
+#define ENG_TEXT_LINE 10     // Cell rows per line (8 + 2 space)
+
+#ifndef ENG_TEXT_TEXELS
+#define ENG_TEXT_TEXELS 65536    // 128 KB of RAM for text images; 0 turns them off
+#endif
+#define ENG_TEXT_IMAGES 24       // Text images kept at once
+#define ENG_TEXT_CHARS 96        // Longest string made into an image
+#define ENG_TEXT_RECENT 32       // Strings remembered from the previous frame
+#define ENG_TEXT_NO_SHADOW 0xFFFFFFFFu
+
+struct EngTextImage {
+    int live;                    // Holds a string's image
+    int image;                   // Texture handle (kept for reuse), or PF_NO_IMAGE
+    unsigned generation;         // tcGeneration the handle belongs to
+    unsigned hash;
+    int scale;
+    uint rgb;
+    uint shadow;
+    int width;
+    int height;
+    uint key;                    // RGB565 value of the transparent texels
+    int offset;                  // Range in engTextPool
+    int texels;
+    unsigned last_frame;
+    char text[ENG_TEXT_CHARS];
+};
+struct EngTextImage engText[ENG_TEXT_IMAGES];
+unsigned engTextRecent[ENG_TEXT_RECENT];      // Hashes of strings drawn glyph by glyph
+unsigned engTextRecentFrame[ENG_TEXT_RECENT];
+int engTextRecentNext;
+int engTextReady;
+unsigned engTextGeneration;
+unsigned engTextMade;                         // Images rendered (statistics)
+#if ENG_TEXT_TEXELS > 0
+unsigned short engTextPool[ENG_TEXT_TEXELS];
+#endif
+
+int eng_text_width(const char *text, int scale);
+int eng_text_height(const char *text, int scale);
+
+void eng_text_init(void) {
+    for (int i = 0; i < ENG_TEXT_IMAGES; ++i) {
+        engText[i].live = 0;
+        engText[i].image = PF_NO_IMAGE;
+    }
+    for (int i = 0; i < ENG_TEXT_RECENT; ++i) {
+        engTextRecent[i] = 0u;
+        engTextRecentFrame[i] = 0u;
+    }
+    engTextGeneration = tcGeneration;
+    engTextReady = 1;
+}
+
+// One glyph's set bits into an image w texels wide, in color c565.
+void eng_text_glyph(unsigned short *pixels, int w, int x, int y, uint c, int scale, unsigned short c565) {
+    const uint *mask = &engFont5x7[(c - 32u) * 2u];
+    for (int row = 0; row < 8; ++row)
+        for (int col = 0; col < 5; ++col) {
+            uint bit = (uint)(row * 5 + col);
+            if (!(mask[bit >> 5] & (0x80000000u >> (bit & 31u)))) continue;
+            for (int sy = 0; sy < scale; ++sy) {
+                unsigned short *p = pixels + (y + row * scale + sy) * w + x + col * scale;
+                for (int sx = 0; sx < scale; ++sx) p[sx] = c565;
+            }
+        }
+}
+
+void eng_text_render(unsigned short *pixels, int w, const char *text, int scale, int dx, int dy,
+                     unsigned short c565) {
+    int x = dx, y = dy;
+    for (const char *p = text; *p; ++p) {
+        uint c = (uint)(unsigned char)*p;
+        if (c == 10u) { x = dx; y += ENG_TEXT_LINE * scale; continue; }
+        if (c > 32u && c < 127u) eng_text_glyph(pixels, w, x, y, c, scale, c565);
+        x += ENG_TEXT_ADVANCE * scale;
+    }
+}
+
+// First fit in engTextPool among the live images; -1 when nothing fits.
+int eng_text_alloc(int texels) {
+#if ENG_TEXT_TEXELS > 0
+    int at = 0;
+    while (at + texels <= ENG_TEXT_TEXELS) {
+        int clash = -1;
+        for (int i = 0; i < ENG_TEXT_IMAGES; ++i) {
+            struct EngTextImage *e = &engText[i];
+            if (!e->live || e->offset >= at + texels || at >= e->offset + e->texels) continue;
+            if (clash < 0 || e->offset + e->texels > engText[clash].offset + engText[clash].texels) clash = i;
+        }
+        if (clash < 0) return at;
+        at = engText[clash].offset + engText[clash].texels;
+    }
+#endif
+    return -1;
+}
+
+// The least recently drawn image not drawn in this frame, or -1.
+int eng_text_victim(void) {
+    int best = -1;
+    for (int i = 0; i < ENG_TEXT_IMAGES; ++i) {
+        struct EngTextImage *e = &engText[i];
+        if (!e->live || e->last_frame == tcFrame) continue;
+        if (best < 0 || e->last_frame < engText[best].last_frame) best = i;
+    }
+    return best;
+}
+
+// The image slot of a string, made now if it was drawn the same way in the
+// previous frame. -1: draw it glyph by glyph.
+int eng_text_image(const char *text, int scale, uint rgb, uint shadow) {
+#if ENG_TEXT_TEXELS > 0
+    if (!engTextReady || engTextGeneration != tcGeneration) eng_text_init();
+    // Larger glyphs are solid rectangles, cheaper for the GPU than sampling
+    // an image (each texture row of a 1:1 sprite is new cache lines).
+    if (scale > 3) return -1;
+    unsigned hash = 2166136261u;
+    int length = 0, visible = 0;
+    for (const char *p = text; *p; ++p) {
+        if (++length >= ENG_TEXT_CHARS) return -1;
+        uint c = (uint)(unsigned char)*p;
+        if (c > 32u && c < 127u) visible = 1;
+        hash = (hash ^ c) * 16777619u;
+    }
+    if (!visible) return -1;
+    hash = (hash ^ (uint)scale) * 16777619u;
+    hash = (hash ^ rgb) * 16777619u;
+    hash = (hash ^ shadow) * 16777619u;
+    for (int i = 0; i < ENG_TEXT_IMAGES; ++i) {
+        struct EngTextImage *e = &engText[i];
+        if (!e->live || e->hash != hash || e->scale != scale || e->rgb != rgb || e->shadow != shadow) continue;
+        int j = 0;
+        while (text[j] && text[j] == e->text[j]) ++j;
+        if (text[j] || e->text[j]) continue;
+        e->last_frame = tcFrame;
+        return i;
+    }
+    // Only a string also drawn in the previous frame becomes an image.
+    int seen = 0;
+    for (int i = 0; i < ENG_TEXT_RECENT; ++i)
+        if (engTextRecent[i] == hash && engTextRecentFrame[i] + 1u == tcFrame) seen = 1;
+    if (!seen) {
+        engTextRecent[engTextRecentNext] = hash;
+        engTextRecentFrame[engTextRecentNext] = tcFrame;
+        engTextRecentNext = (engTextRecentNext + 1) % ENG_TEXT_RECENT;
+        return -1;
+    }
+    int extra = shadow != ENG_TEXT_NO_SHADOW ? scale : 0;
+    int w = eng_text_width(text, scale) + extra, h = eng_text_height(text, scale) + extra;
+    if (w < 1 || h < 1 || w > 1024 || h > 1024 || w * h > ENG_TEXT_TEXELS) return -1;
+    // A slot: a free one, or the least recently drawn (not in this frame).
+    int slot = -1;
+    for (int i = 0; i < ENG_TEXT_IMAGES && slot < 0; ++i) if (!engText[i].live) slot = i;
+    if (slot < 0) {
+        slot = eng_text_victim();
+        if (slot < 0) return -1;
+        engText[slot].live = 0;
+    }
+    int at = eng_text_alloc(w * h);
+    while (at < 0) {
+        int victim = eng_text_victim();
+        if (victim < 0) return -1;
+        engText[victim].live = 0;
+        at = eng_text_alloc(w * h);
+    }
+    struct EngTextImage *e = &engText[slot];
+    unsigned short c565 = eng_rgb565(rgb);
+    unsigned short s565 = shadow != ENG_TEXT_NO_SHADOW ? eng_rgb565(shadow) : c565;
+    uint key = 0u;
+    while (key == (uint)c565 || key == (uint)s565) ++key;
+    unsigned short *pixels = &engTextPool[at];
+    for (int i = 0; i < w * h; ++i) pixels[i] = (unsigned short)key;
+    if (shadow != ENG_TEXT_NO_SHADOW) eng_text_render(pixels, w, text, scale, scale, scale, s565);
+    eng_text_render(pixels, w, text, scale, 0, 0, c565);
+    if (e->image != PF_NO_IMAGE && e->generation == tcGeneration) {
+        if (!eng_texture_update(e->image, pixels, w, h)) return -1;
+    } else {
+        e->image = eng_texture_create(pixels, w, h);
+        e->generation = tcGeneration;
+        if (e->image == PF_NO_IMAGE) return -1;
+    }
+    e->live = 1;
+    e->hash = hash;
+    e->scale = scale;
+    e->rgb = rgb;
+    e->shadow = shadow;
+    e->width = w;
+    e->height = h;
+    e->key = key;
+    e->offset = at;
+    e->texels = w * h;
+    e->last_frame = tcFrame;
+    for (int j = 0; j <= length; ++j) e->text[j] = text[j];
+    ++engTextMade;
+    return slot;
+#else
+    return -1;
+#endif
+}
+
+// The x after the last character of the last line of text drawn at x.
+int eng_text_end_x(int x, const char *text, int scale) {
+    int left = x;
+    for (const char *p = text; *p; ++p) {
+        if (*p == 10) x = left;
+        else x += ENG_TEXT_ADVANCE * scale;
+    }
+    return x;
+}
+
+ENG_HOT int eng_draw_text_glyphs(int x, int y, const char *text, int scale, uint rgb) {
+    int left = x;
+    for (const char *p = text; *p; ++p) {
+        uint c = (uint)(unsigned char)*p;
+        if (c == 10u) { x = left; y += ENG_TEXT_LINE * scale; continue; }
+        if (c > 32u && c < 127u) pf_mask(x, y, 5, 8, &engFont5x7[(c - 32u) * 2u], scale, rgb);
+        x += ENG_TEXT_ADVANCE * scale;
+    }
+    return x;
+}
+
+// Text, and its shadow one cell down and right (or ENG_TEXT_NO_SHADOW): one
+// sprite when the string has an image, else glyph by glyph.
+ENG_HOT int eng_draw_text_ex(int x, int y, const char *text, int scale, uint rgb, uint shadow) {
+    if (scale < 1) scale = 1;
+    if (shadow != ENG_TEXT_NO_SHADOW) shadow &= 0xffffffu;
+    int slot = eng_text_image(text, scale, rgb & 0xffffffu, shadow);
+    if (slot >= 0) {
+        struct EngTextImage *e = &engText[slot];
+        if (x >= PF_WIDTH || y >= PF_HEIGHT || x + e->width <= 0 || y + e->height <= 0)
+            return eng_text_end_x(x, text, scale);
+        if (tc_use(e->image) && pf_sprite(e->image, 0, 0, e->width, e->height, x, y, e->key))
+            return eng_text_end_x(x, text, scale);
+    }
+    if (shadow != ENG_TEXT_NO_SHADOW) eng_draw_text_glyphs(x + scale, y + scale, text, scale, shadow);
+    return eng_draw_text_glyphs(x, y, text, scale, rgb);
+}
+
+// Draws text with its top-left at (x, y), each font cell `scale` pixels.
+// Returns the x after the last character of the last line.
+ENG_HOT int eng_draw_text(int x, int y, const char *text, int scale, uint rgb) {
+    return eng_draw_text_ex(x, y, text, scale, rgb, ENG_TEXT_NO_SHADOW);
+}
+
+// Text with a drop shadow one cell down and right, for text over a scene.
+void eng_draw_text_shadow(int x, int y, const char *text, int scale, uint rgb, uint shadow_rgb) {
+    eng_draw_text_ex(x, y, text, scale, rgb, shadow_rgb);
+}
+
+// The width of the longest line, in pixels (no trailing space).
+int eng_text_width(const char *text, int scale) {
+    int longest = 0, chars = 0;
+    for (const char *p = text;; ++p) {
+        if (*p == 0 || *p == 10) {
+            if (chars > longest) longest = chars;
+            chars = 0;
+            if (*p == 0) break;
+        } else {
+            ++chars;
+        }
+    }
+    return longest ? (longest * ENG_TEXT_ADVANCE - 1) * scale : 0;
+}
+
+// The height of the text's lines, in pixels.
+int eng_text_height(const char *text, int scale) {
+    int lines = 1;
+    for (const char *p = text; *p; ++p) if (*p == 10) ++lines;
+    return ((lines - 1) * ENG_TEXT_LINE + 8) * scale;
+}
+
+// Text centered on x (each line on its own), top at y.
+void eng_draw_text_centered(int x, int y, const char *text, int scale, uint rgb) {
+    // One line at a time: copy up to the newline into a small buffer.
+    char line[96];
+    const char *p = text;
+    while (1) {
+        int n = 0;
+        while (p[n] && p[n] != 10 && n < 95) { line[n] = p[n]; ++n; }
+        line[n] = 0;
+        eng_draw_text(x - eng_text_width(line, scale) / 2, y, line, scale, rgb);
+        while (*p && *p != 10) ++p;
+        if (!*p) break;
+        ++p;
+        y += ENG_TEXT_LINE * (scale < 1 ? 1 : scale);
+    }
+}
+
+// Building strings without a C library. Each writes at `at`, ends the string
+// there and returns the new end, so calls chain:
+//   char line[32]; char *p = eng_text_put(line, "Score "); eng_text_int(p, score);
+char *eng_text_put(char *at, const char *s) {
+    while (*s) *at++ = *s++;
+    *at = 0;
+    return at;
+}
+
+char *eng_text_int(char *at, int value) {
+    char digits[12];
+    int n = 0;
+    unsigned v = value < 0 ? (unsigned)(-value) : (unsigned)value;
+    if (value < 0) *at++ = '-';
+    do { digits[n++] = (char)('0' + (int)(v % 10u)); v /= 10u; } while (v);
+    while (n) *at++ = digits[--n];
+    *at = 0;
+    return at;
+}
+
+// A float with `decimals` digits after the point (0..6), rounded.
+char *eng_text_float(char *at, float value, int decimals) {
+    if (decimals < 0) decimals = 0;
+    if (decimals > 6) decimals = 6;
+    if (value < 0.0f) { *at++ = '-'; value = -value; }
+    unsigned scale = 1u;
+    for (int i = 0; i < decimals; ++i) scale *= 10u;
+    unsigned whole = (unsigned)(value * (float)scale + 0.5f);
+    at = eng_text_int(at, (int)(whole / scale));
+    if (decimals) {
+        *at++ = '.';
+        unsigned frac = whole % scale;
+        for (unsigned d = scale / 10u; d; d /= 10u) { *at++ = (char)('0' + (int)(frac / d % 10u)); }
+        *at = 0;
+    }
+    return at;
+}
+
+// ---- Built-in shapes --------------------------------------------------------
+
+// Faces of a unit cube: outward normal n and tangents u, v; the corners
+// n-u+v, n+u+v, n+u-v, n-u-v are clockwise seen from outside.
+float engCubeFaces[54] = {
+     0.0f,  0.0f, -1.0f,   1.0f, 0.0f,  0.0f,   0.0f, 1.0f,  0.0f,
+     0.0f,  0.0f,  1.0f,  -1.0f, 0.0f,  0.0f,   0.0f, 1.0f,  0.0f,
+     1.0f,  0.0f,  0.0f,   0.0f, 0.0f,  1.0f,   0.0f, 1.0f,  0.0f,
+    -1.0f,  0.0f,  0.0f,   0.0f, 0.0f, -1.0f,   0.0f, 1.0f,  0.0f,
+     0.0f,  1.0f,  0.0f,   1.0f, 0.0f,  0.0f,   0.0f, 0.0f,  1.0f,
+     0.0f, -1.0f,  0.0f,   1.0f, 0.0f,  0.0f,   0.0f, 0.0f, -1.0f
+};
+float engCornerU[4] = { -1.0f, 1.0f, 1.0f, -1.0f };
+float engCornerV[4] = { 1.0f, 1.0f, -1.0f, -1.0f };
+
+// A cube of half-size 1 centered on the origin: 24 vertices, 12 triangles.
+// Each face maps the texture 0..texels.
+void eng_build_cube(float *positions, float *uvs, unsigned short *indices, float texels) {
+    for (int f = 0; f < 6; ++f) {
+        const float *F = &engCubeFaces[f * 9];
+        for (int c = 0; c < 4; ++c) {
+            int i = f * 4 + c;
+            positions[i * 3] = F[0] + F[3] * engCornerU[c] + F[6] * engCornerV[c];
+            positions[i * 3 + 1] = F[1] + F[4] * engCornerU[c] + F[7] * engCornerV[c];
+            positions[i * 3 + 2] = F[2] + F[5] * engCornerU[c] + F[8] * engCornerV[c];
+            uvs[i * 2] = (c == 1 || c == 2) ? texels : 0.0f;
+            uvs[i * 2 + 1] = c >= 2 ? texels : 0.0f;
+        }
+        indices[f * 6] = (unsigned short)(f * 4);
+        indices[f * 6 + 1] = (unsigned short)(f * 4 + 1);
+        indices[f * 6 + 2] = (unsigned short)(f * 4 + 2);
+        indices[f * 6 + 3] = (unsigned short)(f * 4);
+        indices[f * 6 + 4] = (unsigned short)(f * 4 + 2);
+        indices[f * 6 + 5] = (unsigned short)(f * 4 + 3);
+    }
+}
+
+// A flat grid in the y = 0 plane facing up: cells x cells squares of `size`
+// units centered on the origin, `texels` texture units per square.
+// Needs (cells+1)^2 vertices and cells^2 * 2 triangles.
+void eng_build_grid(float *positions, float *uvs, unsigned short *indices, int cells, float size,
+                    float texels) {
+    int n = cells + 1;
+    float origin = -0.5f * size * (float)cells;
+    for (int j = 0; j < n; ++j) {
+        for (int i = 0; i < n; ++i) {
+            int k = j * n + i;
+            positions[k * 3] = origin + size * (float)i;
+            positions[k * 3 + 1] = 0.0f;
+            positions[k * 3 + 2] = origin + size * (float)j;
+            uvs[k * 2] = texels * (float)i;
+            uvs[k * 2 + 1] = texels * (float)(cells - j);
+        }
+    }
+    int t = 0;
+    for (int j = 0; j < cells; ++j) {
+        for (int i = 0; i < cells; ++i) {
+            // Seen from above with +z away from the viewer: far-left,
+            // far-right, near-right, near-left.
+            unsigned short fl = (unsigned short)((j + 1) * n + i), fr = (unsigned short)((j + 1) * n + i + 1);
+            unsigned short nr = (unsigned short)(j * n + i + 1), nl = (unsigned short)(j * n + i);
+            indices[t++] = fl; indices[t++] = fr; indices[t++] = nr;
+            indices[t++] = fl; indices[t++] = nr; indices[t++] = nl;
+        }
+    }
+}
+
+#endif

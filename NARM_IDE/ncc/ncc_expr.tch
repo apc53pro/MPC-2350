@@ -1,0 +1,2629 @@
+/* ncc_expr.tch: value descriptors, conversions, expressions and built-ins.
+ *
+ * Parsing an expression leaves a descriptor (vk, vty, ...) instead of always
+ * emitting code. Constants, addresses of globals and local/global lvalues
+ * stay "pending" until a consumer needs the value in r0 (rval). This folds
+ * constant expressions and gives simple direct loads and stores.
+ */
+
+#define VK_R0 1       /* value in r0 (records: address in r0) */
+#define VK_CONST 2    /* vval: integer or float bits */
+#define VK_COND 3     /* flags hold the result; true when vcc */
+#define VK_LADDR 4    /* lvalue whose address is in r0 */
+#define VK_LLOCAL 5   /* lvalue at [r7 + vval] */
+#define VK_LGLOBAL 6  /* lvalue in a global: vsect/vsym + vval */
+#define VK_ADDRC 7    /* constant address (vsect/vsym + vval) */
+#define VK_VOID 8
+#define VK_BUILTIN 9  /* vval: builtin index */
+#define VK_LREG 10    /* lvalue: a local kept in register vval (r4-r6, r11) */
+#define VK_RREG 11    /* value in register vval (a register local's value) */
+
+#define SEC_GSYM 4    /* global variable symbol */
+
+int vk;
+int vty;
+int vval;
+int vsect;
+int vsym;
+int vcc;
+
+int sdepth;           /* bytes pushed on top of the frame */
+
+int helperMemcpy;
+int helperMemset;
+int helperMemmove;
+int symMemcpy;
+int symMemset;
+int symMemmove;
+int helperNum;
+int symNum;
+int vhi;              /* high word of a 64-bit constant (VK_CONST) */
+int curFunc;          /* symbol of the function being compiled, or -1 */
+int parse_const_int();
+void compound_literal(int t);
+int alloc_local(int size, int align);
+void parse_postfix_ops();
+int argWords;         /* words pushed by the last push_args */
+
+/* the register of a register-held value, or -1 */
+int v_reg()
+{
+    if (vk == VK_LREG || vk == VK_RREG) return vval;
+    return -1;
+}
+
+/* Brings register r (holding a value of type t) back into t's range after
+ * arithmetic: narrow integers are kept sign/zero extended, bool 0 or 1. */
+void reg_norm(int r, int t)
+{
+    int k = TYKIND(t);
+    if (k == TY_CHAR) a_ext(2, r, r);
+    else if (k == TY_UCHAR) a_ext(1, r, r);
+    else if (k == TY_SHORT) a_ext(4, r, r);
+    else if (k == TY_USHORT) a_ext(3, r, r);
+    else if (k == TY_BOOL) {
+        a_cmp_imm(r, 0);
+        emit16(0xBF18u);              /* it ne */
+        a_movw(r, 1);
+    }
+}
+
+/* A post-increment whose old value may go unused: [mov r0, rN] then the
+ * update. drop_unused_value removes the mov when nothing came after. */
+int incMovPos = -1;
+int incEnd;
+int incLabs;
+int incFx;
+unsigned incMovHw;
+
+
+/* prototypes */
+void parse_expr();
+void parse_assign();
+void parse_cond();
+void parse_binary(int minPrec);
+void parse_unary();
+void parse_postfix();
+int parse_typename();
+int parse_declspec();
+int parse_declarator(int base, int *nameOut, int record);
+void gen_call();
+void gen_builtin(int b);
+int is_type_start(int t, int id);
+void expect(int t);
+
+/* Is the token after the current one the start of a type name? */
+int peek_is_type()
+{
+    int p = peek_tok();
+    return is_type_start(p, laId);
+}
+
+unsigned ncc_float_bits(float f)
+{
+    float t = f;
+    unsigned *p = (unsigned *)&t;
+    return *p;
+}
+
+float ncc_bits_float(unsigned u)
+{
+    unsigned t = u;
+    float *p = (float *)&t;
+    return *p;
+}
+
+/* ---- 64-bit constants (long long, double): results in fcLo/fcHi ---- */
+unsigned fcLo;
+unsigned fcHi;
+
+double ncc_bits_double(unsigned lo, unsigned hi)
+{
+    unsigned t[2];
+    t[0] = lo;
+    t[1] = hi;
+    double *p = (double *)t;
+    return *p;
+}
+
+void ncc_set_double(double d)
+{
+    double t = d;
+    unsigned *p = (unsigned *)&t;
+    fcLo = p[0];
+    fcHi = p[1];
+}
+
+unsigned long long ncc_u64(unsigned lo, unsigned hi)
+{
+    return ((unsigned long long)hi << 32) | lo;
+}
+
+void ncc_set_u64(unsigned long long v)
+{
+    fcLo = (unsigned)v;
+    fcHi = (unsigned)(v >> 32);
+}
+
+/* double -> integer as the firmware converts: truncates toward zero,
+ * saturates, and NaN gives 0 */
+void ncc_f64_to_int(double d, int width, int uns)
+{
+    double lim = 4294967296.0;
+    unsigned long long r = 0;
+    if (width == 64) lim = lim * lim;
+    if (d != d) r = 0;
+    else if (uns) {
+        if (d < 1.0) r = 0;
+        else if (d >= lim) r = width == 64 ? ~0ull : 0xffffffffull;
+        else r = (unsigned long long)d;
+    } else {
+        double h = lim / 2.0;
+        if (d >= h) r = width == 64 ? 0x7fffffffffffffffull : 0x7fffffffull;
+        else if (d <= -h) r = width == 64 ? 0x8000000000000000ull : 0xffffffff80000000ull;
+        else r = (unsigned long long)(long long)d;
+    }
+    ncc_set_u64(r);
+}
+
+void save_v(int *b)
+{
+    b[0] = vk; b[1] = vty; b[2] = vval; b[3] = vsect; b[4] = vsym; b[5] = vcc; b[6] = vhi;
+}
+
+void load_v(int *b)
+{
+    vk = b[0]; vty = b[1]; vval = b[2]; vsect = b[3]; vsym = b[4]; vcc = b[5]; vhi = b[6];
+}
+
+void set_const(int t, int v)
+{
+    vk = VK_CONST;
+    vty = t;
+    vval = v;
+    vhi = 0;
+}
+
+void set_r0(int t)
+{
+    vk = VK_R0;
+    vty = t;
+}
+
+void push_r0()
+{
+    a_push(0);
+    sdepth += 4;
+}
+
+void pop_reg(int r)
+{
+    a_pop(r);
+    sdepth -= 4;
+}
+
+/* push {r0, r1}: a 64-bit value, low word at the lower address */
+void push_wide()
+{
+    emit16(0xB403u);
+    sdepth += 8;
+}
+
+void add_import(int id, int ver);
+
+/* r0:r1 = numeric service op on a = r0:r1, b = r2:r3 (API 1.17) */
+void gen_num(int op)
+{
+    a_mov_imm(12, (unsigned)op);
+    helperNum = 1;
+    a_bl_sym(symNum);
+    add_import(0x12, 1);
+}
+
+/* Truth of the current constant. */
+int const_truth()
+{
+    if (is_float(vty)) return (vval & 0x7fffffff) != 0;
+    if (is_double(vty)) return ((vhi & 0x7fffffff) | vval) != 0;
+    if (is_llong(vty)) return (vval | vhi) != 0;
+    return vval != 0;
+}
+
+/* Sets Z when the 64-bit value of type vty in r0:r1 is zero. */
+void gen_wide_zero_test()
+{
+    if (is_double(vty)) a_shift_imm(0, 1, 1, 1);   /* drop the sign: -0.0 is false */
+    a_orr(0, 0, 1);
+    a_cmp_imm(0, 0);
+}
+
+/* Removes a push that is the last instruction, or pops into r0. */
+void undo_or_pop(int pushPos)
+{
+    if (pushPos >= 0 && nccTextLen == pushPos + 2) {
+        nccTextLen = pushPos;
+        sdepth -= 4;
+        return;
+    }
+    pop_reg(0);
+}
+
+int mem_kind(int t)
+{
+    int k = TYKIND(t);
+    if (k == TY_CHAR) return MEM_SB;
+    if (k == TY_UCHAR || k == TY_BOOL) return MEM_B;
+    if (k == TY_SHORT) return MEM_SH;
+    if (k == TY_USHORT) return MEM_H;
+    return MEM_W;
+}
+
+/* ---- bit-fields ---- */
+int bf_unit_kind(int t) { return TYSIZE(t) == 1 ? MEM_B : TYSIZE(t) == 2 ? MEM_H : MEM_W; }
+int bf_signed(int t) { int k = TYKIND(t); return k == TY_CHAR || k == TY_SHORT || k == TY_INT; }
+
+/* rd = the bit-field t taken from the value in rn (bits from lsb) */
+void bf_extract(int rd, int rn, int t, int lsb)
+{
+    if (bf_signed(t)) a_sbfx(rd, rn, lsb, TYLEN(t));
+    else a_ubfx(rd, rn, lsb, TYLEN(t));
+}
+
+/* r0 = the bit-field t at the address in r0 */
+void bf_load(int t)
+{
+    a_mem(0, bf_unit_kind(t), 0, 0, 0);
+    bf_extract(0, 0, t, TYTAG(t));
+}
+
+/* Stores r0 into the bit-field t at the address in r1 (r2 scratch); r0
+ * becomes the value as stored, read back as the bit-field gives it. */
+void bf_store(int t)
+{
+    int ck = bf_unit_kind(t);
+    a_mem(0, ck, 2, 1, 0);
+    a_bfi(2, 0, TYTAG(t), TYLEN(t));
+    a_mem(1, ck, 2, 1, 0);
+    bf_extract(0, 0, t, 0);
+}
+
+int is_lvalue()
+{
+    return vk == VK_LADDR || vk == VK_LLOCAL || vk == VK_LGLOBAL || vk == VK_LREG;
+}
+
+/* rd = address held by an ADDRC or global lvalue descriptor */
+void gen_global_addr(int rd)
+{
+    if (vsect == SEC_DATA) { a_addr(rd, SEC_DATA, vval); return; }
+    if (vsect == SEC_FUNC) { a_addr(rd, SEC_FUNC, vsym); return; }
+    a_addr(rd, SEC_GSYM, vsym);
+    if (vval) a_add_imm(rd, rd, vval);
+}
+
+/* rd = address of the current lvalue */
+void gen_lvalue_addr(int rd)
+{
+    if (vk == VK_LLOCAL) a_add_imm(rd, 7, vval);
+    else if (vk == VK_LGLOBAL) gen_global_addr(rd);
+    else if (vk == VK_LADDR) a_mov(rd, 0);
+    else if (vk == VK_LREG) ncc_error("internal error: address of a register local");
+}
+
+/* Arrays of globals become constant addresses without code. */
+void decay_const()
+{
+    if (vk == VK_LGLOBAL && TYKIND(vty) == TY_ARRAY) {
+        vk = VK_ADDRC;
+        vty = t_ptr(TYBASE(vty));
+    }
+}
+
+/* Makes the current value available in r0. */
+void rval()
+{
+    if (vk == VK_R0 || vk == VK_VOID) return;
+    if (vk == VK_BUILTIN) { ncc_error("built-in function used as a value"); return; }
+    if (vk == VK_CONST) {
+        a_mov_imm(0, (unsigned)vval);
+        if (is_wide(vty)) a_mov_imm(1, (unsigned)vhi);
+        vk = VK_R0;
+        return;
+    }
+    if (vk == VK_COND) {
+        a_ite(vcc);
+        emit16(0x2001u);
+        emit16(0x2000u);
+        vk = VK_R0;
+        vty = TY_INT;
+        return;
+    }
+    if (vk == VK_ADDRC) { gen_global_addr(0); vk = VK_R0; return; }
+    if (vk == VK_LREG || vk == VK_RREG) { a_mov(0, vval); vk = VK_R0; return; }
+    /* lvalues */
+    int k = TYKIND(vty);
+    if (is_bitfield(vty)) {
+        /* always an address (gen_member) */
+        bf_load(vty);
+        vk = VK_R0;
+        vty = t_promote(vty);
+        return;
+    }
+    if (k == TY_ARRAY) {
+        gen_lvalue_addr(0);
+        vk = VK_R0;
+        vty = t_ptr(TYBASE(vty));
+        return;
+    }
+    if (k == TY_FUNC || k == TY_STRUCT || k == TY_UNION) {
+        gen_lvalue_addr(0);
+        vk = VK_R0;
+        return;
+    }
+    if (is_wide(vty)) {
+        /* 64-bit values live in r0 (low) and r1 (high) */
+        if (vk == VK_LLOCAL) { a_ldr(0, 7, vval); a_ldr(1, 7, vval + 4); }
+        else if (vk == VK_LGLOBAL) {
+            int wadd = vval;
+            if (vsect == SEC_DATA) { a_addr(1, SEC_DATA, vval); wadd = 0; }
+            else a_addr(1, SEC_GSYM, vsym);
+            a_ldr(0, 1, wadd);
+            a_ldr(1, 1, wadd + 4);
+        } else { a_ldr(1, 0, 4); a_ldr(0, 0, 0); }
+        vk = VK_R0;
+        return;
+    }
+    int mk = mem_kind(vty);
+    if (vk == VK_LLOCAL) a_mem(0, mk, 0, 7, vval);
+    else if (vk == VK_LGLOBAL) {
+        int addend = vval;
+        if (vsect == SEC_DATA) { a_addr(0, SEC_DATA, vval); addend = 0; }
+        else a_addr(0, SEC_GSYM, vsym);
+        a_mem(0, mk, 0, 0, addend);
+    }
+    else a_mem(0, mk, 0, 0, 0);
+    r0_def(1);
+    vk = VK_R0;
+}
+
+/* r = r0, by making the instruction that computed r0 write r instead when
+ * it can */
+void move_r0_to(int r)
+{
+    if (!retarget_r0(r)) a_mov(r, 0);
+}
+
+/* Stores register `reg` (64-bit: reg and reg+1) into the lvalue saved in L.
+ * Uses r2 or r3 (64-bit: r2 or r0) as scratch. */
+void store_to(int *L, int reg)
+{
+    int mk = mem_kind(L[1]);
+    int wide = is_wide(L[1]);
+    if (L[0] == VK_LREG) { a_mov(L[2], reg); return; }
+    if (L[0] == VK_LLOCAL) {
+        a_mem(1, mk, reg, 7, L[2]);
+        if (wide) a_str(reg + 1, 7, L[2] + 4);
+        return;
+    }
+    if (L[0] == VK_LGLOBAL) {
+        int scratch = reg == 2 ? 3 : 2;
+        if (wide) scratch = reg == 0 ? 2 : 0;
+        int save[7];
+        save_v(save);
+        load_v(L);
+        int addend = vval;
+        if (vsect == SEC_DATA) { a_addr(scratch, SEC_DATA, vval); addend = 0; }
+        else a_addr(scratch, SEC_GSYM, vsym);
+        load_v(save);
+        a_mem(1, mk, reg, scratch, addend);
+        if (wide) a_str(reg + 1, scratch, addend + 4);
+        return;
+    }
+    ncc_error("internal error: store_to");
+}
+
+/* ---- conversions ---- */
+void gen_float_from_int(int isUns)
+{
+    v_to_s(0, 0);
+    v_cvt_from_int(isUns);
+    v_from_s(0, 0);
+}
+
+void gen_int_from_float(int isUns)
+{
+    v_to_s(0, 0);
+    v_cvt_to_int(isUns);
+    v_from_s(0, 0);
+}
+
+int fold_convert(int from, int to, int v)
+{
+    if (is_float(to)) {
+        if (is_float(from)) return v;
+        if (is_unsigned(from)) return (int)ncc_float_bits((float)(unsigned)v);
+        return (int)ncc_float_bits((float)v);
+    }
+    if (is_float(from)) {
+        float f = ncc_bits_float((unsigned)v);
+        if (is_unsigned(to)) v = (int)(unsigned)f;
+        else v = (int)f;
+        from = TY_INT;
+    }
+    int k = TYKIND(to);
+    if (k == TY_CHAR) return (int)(char)v;
+    if (k == TY_UCHAR) return v & 255;
+    if (k == TY_SHORT) return (int)(short)v;
+    if (k == TY_USHORT) return v & 65535;
+    if (k == TY_BOOL) return v != 0;
+    return v;
+}
+
+/* Converts constant lo:hi from type `from` to `to` (arithmetic or pointer
+ * types, any widths); the result is in fcLo/fcHi. */
+void fold_convert64(int from, int to, unsigned lo, unsigned hi)
+{
+    if (!is_wide(from) && !is_wide(to)) { fcLo = (unsigned)fold_convert(from, to, (int)lo); fcHi = 0; return; }
+    int fk = TYKIND(from);
+    int tk = TYKIND(to);
+    if (tk == TY_DOUBLE) {
+        double d;
+        if (fk == TY_DOUBLE) { fcLo = lo; fcHi = hi; return; }
+        if (fk == TY_FLOAT) d = (double)ncc_bits_float(lo);
+        else if (fk == TY_LLONG) d = (double)(long long)ncc_u64(lo, hi);
+        else if (fk == TY_ULLONG) d = (double)ncc_u64(lo, hi);
+        else if (is_unsigned(from)) d = (double)lo;
+        else d = (double)(int)lo;
+        ncc_set_double(d);
+        return;
+    }
+    if (tk == TY_LLONG || tk == TY_ULLONG) {
+        if (fk == TY_DOUBLE) { ncc_f64_to_int(ncc_bits_double(lo, hi), 64, tk == TY_ULLONG); return; }
+        if (fk == TY_FLOAT) { ncc_f64_to_int((double)ncc_bits_float(lo), 64, tk == TY_ULLONG); return; }
+        fcLo = lo;
+        if (fk == TY_LLONG || fk == TY_ULLONG) fcHi = hi;
+        else fcHi = is_unsigned(from) ? 0u : (unsigned)((int)lo >> 31);
+        return;
+    }
+    /* to a 32-bit type */
+    if (fk == TY_DOUBLE) {
+        double d = ncc_bits_double(lo, hi);
+        if (tk == TY_FLOAT) fcLo = ncc_float_bits((float)d);
+        else if (tk == TY_BOOL) fcLo = d != 0.0;
+        else {
+            ncc_f64_to_int(d, 32, is_unsigned(to));
+            fcLo = (unsigned)fold_convert(is_unsigned(to) ? TY_UINT : TY_INT, to, (int)fcLo);
+        }
+        fcHi = 0;
+        return;
+    }
+    /* from long long */
+    if (tk == TY_FLOAT) {
+        float f;
+        if (fk == TY_LLONG) f = (float)(long long)ncc_u64(lo, hi);
+        else f = (float)ncc_u64(lo, hi);
+        fcLo = ncc_float_bits(f);
+    } else if (tk == TY_BOOL) fcLo = (lo | hi) != 0;
+    else fcLo = (unsigned)fold_convert(TY_UINT, to, (int)lo);
+    fcHi = 0;
+}
+
+/* Narrows the 32-bit integer in r0 from type `from` to `to`. */
+void gen_int_narrow(int from, int to)
+{
+    int k = TYKIND(to);
+    int fk = TYKIND(from);
+    if (k == TY_CHAR && fk != TY_CHAR) a_sxtb(0, 0);
+    else if (k == TY_UCHAR && fk != TY_UCHAR && fk != TY_BOOL) a_uxtb(0, 0);
+    else if (k == TY_SHORT && fk != TY_SHORT && fk != TY_CHAR && fk != TY_UCHAR && fk != TY_BOOL) a_sxth(0, 0);
+    else if (k == TY_USHORT && fk != TY_USHORT && fk != TY_UCHAR && fk != TY_BOOL) a_uxth(0, 0);
+    else if (k == TY_BOOL && fk != TY_BOOL) {
+        a_cmp_imm(0, 0);
+        a_ite(CC_NE);
+        emit16(0x2001u);
+        emit16(0x2000u);
+    }
+}
+
+/* Converts r0 (or r0:r1) when either type is 64 bits wide. */
+void gen_convert_wide(int from, int to)
+{
+    int fk = TYKIND(from);
+    int tk = TYKIND(to);
+    if (tk == TY_DOUBLE) {
+        if (fk == TY_DOUBLE) return;
+        if (fk == TY_FLOAT) gen_num(11);
+        else if (fk == TY_LLONG) gen_num(14);
+        else if (fk == TY_ULLONG) gen_num(15);
+        else gen_num(is_unsigned(from) ? 13 : 12);
+        return;
+    }
+    if (tk == TY_LLONG || tk == TY_ULLONG) {
+        if (fk == TY_DOUBLE) gen_num(tk == TY_ULLONG ? 20 : 19);
+        else if (fk == TY_FLOAT) gen_num(tk == TY_ULLONG ? 24 : 23);
+        else if (fk == TY_LLONG || fk == TY_ULLONG) return;
+        else if (is_unsigned(from)) a_mov_imm(1, 0);
+        else a_shift_imm(2, 1, 0, 31);
+        return;
+    }
+    /* to a 32-bit type */
+    if (tk == TY_BOOL) {
+        if (fk == TY_DOUBLE) a_shift_imm(0, 1, 1, 1);
+        a_orr(0, 0, 1);
+        a_cmp_imm(0, 0);
+        a_ite(CC_NE);
+        emit16(0x2001u);
+        emit16(0x2000u);
+        return;
+    }
+    if (fk == TY_DOUBLE) {
+        if (tk == TY_FLOAT) { gen_num(16); return; }
+        gen_num(is_unsigned(to) ? 18 : 17);
+        gen_int_narrow(is_unsigned(to) ? TY_UINT : TY_INT, to);
+        return;
+    }
+    if (tk == TY_FLOAT) { gen_num(fk == TY_ULLONG ? 22 : 21); return; }
+    gen_int_narrow(TY_UINT, to);
+}
+
+/* Converts the current value to type `to`. */
+void gen_convert(int to)
+{
+    int from = vty;
+    if (TYKIND(to) == TY_VOID) { if (vk == VK_COND) vk = VK_VOID; vk = VK_VOID; vty = TY_VOID; return; }
+    if (is_record(to)) {
+        if (!is_record(from) || from != to) {
+            if (!(is_record(from) && TYSIZE(from) == TYSIZE(to))) ncc_error("incompatible struct types");
+        }
+        return;
+    }
+    if (TYKIND(from) == TY_ARRAY || TYKIND(from) == TY_FUNC) {
+        decay_const();
+        if (vk != VK_ADDRC) rval();
+        if (TYKIND(vty) == TY_FUNC) vty = t_ptr(vty);
+        from = vty;
+    }
+    if (is_record(from)) { ncc_error("cannot convert a struct to a scalar"); return; }
+    if (vk == VK_CONST) {
+        fold_convert64(from, to, (unsigned)vval, (unsigned)vhi);
+        vval = (int)fcLo;
+        vhi = (int)fcHi;
+        vty = to;
+        return;
+    }
+    if (vk == VK_ADDRC && (is_ptr(to) || is_integer(to)) && TYSIZE(to) == 4) { vty = to; return; }
+    /* a register value whose bits need no change stays in its register */
+    if (v_reg() >= 0 && !is_wide(to) && (from == to ||
+        (TYSIZE(to) == 4 && !is_float(to) && !is_float(from) && TYKIND(to) != TY_BOOL))) {
+        vk = VK_RREG;
+        vty = to;
+        return;
+    }
+    rval();
+    from = vty;
+    if (is_wide(from) || is_wide(to)) { gen_convert_wide(from, to); vty = to; return; }
+    if (is_float(to)) {
+        if (!is_float(from)) gen_float_from_int(is_unsigned(from));
+        vty = to;
+        return;
+    }
+    if (is_float(from)) {
+        if (TYKIND(to) == TY_BOOL) {
+            v_to_s(0, 0);
+            a_mov_imm(1, 0);
+            v_to_s(1, 1);
+            v_cmp();
+            a_ite(CC_NE);
+            emit16(0x2001u);
+            emit16(0x2000u);
+            vty = to;
+            return;
+        }
+        gen_int_from_float(is_unsigned(to));
+        from = is_unsigned(to) ? TY_UINT : TY_INT;
+    }
+    gen_int_narrow(from, to);
+    vty = to;
+}
+
+/* Converts for assignment-like contexts (checks pointer/integer mixes loosely). */
+void gen_assign_convert(int to)
+{
+    gen_convert(to);
+}
+
+int arith_type(int a, int b)
+{
+    if (is_double(a) || is_double(b)) return TY_DOUBLE;
+    if (is_float(a) || is_float(b)) return TY_FLOAT;
+    if (TYKIND(a) == TY_ULLONG || TYKIND(b) == TY_ULLONG) return TY_ULLONG;
+    if (TYKIND(a) == TY_LLONG || TYKIND(b) == TY_LLONG) return TY_LLONG;
+    a = t_promote(a);
+    b = t_promote(b);
+    if (TYKIND(a) == TY_UINT || TYKIND(b) == TY_UINT) return TY_UINT;
+    return TY_INT;
+}
+
+/* Branches to label when the value is true (onTrue) or false. */
+void gen_branch(int onTrue, int label)
+{
+    decay_const();
+    if (vk == VK_CONST) {
+        int truth = const_truth();
+        if (truth == onTrue) a_b(label);
+        vk = VK_VOID;
+        return;
+    }
+    if (vk == VK_ADDRC) { if (onTrue) a_b(label); vk = VK_VOID; return; }
+    if (vk == VK_COND) { a_bcc(onTrue ? vcc : (vcc ^ 1), label); vk = VK_VOID; return; }
+    if (v_reg() >= 0 && !is_float(vty)) {
+        a_cmp_imm(vval, 0);
+        a_bcc(onTrue ? CC_NE : CC_EQ, label);
+        vk = VK_VOID;
+        return;
+    }
+    rval();
+    if (is_record(vty)) { ncc_error("struct used as a condition"); return; }
+    if (is_wide(vty)) gen_wide_zero_test();
+    else if (is_float(vty)) {
+        v_to_s(0, 0);
+        a_mov_imm(1, 0);
+        v_to_s(1, 1);
+        v_cmp();
+    } else {
+        a_cmp_imm(0, 0);
+    }
+    a_bcc(onTrue ? CC_NE : CC_EQ, label);
+    vk = VK_VOID;
+}
+
+/* Multiplies register r by a constant element size. */
+void gen_scale(int r, int size)
+{
+    if (size == 1) return;
+    int sh = 0;
+    while ((1 << sh) < size) sh++;
+    if ((1 << sh) == size) { a_shift_imm(0, r, r, sh); return; }
+    a_mov_imm(12, (unsigned)size);
+    a_mul(r, r, 12);
+}
+
+/* ---- primary expressions ---- */
+int funcNameOff;      /* __func__ of the current function in the data, or -1 */
+
+/* Concatenates adjacent literals into the data section; returns the element
+ * count with the terminator. A wide literal (L"...") is an array of wchar_t
+ * (unsigned int); narrow pieces next to a wide one are widened. */
+int string_literal()
+{
+    int off = nccDataLen;
+    int len = 0;
+    int wide = 0;
+    while (tok == T_STR) {
+        int i;
+        if (tokWide && !wide && len > 0) {
+            /* widen what came before, from the end */
+            for (i = len - 1; i >= 0; i--) vm_w32(SEG_DATA, off + 4 * i, vm_r8(SEG_DATA, off + i));
+            nccDataLen = off + 4 * len;
+        }
+        if (tokWide) wide = 1;
+        if (wide && !tokWide) {
+            for (i = 0; i < tokStrLen; i++) { vm_w32(SEG_DATA, nccDataLen, (unsigned char)tokStr[i]); nccDataLen += 4; }
+            len += tokStrLen;
+        } else {
+            vm_write(SEG_DATA, nccDataLen, (unsigned char *)tokStr, tokStrLen);
+            nccDataLen += tokStrLen;
+            len += wide ? tokStrLen / 4 : tokStrLen;
+        }
+        next();
+    }
+    if (wide) { vm_w32(SEG_DATA, nccDataLen, 0u); nccDataLen += 4; }
+    else vm_w8(SEG_DATA, nccDataLen++, 0u);
+    vk = VK_LGLOBAL;
+    vty = t_array(wide ? TY_UINT : TY_CHAR, len + 1);
+    vsect = SEC_DATA;
+    vval = off;
+    vsym = 0;
+    return len + 1;
+}
+
+/* __builtin_offsetof(type, member.member[index]...), after the name */
+void parse_offsetof()
+{
+    expect('(');
+    int t = parse_typename();
+    expect(',');
+    int off = 0;
+    int first = 1;
+    for (;;) {
+        if (first || tok == '.') {
+            if (!first) next();
+            if (!is_record(t)) { ncc_error("offsetof needs a struct"); return; }
+            if (tok != T_IDENT) { ncc_error("member name expected"); return; }
+            int m = find_member(t, tokId);
+            if (m < 0) { ncc_error_name("no member named", tokId); return; }
+            if (is_bitfield(MEMTYPE(m))) { ncc_error("offsetof of a bit-field"); return; }
+            off += MEMOFF(m);
+            t = MEMTYPE(m);
+            next();
+            first = 0;
+        } else if (tok == '[') {
+            if (TYKIND(t) != TY_ARRAY) { ncc_error("subscript of a non-array"); return; }
+            next();
+            int ix = parse_const_int();
+            expect(']');
+            t = TYBASE(t);
+            off += ix * TYSIZE(t);
+        } else break;
+    }
+    expect(')');
+    set_const(TY_UINT, off);
+}
+
+int implicit_function(int name);
+
+void parse_primary()
+{
+    if (tok == T_NUM) {
+        if (tokLong) { set_const(tokUnsigned ? TY_ULLONG : TY_LLONG, (int)tokVal); vhi = (int)tokValHi; }
+        else set_const(tokUnsigned ? TY_UINT : TY_INT, (int)tokVal);
+        next();
+        return;
+    }
+    if (tok == T_FNUM) {
+        if (tokF32) set_const(TY_FLOAT, (int)tokVal);
+        else { set_const(TY_DOUBLE, (int)tokVal); vhi = (int)tokValHi; }
+        next();
+        return;
+    }
+    if (tok == T_STR) { string_literal(); return; }
+    if (tok == '(') {
+        next();
+        parse_expr();
+        expect(')');
+        return;
+    }
+    if (tok == T_IDENT && tokId >= KW_COUNT) {
+        int id = tokId;
+        int s = IDSYM(id);
+        next();
+        if (s < 0) {
+            if (tok == '(' && id_is(id, "__builtin_offsetof")) { parse_offsetof(); return; }
+            if (tok == '(') { s = implicit_function(id); }
+            else if (curFunc >= 0 && id_is(id, "__func__")) {
+                /* static const char __func__[] = "name"; */
+                char *fname = id_str(SYMNAME(curFunc));
+                int fl = ncc_strlen(fname);
+                if (funcNameOff < 0) {
+                    funcNameOff = nccDataLen;
+                    vm_write(SEG_DATA, nccDataLen, (unsigned char *)fname, fl);
+                    nccDataLen += fl;
+                    vm_w8(SEG_DATA, nccDataLen++, 0u);
+                }
+                vk = VK_LGLOBAL;
+                vty = t_array(TY_CHAR, fl + 1);
+                vsect = SEC_DATA;
+                vval = funcNameOff;
+                vsym = 0;
+                return;
+            }
+            else { ncc_error_name("undeclared identifier", id); set_const(TY_INT, 0); return; }
+        }
+        int k = SYMKIND(s);
+        if (!SYMUSED(s)) { SET_SYMLINE(s, tokLine); SET_SYMFILE(s, tokFile); }
+        SET_SYMUSED(s, 1);
+        if (k == SK_LOCAL && is_vla(SYMTYPE(s))) {
+            /* the frame slot holds its address */
+            a_ldr(0, 7, SYMOFF(s));
+            vk = VK_LADDR;
+            vty = SYMTYPE(s);
+            return;
+        }
+        if (k == SK_LOCAL) {
+            vty = SYMTYPE(s);
+            vval = SYMOFF(s);
+            vk = VK_LLOCAL;
+            if (vval >= SYM_REG) { vk = VK_LREG; vval -= SYM_REG; }
+            return;
+        }
+        if (k == SK_GLOBAL) { vk = VK_LGLOBAL; vty = SYMTYPE(s); vsect = SEC_GSYM; vsym = s; vval = 0; return; }
+        if (k == SK_FUNC) { vk = VK_ADDRC; vty = SYMTYPE(s); vsect = SEC_FUNC; vsym = s; vval = 0; return; }
+        if (k == SK_ENUMC) { set_const(TY_INT, SYMVAL(s)); return; }
+        if (k == SK_BUILTIN) { vk = VK_BUILTIN; vval = SYMVAL(s); vty = TY_INT; return; }
+        ncc_error_name("unexpected type name", id);
+        return;
+    }
+    if (tok == T_EOF) { ncc_error("unexpected end of file"); return; }
+    ncc_error("expression expected");
+    set_const(TY_INT, 0);
+}
+
+/* ---- postfix ---- */
+void gen_member(int arrow)
+{
+    next();
+    if (tok != T_IDENT) { ncc_error("member name expected"); return; }
+    int name = tokId;
+    next();
+    int t;
+    int baseReg = -1;     /* '->' on a register pointer: the address is made from it */
+    if (arrow) {
+        decay_const();
+        if (TYKIND(vty) != TY_PTR || !is_record(TYBASE(vty))) { ncc_error("'->' needs a pointer to a struct"); return; }
+        t = TYBASE(vty);
+        if (vk == VK_ADDRC && vsect == SEC_GSYM) { vk = VK_LGLOBAL; }
+        else if (vk == VK_ADDRC && vsect == SEC_DATA) { vk = VK_LGLOBAL; }
+        else if (v_reg() >= 0) { baseReg = vval; vk = VK_LADDR; }
+        else { rval(); vk = VK_LADDR; }
+    } else {
+        t = vty;
+        if (!is_record(t)) { ncc_error("'.' needs a struct"); return; }
+        if (vk == VK_R0) vk = VK_LADDR;
+        if (!is_lvalue()) { ncc_error("struct value is not addressable"); return; }
+    }
+    if (TYMEM(t) < 0 && TYSIZE(t) == 0) { ncc_error("use of an incomplete struct"); return; }
+    int m = find_member(t, name);
+    if (m < 0) { ncc_error_name("no member named", name); return; }
+    int off = MEMOFF(m);
+    if (baseReg >= 0) a_add_imm(0, baseReg, off);
+    else if (vk == VK_LADDR) { if (off) a_add_imm(0, 0, off); }
+    else vval += off;
+    vty = MEMTYPE(m);
+    if (is_bitfield(vty) && vk != VK_LADDR) { gen_lvalue_addr(0); vk = VK_LADDR; }
+}
+
+void gen_index()
+{
+    int k = TYKIND(vty);
+    if (k != TY_ARRAY && k != TY_PTR) { ncc_error("subscript of a non-array"); return; }
+    int elem = TYBASE(vty);
+    int B[7];
+    int pushed = 0;
+    int pushPos = -1;
+    int breg = -1;        /* a pointer held in a register */
+    if (k == TY_ARRAY && (vk == VK_LLOCAL || vk == VK_LGLOBAL)) {
+        save_v(B);
+    } else if (k == TY_PTR && v_reg() >= 0) {
+        breg = vval;
+        save_v(B);
+    } else {
+        decay_const();
+        if (vk == VK_ADDRC) save_v(B);
+        else {
+            rval();
+            pushPos = nccTextLen;
+            push_r0();
+            pushed = 1;
+            save_v(B);
+        }
+    }
+    next();
+    parse_expr();
+    expect(']');
+    int esz = TYSIZE(elem);
+    if (is_vla(elem)) {
+        /* elements of run-time size */
+        gen_convert(TY_INT);
+        rval();
+        a_ldr(1, 7, TYMEM(elem));
+        a_mul(0, 0, 1);
+        if (pushed) { pop_reg(1); a_add(0, 1, 0); }
+        else if (breg >= 0) a_add(0, breg, 0);
+        else {
+            a_mov(1, 0);
+            load_v(B);
+            if (vk == VK_ADDRC) gen_global_addr(0);
+            else gen_lvalue_addr(0);
+            a_add(0, 0, 1);
+        }
+        vk = VK_LADDR;
+        vty = elem;
+        return;
+    }
+    if (vk == VK_CONST && is_integer(vty)) {
+        int off = vval * esz;
+        if (pushed) {
+            undo_or_pop(pushPos);
+            if (off) a_add_imm(0, 0, off);
+            vk = VK_LADDR;
+        } else if (breg >= 0) {
+            a_add_imm(0, breg, off);
+            vk = VK_LADDR;
+        } else {
+            load_v(B);
+            vval += off;
+            if (vk == VK_ADDRC) vk = VK_LGLOBAL;
+        }
+        vty = elem;
+        return;
+    }
+    gen_convert(TY_INT);
+    int sh = 0;
+    while (sh < 30 && (1 << sh) < esz) sh++;
+    if ((1 << sh) == esz && v_reg() >= 0 && !pushed) {
+        /* index in a register: base + (index << sh) */
+        int ir = vval;
+        if (breg >= 0) a_add_shift(0, breg, ir, sh);
+        else {
+            load_v(B);
+            if (vk == VK_ADDRC) gen_global_addr(0);
+            else gen_lvalue_addr(0);
+            a_add_shift(0, 0, ir, sh);
+        }
+        vk = VK_LADDR;
+        vty = elem;
+        return;
+    }
+    rval();
+    gen_scale(0, esz);
+    if (pushed) {
+        pop_reg(1);
+        a_add(0, 1, 0);
+    } else if (breg >= 0) {
+        a_add(0, breg, 0);
+    } else {
+        a_mov(1, 0);
+        load_v(B);
+        if (vk == VK_ADDRC) gen_global_addr(0);
+        else gen_lvalue_addr(0);
+        a_add(0, 0, 1);
+    }
+    vk = VK_LADDR;
+    vty = elem;
+}
+
+/* ++/-- on a 64-bit lvalue. The address (LADDR) and the old value wait on
+ * the stack, since a double add calls the numeric service. */
+void gen_incdec_wide(int pre, int delta)
+{
+    int t = vty;
+    int L[7];
+    int addr = vk == VK_LADDR;
+    if (addr) push_r0();
+    save_v(L);
+    rval();
+    push_wide();
+    if (is_double(t)) {
+        a_mov_imm(2, 0);
+        a_mov_imm(3, 0x3FF00000u);    /* 1.0 */
+        gen_num(delta > 0 ? 0 : 1);
+    } else if (delta > 0) { a_adds_imm(0, 0, 1); a_adc_imm(1, 1, 0); }
+    else { a_subs_imm(0, 0, 1); a_sbc_imm(1, 1, 0); }
+    if (addr) { a_ldr(2, R_SP, 8); a_str(0, 2, 0); a_str(1, 2, 4); }
+    else store_to(L, 0);
+    if (!pre) { a_ldr(0, R_SP, 0); a_ldr(1, R_SP, 4); }
+    a_sp_adjust(addr ? 12 : 8);
+    sdepth -= addr ? 12 : 8;
+    set_r0(t);
+}
+
+/* ++/-- on the current lvalue. pre: result is the new value. */
+void gen_incdec(int pre, int delta)
+{
+    if (!is_lvalue()) { ncc_error("'++' or '--' needs an lvalue"); return; }
+    int t = vty;
+    if (is_wide(t)) { gen_incdec_wide(pre, delta); return; }
+    if (vk == VK_LREG && !is_float(t)) {
+        int r = vval;
+        int step = 1;
+        if (TYKIND(t) == TY_PTR) step = TYSIZE(TYBASE(t));
+        int d = delta > 0 ? step : -step;
+        if (pre) {
+            a_add_imm(r, r, d);
+            reg_norm(r, t);
+            vk = VK_RREG;
+            vval = r;
+            vty = t;
+            return;
+        }
+        int movPos = nccTextLen;
+        a_mov(0, r);
+        a_add_imm(r, r, d);
+        reg_norm(r, t);
+        if (discardDepth == 0) {
+            incMovPos = movPos;
+            incEnd = nccTextLen;
+            incLabs = labPlaced;
+            incFx = fxCount;
+            incMovHw = get16(movPos);
+        }
+        set_r0(t);
+        return;
+    }
+    if (is_bitfield(t)) {
+        a_mov(2, 0);
+        a_mem(0, bf_unit_kind(t), 0, 2, 0);
+        bf_extract(0, 0, t, TYTAG(t));
+        if (TYKIND(t) == TY_BOOL) a_mov_imm(1, delta > 0 ? 1u : 0u);
+        else a_add_imm(1, 0, delta);
+        a_mem(0, bf_unit_kind(t), 3, 2, 0);
+        a_bfi(3, 1, TYTAG(t), TYLEN(t));
+        a_mem(1, bf_unit_kind(t), 3, 2, 0);
+        if (pre) bf_extract(0, 1, t, 0);
+        set_r0(t_promote(t));
+        return;
+    }
+    int L[7];
+    if (vk == VK_LADDR) a_mov(2, 0);
+    save_v(L);
+    /* load old value into r0 */
+    if (L[0] == VK_LADDR) a_mem(0, mem_kind(t), 0, 2, 0);
+    else rval();
+    if (is_float(t)) {
+        v_to_s(0, 0);
+        a_mov_imm(1, 0x3F800000u);
+        v_to_s(1, 1);
+        v_arith(delta > 0 ? 0 : 1);
+        v_from_s(1, 0);
+    } else {
+        int step = 1;
+        if (TYKIND(t) == TY_PTR) step = TYSIZE(TYBASE(t));
+        a_add_imm(1, 0, delta > 0 ? step : -step);
+        int k = TYKIND(t);
+        if (k == TY_CHAR) a_sxtb(1, 1);
+        else if (k == TY_UCHAR) a_uxtb(1, 1);
+        else if (k == TY_SHORT) a_sxth(1, 1);
+        else if (k == TY_USHORT) a_uxth(1, 1);
+    }
+    if (L[0] == VK_LADDR) a_mem(1, mem_kind(t), 1, 2, 0);
+    else store_to(L, 1);
+    if (pre) a_mov(0, 1);
+    set_r0(t);
+}
+
+void parse_postfix_ops()
+{
+    for (;;) {
+        if (tok == '[') gen_index();
+        else if (tok == '(') gen_call();
+        else if (tok == '.') gen_member(0);
+        else if (tok == T_ARROW) gen_member(1);
+        else if (tok == T_INC) { next(); gen_incdec(0, 1); }
+        else if (tok == T_DEC) { next(); gen_incdec(0, -1); }
+        else return;
+        if (lexDead) return;
+    }
+}
+
+void parse_postfix()
+{
+    parse_primary();
+    parse_postfix_ops();
+}
+
+/* ---- unary ---- */
+void parse_unary()
+{
+    if (tok == T_INC || tok == T_DEC) {
+        int d = tok == T_INC ? 1 : -1;
+        next();
+        parse_unary();
+        gen_incdec(1, d);
+        return;
+    }
+    if (tok == '-' || tok == '+' || tok == '~' || tok == '!') {
+        int op = tok;
+        next();
+        parse_unary();
+        decay_const();
+        if (op == '!') {
+            if (vk == VK_CONST) { int tr = const_truth(); set_const(TY_INT, !tr); return; }
+            if (vk == VK_COND) { vcc = vcc ^ 1; return; }
+            if (vk == VK_ADDRC) { set_const(TY_INT, 0); return; }
+            if (v_reg() >= 0 && !is_float(vty)) {
+                a_cmp_imm(vval, 0);
+                vk = VK_COND; vcc = CC_EQ; vty = TY_INT;
+                return;
+            }
+            rval();
+            if (is_wide(vty)) gen_wide_zero_test();
+            else if (is_float(vty)) {
+                v_to_s(0, 0); a_mov_imm(1, 0); v_to_s(1, 1); v_cmp();
+            } else a_cmp_imm(0, 0);
+            vk = VK_COND; vcc = CC_EQ; vty = TY_INT;
+            return;
+        }
+        if (vk == VK_COND) rval();
+        if (!is_arith(vty)) { ncc_error("arithmetic operand expected"); return; }
+        if (is_wide(vty)) {
+            int wt = vty;
+            if (op == '~' && is_double(wt)) { ncc_error("'~' on a double"); return; }
+            if (vk == VK_CONST) {
+                unsigned lo = (unsigned)vval;
+                unsigned hi = (unsigned)vhi;
+                if (op == '-') {
+                    if (is_double(wt)) hi = hi ^ 0x80000000u;
+                    else { hi = 0u - hi - (lo != 0u); lo = 0u - lo; }
+                } else if (op == '~') { lo = ~lo; hi = ~hi; }
+                set_const(wt, (int)lo);
+                vhi = (int)hi;
+                return;
+            }
+            rval();
+            if (op == '-') {
+                if (is_double(wt)) { a_mov_imm(12, 0x80000000u); a_eor(1, 1, 12); }
+                else { emit16(0x4240u); a_mov_imm(2, 0); a_sbc(1, 2, 1); }  /* rsbs r0; r1 = 0 - r1 - borrow */
+            } else if (op == '~') { a_mvn(0, 0); a_mvn(1, 1); }
+            set_r0(wt);
+            return;
+        }
+        int t = is_float(vty) ? TY_FLOAT : t_promote(vty);
+        if (op == '~' && is_float(t)) { ncc_error("'~' on a float"); return; }
+        if (vk == VK_CONST) {
+            int v = fold_convert(vty, t, vval);
+            if (op == '-') v = is_float(t) ? (int)((unsigned)v ^ 0x80000000u) : -v;
+            else if (op == '~') v = ~v;
+            set_const(t, v);
+            return;
+        }
+        gen_convert(t);
+        rval();
+        if (op == '-') {
+            if (is_float(t)) { v_to_s(0, 0); v_neg(); v_from_s(0, 0); }
+            else emit16(0x4240u); /* rsbs r0, r0, #0 */
+        } else if (op == '~') a_mvn(0, 0);
+        set_r0(t);
+        return;
+    }
+    if (tok == '*') {
+        next();
+        parse_unary();
+        decay_const();
+        if (TYKIND(vty) == TY_FUNC) return;
+        if (TYKIND(vty) != TY_PTR) { ncc_error("'*' needs a pointer"); return; }
+        int bt = TYBASE(vty);
+        if (TYKIND(bt) == TY_FUNC) { rval(); vty = bt; return; }
+        if (TYKIND(bt) == TY_VOID) { ncc_error("dereference of a void pointer"); return; }
+        if (vk == VK_ADDRC && vsect != SEC_FUNC) { vk = VK_LGLOBAL; vty = bt; return; }
+        rval();
+        vk = VK_LADDR;
+        vty = bt;
+        return;
+    }
+    if (tok == '&') {
+        next();
+        parse_unary();
+        if (vk == VK_ADDRC && TYKIND(vty) == TY_FUNC) { vty = t_ptr(vty); return; }
+        if (vk == VK_R0 && TYKIND(vty) == TY_FUNC) { vty = t_ptr(vty); return; }
+        if (!is_lvalue()) { ncc_error("'&' needs an lvalue"); return; }
+        if (is_bitfield(vty)) { ncc_error("address of a bit-field"); return; }
+        int pt = t_ptr(vty);
+        if (vk == VK_LGLOBAL) { vk = VK_ADDRC; vty = pt; return; }
+        gen_lvalue_addr(0);
+        set_r0(pt);
+        return;
+    }
+    if (tok == T_IDENT && tokId == KW_SIZEOF) {
+        next();
+        int t;
+        if (tok == '(' && peek_is_type()) {
+            next();
+            t = parse_typename();
+            expect(')');
+            if (tok == '{') {
+                /* sizeof (type){...}: the literal is not made */
+                int saveText0 = nccTextLen;
+                int saveFx0 = fxCount;
+                discardDepth++;
+                compound_literal(t);
+                parse_postfix_ops();
+                discardDepth--;
+                nccTextLen = saveText0;
+                fxCount = saveFx0;
+                t = vty;
+            }
+        } else {
+            int saveText = nccTextLen;
+            int saveFx = fxCount;
+            int saveDepth = sdepth;
+            discardDepth++;
+            parse_unary();
+            discardDepth--;
+            nccTextLen = saveText;
+            fxCount = saveFx;
+            sdepth = saveDepth;
+            t = vty;
+        }
+        if (is_vla(t)) {
+            /* computed when the array type was made */
+            a_ldr(0, 7, TYMEM(t));
+            set_r0(TY_UINT);
+            return;
+        }
+        if (is_bitfield(t)) { ncc_error("sizeof of a bit-field"); return; }
+        if (TYKIND(t) == TY_FUNC || TYKIND(t) == TY_VOID || (TYKIND(t) == TY_ARRAY && TYLEN(t) < 0) ||
+            (is_record(t) && TYMEM(t) == -1)) ncc_error("sizeof of an incomplete type");
+        set_const(TY_UINT, TYSIZE(t));
+        return;
+    }
+    if (tok == '(' && peek_is_type()) {
+        next();
+        int t = parse_typename();
+        expect(')');
+        if (tok == '{') {
+            compound_literal(t);
+            parse_postfix_ops();
+            return;
+        }
+        parse_unary();
+        if (vk == VK_BUILTIN) { ncc_error("cast of a built-in"); return; }
+        gen_convert(t);
+        return;
+    }
+    parse_postfix();
+}
+
+/* ---- binary operators ---- */
+int bin_prec(int t)
+{
+    if (t == '*' || t == '/' || t == '%') return 10;
+    if (t == '+' || t == '-') return 9;
+    if (t == T_SHL || t == T_SHR) return 8;
+    if (t == '<' || t == '>' || t == T_LE || t == T_GE) return 7;
+    if (t == T_EQ || t == T_NE) return 6;
+    if (t == '&') return 5;
+    if (t == '^') return 4;
+    if (t == '|') return 3;
+    if (t == T_ANDAND) return 2;
+    if (t == T_OROR) return 1;
+    return -1;
+}
+
+int is_pending_simple()
+{
+    if (vk == VK_CONST || vk == VK_ADDRC) return 1;
+    if (vk == VK_LREG || vk == VK_RREG) return 1;
+    if ((vk == VK_LLOCAL || vk == VK_LGLOBAL) && is_scalar(vty)) return 1;
+    return 0;
+}
+
+int fold_int_binop(int op, int t, int a, int b, int *ok)
+{
+    unsigned ua = (unsigned)a;
+    unsigned ub = (unsigned)b;
+    int uns = is_unsigned(t);
+    *ok = 1;
+    if (op == '+') return a + b;
+    if (op == '-') return a - b;
+    if (op == '*') return (int)(ua * ub);
+    if (op == '/' || op == '%') {
+        if (b == 0) { *ok = 0; return 0; }
+        if (uns) return op == '/' ? (int)(ua / ub) : (int)(ua % ub);
+        if (a == (int)0x80000000 && b == -1) return op == '/' ? a : 0;
+        return op == '/' ? a / b : a % b;
+    }
+    if (op == '&') return a & b;
+    if (op == '|') return a | b;
+    if (op == '^') return a ^ b;
+    if (op == T_SHL) return (int)(ua << (ub & 31u));
+    if (op == T_SHR) return uns ? (int)(ua >> (ub & 31u)) : a >> (b & 31);
+    if (op == '<') return uns ? ua < ub : a < b;
+    if (op == '>') return uns ? ua > ub : a > b;
+    if (op == T_LE) return uns ? ua <= ub : a <= b;
+    if (op == T_GE) return uns ? ua >= ub : a >= b;
+    if (op == T_EQ) return a == b;
+    if (op == T_NE) return a != b;
+    *ok = 0;
+    return 0;
+}
+
+int fold_float_binop(int op, int a, int b, int *isCmp)
+{
+    float x = ncc_bits_float((unsigned)a);
+    float y = ncc_bits_float((unsigned)b);
+    *isCmp = 1;
+    if (op == '<') return x < y;
+    if (op == '>') return x > y;
+    if (op == T_LE) return x <= y;
+    if (op == T_GE) return x >= y;
+    if (op == T_EQ) return x == y;
+    if (op == T_NE) return x != y;
+    *isCmp = 0;
+    if (op == '+') return (int)ncc_float_bits(x + y);
+    if (op == '-') return (int)ncc_float_bits(x - y);
+    if (op == '*') return (int)ncc_float_bits(x * y);
+    return (int)ncc_float_bits(x / y);
+}
+
+int is_compare(int op)
+{
+    return op == '<' || op == '>' || op == T_LE || op == T_GE || op == T_EQ || op == T_NE;
+}
+
+int compare_cc(int op, int uns, int isFloat)
+{
+    if (op == T_EQ) return CC_EQ;
+    if (op == T_NE) return CC_NE;
+    if (isFloat) {
+        if (op == '<') return CC_MI;
+        if (op == T_LE) return CC_LS;
+        if (op == '>') return CC_GT;
+        return CC_GE;
+    }
+    if (op == '<') return uns ? CC_LO : CC_LT;
+    if (op == T_LE) return uns ? CC_LS : CC_LE;
+    if (op == '>') return uns ? CC_HI : CC_GT;
+    return uns ? CC_HS : CC_GE;
+}
+
+/* Emits r0 = ra op rb for integers of type t (r2 scratch). */
+void gen_int_op3(int op, int t, int ra, int rb)
+{
+    int uns = is_unsigned(t);
+    int start = nccTextLen;
+    if (op == '+') a_add(0, ra, rb);
+    else if (op == '-') a_sub(0, ra, rb);
+    else if (op == '*') a_mul(0, ra, rb);
+    else if (op == '/') { if (uns) a_udiv(0, ra, rb); else a_sdiv(0, ra, rb); }
+    else if (op == '%') {
+        if (uns) a_udiv(2, ra, rb); else a_sdiv(2, ra, rb);
+        a_mls(0, 2, rb, ra);
+    }
+    else if (op == '&') a_and(0, ra, rb);
+    else if (op == '|') a_orr(0, ra, rb);
+    else if (op == '^') a_eor(0, ra, rb);
+    else if (op == T_SHL) a_lsl(0, ra, rb);
+    else if (op == T_SHR) { if (uns) a_lsr(0, ra, rb); else a_asr(0, ra, rb); }
+    if (nccTextLen > start) r0_def(0);
+}
+
+/* Emits r0 = r0 op r1 for integers of type t. */
+void gen_int_op(int op, int t)
+{
+    gen_int_op3(op, t, 0, 1);
+}
+
+/* Folds a 64-bit binary operation of type t; 0 if it cannot be folded.
+ * The result (0/1 for comparisons) is in fcLo/fcHi. */
+int fold_wide_binop(int op, int t, unsigned alo, unsigned ahi, unsigned blo, unsigned bhi)
+{
+    int c = -1;
+    if (is_double(t)) {
+        double x = ncc_bits_double(alo, ahi);
+        double y = ncc_bits_double(blo, bhi);
+        double r;
+        if (op == '<') c = x < y;
+        else if (op == '>') c = x > y;
+        else if (op == T_LE) c = x <= y;
+        else if (op == T_GE) c = x >= y;
+        else if (op == T_EQ) c = x == y;
+        else if (op == T_NE) c = x != y;
+        if (c >= 0) { fcLo = (unsigned)c; fcHi = 0; return 1; }
+        if (op == '+') r = x + y;
+        else if (op == '-') r = x - y;
+        else if (op == '*') r = x * y;
+        else if (op == '/') r = x / y;
+        else return 0;
+        ncc_set_double(r);
+        return 1;
+    }
+    unsigned long long a = ncc_u64(alo, ahi);
+    unsigned long long b = ncc_u64(blo, bhi);
+    long long sa = (long long)a;
+    long long sb = (long long)b;
+    unsigned long long r = 0;
+    int uns = TYKIND(t) == TY_ULLONG;
+    if (op == '<') c = uns ? a < b : sa < sb;
+    else if (op == '>') c = uns ? a > b : sa > sb;
+    else if (op == T_LE) c = uns ? a <= b : sa <= sb;
+    else if (op == T_GE) c = uns ? a >= b : sa >= sb;
+    else if (op == T_EQ) c = a == b;
+    else if (op == T_NE) c = a != b;
+    if (c >= 0) { fcLo = (unsigned)c; fcHi = 0; return 1; }
+    if (op == '+') r = a + b;
+    else if (op == '-') r = a - b;
+    else if (op == '*') r = a * b;
+    else if (op == '/' || op == '%') {
+        if (b == 0) return 0;
+        if (uns) r = op == '/' ? a / b : a % b;
+        else if (a == 0x8000000000000000ull && b == ~0ull) r = op == '/' ? a : 0;
+        else r = op == '/' ? (unsigned long long)(sa / sb) : (unsigned long long)(sa % sb);
+    }
+    else if (op == '&') r = a & b;
+    else if (op == '|') r = a | b;
+    else if (op == '^') r = a ^ b;
+    else if (op == T_SHL || op == T_SHR) {
+        /* b is the int shift count */
+        if (blo >= 64u) return 0;
+        if (op == T_SHL) r = a << blo;
+        else r = uns ? a >> blo : (unsigned long long)(sa >> blo);
+    }
+    else return 0;
+    ncc_set_u64(r);
+    return 1;
+}
+
+/* r0:r1 = r0:r1 op r2:r3 for long long (r2 alone: the shift count). */
+void gen_llong_op(int op, int uns)
+{
+    if (op == '+') { a_adds(0, 0, 2); a_adc(1, 1, 3); }
+    else if (op == '-') { a_subs(0, 0, 2); a_sbc(1, 1, 3); }
+    else if (op == '*') {
+        a_mul(3, 0, 3);              /* alo * bhi */
+        a_mla(3, 1, 2, 3);           /* + ahi * blo */
+        a_umull(0, 1, 0, 2);         /* alo * blo, 64-bit */
+        a_add(1, 1, 3);
+    }
+    else if (op == '/') gen_num(uns ? 26 : 25);
+    else if (op == '%') gen_num(uns ? 28 : 27);
+    else if (op == '&') { a_and(0, 0, 2); a_and(1, 1, 3); }
+    else if (op == '|') { a_orr(0, 0, 2); a_orr(1, 1, 3); }
+    else if (op == '^') { a_eor(0, 0, 2); a_eor(1, 1, 3); }
+    else if (op == T_SHL) {
+        /* register shifts of 32 or more give 0 */
+        a_lsl(1, 1, 2);
+        a_mov_imm(3, 32);
+        a_sub(3, 3, 2);
+        a_lsr(12, 0, 3);
+        a_orr(1, 1, 12);
+        a_add_imm(3, 2, -32);
+        a_lsl(12, 0, 3);
+        a_orr(1, 1, 12);
+        a_lsl(0, 0, 2);
+    } else if (op == T_SHR && uns) {
+        a_lsr(0, 0, 2);
+        a_mov_imm(3, 32);
+        a_sub(3, 3, 2);
+        a_lsl(12, 1, 3);
+        a_orr(0, 0, 12);
+        a_add_imm(3, 2, -32);
+        a_lsr(12, 1, 3);
+        a_orr(0, 0, 12);
+        a_lsr(1, 1, 2);
+    } else if (op == T_SHR) {
+        a_lsr(0, 0, 2);
+        a_mov_imm(3, 32);
+        a_sub(3, 3, 2);
+        a_lsl(12, 1, 3);
+        a_orr(0, 0, 12);
+        a_subs_imm(3, 2, 32);
+        a_asr(12, 1, 3);
+        emit16(0xBFA8u);             /* it ge */
+        emit16(0x4660u);             /* movge r0, r12: count >= 32 */
+        a_asr(1, 1, 2);
+    }
+}
+
+/* A binary operation with a 64-bit operand (long long or double). The right
+ * operand stays a constant or goes on the stack, since converting the left
+ * one may call the numeric service; then left is r0(:r1), right r2(:r3). */
+void gen_binop_wide(int op, int *L, int lpushed, int lpos, int lt, int rt)
+{
+    int isShift = op == T_SHL || op == T_SHR;
+    if (!is_arith(lt) || !is_arith(rt)) { ncc_error("arithmetic operands expected"); return; }
+    if ((isShift || op == '%' || op == '&' || op == '|' || op == '^') &&
+        (is_float(lt) || is_float(rt) || is_double(lt) || is_double(rt))) {
+        ncc_error("integer operands expected"); return;
+    }
+    int opT;
+    int ropT;
+    if (isShift) { opT = lt; ropT = TY_INT; }
+    else { opT = arith_type(lt, rt); ropT = opT; }
+    int resT = is_compare(op) ? TY_INT : opT;
+    int lsz = lpushed ? (is_wide(lt) ? 8 : 4) : 0;
+    unsigned blo = 0;
+    unsigned bhi = 0;
+    if (vk == VK_CONST && L[0] == VK_CONST) {
+        fold_convert64(L[1], opT, (unsigned)L[2], (unsigned)L[6]);
+        unsigned alo = fcLo;
+        unsigned ahi = fcHi;
+        fold_convert64(rt, ropT, (unsigned)vval, (unsigned)vhi);
+        blo = fcLo;
+        bhi = fcHi;
+        if (is_float(opT)) {
+            int isCmp = 0;
+            int fr = fold_float_binop(op, (int)alo, (int)blo, &isCmp);
+            set_const(isCmp ? TY_INT : TY_FLOAT, fr);
+            return;
+        }
+        if (fold_wide_binop(op, opT, alo, ahi, blo, bhi)) {
+            set_const(resT, (int)fcLo);
+            vhi = (int)fcHi;
+            return;
+        }
+    }
+    int rconst = vk == VK_CONST;
+    int rsz = 0;
+    if (rconst) {
+        fold_convert64(rt, ropT, (unsigned)vval, (unsigned)vhi);
+        blo = fcLo;
+        bhi = fcHi;
+    } else {
+        gen_convert(ropT);
+        rval();
+        if (is_wide(ropT)) { push_wide(); rsz = 8; }
+        else { push_r0(); rsz = 4; }
+    }
+    if (lpushed) {
+        a_ldr(0, R_SP, rsz);
+        if (lsz == 8) a_ldr(1, R_SP, rsz + 4);
+        set_r0(lt);
+    } else {
+        load_v(L);
+        rval();
+    }
+    gen_convert(opT);
+    rval();
+    if (rconst) {
+        a_mov_imm(2, blo);
+        if (is_wide(ropT)) a_mov_imm(3, bhi);
+    } else {
+        a_ldr(2, R_SP, 0);
+        if (rsz == 8) a_ldr(3, R_SP, 4);
+    }
+    int drop = rsz + lsz;
+    a_sp_adjust(drop);
+    sdepth -= drop;
+    if (is_float(opT)) {
+        /* float with a long long operand */
+        v_to_s(0, 0);
+        v_to_s(1, 2);
+        if (is_compare(op)) {
+            v_cmp();
+            vk = VK_COND;
+            vcc = compare_cc(op, 0, 1);
+            vty = TY_INT;
+            return;
+        }
+        v_arith(op == '+' ? 0 : op == '-' ? 1 : op == '*' ? 2 : 3);
+        v_from_s(0, 0);
+        set_r0(TY_FLOAT);
+        return;
+    }
+    if (is_double(opT)) {
+        if (is_compare(op)) {
+            gen_num(op == T_EQ ? 5 : op == T_NE ? 6 : op == '<' ? 7 : op == T_LE ? 8 : op == '>' ? 9 : 10);
+            a_cmp_imm(0, 0);
+            vk = VK_COND;
+            vcc = CC_NE;
+            vty = TY_INT;
+            return;
+        }
+        gen_num(op == '+' ? 0 : op == '-' ? 1 : op == '*' ? 2 : 3);
+        set_r0(TY_DOUBLE);
+        return;
+    }
+    int uns = TYKIND(opT) == TY_ULLONG;
+    if (is_compare(op)) {
+        if (op == T_EQ || op == T_NE) {
+            a_cmp(1, 3);
+            emit16(0xBF08u);         /* it eq */
+            emit16(0x4290u);         /* cmpeq r0, r2 */
+            vcc = op == T_EQ ? CC_EQ : CC_NE;
+        } else if (op == '<' || op == T_GE) {
+            a_cmp(0, 2);
+            a_sbcs(12, 1, 3);
+            vcc = op == '<' ? (uns ? CC_LO : CC_LT) : (uns ? CC_HS : CC_GE);
+        } else {
+            a_cmp(2, 0);
+            a_sbcs(12, 3, 1);
+            vcc = op == '>' ? (uns ? CC_LO : CC_LT) : (uns ? CC_HS : CC_GE);
+        }
+        vk = VK_COND;
+        vty = TY_INT;
+        return;
+    }
+    gen_llong_op(op, uns);
+    set_r0(resT);
+}
+
+/* Combines the saved left operand L with the current right operand. */
+void gen_binop(int op, int *L, int lpushed, int lpos)
+{
+    int lt = L[1];
+    int rt = vty;
+    int lk = TYKIND(lt);
+    int rk = TYKIND(rt);
+    if (lk == TY_ARRAY) { lt = t_ptr(TYBASE(lt)); lk = TY_PTR; }
+    if (rk == TY_ARRAY) { decay_const(); rt = vty; rk = TYKIND(rt); if (rk == TY_ARRAY) { rt = t_ptr(TYBASE(rt)); rk = TY_PTR; } }
+    if (rk == TY_FUNC) { rt = t_ptr(rt); rk = TY_PTR; vty = rt; }
+    if (lk == TY_FUNC) { lt = t_ptr(lt); lk = TY_PTR; }
+    if (is_record(lt) || is_record(rt)) { ncc_error("invalid operands (struct)"); return; }
+    if (vk == VK_COND) rval();
+    if (is_wide(lt) || is_wide(rt)) {
+        if (lk == TY_PTR && is_llong(rt)) { gen_convert(TY_INT); rt = TY_INT; rk = TY_INT; }
+        else if (lk == TY_PTR || rk == TY_PTR) { ncc_error("invalid pointer arithmetic"); return; }
+        else if ((op == T_SHL || op == T_SHR) && !is_wide(lt)) {
+            if (!is_llong(rt)) { ncc_error("integer operands expected"); return; }
+            gen_convert(TY_INT);
+            rt = TY_INT;
+            rk = TY_INT;
+        } else { gen_binop_wide(op, L, lpushed, lpos, lt, rt); return; }
+    }
+    int resT;
+    int opT;
+    int lscale = 1;
+    int rscale = 1;
+    int ptrDiff = 0;
+    if (lk == TY_PTR || rk == TY_PTR) {
+        if (op == '+' && lk == TY_PTR && is_integer(rt)) { rscale = TYSIZE(TYBASE(lt)); resT = lt; opT = TY_UINT; }
+        else if (op == '+' && rk == TY_PTR && is_integer(lt)) { lscale = TYSIZE(TYBASE(rt)); resT = rt; opT = TY_UINT; }
+        else if (op == '-' && lk == TY_PTR && is_integer(rt)) { rscale = TYSIZE(TYBASE(lt)); resT = lt; opT = TY_UINT; }
+        else if (op == '-' && lk == TY_PTR && rk == TY_PTR) { ptrDiff = TYSIZE(TYBASE(lt)); resT = TY_INT; opT = TY_INT; }
+        else if (is_compare(op)) { resT = TY_INT; opT = TY_UINT; }
+        else if ((op == '&' || op == '|' || op == '^') && 0) { resT = TY_UINT; opT = TY_UINT; }
+        else { ncc_error("invalid pointer arithmetic"); return; }
+        if ((lk == TY_PTR && is_vla(TYBASE(lt))) || (rk == TY_PTR && is_vla(TYBASE(rt)))) {
+            if (!is_compare(op)) { ncc_error("arithmetic on a pointer to a variable-length array is not supported; index it instead"); return; }
+        }
+        if (lscale == 0 || rscale == 0) { lscale = 1; rscale = 1; }
+    } else {
+        if (!is_arith(lt) || !is_arith(rt)) { ncc_error("arithmetic operands expected"); return; }
+        if ((op == '%' || op == '&' || op == '|' || op == '^' || op == T_SHL || op == T_SHR) && (is_float(lt) || is_float(rt))) {
+            ncc_error("integer operands expected"); return;
+        }
+        if (op == T_SHL || op == T_SHR) opT = t_promote(lt);
+        else opT = arith_type(lt, rt);
+        resT = is_compare(op) ? TY_INT : opT;
+    }
+    int isF = is_float(opT);
+    /* constant folding */
+    if (vk == VK_CONST && L[0] == VK_CONST) {
+        int a = fold_convert(L[1], opT, L[2]) * lscale;
+        int b = fold_convert(rt, opT, vval) * rscale;
+        if (isF) {
+            int isCmp = 0;
+            int r = fold_float_binop(op, fold_convert(L[1], TY_FLOAT, L[2]), fold_convert(rt, TY_FLOAT, vval), &isCmp);
+            set_const(isCmp ? TY_INT : TY_FLOAT, r);
+            return;
+        }
+        int ok = 0;
+        int r = fold_int_binop(op, opT, a, b, &ok);
+        if (ok) { set_const(resT, r); return; }
+    }
+    /* address constant plus/minus constant */
+    if (vk == VK_CONST && L[0] == VK_ADDRC && lk == TY_PTR && (op == '+' || op == '-') && L[3] != SEC_FUNC) {
+        int d = vval * rscale;
+        load_v(L);
+        vval += op == '+' ? d : -d;
+        vty = resT;
+        return;
+    }
+    if (L[0] == VK_CONST && vk == VK_ADDRC && rk == TY_PTR && op == '+' && vsect != SEC_FUNC) {
+        vval += L[2] * lscale;
+        vty = resT;
+        return;
+    }
+    /* The operands end up in registers la (left) and rb (right): r0 and r1,
+     * or register locals used where they are. */
+    int la = 0;
+    int rb = 1;
+    int lregOk = !lpushed && (L[0] == VK_LREG || L[0] == VK_RREG) && lscale == 1 && !(isF && !is_float(lt));
+    if (vk == VK_CONST) {
+        int b = fold_convert(rt, isF ? TY_FLOAT : opT, vval) * rscale;
+        if (lpushed) undo_or_pop(lpos);
+        else if (lregOk) la = L[2];
+        else { load_v(L); rval(); }
+        /* left is in la with type lt */
+        vk = VK_R0;
+        vty = lt;
+        if (la == 0) {
+            if (isF && !is_float(lt)) gen_float_from_int(is_unsigned(lt));
+            if (lscale != 1) gen_scale(0, lscale);
+        }
+        /* immediate forms for common integer cases */
+        if (!isF && !ptrDiff) {
+            if ((op == '+' || op == '-') && b > -4096 && b < 4096) {
+                a_add_imm(0, la, op == '+' ? b : -b);
+                if (b != 0) r0_def(0);
+                set_r0(resT);
+                return;
+            }
+            if ((op == T_SHL || op == T_SHR) && b > 0 && b < 32) {
+                a_shift_imm(op == T_SHL ? 0 : (is_unsigned(opT) ? 1 : 2), 0, la, b);
+                r0_def(0);
+                set_r0(resT);
+                return;
+            }
+            if (op == '*' || op == '/') {
+                int sh = 0;
+                while (sh < 31 && (1 << sh) < b) sh++;
+                if (b > 0 && (1 << sh) == b && (op == '*' || is_unsigned(opT))) {
+                    if (sh) { a_shift_imm(op == '*' ? 0 : 1, 0, la, sh); r0_def(0); }
+                    else a_mov(0, la);
+                    set_r0(resT);
+                    return;
+                }
+            }
+            if (is_compare(op) && b >= 0 && b < 256) {
+                a_cmp_imm(la, (unsigned)b);
+                vk = VK_COND;
+                vcc = compare_cc(op, is_unsigned(opT), 0);
+                vty = TY_INT;
+                return;
+            }
+        }
+        a_mov_imm(1, (unsigned)b);
+    } else {
+        if (v_reg() >= 0 && rscale == 1 && !(isF && !is_float(vty))) rb = vval;
+        else {
+            rval();
+            if (isF && !is_float(vty)) gen_float_from_int(is_unsigned(vty));
+            if (rscale != 1) gen_scale(0, rscale);
+            rb = 0;
+        }
+        if (lregOk) la = L[2];
+        else {
+            if (rb == 0) { a_mov(1, 0); rb = 1; }
+            if (lpushed) undo_or_pop(lpos);
+            else { load_v(L); rval(); }
+            if (isF && !is_float(lt)) gen_float_from_int(is_unsigned(lt));
+            if (lscale != 1) gen_scale(0, lscale);
+        }
+    }
+    if (isF) {
+        v_to_s(0, la);
+        v_to_s(1, rb);
+        if (is_compare(op)) {
+            v_cmp();
+            vk = VK_COND;
+            vcc = compare_cc(op, 0, 1);
+            vty = TY_INT;
+            return;
+        }
+        v_arith(op == '+' ? 0 : op == '-' ? 1 : op == '*' ? 2 : 3);
+        v_from_s(0, 0);
+        r0_def(1);
+        set_r0(TY_FLOAT);
+        return;
+    }
+    if (is_compare(op)) {
+        a_cmp(la, rb);
+        vk = VK_COND;
+        vcc = compare_cc(op, is_unsigned(opT), 0);
+        vty = TY_INT;
+        return;
+    }
+    gen_int_op3(op, opT, la, rb);
+    if (ptrDiff > 1) {
+        int sh = 0;
+        while ((1 << sh) < ptrDiff) sh++;
+        if ((1 << sh) == ptrDiff) a_shift_imm(2, 0, 0, sh);
+        else { a_mov_imm(1, (unsigned)ptrDiff); a_sdiv(0, 0, 1); }
+    }
+    set_r0(resT);
+}
+
+void gen_logical(int op, int prec)
+{
+    int isAnd = op == T_ANDAND;
+    decay_const();
+    if (vk == VK_CONST) {
+        int lv = const_truth();
+        next();
+        if ((isAnd && !lv) || (!isAnd && lv)) {
+            /* the right side is not evaluated */
+            int saveText = nccTextLen;
+            int saveFx = fxCount;
+            int saveDepth = sdepth;
+            discardDepth++;
+            parse_binary(prec + 1);
+            discardDepth--;
+            nccTextLen = saveText;
+            fxCount = saveFx;
+            sdepth = saveDepth;
+            set_const(TY_INT, lv);
+            return;
+        }
+        parse_binary(prec + 1);
+        decay_const();
+        if (vk == VK_CONST) { int tr = const_truth(); set_const(TY_INT, tr); return; }
+        int ls = new_label();
+        int le = new_label();
+        gen_branch(isAnd ? 0 : 1, ls);
+        a_mov_imm(0, isAnd ? 1u : 0u);
+        a_b(le);
+        place_label(ls);
+        a_mov_imm(0, isAnd ? 0u : 1u);
+        place_label(le);
+        set_r0(TY_INT);
+        return;
+    }
+    int lshort = new_label();
+    int lend = new_label();
+    gen_branch(isAnd ? 0 : 1, lshort);
+    next();
+    parse_binary(prec + 1);
+    gen_branch(isAnd ? 0 : 1, lshort);
+    a_mov_imm(0, isAnd ? 1u : 0u);
+    a_b(lend);
+    place_label(lshort);
+    a_mov_imm(0, isAnd ? 0u : 1u);
+    place_label(lend);
+    set_r0(TY_INT);
+}
+
+void parse_binary(int minPrec)
+{
+    parse_unary();
+    for (;;) {
+        if (lexDead) return;
+        int op = tok;
+        int p = bin_prec(op);
+        if (p < 0 || p < minPrec) return;
+        if (vk == VK_BUILTIN) { ncc_error("built-in function used as a value"); return; }
+        if (op == T_ANDAND || op == T_OROR) { gen_logical(op, p); continue; }
+        next();
+        decay_const();
+        int L[7];
+        int lpushed = 0;
+        int lpos = -1;
+        if (!is_pending_simple()) {
+            rval();
+            lpos = nccTextLen;
+            if (is_wide(vty)) push_wide();
+            else push_r0();
+            lpushed = 1;
+        }
+        save_v(L);
+        parse_binary(p + 1);
+        decay_const();
+        if (vk == VK_BUILTIN) { ncc_error("built-in function used as a value"); return; }
+        gen_binop(op, L, lpushed, lpos);
+    }
+}
+
+/* int < long long < float < double, for '?:' */
+int wide_rank(int t)
+{
+    if (is_double(t)) return 3;
+    if (is_float(t)) return 2;
+    if (is_llong(t)) return 1;
+    return 0;
+}
+
+void parse_cond()
+{
+    parse_binary(1);
+    if (tok != '?') return;
+    next();
+    decay_const();
+    if (vk == VK_CONST) {
+        int c = const_truth();
+        int saveText;
+        int saveFx;
+        int saveDepth;
+        if (c) {
+            parse_expr();
+            expect(':');
+            int R[7];
+            save_v(R);
+            saveText = nccTextLen; saveFx = fxCount; saveDepth = sdepth;
+            discardDepth++;
+            parse_cond();
+            discardDepth--;
+            nccTextLen = saveText; fxCount = saveFx; sdepth = saveDepth;
+            load_v(R);
+        } else {
+            saveText = nccTextLen; saveFx = fxCount; saveDepth = sdepth;
+            discardDepth++;
+            parse_expr();
+            discardDepth--;
+            nccTextLen = saveText; fxCount = saveFx; sdepth = saveDepth;
+            expect(':');
+            parse_cond();
+        }
+        return;
+    }
+    int lelse = new_label();
+    int lend = new_label();
+    gen_branch(0, lelse);
+    parse_expr();
+    decay_const();
+    int ta = vty;
+    if (TYKIND(ta) == TY_ARRAY) ta = t_ptr(TYBASE(ta));
+    int isVoid = TYKIND(ta) == TY_VOID || vk == VK_VOID;
+    if (!isVoid) {
+        if (is_integer(ta)) ta = t_promote(ta);
+        if (!is_record(ta)) gen_convert(ta);
+        rval();
+    }
+    a_b(lend);
+    expect(':');
+    place_label(lelse);
+    parse_cond();
+    decay_const();
+    if (!isVoid) {
+        if (is_float(vty) && !is_float(ta) && !is_double(ta)) ncc_error("mixed int/float '?:' operands; add a cast to the first one");
+        else if (wide_rank(vty) > wide_rank(ta)) ncc_error("mixed '?:' operand types; add a cast to the first one");
+        if (!is_record(ta)) gen_convert(ta);
+        rval();
+        set_r0(ta);
+    } else {
+        rval();
+        vk = VK_VOID;
+    }
+    place_label(lend);
+}
+
+int assign_binop(int t)
+{
+    if (t == T_ADDEQ) return '+';
+    if (t == T_SUBEQ) return '-';
+    if (t == T_MULEQ) return '*';
+    if (t == T_DIVEQ) return '/';
+    if (t == T_MODEQ) return '%';
+    if (t == T_ANDEQ) return '&';
+    if (t == T_OREQ) return '|';
+    if (t == T_XOREQ) return '^';
+    if (t == T_SHLEQ) return T_SHL;
+    if (t == T_SHREQ) return T_SHR;
+    return 0;
+}
+
+void gen_memcpy_call()
+{
+    helperMemcpy = 1;
+    a_bl_sym(symMemcpy);
+}
+
+void parse_assign()
+{
+    parse_cond();
+    int op = tok;
+    if (op != '=' && assign_binop(op) == 0) return;
+    if (vk == VK_R0 && is_record(vty)) vk = VK_LADDR;
+    if (!is_lvalue() || TYKIND(vty) == TY_ARRAY || TYKIND(vty) == TY_FUNC) { ncc_error("assignment to a non-lvalue"); return; }
+    if (vk == VK_LREG) {
+        /* a register local: the result is computed, then moved in */
+        int r = vval;
+        int rt0 = vty;
+        int Lr[7];
+        save_v(Lr);
+        next();
+        if (op == '=') {
+            parse_assign();
+            if (vk == VK_BUILTIN) { ncc_error("built-in function used as a value"); return; }
+            gen_assign_convert(rt0);
+            if (vk == VK_CONST) a_mov_imm(r, (unsigned)vval);
+            else if (vk == VK_ADDRC) gen_global_addr(r);
+            else if (v_reg() >= 0) a_mov(r, vval);
+            else { rval(); move_r0_to(r); }
+        } else {
+            int bop0 = assign_binop(op);
+            parse_assign();
+            decay_const();
+            if (vk == VK_BUILTIN) { ncc_error("built-in function used as a value"); return; }
+            gen_binop(bop0, Lr, 0, -1);
+            gen_assign_convert(rt0);
+            if (v_reg() >= 0) a_mov(r, vval);
+            else { rval(); move_r0_to(r); }
+        }
+        vk = VK_RREG;
+        vval = r;
+        vty = rt0;
+        return;
+    }
+    int lt = vty;
+    int wide = is_wide(lt);
+    int bf = is_bitfield(lt);
+    int ct = bf ? TYKIND(lt) : lt;    /* the type values are converted to */
+    int addrPushed = 0;
+    if (vk == VK_LADDR) { push_r0(); addrPushed = 1; }
+    int L[7];
+    save_v(L);
+    next();
+    if (op == '=') {
+        parse_assign();
+        if (vk == VK_BUILTIN) { ncc_error("built-in function used as a value"); return; }
+        if (is_record(lt)) {
+            if (!is_record(vty) || TYSIZE(vty) != TYSIZE(lt)) { ncc_error("incompatible struct assignment"); return; }
+            rval();              /* source address */
+            a_mov(1, 0);
+            if (addrPushed) pop_reg(0);
+            else { load_v(L); gen_lvalue_addr(0); }
+            a_mov_imm(2, (unsigned)TYSIZE(lt));
+            gen_memcpy_call();
+            vk = VK_R0;
+            vty = lt;
+            return;
+        }
+        gen_assign_convert(ct);
+        rval();
+    } else {
+        if (is_record(lt)) { ncc_error("compound assignment to a struct"); return; }
+        int bop = assign_binop(op);
+        /* old value into r0 */
+        if (addrPushed) {
+            if (wide) { a_ldr(2, R_SP, 0); a_ldr(0, 2, 0); a_ldr(1, 2, 4); }
+            else if (bf) {
+                a_ldr(0, R_SP, 0);
+                bf_load(lt);
+            }
+            else {
+                a_ldr(0, R_SP, 0);
+                a_mem(0, mem_kind(lt), 0, 0, 0);
+            }
+            set_r0(bf ? t_promote(lt) : lt);
+        } else {
+            load_v(L);
+            rval();
+        }
+        int Lv[7];
+        int lpos = nccTextLen;
+        if (wide) push_wide();
+        else push_r0();
+        save_v(Lv);
+        parse_assign();
+        decay_const();
+        gen_binop(bop, Lv, 1, lpos);
+        gen_convert(ct);
+        rval();
+    }
+    if (bf) {
+        pop_reg(1);
+        bf_store(lt);
+        set_r0(t_promote(lt));
+        return;
+    }
+    if (addrPushed && wide) {
+        pop_reg(2);
+        a_str(0, 2, 0);
+        a_str(1, 2, 4);
+    } else if (addrPushed) {
+        pop_reg(1);
+        a_mem(1, mem_kind(lt), 0, 1, 0);
+    } else {
+        store_to(L, 0);
+    }
+    set_r0(lt);
+}
+
+/* After an expression whose value is not used: drops the copy of the old
+ * value that a post-increment of a register local just made. */
+void drop_unused_value()
+{
+    if (incMovPos >= 0 && nccTextLen == incEnd && labPlaced == incLabs && fxCount == incFx &&
+        discardDepth == 0 && get16(incMovPos) == incMovHw) {
+        vm_copy(SEG_TEXT, incMovPos, SEG_TEXT, incMovPos + 2, incEnd - incMovPos - 2);
+        nccTextLen -= 2;
+    }
+    incMovPos = -1;
+}
+
+void parse_expr()
+{
+    parse_assign();
+    while (tok == ',') {
+        if (vk == VK_COND) vk = VK_VOID;
+        drop_unused_value();
+        next();
+        parse_assign();
+    }
+}
+
+/* Integer constant expression. */
+int parse_const_int()
+{
+    constCtx++;
+    parse_cond();
+    constCtx--;
+    if (vk != VK_CONST) { ncc_error("constant expression expected"); return 0; }
+    if (is_wide(vty)) { fold_convert64(vty, TY_INT, (unsigned)vval, (unsigned)vhi); return (int)fcLo; }
+    if (is_float(vty)) return (int)ncc_bits_float((unsigned)vval);
+    return vval;
+}
+
+/* ---- calls ---- */
+int pushWideFloat;    /* builtins: 64-bit arguments become float (else int) */
+
+/* Pushes `n` evaluated arguments, converted to the prototype when known.
+ * Each takes a word, a 64-bit one two (low, then high); argWords counts them. */
+/* Pushes `words` words from the address in r0, the first one highest. */
+void push_struct_words(int words)
+{
+    int j;
+    if (words <= 8) {
+        for (j = 0; j < words; j++) { a_ldr(1, 0, 4 * j); a_push(1); }
+    } else {
+        int top = new_label();
+        a_mov_imm(3, (unsigned)words);
+        place_label(top);
+        a_ldr(1, 0, 0);
+        a_add_imm(0, 0, 4);
+        a_push(1);
+        a_subs_imm(3, 3, 1);
+        a_bcc(CC_NE, top);
+    }
+    sdepth += 4 * words;
+}
+
+int push_args(int ft, int *countOut)
+{
+    int n = 0;
+    int w = 0;
+    next(); /* '(' */
+    if (tok != ')') {
+        for (;;) {
+            parse_assign();
+            if (vk == VK_BUILTIN) { ncc_error("built-in function used as a value"); return 0; }
+            decay_const();
+            if (ft >= 0 && TYNPARAMS(ft) > n) {
+                int pt = PARAMTYPE(TYPARAM0(ft) + n);
+                if (is_record(pt) != is_record(vty)) { ncc_error("struct argument does not match the parameter"); return 0; }
+                gen_convert(pt);
+            } else {
+                if (is_record(vty) && ft < 0) { ncc_error("struct argument to a function without a prototype"); return 0; }
+                if (TYKIND(vty) == TY_FUNC) vty = t_ptr(vty);
+                if (ft < 0 && is_wide(vty)) gen_convert(pushWideFloat ? TY_FLOAT : TY_INT);
+                /* extra arguments of a variadic function: float becomes double */
+                if (ft >= 0 && TYVARIADIC(ft) && is_float(vty)) gen_convert(TY_DOUBLE);
+            }
+            if (is_record(vty)) {
+                /* a struct is passed as its words, in order */
+                int words = (TYSIZE(vty) + 3) / 4;
+                rval();
+                push_struct_words(words);
+                w += words;
+                n++;
+                if (tok != ',') break;
+                next();
+                continue;
+            }
+            if (v_reg() >= 0) {
+                /* a register local goes on the stack directly */
+                int pr = vval;
+                if (pr < 8) a_push(pr);
+                else emit32(0xF84Du, ((unsigned)pr << 12) | 0x0D04u);   /* str pr, [sp, #-4]! */
+                sdepth += 4;
+                w++;
+                n++;
+                if (tok != ',') break;
+                next();
+                continue;
+            }
+            rval();
+            push_r0();
+            w++;
+            if (is_wide(vty)) { a_push(1); sdepth += 4; w++; }
+            n++;
+            if (tok != ',') break;
+            next();
+        }
+    }
+    expect(')');
+    if (ft >= 0 && TYNPARAMS(ft) >= 0) {
+        if (n < TYNPARAMS(ft) || (n > TYNPARAMS(ft) && !TYVARIADIC(ft))) ncc_error("wrong number of arguments");
+    }
+    *countOut = n;
+    argWords = w;
+    return n;
+}
+
+void gen_call()
+{
+    if (vk == VK_BUILTIN) { gen_builtin(vval); return; }
+    int direct = -1;
+    int ft = -1;
+    int fnPushed = 0;
+    if (vk == VK_ADDRC && vsect == SEC_FUNC) {
+        direct = vsym;
+        ft = vty;
+    } else {
+        decay_const();
+        int t = vty;
+        if (TYKIND(t) == TY_PTR && TYKIND(TYBASE(t)) == TY_FUNC) ft = TYBASE(t);
+        else if (TYKIND(t) == TY_FUNC) ft = t;
+        else { ncc_error("called object is not a function"); return; }
+        rval();
+        push_r0();
+        fnPushed = 1;
+    }
+    int rt = TYBASE(ft);
+    int base = sdepth;
+    int n = 0;
+    int hidden = 0;
+    if (is_record(rt)) {
+        /* the result goes to a frame temporary: its address is word 0 */
+        if (TYSIZE(rt) == 0) { ncc_error("call returns an incomplete struct"); return; }
+        int tmp = alloc_local(TYSIZE(rt), TYALIGN(rt));
+        a_add_imm(0, 7, tmp);
+        push_r0();
+        hidden = 1;
+    }
+    push_args(ft, &n);
+    n = argWords + hidden;
+    int stackArgs = n > 4 ? n - 4 : 0;
+    int area = stackArgs * 4;
+    if ((sdepth + area) % 8) area += 4;
+    a_sp_adjust(-area);
+    sdepth += area;
+    int i;
+    /* argument word i is at [sp + area + 4*(n-1-i)] */
+    for (i = 4; i < n; i++) {
+        a_ldr(12, R_SP, area + 4 * (n - 1 - i));
+        a_str(12, R_SP, (i - 4) * 4);
+    }
+    for (i = 0; i < n && i < 4; i++) a_ldr(i, R_SP, area + 4 * (n - 1 - i));
+    if (direct >= 0) a_bl_sym(direct);
+    else {
+        a_ldr(12, R_SP, area + 4 * n);
+        a_blx(12);
+    }
+    int drop = sdepth - base + (fnPushed ? 4 : 0);
+    a_sp_adjust(drop);
+    sdepth -= drop;
+    if (TYKIND(rt) == TY_VOID) { vk = VK_VOID; vty = TY_VOID; }
+    else set_r0(rt);
+}
+
+/* ---- built-ins ---- */
+#define BI_SVC 1
+#define BI_SUBMIT 2
+#define BI_IFN 3
+#define BI_MOUSE 4
+#define BI_EXIT 5
+#define BI_KEYEVENT 6
+#define BI_MEMCPY 7
+#define BI_MEMSET 8
+#define BI_MEMMOVE 9
+#define BI_GPURAW 10
+#define BI_GPUCOPY 11
+#define BI_CLZ 12
+#define BI_CTZ 13
+#define BI_RBIT 14
+#define BI_BSWAP 15
+#define BI_SQRTF 16
+#define BI_IDENT 17
+#define BI_UMUL 18
+#define BI_SMUL 19
+#define BI_FSVC 20
+#define BI_AUDREADY 21
+#define BI_MUL64 22
+#define BI_DSQRT 23
+
+#define NCC_MAX_BUILTINS 128
+int biKind[NCC_MAX_BUILTINS];
+int biA[NCC_MAX_BUILTINS];
+int biB[NCC_MAX_BUILTINS];
+int biN[NCC_MAX_BUILTINS];
+int biRet[NCC_MAX_BUILTINS];
+int biCap[NCC_MAX_BUILTINS];
+int biApi[NCC_MAX_BUILTINS];
+int biImp[NCC_MAX_BUILTINS];
+int biImpVer[NCC_MAX_BUILTINS];
+int biName[NCC_MAX_BUILTINS];
+int biCount;
+
+#define NCC_MAX_IMPORTS 64
+int impId[NCC_MAX_IMPORTS];
+int impVer[NCC_MAX_IMPORTS];
+int impCount;
+unsigned capsLow;
+int apiMinor;
+
+void add_import(int id, int ver)
+{
+    int i;
+    for (i = 0; i < impCount; i++) if (impId[i] == id) { if (impVer[i] < ver) impVer[i] = ver; return; }
+    if (impCount < NCC_MAX_IMPORTS) { impId[impCount] = id; impVer[impCount] = ver; impCount++; }
+}
+
+void add_builtin(char *name, int kind, int a, int b, int n, int ret, int cap, int api, int imp, int impVer2)
+{
+    int i = biCount++;
+    biKind[i] = kind;
+    biA[i] = a;
+    biB[i] = b;
+    biN[i] = n;
+    biRet[i] = ret;
+    biCap[i] = cap;
+    biApi[i] = api;
+    biImp[i] = imp;
+    biImpVer[i] = impVer2;
+    int id = intern_cstr(name);
+    biName[i] = id;
+    int s = new_sym(SK_BUILTIN, id, TY_INT);
+    SET_SYMVAL(s, i);
+}
+
+void builtins_init()
+{
+    biCount = 0;
+    /* core services: kind, service, -, args, return, caps, api */
+    add_builtin("narm_yield", BI_SVC, 0, 0, 0, TY_INT, 0, 0, 0, 1);
+    add_builtin("narm_millis", BI_SVC, 1, 0, 0, TY_UINT, 0, 0, 1, 1);
+    add_builtin("narm_micros", BI_SVC, 2, 0, 0, TY_UINT, 0, 0, 2, 1);
+    add_builtin("narm_random_u32", BI_SVC, 3, 0, 0, TY_UINT, 0, 0, 3, 1);
+    add_builtin("narm_sleep_ms", BI_SVC, 4, 0, 1, TY_INT, 0, 0, 4, 1);
+    add_builtin("narm_get_pid", BI_SVC, 8, 0, 0, TY_UINT, 0, 10, 8, 1);
+    add_builtin("narm_has_focus", BI_SVC, 9, 0, 0, TY_INT, 0, 10, 9, 1);
+    add_builtin("narm_get_run_mode", BI_SVC, 10, 0, 0, TY_INT, 0, 10, 10, 1);
+    add_builtin("narm_get_effective_run_mode", BI_SVC, 11, 0, 0, TY_INT, 0, 10, 11, 1);
+    add_builtin("narm_poll_system_event", BI_SVC, 12, 0, 0, TY_INT, 0, 10, 12, 1);
+    add_builtin("narm_run_program", BI_SVC, 5, 0, 2, TY_INT, 8, 9, 5, 1);
+    add_builtin("narm_spawn_program", BI_SVC, 13, 0, 2, TY_INT, 8, 11, 13, 1);
+    add_builtin("narm_spawn_background", BI_SVC, 0x13, 0, 2, TY_INT, 8, 21, 0x13, 1);
+    add_builtin("narm_get_program_path", BI_SVC, 0x11, 0, 3, TY_INT, 0, 14, 0x11, 1);
+    add_builtin("narm_usb_storage_enable", BI_SVC, 14, 0, 0, TY_INT, 16, 12, 14, 1);
+    add_builtin("narm_usb_storage_disable", BI_SVC, 15, 0, 0, TY_INT, 16, 12, 15, 1);
+    add_builtin("narm_usb_storage_status", BI_SVC, 16, 0, 0, TY_INT, 16, 12, 16, 1);
+    add_builtin("narm_sin", BI_FSVC, 6, 0, 1, TY_FLOAT, 0, 9, 6, 1);
+    add_builtin("narm_cos", BI_FSVC, 7, 0, 1, TY_FLOAT, 0, 9, 7, 1);
+    add_builtin("narm_sqrt", BI_DSQRT, 0, 0, 1, TY_DOUBLE, 0, 17, 0, 0);
+    add_builtin("sqrt", BI_DSQRT, 0, 0, 1, TY_DOUBLE, 0, 17, 0, 0);
+    add_builtin("narm_exit", BI_EXIT, 0, 0, 1, TY_VOID, 0, 0, 0, 0);
+    /* files: command, context offset */
+    add_builtin("narm_storage_mount", BI_SUBMIT, 0, 64, 1, TY_INT, 8, 7, 0x300, 1);
+    add_builtin("narm_file_exists", BI_SUBMIT, 1, 64, 2, TY_INT, 8, 7, 0x300, 1);
+    add_builtin("narm_file_create", BI_SUBMIT, 2, 64, 2, TY_INT, 8, 7, 0x300, 1);
+    add_builtin("narm_file_delete", BI_SUBMIT, 3, 64, 2, TY_INT, 8, 7, 0x300, 1);
+    add_builtin("narm_file_rename", BI_SUBMIT, 4, 64, 3, TY_INT, 8, 7, 0x300, 1);
+    add_builtin("narm_file_size", BI_SUBMIT, 5, 64, 3, TY_INT, 8, 7, 0x300, 1);
+    add_builtin("narm_file_read", BI_SUBMIT, 6, 64, 5, TY_INT, 8, 7, 0x300, 1);
+    add_builtin("narm_file_write", BI_SUBMIT, 7, 64, 5, TY_INT, 8, 7, 0x300, 1);
+    add_builtin("narm_dir_make", BI_SUBMIT, 8, 64, 2, TY_INT, 8, 7, 0x300, 1);
+    add_builtin("narm_dir_delete", BI_SUBMIT, 9, 64, 2, TY_INT, 8, 7, 0x300, 1);
+    add_builtin("narm_dir_entry", BI_SUBMIT, 10, 64, 7, TY_INT, 8, 7, 0x300, 1);
+    /* GPU: command, context offset 56 */
+    add_builtin("narm_gpu_get_caps", BI_SUBMIT, 1, 56, 1, TY_INT, 64, 22, 0x500, 2);
+    add_builtin("narm_gpu_get_status", BI_SUBMIT, 2, 56, 1, TY_INT, 64, 22, 0x500, 2);
+    add_builtin("narm_gpu_write_heap", BI_SUBMIT, 3, 56, 3, TY_INT, 64, 22, 0x500, 2);
+    add_builtin("narm_gpu_submit_pass", BI_SUBMIT, 4, 56, 1, TY_INT, 64, 22, 0x500, 2);
+    add_builtin("narm_gpu_copy_rect", BI_GPUCOPY, 5, 56, 1, TY_INT, 64, 22, 0x500, 2);
+    add_builtin("narm_gpu_fence", BI_SUBMIT, 6, 56, 1, TY_INT, 64, 22, 0x500, 2);
+    add_builtin("narm_gpu_present", BI_SUBMIT, 7, 56, 2, TY_INT, 64, 22, 0x500, 2);
+    add_builtin("narm_gpu_read_memory", BI_SUBMIT, 8, 56, 3, TY_INT, 64, 22, 0x500, 2);
+    add_builtin("narm_gpu_back_target", BI_SUBMIT, 0x100, 56, 0, TY_INT, 64, 22, 0x500, 2);
+    add_builtin("narm_gpu_encode_pass", BI_SUBMIT, 0x101, 56, 6, TY_INT, 64, 22, 0x500, 2);
+    add_builtin("narm_gpu_encode_tile", BI_SUBMIT, 0x102, 56, 3, TY_INT, 64, 22, 0x500, 2);
+    add_builtin("narm_gpu_link_status", BI_SUBMIT, 0x104, 56, 1, TY_INT, 64, 22, 0x500, 2);
+    add_builtin("narm_gpu_abort", BI_SUBMIT, 0x105, 56, 0, TY_INT, 64, 22, 0x500, 2);
+    add_builtin("narm_gpu_reset", BI_SUBMIT, 0x106, 56, 0, TY_INT, 64, 22, 0x500, 2);
+    add_builtin("narm_gpu_frame_ready", BI_SUBMIT, 0x107, 56, 0, TY_INT, 64, 22, 0x500, 2);
+    add_builtin("narm_gpu_try_present", BI_SUBMIT, 0x108, 56, 2, TY_INT, 64, 22, 0x500, 2);
+    add_builtin("narm_gpu_write_heap_during_pass", BI_SUBMIT, 0x10B, 56, 3, TY_INT, 64, 22, 0x500, 2);
+    add_builtin("narm_gpu_submit", BI_GPURAW, 0, 56, 3, TY_INT, 64, 22, 0x500, 2);
+    /* keyboard: function offset, context offset 52 */
+    add_builtin("narm_key_down", BI_IFN, 8, 52, 1, TY_INT, 2, 5, 0x100, 1);
+    add_builtin("narm_ps2_key_down", BI_IFN, 16, 52, 2, TY_INT, 2, 9, 0x100, 1);
+    add_builtin("narm_next_key_event", BI_KEYEVENT, 12, 52, 4, TY_INT, 2, 5, 0x100, 1);
+    /* audio: function offset, context offset 60 */
+    add_builtin("narm_audio_status", BI_IFN, 8, 60, 0, TY_UINT, 4, 20, 0x700, 2);
+    add_builtin("narm_audio_voices", BI_IFN, 12, 60, 2, TY_INT, 4, 20, 0x700, 2);
+    add_builtin("narm_audio_underruns", BI_IFN, 16, 60, 0, TY_UINT, 4, 20, 0x700, 2);
+    add_builtin("narm_audio_ready", BI_AUDREADY, 8, 60, 0, TY_INT, 4, 20, 0x700, 2);
+    /* mouse: function offset via get_interface */
+    add_builtin("narm_mouse_get_state", BI_MOUSE, 8, 0, 1, TY_INT, 32, 13, 0x101, 1);
+    add_builtin("narm_mouse_poll_event", BI_MOUSE, 12, 0, 1, TY_INT, 32, 13, 0x101, 1);
+    add_builtin("narm_mouse_read_motion", BI_MOUSE, 16, 0, 1, TY_INT, 32, 13, 0x101, 1);
+    add_builtin("narm_mouse_set_cursor_visible", BI_MOUSE, 20, 0, 1, TY_INT, 32, 13, 0x101, 1);
+    add_builtin("narm_mouse_set_relative_mode", BI_MOUSE, 24, 0, 1, TY_INT, 32, 13, 0x101, 1);
+    add_builtin("narm_mouse_dropped_events", BI_MOUSE, 28, 0, 0, TY_UINT, 32, 13, 0x101, 1);
+    /* compiler intrinsics */
+    add_builtin("memcpy", BI_MEMCPY, 0, 0, 3, TY_VOID, 0, 0, 0, 0);
+    add_builtin("memmove", BI_MEMMOVE, 0, 0, 3, TY_VOID, 0, 0, 0, 0);
+    add_builtin("memset", BI_MEMSET, 0, 0, 3, TY_VOID, 0, 0, 0, 0);
+    add_builtin("narm_clz32", BI_CLZ, 0, 0, 1, TY_UINT, 0, 0, 0, 0);
+    add_builtin("narm_ctz32", BI_CTZ, 0, 0, 1, TY_UINT, 0, 0, 0, 0);
+    add_builtin("narm_rbit32", BI_RBIT, 0, 0, 1, TY_UINT, 0, 0, 0, 0);
+    add_builtin("narm_bswap32", BI_BSWAP, 0, 0, 1, TY_UINT, 0, 0, 0, 0);
+    add_builtin("narm_sqrtf", BI_SQRTF, 0, 0, 1, TY_FLOAT, 0, 0, 0, 0);
+    add_builtin("sqrtf", BI_SQRTF, 0, 0, 1, TY_FLOAT, 0, 0, 0, 0);
+    add_builtin("vmByteAddress", BI_IDENT, 0, 0, 1, TY_UINT, 0, 0, 0, 0);
+    add_builtin("narm_umul32", BI_UMUL, 0, 0, 4, TY_VOID, 0, 0, 0, 0);
+    add_builtin("narm_smul32", BI_SMUL, 0, 0, 4, TY_VOID, 0, 0, 0, 0);
+    add_builtin("narm_mul_u64", BI_MUL64, 0, 0, 6, TY_VOID, 0, 0, 0, 0);
+    /* the NARM fixed-width type names */
+    new_sym(SK_TYPEDEF, intern_cstr("uint"), TY_UINT);
+    new_sym(SK_TYPEDEF, intern_cstr("int8"), TY_CHAR);
+    new_sym(SK_TYPEDEF, intern_cstr("uint8"), TY_UCHAR);
+    new_sym(SK_TYPEDEF, intern_cstr("int16"), TY_SHORT);
+    new_sym(SK_TYPEDEF, intern_cstr("uint16"), TY_USHORT);
+}
+
+/* After `n` pushed arguments: returns padding so that sp is 8-aligned. */
+int align_pad()
+{
+    return (sdepth % 8) ? 4 : 0;
+}
+
+void gen_builtin(int b)
+{
+    int kind = biKind[b];
+    int n = 0;
+    int base = sdepth;
+    if (biCap[b]) capsLow |= (unsigned)biCap[b];
+    if (biApi[b] > apiMinor) apiMinor = biApi[b];
+    if (biImp[b] || kind == BI_SVC) add_import(biImp[b], biImpVer[b]);
+    if (kind == BI_DSQRT) {
+        next();
+        parse_assign();
+        gen_convert(TY_DOUBLE);
+        rval();
+        expect(')');
+        gen_num(4);
+        set_r0(TY_DOUBLE);
+        return;
+    }
+    if (kind == BI_FSVC) {
+        next();
+        parse_assign();
+        gen_convert(TY_FLOAT);
+        rval();
+        push_r0();
+        expect(')');
+        n = 1;
+    } else {
+        pushWideFloat = kind == BI_SQRTF;
+        push_args(-1, &n);
+        pushWideFloat = 0;
+    }
+    if (n != biN[b]) { ncc_error_name("wrong number of arguments for", biName[b]); return; }
+    int i;
+    int pad;
+    int ret = biRet[b];
+    if (kind == BI_SVC || kind == BI_FSVC || kind == BI_SUBMIT) {
+        /* build the argument array in order at sp */
+        int arr = 0;
+        if (n >= 2) {
+            pad = ((sdepth + 4 * n) % 8) ? 4 : 0;
+            arr = 4 * n + pad;
+            a_sp_adjust(-arr);
+            sdepth += arr;
+            for (i = 0; i < n; i++) {
+                a_ldr(12, R_SP, arr + 4 * (n - 1 - i));
+                a_str(12, R_SP, 4 * i);
+            }
+        } else {
+            pad = align_pad();
+            a_sp_adjust(-pad);
+            sdepth += pad;
+        }
+        int arrOff = n >= 2 ? 0 : pad;
+        if (kind == BI_SUBMIT) {
+            int miss = new_label();
+            int done = new_label();
+            a_ldr(1, 10, biB[b]);
+            a_cmp_imm(1, 0);
+            a_bcc(CC_EQ, miss);
+            a_ldr(12, 1, 8);
+            a_mov(0, 10);
+            a_mov_imm(1, (unsigned)biA[b]);
+            if (n) a_add_sp(2, arrOff); else a_mov_imm(2, 0);
+            a_mov_imm(3, (unsigned)n);
+            a_blx(12);
+            a_b(done);
+            place_label(miss);
+            a_mov_imm(0, biB[b] == 56 ? 0xFFFFFFFDu : 0xFFFFFFFFu);
+            place_label(done);
+        } else {
+            a_ldr(12, 10, 8);
+            a_ldr(12, 12, 16);
+            a_mov(0, 10);
+            a_mov_imm(1, (unsigned)biA[b]);
+            if (n) a_add_sp(2, arrOff); else a_mov_imm(2, 0);
+            a_mov_imm(3, (unsigned)n);
+            a_blx(12);
+        }
+    } else if (kind == BI_GPURAW || kind == BI_GPUCOPY || kind == BI_IFN || kind == BI_AUDREADY || kind == BI_MOUSE || kind == BI_EXIT) {
+        pad = align_pad();
+        a_sp_adjust(-pad);
+        sdepth += pad;
+        int miss = new_label();
+        int done = new_label();
+        if (kind == BI_EXIT) {
+            a_ldr(1, R_SP, pad);
+            a_ldr(12, 10, 8);
+            a_ldr(12, 12, 24);
+            a_mov(0, 10);
+            a_blx(12);
+        } else if (kind == BI_MOUSE) {
+            a_ldr(12, 10, 8);
+            a_ldr(12, 12, 28);
+            a_mov(0, 10);
+            a_mov_imm(1, 0x101u);
+            a_mov_imm(2, 1);
+            a_mov_imm(3, 0);
+            a_blx(12);
+            a_cmp_imm(0, 0);
+            a_bcc(CC_EQ, miss);
+            a_ldr(12, 0, biA[b]);
+            a_mov(0, 10);
+            if (n) a_ldr(1, R_SP, pad);
+            a_blx(12);
+            a_b(done);
+            place_label(miss);
+            a_mov_imm(0, biA[b] == 28 ? 0u : 0xFFFFFFFFu);
+            place_label(done);
+        } else {
+            a_ldr(1, 10, biB[b]);
+            a_cmp_imm(1, 0);
+            a_bcc(CC_EQ, miss);
+            a_ldr(12, 1, 8);
+            if (kind == BI_IFN || kind == BI_AUDREADY) a_ldr(12, 1, biA[b]);
+            a_mov(0, 10);
+            if (kind == BI_GPUCOPY) {
+                a_mov_imm(1, 5);
+                a_ldr(2, R_SP, pad);
+                a_mov_imm(3, 14);
+            } else {
+                for (i = 0; i < n; i++) a_ldr(1 + i, R_SP, pad + 4 * (n - 1 - i));
+            }
+            a_blx(12);
+            a_b(done);
+            place_label(miss);
+            a_mov_imm(0, biB[b] == 56 ? 0xFFFFFFFDu : 0xFFFFFFFFu);
+            place_label(done);
+            if (kind == BI_AUDREADY) {
+                /* ready: both status bits 0 and 1 set */
+                a_mov_imm(1, 3);
+                a_and(0, 0, 1);
+                a_cmp_imm(0, 3);
+                a_ite(CC_EQ);
+                emit16(0x2001u);
+                emit16(0x2000u);
+            }
+        }
+    } else if (kind == BI_KEYEVENT) {
+        pad = align_pad();
+        int k = 16 + pad;
+        a_sp_adjust(-k);
+        sdepth += k;
+        int miss = new_label();
+        int done = new_label();
+        a_ldr(1, 10, 52);
+        a_cmp_imm(1, 0);
+        a_bcc(CC_EQ, miss);
+        a_ldr(12, 1, 12);
+        a_mov(0, 10);
+        a_add_sp(1, 0);
+        a_blx(12);
+        a_cmp_imm(0, 1);
+        a_bcc(CC_NE, done);
+        a_mem(0, MEM_H, 1, R_SP, 0);  a_ldr(2, R_SP, k + 12); a_str(1, 2, 0);
+        a_mem(0, MEM_B, 1, R_SP, 2);  a_ldr(2, R_SP, k + 8);  a_str(1, 2, 0);
+        a_mem(0, MEM_B, 1, R_SP, 3);  a_ldr(2, R_SP, k + 4);  a_str(1, 2, 0);
+        a_ldr(1, R_SP, 4);            a_ldr(2, R_SP, k);      a_str(1, 2, 0);
+        a_b(done);
+        place_label(miss);
+        a_mov_imm(0, 0xFFFFFFFFu);
+        place_label(done);
+    } else if (kind == BI_MEMCPY || kind == BI_MEMSET || kind == BI_MEMMOVE) {
+        a_ldr(0, R_SP, 8);
+        a_ldr(1, R_SP, 4);
+        a_ldr(2, R_SP, 0);
+        if (kind == BI_MEMCPY) { helperMemcpy = 1; a_bl_sym(symMemcpy); }
+        else if (kind == BI_MEMSET) { helperMemset = 1; a_bl_sym(symMemset); }
+        else { helperMemmove = 1; a_bl_sym(symMemmove); }
+        ret = TY_VOID;
+        a_sp_adjust(sdepth - base);
+        sdepth = base;
+        set_r0(t_ptr(TY_VOID));
+        return;
+    } else if (kind == BI_UMUL || kind == BI_SMUL) {
+        a_ldr(0, R_SP, 12);
+        a_ldr(1, R_SP, 8);
+        /* umull/smull r2(lo), r3(hi), r0, r1 */
+        emit32((kind == BI_UMUL ? 0xFBA0u : 0xFB80u) | 0u, (2u << 12) | (3u << 8) | 1u);
+        a_ldr(0, R_SP, 4);
+        a_str(2, 0, 0);
+        a_ldr(0, R_SP, 0);
+        a_str(3, 0, 0);
+    } else if (kind == BI_MUL64) {
+        /* (a_hi:a_lo * b_hi:b_lo) mod 2^64 */
+        a_ldr(0, R_SP, 20);
+        a_ldr(1, R_SP, 16);
+        a_ldr(2, R_SP, 12);
+        a_ldr(3, R_SP, 8);
+        a_mul(3, 0, 3);
+        a_mla(3, 1, 2, 3);
+        a_umull(0, 1, 0, 2);
+        a_add(1, 1, 3);
+        a_ldr(2, R_SP, 4);
+        a_str(0, 2, 0);
+        a_ldr(2, R_SP, 0);
+        a_str(1, 2, 0);
+    } else {
+        a_ldr(0, R_SP, 0);
+        if (kind == BI_CLZ) a_clz(0, 0);
+        else if (kind == BI_RBIT) a_rbit(0, 0);
+        else if (kind == BI_BSWAP) a_rev(0, 0);
+        else if (kind == BI_CTZ) { a_rbit(0, 0); a_clz(0, 0); }
+        else if (kind == BI_SQRTF) { v_to_s(0, 0); v_sqrt(); v_from_s(0, 0); }
+    }
+    a_sp_adjust(sdepth - base);
+    sdepth = base;
+    if (TYKIND(ret) == TY_VOID) { vk = VK_VOID; vty = TY_VOID; }
+    else set_r0(ret);
+}

@@ -1,0 +1,25 @@
+// gem.tc - a collectible (the "gem" template; manager.tc spawns the copies).
+// It bobs and turns; touching it scores, plays a sound, bursts into sparks
+// and removes it.
+
+int gemsFound;     // Read by manager.tc
+
+void gem_start(struct GameObject *self) {
+    self->param[3] = self->y;
+    self->timer = eng_random_range(0.0f, 6.0f);
+}
+
+void gem_update(struct GameObject *self, float dt) {
+    self->timer += dt;
+    self->yaw += 2.0f * dt;
+    self->y = self->param[3] + 0.25f * pf_sin(self->timer * 2.5f);
+}
+
+void gem_touch(struct GameObject *self, struct GameObject *other) {
+    if (other != &gamePlayer) return;
+    ++gemsFound;
+    struct GameObject *burst = game_find("burst");
+    if (burst) game_spawn(burst, self->x, self->y, self->z);
+    pf_audio_play_wav("boing.wav");
+    game_destroy(self);
+}

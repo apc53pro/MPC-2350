@@ -1,0 +1,51 @@
+#include "narm.tch"
+
+// Audible hardware test of audio interface 2.0: two voices of the program's
+// own table play at once. Voice 0 loops a 48-sample square wave (1 kHz) and
+// glides down an octave by writing its rate; voice 1 plays a one-shot 400 Hz
+// burst from the middle of its array (0.5 s) on the right channel only.
+short square[48];
+short burst[16000];
+struct NarmAudioVoice voices[2];
+
+int main(void)
+{
+    unsigned i;
+    if (!narm_audio_ready()) return 10;
+    for (i = 0; i < 48; ++i) square[i] = i < 24 ? 6000 : -6000;
+    for (i = 0; i < 16000; ++i) burst[i] = ((i / 20) & 1) ? 12000 : -12000;
+
+    voices[0].samples = &square[0];
+    voices[0].frames = 48;
+    voices[0].channels = 1;
+    voices[0].loop_start = 0;
+    voices[0].loop_end = 48;
+    voices[0].rate = 1.0f;
+    voices[0].gain_left = 0.5f;
+    voices[0].gain_right = 0.5f;
+    voices[0].start_frame = 0;
+    voices[0].start = voices[0].start + 1;
+
+    voices[1].samples = &burst[0];
+    voices[1].frames = 16000;
+    voices[1].channels = 1;
+    voices[1].loop_end = 0;
+    voices[1].rate = 16000.0f / 48000.0f;
+    voices[1].gain_left = 0.0f;
+    voices[1].gain_right = 1.0f;
+    voices[1].start_frame = 8000;
+    voices[1].start = voices[1].start + 1;
+
+    if (narm_audio_voices(&voices[0], 2) != 0) return 20;
+    for (i = 0; i < 100; ++i) {
+        voices[0].rate = 1.0f - (float)i * 0.005f;   // a one-second glide
+        narm_sleep_ms(10);
+    }
+    while (voices[1].state == NARM_AUDIO_VOICE_PLAYING) narm_yield();
+    if (voices[1].state != NARM_AUDIO_VOICE_ENDED) return 21;
+    voices[0].stop = voices[0].stop + 1;
+    narm_sleep_ms(20);
+    if (voices[0].seen_stop != voices[0].stop) return 22;
+    if (narm_audio_voices(&voices[0], 0) != 0) return 23;
+    return (int)narm_audio_underruns();
+}

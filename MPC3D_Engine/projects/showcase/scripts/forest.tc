@@ -1,0 +1,42 @@
+// forest.tc - scatters billboard trees (copies of the "tree" template) over
+// the valley at the start of a scene, each standing on the ground found by a
+// ray from above. The same seed gives the same forest in both scenes.
+
+unsigned forestSeed;
+
+float forest_random(void) {
+    forestSeed = forestSeed * 1664525u + 1013904223u;
+    return (float)(forestSeed >> 8) * (1.0f / 16777216.0f);
+}
+
+// The ground height under (x, z); 0 when nothing is below.
+int forest_ground(float x, float z, float *y) {
+    struct GameHit hit;
+    if (!game_raycast(x, 60.0f, z, 0.0f, -1.0f, 0.0f, 120.0f, &hit)) return 0;
+    *y = hit.point[1];
+    return 1;
+}
+
+void forest_start(struct GameObject *self) {
+    struct GameObject *tree = game_find("tree");
+    if (!tree) return;
+    game_collision_frame();   // Colliders posed before the rays
+    forestSeed = 20261121u;
+    int planted = 0;
+    for (int tries = 0; tries < 300 && planted < 30; ++tries) {
+        float a = forest_random() * 6.2831853f;
+        float r = 15.0f + forest_random() * 18.0f;
+        float x = pf_sin(a) * r, z = pf_cos(a) * r;
+        float lx = x - 24.0f, lz = z - 22.0f;
+        if (lx * lx + lz * lz < 13.0f * 13.0f) continue;   // Not in the lake
+        float y;
+        if (!forest_ground(x, z, &y) || y < -0.2f) continue;
+        struct GameObject *t = game_spawn(tree, x, y - 0.1f, z);
+        if (!t) break;
+        // A little variety in size.
+        float s = 0.8f + forest_random() * 0.5f;
+        t->sx *= s;
+        t->sy *= s;
+        ++planted;
+    }
+}

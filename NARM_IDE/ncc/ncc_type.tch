@@ -1,0 +1,265 @@
+/* ncc_type.tch: types and symbols. */
+
+#define TY_VOID 0
+#define TY_CHAR 1
+#define TY_UCHAR 2
+#define TY_SHORT 3
+#define TY_USHORT 4
+#define TY_INT 5
+#define TY_UINT 6
+#define TY_FLOAT 7
+#define TY_DOUBLE 8
+#define TY_LLONG 9
+#define TY_ULLONG 10
+#define TY_BOOL 11
+#define TY_PTR 12
+#define TY_ARRAY 13
+#define TY_FUNC 14
+#define TY_STRUCT 15
+#define TY_UNION 16
+
+/* SEG_TY: 44-byte records (paged memory, see ncc_vm.tch) */
+#define TYKIND(i) vm_r32(SEG_TY, (i) * 44 + 0)
+#define SET_TYKIND(i, v) vm_w32(SEG_TY, (i) * 44 + 0, (v))
+#define TYSIZE(i) vm_r32(SEG_TY, (i) * 44 + 4)
+#define SET_TYSIZE(i, v) vm_w32(SEG_TY, (i) * 44 + 4, (v))
+#define TYALIGN(i) vm_r32(SEG_TY, (i) * 44 + 8)
+#define SET_TYALIGN(i, v) vm_w32(SEG_TY, (i) * 44 + 8, (v))
+#define TYBASE(i) vm_r32(SEG_TY, (i) * 44 + 12)
+#define SET_TYBASE(i, v) vm_w32(SEG_TY, (i) * 44 + 12, (v))
+#define TYLEN(i) vm_r32(SEG_TY, (i) * 44 + 16)
+#define SET_TYLEN(i, v) vm_w32(SEG_TY, (i) * 44 + 16, (v))
+#define TYMEM(i) vm_r32(SEG_TY, (i) * 44 + 20)
+#define SET_TYMEM(i, v) vm_w32(SEG_TY, (i) * 44 + 20, (v))
+#define TYPARAM0(i) vm_r32(SEG_TY, (i) * 44 + 24)
+#define SET_TYPARAM0(i, v) vm_w32(SEG_TY, (i) * 44 + 24, (v))
+#define TYNPARAMS(i) vm_r32(SEG_TY, (i) * 44 + 28)
+#define SET_TYNPARAMS(i, v) vm_w32(SEG_TY, (i) * 44 + 28, (v))
+#define TYVARIADIC(i) vm_r32(SEG_TY, (i) * 44 + 32)
+#define SET_TYVARIADIC(i, v) vm_w32(SEG_TY, (i) * 44 + 32, (v))
+#define TYPTR(i) vm_r32(SEG_TY, (i) * 44 + 36)
+#define SET_TYPTR(i, v) vm_w32(SEG_TY, (i) * 44 + 36, (v))
+#define TYTAG(i) vm_r32(SEG_TY, (i) * 44 + 40)
+#define SET_TYTAG(i, v) vm_w32(SEG_TY, (i) * 44 + 40, (v))
+int tyCount;
+
+/* SEG_MEM: 16-byte records (paged memory, see ncc_vm.tch) */
+#define MEMNAME(i) vm_r32(SEG_MEM, (i) * 16 + 0)
+#define SET_MEMNAME(i, v) vm_w32(SEG_MEM, (i) * 16 + 0, (v))
+#define MEMTYPE(i) vm_r32(SEG_MEM, (i) * 16 + 4)
+#define SET_MEMTYPE(i, v) vm_w32(SEG_MEM, (i) * 16 + 4, (v))
+#define MEMOFF(i) vm_r32(SEG_MEM, (i) * 16 + 8)
+#define SET_MEMOFF(i, v) vm_w32(SEG_MEM, (i) * 16 + 8, (v))
+#define MEMNEXT(i) vm_r32(SEG_MEM, (i) * 16 + 12)
+#define SET_MEMNEXT(i, v) vm_w32(SEG_MEM, (i) * 16 + 12, (v))
+int memCount;
+
+/* SEG_PARAM: 4-byte records (paged memory, see ncc_vm.tch) */
+#define PARAMTYPE(i) vm_r32(SEG_PARAM, (i) * 4 + 0)
+#define SET_PARAMTYPE(i, v) vm_w32(SEG_PARAM, (i) * 4 + 0, (v))
+int paramTop;
+
+/* symbols */
+#define SK_GLOBAL 1
+#define SK_LOCAL 2
+#define SK_FUNC 3
+#define SK_TYPEDEF 4
+#define SK_ENUMC 5
+#define SK_TAG 6
+#define SK_BUILTIN 7
+
+/* SEG_SYM: 48-byte records (paged memory, see ncc_vm.tch) */
+#define SYMKIND(i) vm_r32(SEG_SYM, (i) * 48 + 0)
+#define SET_SYMKIND(i, v) vm_w32(SEG_SYM, (i) * 48 + 0, (v))
+#define SYMNAME(i) vm_r32(SEG_SYM, (i) * 48 + 4)
+#define SET_SYMNAME(i, v) vm_w32(SEG_SYM, (i) * 48 + 4, (v))
+#define SYMTYPE(i) vm_r32(SEG_SYM, (i) * 48 + 8)
+#define SET_SYMTYPE(i, v) vm_w32(SEG_SYM, (i) * 48 + 8, (v))
+#define SYMOFF(i) vm_r32(SEG_SYM, (i) * 48 + 12)
+#define SYM_REG 0x40000000   /* SYMOFF of a local kept in a register: SYM_REG + register */
+#define SET_SYMOFF(i, v) vm_w32(SEG_SYM, (i) * 48 + 12, (v))
+#define SYMSECT(i) vm_r32(SEG_SYM, (i) * 48 + 16)
+#define SET_SYMSECT(i, v) vm_w32(SEG_SYM, (i) * 48 + 16, (v))
+#define SYMADDR(i) vm_r32(SEG_SYM, (i) * 48 + 20)
+#define SET_SYMADDR(i, v) vm_w32(SEG_SYM, (i) * 48 + 20, (v))
+#define SYMVAL(i) vm_r32(SEG_SYM, (i) * 48 + 24)
+#define SET_SYMVAL(i, v) vm_w32(SEG_SYM, (i) * 48 + 24, (v))
+#define SYMPREV(i) vm_r32(SEG_SYM, (i) * 48 + 28)
+#define SET_SYMPREV(i, v) vm_w32(SEG_SYM, (i) * 48 + 28, (v))
+#define SYMIMPLICIT(i) vm_r32(SEG_SYM, (i) * 48 + 32)
+#define SET_SYMIMPLICIT(i, v) vm_w32(SEG_SYM, (i) * 48 + 32, (v))
+#define SYMUSED(i) vm_r32(SEG_SYM, (i) * 48 + 36)
+#define SET_SYMUSED(i, v) vm_w32(SEG_SYM, (i) * 48 + 36, (v))
+#define SYMLINE(i) vm_r32(SEG_SYM, (i) * 48 + 40)
+#define SET_SYMLINE(i, v) vm_w32(SEG_SYM, (i) * 48 + 40, (v))
+#define SYMFILE(i) vm_r32(SEG_SYM, (i) * 48 + 44)
+#define SET_SYMFILE(i, v) vm_w32(SEG_SYM, (i) * 48 + 44, (v))
+int symCount;
+
+int scopeMark[256];
+int scopeDepth;
+
+int t_ptr(int base);
+
+int new_type(int kind, int size, int align)
+{
+    int t = tyCount++;
+    SET_TYKIND(t, kind);
+    SET_TYSIZE(t, size);
+    SET_TYALIGN(t, align);
+    SET_TYBASE(t, -1);
+    SET_TYLEN(t, 0);
+    SET_TYMEM(t, -1);
+    SET_TYPARAM0(t, 0);
+    SET_TYNPARAMS(t, 0);
+    SET_TYVARIADIC(t, 0);
+    SET_TYPTR(t, -1);
+    SET_TYTAG(t, 0);
+    return t;
+}
+
+void types_init()
+{
+    tyCount = 0;
+    memCount = 0;
+    paramTop = 0;
+    new_type(TY_VOID, 1, 1);
+    new_type(TY_CHAR, 1, 1);
+    new_type(TY_UCHAR, 1, 1);
+    new_type(TY_SHORT, 2, 2);
+    new_type(TY_USHORT, 2, 2);
+    new_type(TY_INT, 4, 4);
+    new_type(TY_UINT, 4, 4);
+    new_type(TY_FLOAT, 4, 4);
+    new_type(TY_DOUBLE, 8, 8);
+    new_type(TY_LLONG, 8, 8);
+    new_type(TY_ULLONG, 8, 8);
+    new_type(TY_BOOL, 1, 1);
+}
+
+int t_ptr(int base)
+{
+    if (TYPTR(base) >= 0) return TYPTR(base);
+    int t = new_type(TY_PTR, 4, 4);
+    SET_TYBASE(t, base);
+    SET_TYPTR(base, t);
+    return t;
+}
+
+int t_array(int base, int len)
+{
+    int t = new_type(TY_ARRAY, 0, TYALIGN(base));
+    SET_TYBASE(t, base);
+    SET_TYLEN(t, len);
+    if (len >= 0) SET_TYSIZE(t, len * TYSIZE(base));
+    return t;
+}
+
+int is_integer(int t)
+{
+    int k = TYKIND(t);
+    return k == TY_CHAR || k == TY_UCHAR || k == TY_SHORT || k == TY_USHORT || k == TY_INT || k == TY_UINT || k == TY_BOOL;
+}
+
+int is_float(int t) { return TYKIND(t) == TY_FLOAT; }
+int is_ptr(int t) { return TYKIND(t) == TY_PTR; }
+int is_double(int t) { return TYKIND(t) == TY_DOUBLE; }
+int is_llong(int t) { int k = TYKIND(t); return k == TY_LLONG || k == TY_ULLONG; }
+/* is_integer and is_float are the 32-bit types; these include the wide ones */
+int is_arith(int t) { return is_integer(t) || is_float(t) || is_double(t) || is_llong(t); }
+int is_scalar(int t) { return is_arith(t) || is_ptr(t); }
+int is_aggregate(int t) { int k = TYKIND(t); return k == TY_STRUCT || k == TY_UNION || k == TY_ARRAY; }
+int is_record(int t) { int k = TYKIND(t); return k == TY_STRUCT || k == TY_UNION; }
+/* variable-length array: TYLEN -2, its byte size in the frame at [r7 + TYMEM] */
+int is_vla(int t) { return TYKIND(t) == TY_ARRAY && TYLEN(t) == -2; }
+/* bit-field member: a scalar type of its own, TYLEN its width, TYTAG its first bit */
+int is_bitfield(int t) { return TYKIND(t) < TY_PTR && TYLEN(t) > 0; }
+
+int is_unsigned(int t)
+{
+    int k = TYKIND(t);
+    return k == TY_UCHAR || k == TY_USHORT || k == TY_UINT || k == TY_BOOL || k == TY_PTR || k == TY_ULLONG;
+}
+
+int is_wide(int t)
+{
+    int k = TYKIND(t);
+    return k == TY_DOUBLE || k == TY_LLONG || k == TY_ULLONG;
+}
+
+/* integer promotion */
+int t_promote(int t)
+{
+    int k = TYKIND(t);
+    if (k == TY_CHAR || k == TY_UCHAR || k == TY_SHORT || k == TY_USHORT || k == TY_BOOL) return TY_INT;
+    if (is_bitfield(t)) return TYLEN(t) < 32 || k == TY_INT ? TY_INT : TY_UINT;
+    return t;
+}
+
+int find_member(int t, int name)
+{
+    int m = TYMEM(t);
+    while (m >= 0) {
+        if (MEMNAME(m) == name) return m;
+        m = MEMNEXT(m);
+    }
+    return -1;
+}
+
+/* ---- symbols and scopes ---- */
+int new_sym(int kind, int name, int type)
+{
+    int s = symCount++;
+    SET_SYMKIND(s, kind);
+    SET_SYMNAME(s, name);
+    SET_SYMTYPE(s, type);
+    SET_SYMOFF(s, 0);
+    SET_SYMSECT(s, 0);
+    SET_SYMADDR(s, -1);
+    SET_SYMVAL(s, 0);
+    SET_SYMIMPLICIT(s, 0);
+    SET_SYMUSED(s, 0);
+    SET_SYMLINE(s, 0);
+    SET_SYMFILE(s, 0);
+    if (kind == SK_TAG) {
+        SET_SYMPREV(s, IDTAG(name));
+        SET_IDTAG(name, s);
+    } else {
+        SET_SYMPREV(s, IDSYM(name));
+        SET_IDSYM(name, s);
+    }
+    return s;
+}
+
+void push_scope()
+{
+    if (scopeDepth >= 255) { ncc_error("blocks nested too deeply"); return; }
+    scopeMark[scopeDepth++] = symCount;
+}
+
+void pop_scope()
+{
+    /* Symbols are never reused (fixups refer to them); only unbind names. */
+    int mark = scopeMark[--scopeDepth];
+    int s = symCount;
+    while (s > mark) {
+        s--;
+        if (SYMKIND(s) == SK_TAG) SET_IDTAG(SYMNAME(s), SYMPREV(s));
+        else SET_IDSYM(SYMNAME(s), SYMPREV(s));
+    }
+}
+
+/* Is the symbol declared in the innermost scope? */
+int in_current_scope(int s)
+{
+    if (s < 0) return 0;
+    if (scopeDepth == 0) return 1;
+    return s >= scopeMark[scopeDepth - 1];
+}
+
+int is_typedef_name(int id)
+{
+    if (id < KW_COUNT) return 0;
+    int s = IDSYM(id);
+    return s >= 0 && SYMKIND(s) == SK_TYPEDEF;
+}

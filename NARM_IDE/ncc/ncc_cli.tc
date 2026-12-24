@@ -1,0 +1,204 @@
+/* ncc_cli.tc: ncc as a stand-alone NARM program (ncc.narm).
+ *
+ * NARM programs get no command line, so the job comes from a file. ncc looks
+ * for ncc_args.txt in its own folder (on its own drive), then for
+ * /ncc_args.txt on flash and on the SD card. The file has one item per line:
+ *
+ *   line 1: default storage number (0 flash, 1 SD)
+ *   line 2: input path
+ *   line 3: output path
+ *   more lines: "-I path", "--stack N", "--heap N", "--name NAME",
+ *   "--legacy-float-literals" (unsuffixed float literals are float, not double)
+ *
+ * A path may start with "sd:" or "flash:" to pick its drive; otherwise it is
+ * on the default storage.
+ *
+ * ncc writes two files next to the job file:
+ *   ncc_diag.txt    all messages, "file:line: error: text"
+ *   ncc_result.txt  "key value" lines for programs that started ncc:
+ *                   ok 0|1, image BYTES, warnings N, errors N,
+ *                   line N, file PATH, error TEXT (the first error)
+ * The exit status is 0 on success, 1 on a compile error, 2 without a job.
+ *
+ * The IDE starts this program for every build, so the compiler's memory is
+ * only in use while a build runs.
+ */
+#include "ncc.tch"
+
+char argText[2048];
+char argLine[16][NCC_PATH_MAX];
+int argCount;
+char jobDir[NCC_PATH_MAX];       /* folder of the job file, "" = root */
+unsigned jobStorage;
+char jobIn[NCC_PATH_MAX];
+unsigned jobInStorage;
+char jobOut[NCC_PATH_MAX];
+unsigned jobOutStorage;
+char resText[1024];
+int resLen;
+
+unsigned parse_uint(char *s)
+{
+    unsigned v = 0;
+    int i = 0;
+    while (s[i] >= '0' && s[i] <= '9') { v = v * 10u + (unsigned)(s[i] - '0'); i++; }
+    return v;
+}
+
+int starts_with(char *s, char *p)
+{
+    int i = 0;
+    while (p[i]) { if (s[i] != p[i]) return 0; i++; }
+    return 1;
+}
+
+/* Copies a path, taking an "sd:" or "flash:" prefix as its storage. */
+void take_path(char *spec, char *out, unsigned *storage, unsigned dflt)
+{
+    *storage = dflt;
+    if (starts_with(spec, "sd:")) { *storage = 1; spec = spec + 3; }
+    else if (starts_with(spec, "flash:")) { *storage = 0; spec = spec + 6; }
+    ncc_strcpy(out, spec, NCC_PATH_MAX);
+}
+
+void job_file(char *name, char *out)
+{
+    ncc_strcpy(out, jobDir, NCC_PATH_MAX);
+    int n = ncc_strlen(out);
+    int i = 0;
+    if (n < NCC_PATH_MAX - 1) out[n++] = '/';
+    while (name[i] && n < NCC_PATH_MAX - 1) out[n++] = name[i++];
+    out[n] = 0;
+}
+
+int read_args(unsigned storage)
+{
+    char p[NCC_PATH_MAX];
+    unsigned size = 0;
+    job_file("ncc_args.txt", p);
+    if (narm_file_size(p, storage, &size) < 0) return 0;
+    if (size > 2047u) size = 2047u;
+    int got = narm_file_read(p, argText, 0, size, storage);
+    if (got < 0) return 0;
+    argText[got] = 0;
+    int i = 0;
+    argCount = 0;
+    while (argText[i] && argCount < 16) {
+        int n = 0;
+        while (argText[i] && argText[i] != '\n' && argText[i] != '\r') {
+            if (n < NCC_PATH_MAX - 1) argLine[argCount][n++] = argText[i];
+            i++;
+        }
+        argLine[argCount][n] = 0;
+        while (argText[i] == '\n' || argText[i] == '\r') i++;
+        if (n) argCount++;
+    }
+    jobStorage = storage;
+    return argCount >= 3;
+}
+
+/* Finds the job: next to ncc.narm first, then in the root of either drive. */
+int find_job()
+{
+    char p[NCC_PATH_MAX];
+    unsigned st = 1;
+    if (narm_get_program_path(p, NCC_PATH_MAX, &st) > 0) {
+        int i = ncc_strlen(p);
+        while (i > 0 && p[i - 1] != '/') i--;
+        if (i > 0) i--;              /* drop the '/' */
+        p[i] = 0;
+        ncc_strcpy(jobDir, p, NCC_PATH_MAX);
+        if (read_args(st)) return 1;
+    }
+    jobDir[0] = 0;
+    if (read_args(0)) return 1;
+    return read_args(1);
+}
+
+void res_str(char *s)
+{
+    int i = 0;
+    while (s[i] && resLen < 1022) resText[resLen++] = s[i++];
+    resText[resLen] = 0;
+}
+
+void res_item(char *key, char *value)
+{
+    res_str(key);
+    res_str(" ");
+    res_str(value);
+    res_str("\n");
+}
+
+void res_num(char *key, unsigned v)
+{
+    char b[12];
+    ncc_utoa(v, b);
+    res_item(key, b);
+}
+
+void write_job_file(char *name, char *text, int len)
+{
+    char p[NCC_PATH_MAX];
+    job_file(name, p);
+    narm_file_delete(p, jobStorage);
+    if (narm_file_create(p, jobStorage) && len > 0)
+        narm_file_write(p, text, 0, (unsigned)len, jobStorage);
+}
+
+/* The text of the first error message, without "file:line: error: ". */
+void first_error(char *out, int cap)
+{
+    int i = 0;
+    int n = 0;
+    out[0] = 0;
+    while (nccDiag[i]) {
+        if (starts_with(nccDiag + i, "error: ")) {
+            i = i + 7;
+            while (nccDiag[i] && nccDiag[i] != '\n' && n < cap - 1) out[n++] = nccDiag[i++];
+            out[n] = 0;
+            return;
+        }
+        i++;
+    }
+}
+
+int main()
+{
+    if (!find_job()) return 2;
+    unsigned storage = parse_uint(argLine[0]);
+    take_path(argLine[1], jobIn, &jobInStorage, storage);
+    take_path(argLine[2], jobOut, &jobOutStorage, storage);
+    int i;
+    for (i = 3; i < argCount; i++) {
+        char *a = argLine[i];
+        if (starts_with(a, "-I ") && nccIncCount < NCC_MAX_INCDIRS) {
+            unsigned st;
+            take_path(a + 3, nccIncDir[nccIncCount], &st, storage);
+            nccIncStorage[nccIncCount] = st;
+            nccIncCount++;
+        } else if (starts_with(a, "--stack ")) nccStackBytes = parse_uint(a + 8);
+        else if (starts_with(a, "--heap ")) nccHeapBytes = parse_uint(a + 7);
+        else if (starts_with(a, "--name ")) ncc_strcpy(nccName, a + 7, 64);
+        else if (starts_with(a, "--legacy-float-literals")) nccLegacyFloat = 1;
+    }
+    /* swap files go next to the job file (they are deleted after the build) */
+    ncc_strcpy(nccTmpDir, jobDir, NCC_PATH_MAX);
+    nccTmpStorage = jobStorage;
+    int ok = ncc_compile(jobIn, jobInStorage, jobOut, jobOutStorage);
+    write_job_file("ncc_diag.txt", nccDiag, nccDiagLen);
+    char err[160];
+    resLen = 0;
+    res_num("ok", ok ? 1u : 0u);
+    res_num("image", ok ? nccImageBytes : 0u);
+    res_num("warnings", (unsigned)nccWarnings);
+    res_num("errors", (unsigned)nccErrors);
+    if (!ok) {
+        res_num("line", nccErrLine > 0 ? (unsigned)nccErrLine : 0u);
+        res_item("file", nccErrFile);
+        first_error(err, 160);
+        res_item("error", err);
+    }
+    write_job_file("ncc_result.txt", resText, resLen);
+    return ok ? 0 : 1;
+}

@@ -1,0 +1,457 @@
+#ifndef MPC3D_PLATFORM_NARM_TCH
+#define MPC3D_PLATFORM_NARM_TCH
+
+// platform_narm.tch - platform.tch on the MPC-2350: the firmware's Nano GPU
+// draw SDK (MPC-2350_Firmware/sdk/narm_gpu_draw.tch) and narm_* built-ins.
+// Included by platform.tch only when NARMCC compiles (__NARM__).
+
+#include "narm.tch"
+
+// Glyph masks for text (pf_mask): 512 cached glyph/scale/color combinations.
+// The SDK makes room in a full cache by flushing the frame's draws so far as
+// an extra pass, and two such passes after the 3D scene in one frame fault
+// the GPU (the second loads depth the first discarded). So the cache must
+// never fill during a frame: pf_frame_begin empties it when it is more than
+// half full, which leaves every frame room for 256 new glyphs.
+#ifndef GD_MASK_CACHE_ENTRIES
+#define GD_MASK_CACHE_ENTRIES 512u
+#endif
+#ifndef GD_MAX_RECORDS
+#define GD_MAX_RECORDS 800u     // demo_3d_engine9's capacity: most views fit one pass
+#endif
+#ifndef GD_MAX_REFS
+#define GD_MAX_REFS 24576u
+#endif
+// The image area is the engine's (texcache.tch places textures in it). With
+// 512 mask-cache entries the SDK's own default base equals PF_VRAM_BASE.
+#define GD_IMAGE_BASE PF_VRAM_BASE
+#define GD_IMAGE_END PF_VRAM_END
+// The SDK's per-frame drawing code and per-tile tables in on-chip SRAM (as
+// demo_3d_engine9 does); its large record staging array stays in PSRAM.
+#ifndef GD_HOT
+#define GD_HOT ENG_HOT
+#endif
+#include "narm_gpu_draw.tch"
+#include "narm_audio.tch"
+
+// pf_triangle() passes its flags, shade and addressing straight to the SDK.
+#if PF_COLOR_WRITE != NARM_GPU_COLOR_WRITE || PF_DEPTH_TEST != NARM_GPU_DEPTH_TEST || \
+    PF_DEPTH_WRITE != NARM_GPU_DEPTH_WRITE || PF_COLOR_KEY != NARM_GPU_COLOR_KEY || PF_CULL != GPU_DRAW_CULL
+#error platform.tch: the PF_ triangle flags differ from the draw SDK
+#endif
+#if PF_SHADE_FLAT != NARM_GPU_SHADE_FLAT || PF_SHADE_GOURAUD != NARM_GPU_SHADE_GOURAUD || \
+    PF_SHADE_TEXTURE != NARM_GPU_SHADE_TEXTURE_REPLACE || \
+    PF_SHADE_TEXTURE_FLAT != NARM_GPU_SHADE_TEXTURE_FLAT_MODULATE || \
+    PF_SHADE_TEXTURE_GOURAUD != NARM_GPU_SHADE_TEXTURE_GOURAUD_MODULATE || \
+    PF_U_REPEAT != NARM_GPU_U_REPEAT || PF_V_REPEAT != NARM_GPU_V_REPEAT
+#error platform.tch: the PF_ shade or addressing values differ from the draw SDK
+#endif
+
+ENG_HOT struct GpuDrawImage pfImages[PF_MAX_IMAGES];
+unsigned pfMaskResets;           // Times the glyph cache was emptied (pf_frame_begin)
+int pfImageCount;
+
+// Input collected by pf_poll for the frame.
+unsigned char pfKeyPressed[256];
+unsigned char pfKeyReleased[256];
+#define PF_CHAR_QUEUE 32
+unsigned pfChars[PF_CHAR_QUEUE];
+int pfCharCount, pfCharNext;
+int pfMouseOn, pfMouseRelative;
+struct PfMouse pfMouseFrame;
+
+// The data folder (the launched program's folder) and its storage.
+char pfDataDir[256];
+int pfDataLen;
+unsigned pfStorage = NARM_STORAGE_SD;
+char pfPath[512];
+
+// Sound: one voice of the program's own table (audio interface 2.0); WAVs
+// stream from the data folder through a ring buffer, pumped every frame.
+struct NarmAudioVoice pfVoices[1];
+struct AudWavStream pfWav;
+short pfWavRing[8192 * 2];
+unsigned char pfWavScratch[2048 * 2 * 4];
+char pfWavPath[256];
+int pfVoicesRegistered;
+float pfVolume = 1.0f;
+int pfPcmPaused;
+float pfPcmRate;
+
+int pf_init(void) {
+    pfImageCount = 0;
+    unsigned storage = NARM_STORAGE_SD;
+    int n = narm_get_program_path(pfPath, 256, &storage);
+    pfStorage = storage;
+    pfDataLen = 0;
+    if (n > 0) {
+        int slash = 0;
+        for (int i = 0; i < n; ++i) if (pfPath[i] == '/') slash = i;
+        for (int i = 0; i < slash; ++i) pfDataDir[i] = pfPath[i];
+        pfDataLen = slash;
+    }
+    pfDataDir[pfDataLen] = 0;
+    return 1;
+}
+
+// ---- Input --------------------------------------------------------------------
+
+ENG_HOT void pf_mouse_update(void) {
+    struct NarmMouseEvent ev;
+    struct NarmMouseState st;
+    struct NarmMouseMotion mo;
+    pfMouseFrame.pressed = 0u;
+    pfMouseFrame.released = 0u;
+    while (narm_mouse_poll_event(&ev) > 0) {
+        if (ev.type & (NARM_MOUSE_EVENT_PRESS | NARM_MOUSE_EVENT_RELEASE | NARM_MOUSE_EVENT_RESYNC)) {
+            pfMouseFrame.pressed |= ev.changed_buttons & ev.buttons;
+            pfMouseFrame.released |= ev.changed_buttons & ~ev.buttons;
+        }
+    }
+    if (narm_mouse_get_state(&st) == 0) {
+        pfMouseFrame.x = st.x;
+        pfMouseFrame.y = st.y;
+        pfMouseFrame.buttons = st.buttons;
+        pfMouseFrame.connected = (st.flags & NARM_MOUSE_CONNECTED) != 0u;
+    } else {
+        pfMouseFrame.buttons = 0u;
+        pfMouseFrame.connected = 0;
+    }
+    if (narm_mouse_read_motion(&mo) == 0) {
+        pfMouseFrame.dx = mo.dx;
+        pfMouseFrame.dy = mo.dy;
+        pfMouseFrame.wheel = mo.wheel;
+    } else {
+        pfMouseFrame.dx = 0; pfMouseFrame.dy = 0; pfMouseFrame.wheel = 0;
+    }
+}
+
+ENG_HOT int pf_poll(void) {
+    int event = narm_poll_system_event();
+    if (event == NARM_EVENT_CLOSE_REQUESTED) return PF_QUIT;
+    if (event == NARM_EVENT_FOCUS_GAINED) {
+        // Another program may have used GPU memory: images upload again on
+        // their next use, at the same addresses. Focus loss also reset the
+        // mouse mode.
+        gpu_draw_invalidate_assets();
+        if (pfMouseRelative) narm_mouse_set_relative_mode(1);
+    }
+    memset(pfKeyPressed, 0, 256);
+    memset(pfKeyReleased, 0, 256);
+    pfCharCount = 0;
+    pfCharNext = 0;
+    unsigned key, action, mods, ch;
+    while (narm_next_key_event(&key, &action, &mods, &ch) > 0) {
+        if (key < 256u) {
+            if (action == NARM_KEY_ACTION_PRESS) pfKeyPressed[key] = 1;
+            else if (action == NARM_KEY_ACTION_RELEASE) pfKeyReleased[key] = 1;
+        }
+        if ((action == NARM_KEY_ACTION_PRESS || action == NARM_KEY_ACTION_REPEAT) && ch != 0u &&
+            pfCharCount < PF_CHAR_QUEUE)
+            pfChars[pfCharCount++] = ch;
+    }
+    if (pfMouseOn) pf_mouse_update();
+    if (!narm_has_focus()) {
+        narm_sleep_ms(20);
+        return PF_PAUSED;
+    }
+    return PF_RUN;
+}
+
+ENG_HOT unsigned pf_millis(void) { return narm_millis(); }
+ENG_HOT unsigned pf_micros(void) { return narm_micros(); }
+unsigned pf_random(void) { return narm_random_u32(); }
+ENG_HOT float pf_sin(float x) { return narm_sin(x); }
+ENG_HOT float pf_cos(float x) { return narm_cos(x); }
+ENG_HOT float pf_sqrt(float x) { return narm_sqrtf(x); }
+
+ENG_HOT int pf_key_down(unsigned key) { return narm_key_down(key) > 0; }
+ENG_HOT int pf_key_pressed(unsigned key) { return key < 256u && pfKeyPressed[key]; }
+ENG_HOT int pf_key_released(unsigned key) { return key < 256u && pfKeyReleased[key]; }
+
+unsigned pf_next_char(void) {
+    if (pfCharNext >= pfCharCount) return 0u;
+    return pfChars[pfCharNext++];
+}
+
+ENG_HOT int pf_mouse(struct PfMouse *m) {
+    if (!pfMouseOn) {
+        pfMouseOn = 1;
+        pf_mouse_update();
+    }
+    m->x = pfMouseFrame.x; m->y = pfMouseFrame.y;
+    m->buttons = pfMouseFrame.buttons;
+    m->pressed = pfMouseFrame.pressed; m->released = pfMouseFrame.released;
+    m->dx = pfMouseFrame.dx; m->dy = pfMouseFrame.dy; m->wheel = pfMouseFrame.wheel;
+    m->connected = pfMouseFrame.connected;
+    return m->connected;
+}
+
+void pf_mouse_relative(int enabled) {
+    pfMouseOn = 1;
+    pfMouseRelative = enabled ? 1 : 0;
+    narm_mouse_set_relative_mode(enabled ? 1u : 0u);
+}
+
+void pf_mouse_cursor(int visible) { narm_mouse_set_cursor_visible(visible ? 1u : 0u); }
+
+// ---- Files ----------------------------------------------------------------------
+
+// The absolute path of a data-folder name in pfPath, or 0 when the name is
+// empty, absolute, contains "..", or is too long.
+char *pf_resolve(const char *name) {
+    if (!name || !name[0] || name[0] == '/' || name[0] == '\\') return 0;
+    int n = 0;
+    for (int i = 0; i < pfDataLen; ++i) pfPath[n++] = pfDataDir[i];
+    pfPath[n++] = '/';
+    for (int i = 0; name[i]; ++i) {
+        if (name[i] == '.' && name[i + 1] == '.') return 0;
+        if (n >= PF_PATH_MAX) return 0;
+        pfPath[n++] = name[i] == '\\' ? '/' : name[i];
+    }
+    pfPath[n] = 0;
+    return pfPath;
+}
+
+int pf_file_exists(const char *name) {
+    char *p = pf_resolve(name);
+    return p ? narm_file_exists(p, pfStorage) > 0 : 0;
+}
+
+int pf_file_size(const char *name) {
+    char *p = pf_resolve(name);
+    if (!p) return PF_FILE_BAD_ARGUMENT;
+    unsigned size = 0u;
+    int r = narm_file_size(p, pfStorage, &size);
+    return r < 0 ? r : (int)size;
+}
+
+int pf_file_read(const char *name, void *buffer, unsigned offset, unsigned bytes) {
+    char *p = pf_resolve(name);
+    return p ? narm_file_read(p, buffer, offset, bytes, pfStorage) : PF_FILE_BAD_ARGUMENT;
+}
+
+int pf_file_write(const char *name, const void *buffer, unsigned offset, unsigned bytes) {
+    char *p = pf_resolve(name);
+    return p ? narm_file_write(p, buffer, offset, bytes, pfStorage) : PF_FILE_BAD_ARGUMENT;
+}
+
+int pf_file_create(const char *name) {
+    char *p = pf_resolve(name);
+    return p ? narm_file_create(p, pfStorage) > 0 : 0;
+}
+
+int pf_file_delete(const char *name) {
+    char *p = pf_resolve(name);
+    return p ? narm_file_delete(p, pfStorage) > 0 : 0;
+}
+
+int pf_dir_make(const char *name) {
+    char *p = pf_resolve(name);
+    return p ? narm_dir_make(p, pfStorage) > 0 : 0;
+}
+
+// ---- Audio ------------------------------------------------------------------------
+
+int pf_audio_voice(void) {
+    if (!pfVoicesRegistered) {
+        if (!narm_audio_ready()) return -4;
+        int r = narm_audio_voices(&pfVoices[0], 1);
+        if (r < 0) return r;
+        pfVoicesRegistered = 1;
+    }
+    return 0;
+}
+
+int pf_audio_play_wav(const char *name) {
+    char *p = pf_resolve(name);
+    if (!p) return -2;
+    int r = pf_audio_voice();
+    if (r < 0) return r;
+    aud_wav_stop(&pfWav);
+    int i = 0;
+    while (p[i] && i < 255) { pfWavPath[i] = p[i]; ++i; }
+    pfWavPath[i] = 0;
+    pfPcmPaused = 0;
+    if (!aud_wav_open(&pfWav, pfWavPath, pfStorage, &pfWavRing[0], 8192, &pfWavScratch[0], 2048)) return -2;
+    return aud_wav_start(&pfWav, &pfVoices[0], 0, pfVolume, pfVolume) ? 0 : -5;
+}
+
+int pf_audio_play_pcm(const short *samples, unsigned frames, unsigned rate, unsigned channels) {
+    if (!samples || frames == 0 || (channels != 1 && channels != 2) || rate < 8000 || rate > 192000)
+        return -2;
+    int r = pf_audio_voice();
+    if (r < 0) return r;
+    aud_wav_stop(&pfWav);
+    pfPcmPaused = 0;
+    aud_play(&pfVoices[0], samples, frames, channels, (float)rate, pfVolume, pfVolume);
+    return 0;
+}
+
+void pf_audio_stop(void) {
+    aud_wav_stop(&pfWav);
+    aud_stop(&pfVoices[0]);
+    pfPcmPaused = 0;
+}
+
+void pf_audio_pause(int paused) {
+    if (pfWav.playing) { aud_wav_pause(&pfWav, paused); return; }
+    if (!aud_playing(&pfVoices[0]) || pfPcmPaused == (paused != 0)) return;
+    pfPcmPaused = paused != 0;
+    if (pfPcmPaused) {
+        // Fade to silence and hold the position.
+        pfPcmRate = pfVoices[0].rate;
+        pfVoices[0].rate = 0.0f;
+        aud_set_gain(&pfVoices[0], 0.0f, 0.0f);
+    } else {
+        pfVoices[0].rate = pfPcmRate;
+        aud_set_gain(&pfVoices[0], pfVolume, pfVolume);
+    }
+}
+
+int pf_audio_playing(void) {
+    return pfWav.playing || aud_playing(&pfVoices[0]);
+}
+
+void pf_audio_volume(float volume) {
+    if (!(volume > 0.0f)) volume = 0.0f;
+    if (volume > 4.0f) volume = 4.0f;
+    pfVolume = volume;
+    pfWav.gain_left = volume;
+    pfWav.gain_right = volume;
+    if (!pfPcmPaused && !pfWav.paused) aud_set_gain(&pfVoices[0], volume, volume);
+}
+
+// ---- Graphics -------------------------------------------------------------------
+
+// The engine places images itself (texcache.tch), so it fills the SDK's
+// GpuDrawImage fields the way gpu_draw_image_create() would, without the
+// SDK's forward-only allocator. base = 0 means "not in GPU memory": the SDK
+// then rejects triangles that sample the image.
+void pf_image_set(struct GpuDrawImage *image, const unsigned short *pixels, int width, int height) {
+    uint tw = 1u << gd_log2((uint)width), th = 1u << gd_log2((uint)height);
+    image->base = 0u;
+    image->width = (uint)width;
+    image->height = (uint)height;
+    image->tex_width = tw;
+    image->tex_height = th;
+    image->pitch = tw < 2u ? 4u : tw * 2u;
+    image->texture = 0u;                 // Set with the address, in pf_image_load()
+    image->pixels = pixels;
+    image->epoch = 0u;
+    image->generation = gdImageGeneration;
+    image->dirty_y0 = 0u;
+    image->dirty_y1 = (uint)height;
+}
+
+int pf_image_register(const unsigned short *pixels, int width, int height) {
+    if (pfImageCount >= PF_MAX_IMAGES || !pixels || width < 1 || height < 1 || width > 1024 || height > 1024)
+        return PF_NO_IMAGE;
+    pf_image_set(&pfImages[pfImageCount], pixels, width, height);
+    return pfImageCount++;
+}
+
+int pf_image_update(int index, const unsigned short *pixels, int width, int height) {
+    if (index < 0 || index >= pfImageCount || !pixels || width < 1 || height < 1 || width > 1024 ||
+        height > 1024) return 0;
+    pf_image_set(&pfImages[index], pixels, width, height);
+    return 1;
+}
+
+unsigned pf_image_bytes(int width, int height) {
+    if (width < 1 || height < 1 || width > 1024 || height > 1024) return 0u;
+    uint tw = 1u << gd_log2((uint)width), th = 1u << gd_log2((uint)height);
+    return (tw < 2u ? 4u : tw * 2u) * th;
+}
+
+int pf_image_load(int index, unsigned address) {
+    if (index < 0 || index >= pfImageCount) return 0;
+    struct GpuDrawImage *image = &pfImages[index];
+    image->base = address;
+    image->texture = NARM_GPU_TEXTURE(address, gd_log2(image->tex_width), gd_log2(image->tex_height));
+    image->epoch = 0u;                   // Not this session's: upload every row now
+    image->dirty_y0 = 0u;
+    image->dirty_y1 = image->height;
+    if (gpu_draw_image_resident(image)) return 1;
+    image->base = 0u;
+    return 0;
+}
+
+void pf_image_unload(int index) {
+    if (index >= 0 && index < pfImageCount) pfImages[index].base = 0u;
+}
+
+void pf_gpu_wait(void) {
+    if (gdCount) gpu_draw_flush();       // This frame's draws so far
+    gd_fence();                          // ... and everything before them
+}
+
+ENG_HOT void pf_frame_begin(uint rgb) {
+    gpu_draw_clear(rgb);
+    // Keep the glyph cache from filling during a frame (see
+    // GD_MASK_CACHE_ENTRIES). Nothing of this frame is staged yet, and the GPU
+    // runs commands in order, so new glyph uploads into the freed slots land
+    // after the earlier frames that read them.
+    uint used = 0u;
+    for (uint i = 0u; i < GD_MASK_CACHE_ENTRIES; ++i) if (gdMaskAssets[i].shape) ++used;
+    if (used > GD_MASK_CACHE_ENTRIES / 2u) {
+        for (uint i = 0u; i < GD_MASK_CACHE_ENTRIES; ++i) gdMaskAssets[i].shape = 0u;
+        gdMaskClock = 0u;
+        ++pfMaskResets;
+    }
+}
+
+ENG_HOT int pf_triangle(const struct PfVertex *a, const struct PfVertex *b, const struct PfVertex *c,
+                uint flags, uint shade, uint rgb, int image, uint addressing, uint key) {
+    struct GpuDrawImage *texture = 0;
+    if (image >= 0 && image < pfImageCount) texture = &pfImages[image];
+    return gpu_draw_triangle_ex((const struct GpuDrawVertex *)a, (const struct GpuDrawVertex *)b,
+                                (const struct GpuDrawVertex *)c, flags, shade, rgb, texture,
+                                addressing, key);
+}
+
+ENG_HOT void pf_rect(int x0, int y0, int x1, int y1, uint rgb) {
+    gpu_draw_rect(x0, y0, x1, y1, rgb);
+}
+
+ENG_HOT void pf_mask(int x, int y, int width, int height, const uint *mask, int scale, uint rgb) {
+    if (width <= 0 || height <= 0 || width * height > 160 || scale < 1) return;
+    uint tw = 2u, th = 1u;
+    while ((int)tw < width * scale) tw *= 2u;
+    while ((int)th < height * scale) th *= 2u;
+    if (scale <= 16 && tw * th * 2u <= GD_MASK_SLOT_BYTES) {
+        gpu_draw_mask(x, y, width, height, mask, scale, rgb);
+        return;
+    }
+    // Too large for a cache slot: each run of set bits in a row is a rectangle.
+    for (int row = 0; row < height; ++row) {
+        int col = 0;
+        while (col < width) {
+            uint bit = (uint)(row * width + col);
+            if (!(mask[bit >> 5] & (0x80000000u >> (bit & 31u)))) { ++col; continue; }
+            int start = col;
+            while (col < width) {
+                bit = (uint)(row * width + col);
+                if (!(mask[bit >> 5] & (0x80000000u >> (bit & 31u)))) break;
+                ++col;
+            }
+            gpu_draw_rect(x + start * scale, y + row * scale, x + col * scale - 1, y + row * scale + scale - 1, rgb);
+        }
+    }
+}
+
+ENG_HOT int pf_sprite(int image, int sx, int sy, int width, int height, int x, int y, uint key) {
+    if (image < 0 || image >= pfImageCount) return 0;
+    return gpu_draw_sprite_part(&pfImages[image], sx, sy, width, height, x, y,
+                                key == PF_NO_KEY ? GPU_DRAW_NO_KEY : key & 0xffffu);
+}
+
+ENG_HOT int pf_frame_end(void) {
+    // Keep a streaming WAV ahead of its voice (nothing to do otherwise).
+    aud_wav_pump(&pfWav);
+    // Pipelined: bins this frame while the GPU still renders the previous
+    // one, presents that one, then sends this one without waiting.
+    return gpu_draw_prepare_frame() && gpu_draw_submit_frame();
+}
+
+#endif
