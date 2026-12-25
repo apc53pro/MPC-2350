@@ -1,7 +1,7 @@
 # Nano GPU services for NARM
 
 Firmware API 1.22 exposes Nano GPU interface 2.0 at `0x0500` with capability
-bit 6. It speaks GPU protocol 0.4, whose draw records take 12 to 100 bytes.
+bit 6. It speaks GPU protocol 0.4, whose draw records take 12 to 104 bytes.
 Programs built for interface 1.x send records this GPU rejects, so they no
 longer load: rebuild them. NARMCC records the firmware and capability requirements automatically.
 Include `narm.tch` with the updated compiler for the [GPU declarations](sdk/narm_gpu.tch).
@@ -75,8 +75,13 @@ records have no fixed size and pack one after the other.
 | Textured triangle with depth | 17 | 68 |
 | Two textured triangles in one strip, with depth | 18 | 72 |
 
-A scissor adds 2 words, a color key or an unusual pitch 1, and corner colors
-one per corner; 25 words is the longest.
+A scissor adds 2 words, a color key or an unusual pitch 1, corner colors one
+per corner, and blending or added color 1; 26 words is the longest.
+
+The effects word (`NARM_GPU_EFFECTS(added, opacity, blend)`) follows the
+points when the second point has `NARM_GPU_POINT_EFFECTS`. It needs a GPU
+image whose capability feature mask has `NARM_GPU_FEATURE_EFFECTS` (bit 9);
+an older image faults the pass on it.
 
 **Uploading while the GPU draws.** Keep two copies of the per-frame area
 (pass, table, lists, records) and fill them in turn. The one the GPU is not
@@ -242,7 +247,48 @@ Drawing state applies to every later call, across frames, until changed:
 | --- | --- |
 | `gpu_draw_set_clip(x, y, w, h)`, `gpu_draw_reset_clip()` | Draws and copies change only that rectangle. Records are also binned only to its tiles. |
 | `gpu_draw_set_depth_function(f)` | `NARM_GPU_DEPTH_LESS` (the default), `_LEQUAL` (for coplanar overlays) or `_ALWAYS`, for every depth-tested draw. |
+| `gpu_draw_set_blend(mode, opacity)` | How draws mix with the pixels already drawn: `NARM_GPU_BLEND_REPLACE` (solid, the default), `_OPACITY`, `_ADDITIVE` or `_DARKEN`. `opacity` is 0..16. |
+| `gpu_draw_set_added_color(rgb)` | The color textured triangles with vertex colors add, by each vertex's amount. 0 (the default) adds nothing. |
 | `gpu_draw_set_2d_depth(flags, depth)` | Depth test and/or write, with one D24 depth, for rectangles, lines, masks and sprites. `flags` 0 (the default) turns it off. |
+
+**Blending** works for every draw but copies: rectangles, lines, masks,
+sprites and triangles, with or without key and depth. Per RGB565 channel:
+
+| Mode | Result | For |
+| --- | --- | --- |
+| `NARM_GPU_BLEND_OPACITY` | new × opacity/16 + old × (1 − opacity/16) | water, glass, fades, smoke |
+| `NARM_GPU_BLEND_ADDITIVE` | old + new × opacity/16, up to full | glows, fire, lights |
+| `NARM_GPU_BLEND_DARKEN` | old × new; opacity is ignored | shadows, tinted glass |
+
+```c
+draw_world();                                      // solid things first
+gpu_draw_set_blend(NARM_GPU_BLEND_OPACITY, 9);     // then back to front,
+gpu_draw_triangle_ex(&a, &b, &c, NARM_GPU_COLOR_WRITE | NARM_GPU_DEPTH_TEST,
+                     NARM_GPU_SHADE_TEXTURE_REPLACE, 0, &water, 0, 0); // no depth write
+gpu_draw_set_blend(NARM_GPU_BLEND_REPLACE, 0);     // solid again
+```
+
+Turn it off when done: like the other state, it stays for later frames. In an
+incremental frame (without `gpu_draw_clear()`) a blended draw mixes with what
+the last frame left there, so redraw what is below it first. A blended draw
+costs 4 bytes more than a solid one.
+
+**Added color and fog.** For `NARM_GPU_SHADE_TEXTURE_GOURAUD_MODULATE`, bits
+31:24 of a vertex `rgb` are how much of the added color it gets, 0..255:
+texture × vertex color + added color × amount/255, up to full, then blending.
+Texture × vertex color alone can only darken. For distance fog, set the fog
+color once and give each vertex `gpu_draw_fog(rgb, fog)`, with `fog` from 0
+(none) to 255 (only fog):
+
+```c
+gpu_draw_set_added_color(0xC0B0A0u);
+a.rgb = gpu_draw_fog(light_a, fog_a);              // the same for b and c
+gpu_draw_triangle_ex(&a, &b, &c, flags, NARM_GPU_SHADE_TEXTURE_GOURAUD_MODULATE,
+                     0, &wall, 0, 0);
+```
+
+Other draws ignore the amounts. An untextured triangle needs none: put the
+final color in its vertices.
 
 **Images.** `struct GpuDrawImage` is an RGB565 image resident in VRAM, used
 by sprites, textures and blits:
@@ -283,6 +329,12 @@ header comment maps each element to the call it shows.
 oracle. It also checks that after the first frame only the plasma texture's
 changed rows upload again.
 
+`programs/gpu_effects/gpu_effects.tc` (built as `programs/gpu_effects.narm`) shows
+blending, added color and fog in a flooded hall, with a key to switch each one
+off. It also draws a strip of test colors, reads it back from GPU memory and
+reports PASS or the first wrong patch, so it checks the effects on the board.
+`programs/gpu_effects/check_gpu_effects.py` renders it on the PC.
+
 `tests/gpu/check_draw_sdk.py` checks all of these calls. It runs a NARM
 program under Unicorn and replays its GPU commands through the firmware
 client and the Nano GPU oracle. It then compares 139,950 pixels across 8
@@ -292,6 +344,12 @@ uploads:
 ```bash
 PYTHONPATH=build/mmbasic-gpu/python python tests/gpu/check_draw_sdk.py --gpu ../../Tang_Nano_20K_GPU/Nano-20K-GPU
 ```
+
+`tests/gpu/check_draw_sdk_effects.py`, run the same way, checks blending,
+added color and fog. The clocked GPU model does not implement them, so it
+decodes the records with the GPU's own decoder and draws them with its
+reference renderer, then compares every pixel with the formulas. Its `--gpu`
+checkout must support the effects word.
 
 The async sequence below is exercised by the software model. The board
 still reports intermittent failures with this sequence.

@@ -33,12 +33,12 @@
 #define GD_LIST_BYTES (((GD_MAX_REFS + 300) * 4 + 63) & ~63u)
 #define GD_BANK_BYTES 229344
 #define GD_BANK_WORDS ((GD_BANK_BYTES - 4096 - GD_LIST_BYTES) / 4)
-// A pass holds GD_MAX_RECORDS records of at most 25 words, or what its bank
+// A pass holds GD_MAX_RECORDS records of at most 26 words, or what its bank
 // has room for: a pass that would overrun either is sent and another begun.
-#if GD_MAX_RECORDS * 25 > GD_BANK_WORDS
+#if GD_MAX_RECORDS * 26 > GD_BANK_WORDS
 #define GD_RECORD_WORDS GD_BANK_WORDS
 #else
-#define GD_RECORD_WORDS (GD_MAX_RECORDS * 25u)
+#define GD_RECORD_WORDS (GD_MAX_RECORDS * 26u)
 #endif
 #define GD_BANK(bank) (0x280000u + (uint)(bank) * GD_BANK_BYTES)
 // Words of the record staging kept in on-chip SRAM (GD_HOT). A frame's
@@ -205,6 +205,11 @@ uint gdDepthFunction = 0;
 // constant D24 depth. 0 = no depth (the default).
 uint gd2dDepthFlags = 0;
 uint gd2dDepth = 0;
+// Blending of every draw: the opacity and mode of the effects word, or 0 for
+// solid draws, whose records then have no such word.
+uint gdBlend = 0;
+// 0xBBGGRR added to textured Gouraud triangles by their corners' amounts.
+uint gdAddedColor = 0;
 
 // Resident images (gpu_draw_image_create). The SDK allocates them in GPU
 // memory [GD_IMAGE_BASE, GD_IMAGE_END); a program that places its own data
@@ -1060,14 +1065,20 @@ GD_HOT uint *gd_alloc_record(int x0, int y0, int x1, int y1, uint words) {
     return gd_record_at(at);
 }
 
-// 1 when 2D records carry the constant depth word.
-GD_HOT uint gd_2d_words() { return gd2dDepthFlags != 0u ? 1u : 0u; }
+// The optional words after a 2D record's points: effects and constant depth.
+GD_HOT uint gd_2d_words() { return (gdBlend != 0u ? 1u : 0u) + (gd2dDepthFlags != 0u ? 1u : 0u); }
+
+// The state bits of a 2D record's second point.
+GD_HOT uint gd_2d_state() {
+    return NARM_GPU_POINT_FUNCTION(gdDepthFunction) | (gdBlend ? NARM_GPU_POINT_EFFECTS : 0u);
+}
 
 // The end of a 2D record: its last point (x, y in pixels, or the center of a
-// line's pixel with half = 8) and its depth. `state` holds the state bits a
-// second point carries when it is the last one.
+// line's pixel with half = 8), effects and depth. `state` is gd_2d_state()
+// when the last point is the second one.
 GD_HOT void gd_2d_end(uint *r, int x, int y, int half, uint state) {
     r[0] = NARM_GPU_POINT(x * 16 + half, y * 16 + half) | state;
+    if (gdBlend) *++r = gdBlend;
     if (!gd2dDepthFlags) return;
     r[1] = gd2dDepth << 8;
     gdDepthUsed = 1;
@@ -1090,7 +1101,7 @@ GD_HOT int gd_sprite(uint texture, uint pitch, uint key, int u, int v,
     }
     r[2] = NARM_GPU_POINT(u * 16, v * 16) | NARM_GPU_COLOR_WRITE | gd2dDepthFlags |
            (keyed ? NARM_GPU_COLOR_KEY : 0u);
-    r[3] = NARM_GPU_POINT(left * 16, top * 16) | NARM_GPU_POINT_FUNCTION(gdDepthFunction);
+    r[3] = NARM_GPU_POINT(left * 16, top * 16) | gd_2d_state();
     gd_2d_end(r + 4, right, bottom, 0, 0);
     return 1;
 }
@@ -1129,6 +1140,35 @@ void gpu_draw_set_2d_depth(uint flags, uint depth) {
     gd2dDepth = depth & 0xffffffu;
 }
 
+// How every later draw mixes with the pixels already drawn, 3D and 2D:
+// NARM_GPU_BLEND_REPLACE (solid, the default), NARM_GPU_BLEND_OPACITY (new at
+// opacity/16 over old), NARM_GPU_BLEND_ADDITIVE (old + new * opacity/16) or
+// NARM_GPU_BLEND_DARKEN (old * new; opacity is ignored). opacity is 0..16.
+// Draw solid things first, then blended ones from back to front without depth
+// write. Copies (gpu_draw_blit(), gpu_draw_copy_screen()) never blend.
+void gpu_draw_set_blend(uint mode, uint opacity) {
+    if (mode > NARM_GPU_BLEND_DARKEN) return;
+    if (opacity > NARM_GPU_OPACITY_MAX) opacity = NARM_GPU_OPACITY_MAX;
+    gdBlend = mode ? NARM_GPU_EFFECTS(0, opacity, mode) : 0u;
+}
+
+// The color (0xBBGGRR) that NARM_GPU_SHADE_TEXTURE_GOURAUD_MODULATE triangles
+// add to their texture: bits 31:24 of each vertex rgb are its amount, 0..255.
+// Other draws ignore it. 0, the default, adds nothing.
+void gpu_draw_set_added_color(uint rgb) {
+    gdAddedColor = rgb & 0xffffffu;
+}
+
+// The vertex rgb of a textured triangle for distance fog of 0 (none) to 255
+// (only fog), with the fog color set by gpu_draw_set_added_color().
+GD_HOT uint gpu_draw_fog(uint rgb, uint fog) {
+    if (fog > 255u) fog = 255u;
+    uint keep = 255u - fog;
+    return ((rgb & 255u) * keep + 127u) / 255u |
+           ((((rgb >> 8) & 255u) * keep + 127u) / 255u << 8) |
+           ((((rgb >> 16) & 255u) * keep + 127u) / 255u << 16) | (fog << 24);
+}
+
 // ---- Triangles from their corners --------------------------------------------
 // The GPU works out edges, culling, bounds and the depth and color planes.
 //
@@ -1137,7 +1177,7 @@ void gpu_draw_set_2d_depth(uint flags, uint depth) {
 // start at its first corner either way, so its depth does not depend on
 // whether it was joined.
 GD_HOT uint gdFanA, gdFanB, gdFanC; // Its corner words, without state bits
-GD_HOT uint gdFanHead, gdFanFlags, gdFanFunction, gdFanZA, gdFanZC, gdFanCA, gdFanCC;
+GD_HOT uint gdFanHead, gdFanFlags, gdFanFunction, gdFanBlend, gdFanZA, gdFanZC, gdFanCA, gdFanCC;
 GD_HOT int gdFanSide;
 
 GD_HOT int gd_fan_side(uint a, uint b, uint c) {
@@ -1171,8 +1211,8 @@ GD_HOT int gd_fan_join(uint d, uint zd, uint cd, uint head, uint tx0, uint ty0, 
     uint *r = gd_record_at(at);
     r[0] = head | NARM_GPU_RECORD_STRIP;
     if (head & NARM_GPU_RECORD_SCISSOR) r += 2;
-    // Corners 1..3, then depths b, c, a, d, then colors b, c, a, d.
-    uint *p = r + 4;
+    // Corners 1..3, the effects, then depths b, c, a, d, then colors b, c, a, d.
+    uint *p = r + (gdFanBlend ? 5 : 4);
     if (head & NARM_GPU_RECORD_COLORS) {
         uint *q = (head & NARM_GPU_RECORD_DEPTH) ? p + 3 : p;
         uint cb = q[0];
@@ -1184,6 +1224,7 @@ GD_HOT int gd_fan_join(uint d, uint zd, uint cd, uint head, uint tx0, uint ty0, 
         uint zb = p[0];
         p[1] = zb; p[2] = gdFanZC; p[3] = gdFanZA; p[4] = zd;
     }
+    if (gdFanBlend) *p-- = gdFanBlend;
     p[0] = d;
     gdRecordAt[i] = at + (more << 24);
     gdBounds[i] = tx0 | (ty0 << 5) | (tx1 << 10) | (ty1 << 15);
@@ -1224,11 +1265,13 @@ GD_HOT void gd_corner_triangle(uint a, uint za, uint ca, uint b, uint zb, uint c
     if (left >= right || top >= bottom) return;
     uint depth = (flags & (NARM_GPU_DEPTH_TEST | NARM_GPU_DEPTH_WRITE)) != 0u ? 1u : 0u;
     uint function = (flags & NARM_GPU_DEPTH_TEST) ? NARM_GPU_POINT_FUNCTION(gdDepthFunction) : 0u;
+    uint blend = (flags & NARM_GPU_COLOR_WRITE) ? gdBlend : 0u;
+    if (blend) function |= NARM_GPU_POINT_EFFECTS;
     if (depth) { head |= NARM_GPU_RECORD_DEPTH; gdDepthUsed = 1; }
     if (scissor) head |= NARM_GPU_RECORD_SCISSOR;
     uint colors = (head >> 30) & 1u;
     if (gdFan && gdFan == gdCount && gdFanA == a && gdFanC == b && gdFanHead == head &&
-        gdFanFlags == flags && gdFanFunction == function && (side > 0) == (gdFanSide > 0) &&
+        gdFanFlags == flags && gdFanFunction == function && gdFanBlend == blend && (side > 0) == (gdFanSide > 0) &&
         (!depth || (gdFanZA == za && gdFanZC == zb)) &&
         (!colors || (gdFanCA == ca && gdFanCC == cb)) && !scissor &&
 #ifdef GD_BIN_PREFIX
@@ -1236,7 +1279,8 @@ GD_HOT void gd_corner_triangle(uint a, uint za, uint ca, uint b, uint zb, uint c
 #endif
         gd_fan_join(c, zc, cc, head, (uint)left / 32, (uint)top / 32,
                     (uint)(right - 1) / 32, (uint)(bottom - 1) / 32)) return;
-    uint *r = gd_alloc_record(left, top, right, bottom, 4u + scissor + (depth + colors) * 3u);
+    uint *r = gd_alloc_record(left, top, right, bottom,
+                              4u + scissor + (blend ? 1u : 0u) + (depth + colors) * 3u);
     if (!r) return;
     *r++ = head;
     if (scissor) {
@@ -1248,11 +1292,12 @@ GD_HOT void gd_corner_triangle(uint a, uint za, uint ca, uint b, uint zb, uint c
     r[1] = c | function;
     r[2] = a;
     r += 3;
+    if (blend) *r++ = blend;
     if (depth) { r[0] = zb; r[1] = zc; r[2] = za; r += 3; }
     if (colors) { r[0] = cb; r[1] = cc; r[2] = ca; }
     gdFan = scissor ? 0u : gdCount;
     gdFanA = a; gdFanB = b; gdFanC = c; gdFanHead = head; gdFanFlags = flags;
-    gdFanFunction = function; gdFanZA = za; gdFanZC = zc; gdFanCA = ca; gdFanCC = cc;
+    gdFanFunction = function; gdFanBlend = blend; gdFanZA = za; gdFanZC = zc; gdFanCA = ca; gdFanCC = cc;
     gdFanSide = side;
 }
 
@@ -1283,7 +1328,7 @@ GD_HOT void gpu_draw_rect(int x0, int y0, int x1, int y1, uint rgb) {
     if (!r) return;
     r[0] = NARM_GPU_KIND_RECTANGLE | (rgb & 0xffffffu) | (gd2dDepthFlags ? NARM_GPU_RECORD_DEPTH : 0u);
     r[1] = NARM_GPU_POINT(left * 16, top * 16) | NARM_GPU_COLOR_WRITE | gd2dDepthFlags;
-    gd_2d_end(r + 2, right, bottom, 0, NARM_GPU_POINT_FUNCTION(gdDepthFunction));
+    gd_2d_end(r + 2, right, bottom, 0, gd_2d_state());
 }
 
 int gd_outcode(int x, int y) {
@@ -1309,7 +1354,7 @@ void gpu_draw_line(int x0, int y0, int x1, int y1, uint rgb) {
                     r += 2;
                 }
                 r[1] = NARM_GPU_POINT(x0 * 16 + 8, y0 * 16 + 8) | NARM_GPU_COLOR_WRITE | gd2dDepthFlags;
-                gd_2d_end(r + 2, x1, y1, 8, NARM_GPU_POINT_FUNCTION(gdDepthFunction));
+                gd_2d_end(r + 2, x1, y1, 8, gd_2d_state());
             }
             return;
         }
@@ -1766,7 +1811,8 @@ struct GpuDrawVertex {
     int x;      // Screen position in Q4: pixels * 16 (pixel centers at 16x+8)
     int y;
     uint z;     // D24 depth code * 256, for depth test/write (0 = nearest)
-    uint rgb;   // 0xBBGGRR, for the Gouraud shade modes
+    uint rgb;   // 0xBBGGRR, for the Gouraud shade modes; bits 31:24 are the
+                // amount of gpu_draw_set_added_color(), textured only
     float u;    // Texture coordinates in texels: texel i covers [i, i+1)
     float v;
     float q;    // Perspective weight 1/w (> 0); 1.0 for flat 2D mapping
@@ -1784,6 +1830,7 @@ struct GdTriVertex {
     float q;
     float uq;
     float vq;
+    float added; // Amount of gdAddedColor; read only while that is set
 };
 // Ordinary memory: unused globals are not removed, and on-chip SRAM is
 // scarce in programs that never draw these triangles.
@@ -1794,6 +1841,7 @@ GD_HOT void gd_tri_copy(struct GdTriVertex *out, const struct GdTriVertex *in) {
     out->x = in->x; out->y = in->y; out->z = in->z;
     out->r = in->r; out->g = in->g; out->b = in->b;
     out->q = in->q; out->uq = in->uq; out->vq = in->vq;
+    out->added = in->added;
 }
 
 // Record points lie within 0..NARM_GPU_POINT_MAX. Distance inside one of the
@@ -1837,6 +1885,7 @@ GD_HOT int gd_tri_clip(const struct GdTriVertex *in, int count, struct GdTriVert
             v->q = a->q + (b->q - a->q) * t;
             v->uq = a->uq + (b->uq - a->uq) * t;
             v->vq = a->vq + (b->vq - a->vq) * t;
+            v->added = a->added + (b->added - a->added) * t;
         }
         if (after >= 0.0f) gd_tri_copy(&out[used++], next);
         prev = next;
@@ -1906,9 +1955,14 @@ GD_HOT int gd_tri_emit(const struct GdTriVertex *p0, const struct GdTriVertex *p
         !gd_plane(planes + 9, v0 * q0 * 2048.0f, v1 * q1 * 2048.0f, v2 * q2 * 2048.0f,
                   dx1, dy1, dx2, dy2, inverse, area)) return 0;
     uint colors = (head >> 30) & 1u, corners = p3 ? 4u : 3u;
+    uint effects = (flags & NARM_GPU_COLOR_WRITE) ? gdBlend : 0u;
+    int adds = colors && gdAddedColor &&
+               (p0->added > 0.0f || p1->added > 0.0f || p2->added > 0.0f || (p3 && p3->added > 0.0f));
+    if (adds) effects |= gdAddedColor;
     uint extra = (flags & NARM_GPU_COLOR_KEY) || texture->pitch != texture->tex_width * 2u ? 1u : 0u;
     uint *r = gd_alloc_record(left, top, right, bottom,
-                              11u + scissor + extra + corners * (1u + colors) + depth * 3u);
+                              11u + scissor + extra + corners * (1u + colors) + depth * 3u +
+                              (effects ? 1u : 0u));
     if (!r) return 0;
     *r++ = head | NARM_GPU_RECORD_TEXTURE | (scissor ? NARM_GPU_RECORD_SCISSOR : 0u) |
            (extra ? NARM_GPU_RECORD_KEY : 0u) | (depth ? NARM_GPU_RECORD_DEPTH : 0u) |
@@ -1921,10 +1975,12 @@ GD_HOT int gd_tri_emit(const struct GdTriVertex *p0, const struct GdTriVertex *p
     *r++ = texture->texture | (addressing << 29);
     if (extra) *r++ = ((flags & NARM_GPU_COLOR_KEY) ? key & 0xffffu : 0u) | (texture->pitch << 14);
     r[0] = b | flags;
-    r[1] = c | ((flags & NARM_GPU_DEPTH_TEST) ? NARM_GPU_POINT_FUNCTION(gdDepthFunction) : 0u);
+    r[1] = c | ((flags & NARM_GPU_DEPTH_TEST) ? NARM_GPU_POINT_FUNCTION(gdDepthFunction) : 0u) |
+           (effects ? NARM_GPU_POINT_EFFECTS : 0u);
     r[2] = a;
     r += 3;
     if (p3) *r++ = d;
+    if (effects) *r++ = effects;
     if (depth) {
         r[0] = planes[0]; r[1] = planes[1]; r[2] = planes[2];
         r += 3;
@@ -1932,8 +1988,14 @@ GD_HOT int gd_tri_emit(const struct GdTriVertex *p0, const struct GdTriVertex *p
     }
     if (colors) {
         r[0] = gd_tri_color(p1); r[1] = gd_tri_color(p2); r[2] = gd_tri_color(p0);
-        r += 3;
-        if (p3) *r++ = gd_tri_color(p3);
+        if (p3) r[3] = gd_tri_color(p3);
+        if (adds) {
+            r[0] |= (uint)gd_round_even(p1->added) << 24;
+            r[1] |= (uint)gd_round_even(p2->added) << 24;
+            r[2] |= (uint)gd_round_even(p0->added) << 24;
+            if (p3) r[3] |= (uint)gd_round_even(p3->added) << 24;
+        }
+        r += corners;
     }
     for (int i = 0; i < 9; ++i) r[i] = planes[3 + i];
     return 1;
@@ -1948,6 +2010,7 @@ GD_HOT void gd_tri_load(struct GdTriVertex *out, const struct GpuDrawVertex *in,
     out->q = sample ? in->q : 1.0f;
     out->uq = sample ? in->u * in->q : 0.0f;
     out->vq = sample ? in->v * in->q : 0.0f;
+    out->added = (float)(in->rgb >> 24);
 }
 
 // Sign (-1, 0, 1) of twice the signed area. The 64-bit product is needed only
@@ -1978,7 +2041,8 @@ GD_HOT int gd_q4_inside(const struct GpuDrawVertex *v) {
 // shades only) and GPU_DRAW_CULL. shade is one of NARM_GPU_SHADE_*: FLAT
 // uses rgb, GOURAUD the vertex colors, TEXTURE_REPLACE the texture,
 // TEXTURE_FLAT_MODULATE texture * rgb and TEXTURE_GOURAUD_MODULATE texture *
-// vertex colors. texture is a GpuDrawImage (for NARM_GPU_U_REPEAT or
+// vertex colors, plus gpu_draw_set_added_color() by the vertex amounts.
+// gpu_draw_set_blend() applies to all of them. texture is a GpuDrawImage (for NARM_GPU_U_REPEAT or
 // NARM_GPU_V_REPEAT addressing its size on that axis must be a power of two;
 // the default is clamp) and key the RGB565 value color keying drops.
 // Positions may lie outside the screen (within +-65536 pixels): the SDK clips
@@ -2004,14 +2068,16 @@ GD_HOT int gpu_draw_triangle_ex(const struct GpuDrawVertex *a, const struct GpuD
         if ((addressing & NARM_GPU_V_REPEAT) && texture->height != texture->tex_height) return 0;
         if (!gpu_draw_image_resident(texture)) return 0;
     }
-    // Equal corner colors draw the same pixels as one flat color.
+    // Equal corner colors draw the same pixels as one flat color, unless
+    // they carry amounts of the added color.
     int gouraud = (shade == NARM_GPU_SHADE_GOURAUD || shade == NARM_GPU_SHADE_TEXTURE_GOURAUD_MODULATE) &&
                   (flags & NARM_GPU_COLOR_WRITE);
     uint head = rgb & 0xffffffu;
     if (shade == NARM_GPU_SHADE_TEXTURE_REPLACE) head = 0xffffffu;
     if (gouraud) {
         head = NARM_GPU_RECORD_COLORS;
-        if (((a->rgb ^ b->rgb) & 0xffffffu) == 0u && ((a->rgb ^ c->rgb) & 0xffffffu) == 0u)
+        int adds = sample && gdAddedColor && ((a->rgb | b->rgb | c->rgb) >> 24) != 0u;
+        if (!adds && ((a->rgb ^ b->rgb) & 0xffffffu) == 0u && ((a->rgb ^ c->rgb) & 0xffffffu) == 0u)
             head = a->rgb & 0xffffffu;
     }
     int inside = gd_q4_inside(a) && gd_q4_inside(b) && gd_q4_inside(c);
