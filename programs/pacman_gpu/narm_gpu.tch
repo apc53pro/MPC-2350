@@ -53,12 +53,13 @@
 #define NARM_GPU_TABLE_BYTES 2400
 
 // Draw records (GPU_CONTROL.md section 6), in word order:
-//   header, [scissor x2], [texture], [key and pitch], points, [depth],
-//   [corner colors], [q, U and V planes].
-// A record is 3 to 25 words. Its header: RGB888 color in bits 23:0 (R low),
-// the kind, and one bit for every optional part.
+//   header, [scissor x2], [texture], [key and pitch], points, [effects],
+//   [depth], [corner colors], [q, U and V planes].
+// A record is 3 to 26 words. Its header: RGB888 color in bits 23:0 (R low),
+// the kind, and one bit for every optional part but the effects word.
+#define NARM_GPU_RECORD_WORDS 26
+// What NARM_GPU_CAPS_RECORD_BYTES reads: the longest without an effects word.
 #define NARM_GPU_RECORD_BYTES 100
-#define NARM_GPU_RECORD_WORDS 25
 #define NARM_GPU_KIND_TRIANGLE 0u
 #define NARM_GPU_KIND_RECTANGLE 0x01000000u
 #define NARM_GPU_KIND_LINE 0x02000000u
@@ -68,15 +69,26 @@
 #define NARM_GPU_RECORD_TEXTURE 0x08000000u
 #define NARM_GPU_RECORD_KEY 0x10000000u      // Key 15:0 and pitch / 4 in 31:16
 #define NARM_GPU_RECORD_SCISSOR 0x20000000u
-#define NARM_GPU_RECORD_COLORS 0x40000000u   // One RGB888 word per corner
+#define NARM_GPU_RECORD_COLORS 0x40000000u   // One word per corner: RGB888, added amount 31:24
 #define NARM_GPU_RECORD_DEPTH 0x80000000u
 // A point: X and Y in 1/16 pixel, 0..16375. State bits share the first two.
 #define NARM_GPU_POINT(x, y) ((uint)(x) | ((uint)(y) << 16))
 #define NARM_GPU_POINT_MAX 16375
 #define NARM_GPU_POINT_MASK 0x3fff3fffu
-// Second point: the depth function and back-face culling.
+// Second point: the depth function, back-face culling and whether an effects
+// word follows the points.
 #define NARM_GPU_POINT_FUNCTION(function) ((uint)(function) << 14)
 #define NARM_GPU_POINT_CULL 0x40000000u
+#define NARM_GPU_POINT_EFFECTS 0x80000000u
+// Effects word: the added color (RGB888), an opacity of 0..16 and the blend
+// mode. A GPU image without NARM_GPU_FEATURE_EFFECTS faults on it.
+#define NARM_GPU_EFFECTS(added, opacity, blend) \
+    ((uint)(added) | ((uint)(opacity) << 24) | ((uint)(blend) << 29))
+#define NARM_GPU_OPACITY_MAX 16
+#define NARM_GPU_BLEND_REPLACE 0
+#define NARM_GPU_BLEND_OPACITY 1
+#define NARM_GPU_BLEND_ADDITIVE 2
+#define NARM_GPU_BLEND_DARKEN 3
 // Texture word: base address, log2 of the size, and the repeat bits below.
 #define NARM_GPU_TEXTURE(base, log2_width, log2_height) \
     (((uint)(base) >> 2) | ((uint)(log2_width) << 21) | ((uint)(log2_height) << 25))
@@ -130,6 +142,7 @@
 #define NARM_GPU_CAPS_WIDTH 52
 #define NARM_GPU_CAPS_HEIGHT 56
 #define NARM_GPU_CAPS_FEATURE_MASK 60
+#define NARM_GPU_FEATURE_EFFECTS 0x200u // Blending and added color
 #define NARM_GPU_STATUS_FLAGS 1
 #define NARM_GPU_STATUS_EPOCH 2
 #define NARM_GPU_STATUS_LAST_SEQUENCE 6

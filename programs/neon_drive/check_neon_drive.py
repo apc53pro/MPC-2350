@@ -111,6 +111,8 @@ class Machine:
                     present()
                 elif cmd == 0x10A:
                     pass
+                elif cmd in (1, 8):  # GET_CAPS, READ_MEMORY
+                    uc.mem_write(args[-1], self.reply(cmd, args))
                 else:
                     assert cmd in (4, 5, 6), hex(cmd)
                     self.commands.append((cmd, payload))
@@ -122,6 +124,9 @@ class Machine:
             def tick(_uc, _a, _s, _d):
                 self.instructions[-1] += 1
             cpu.hook_add(UC_HOOK_CODE, tick)
+
+    def reply(self, cmd, args):
+        raise AssertionError(f"unexpected GPU query {cmd:#x}")
 
     def trace(self):
         return b"".join(struct.pack("<II", c, len(d)) + d for c, d in self.commands)

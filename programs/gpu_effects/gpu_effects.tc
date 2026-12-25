@@ -1,0 +1,582 @@
+// gpu_effects.tc - GPU EFFECTS: blending, added color and fog on the Nano GPU.
+//
+// A walk through a flooded hall, built with the draw SDK (sdk/narm_gpu_draw.tch):
+//   water     NARM_GPU_BLEND_OPACITY over the tiled bed of the channel
+//   glow      NARM_GPU_BLEND_ADDITIVE torch halos, and their light on the water
+//   shadows   NARM_GPU_BLEND_DARKEN blobs below the pillars and floating blocks
+//   fog       gpu_draw_set_added_color() and gpu_draw_fog() on every surface
+//   panels    NARM_GPU_BLEND_OPACITY rectangles below the text
+// Solid things are drawn first, then the blended ones without depth write.
+//
+// The strip at the bottom checks the GPU: the upper half of each patch is the
+// color the formulas in GPU_CONTROL.md give, drawn solid, and the lower half
+// is drawn with the effect. The program reads both back from GPU memory and
+// compares them, on the first frame and when C is pressed.
+//
+// Controls: 1 water, 2 glow, 3 shadows, 4 fog on/off; C checks again; Space
+// pauses; Esc exits.
+//
+// Build from the firmware checkout:
+//   narmcc programs/gpu_effects/gpu_effects.tc -O3 -I sdk -I ../Compiler_For_NARM
+//          --name "GPU EFFECTS" -o programs/gpu_effects.narm
+// Keep floating literals suffixed with f: software double is too slow.
+
+#include "narm.tch"
+
+#define GD_HOT __prefer_sram
+#define FX_HOT __prefer_sram
+#define GD_MAX_RECORDS 640u
+#define GD_MAX_REFS 16384u
+#define GD_MASK_CACHE_ENTRIES 64u
+#include "narm_gpu_draw.tch"
+
+#define FX_TAU 6.2831853f
+
+// ---- Font: 5x7 glyphs packed MSB-first (demo_3d_engine9's) -----------------
+
+uint fxLetters[54] = {
+    0x7463F8C6, 0x20000000, 0xF463E8C7, 0xC0000000,
+    0x74610845, 0xC0000000, 0xF46318C7, 0xC0000000,
+    0xFC21E843, 0xE0000000, 0xFC21E842, 0x00000000,
+    0x746178C5, 0xE0000000, 0x8C63F8C6, 0x20000000,
+    0x71084211, 0xC0000000, 0x38842949, 0x80000000,
+    0x8CA98A4A, 0x20000000, 0x84210843, 0xE0000000,
+    0x8EEB58C6, 0x20000000, 0x8E6B38C6, 0x20000000,
+    0x746318C5, 0xC0000000, 0xF463E842, 0x00000000,
+    0x74631AC9, 0xA0000000, 0xF463EA4A, 0x20000000,
+    0x7C20E087, 0xC0000000, 0xF9084210, 0x80000000,
+    0x8C6318C5, 0xC0000000, 0x8C6318A8, 0x80000000,
+    0x8C635AD5, 0x40000000, 0x8C544546, 0x20000000,
+    0x8C544210, 0x80000000, 0xF8444443, 0xE0000000,
+    0x08444442, 0x00000000
+};
+uint fxDigits[20] = {
+    0x74675CC5, 0xC0000000, 0x23084211, 0xC0000000,
+    0x74422223, 0xE0000000, 0xF042E087, 0xC0000000,
+    0x11952F88, 0x40000000, 0xFC21E087, 0xC0000000,
+    0x3221E8C5, 0xC0000000, 0xF8444421, 0x00000000,
+    0x7462E8C5, 0xC0000000, 0x7462F089, 0x80000000
+};
+// '-', '.', ':'
+uint fxSymbols[6] = { 0x0001F000, 0x00000000, 0x00000031, 0x80000000, 0x03180630, 0x00000000 };
+
+const uint *fx_glyph(int ch) {
+    if (ch >= 65 && ch <= 90) return &fxLetters[(ch - 65) * 2];
+    if (ch == 47) return &fxLetters[52];
+    if (ch >= 48 && ch <= 57) return &fxDigits[(ch - 48) * 2];
+    if (ch == 45) return &fxSymbols[0];
+    if (ch == 46) return &fxSymbols[2];
+    if (ch == 58) return &fxSymbols[4];
+    return 0;
+}
+
+// ---- Images ----------------------------------------------------------------
+
+#define FX_SIDE 64
+unsigned short stonePix[FX_SIDE * FX_SIDE], tilePix[FX_SIDE * FX_SIDE], waterPix[FX_SIDE * FX_SIDE];
+unsigned short glowPix[FX_SIDE * FX_SIDE], shadowPix[FX_SIDE * FX_SIDE], whitePix[4];
+struct GpuDrawImage imgStone, imgTile, imgWater, imgGlow, imgShadow, imgWhite;
+
+unsigned short fx_565(int r, int g, int b) {
+    r = gd_max(0, gd_min(255, r)); g = gd_max(0, gd_min(255, g)); b = gd_max(0, gd_min(255, b));
+    return (unsigned short)(((uint)(r >> 3) << 11) | ((uint)(g >> 2) << 5) | (uint)(b >> 3));
+}
+
+int fx_create_images() {
+    uint seed = 12345u;
+    float wave[FX_SIDE];
+    for (int i = 0; i < FX_SIDE; ++i) wave[i] = narm_sin((float)i * (FX_TAU / 64.0f));
+    for (int y = 0; y < FX_SIDE; ++y)
+        for (int x = 0; x < FX_SIDE; ++x) {
+            int at = y * FX_SIDE + x;
+            seed = seed * 1103515245u + 12345u;
+            int grain = (int)((seed >> 16) & 31u);
+            // Blocks of 32x16, every other row shifted by half a block.
+            int row = y >> 4, bx = (x + (row & 1) * 16) & 31, by = y & 15;
+            int stone = bx == 0 || by == 0 ? 70 : bx == 1 || by == 1 ? 215 : 165 + ((row * 5 + ((x + (row & 1) * 16) >> 5 & 1) * 3) & 3) * 9;
+            stonePix[at] = fx_565(stone + grain, stone + grain - 8, stone + grain - 22);
+            int tx = x & 31, ty = y & 31;
+            int tile = tx == 0 || ty == 0 ? 60 : ((x ^ y) & 32) ? 225 : 130;
+            tilePix[at] = fx_565(tile + grain / 2, tile + grain / 2, tile + grain / 2 - 10);
+            // Ripples that repeat in both directions.
+            float ripple = wave[(x + y * 2) & 63] + wave[(x * 3 - y) & 63] * 0.6f + wave[(y * 3 + x) & 63] * 0.6f;
+            int crest = ripple > 1.2f ? (int)((ripple - 1.2f) * 130.0f) : 0, level = (int)(ripple * 14.0f);
+            waterPix[at] = fx_565(20 + level + crest, 105 + level + crest, 150 + level * 2 + crest);
+            float dx = ((float)x - 31.5f) / 31.5f, dy = ((float)y - 31.5f) / 31.5f;
+            float away = 1.0f - narm_sqrtf(dx * dx + dy * dy);
+            if (away < 0.0f) away = 0.0f;
+            int glow = (int)(255.0f * away * away);
+            glowPix[at] = fx_565(glow, glow, glow);
+            float cover = away * 1.7f;
+            if (cover > 1.0f) cover = 1.0f;
+            int keep = 255 - (int)(175.0f * cover * cover);
+            shadowPix[at] = fx_565(keep, keep, keep);
+        }
+    for (int i = 0; i < 4; ++i) whitePix[i] = 0xffff;
+    return gpu_draw_image_create(&imgStone, stonePix, FX_SIDE, FX_SIDE) &&
+           gpu_draw_image_create(&imgTile, tilePix, FX_SIDE, FX_SIDE) &&
+           gpu_draw_image_create(&imgWater, waterPix, FX_SIDE, FX_SIDE) &&
+           gpu_draw_image_create(&imgGlow, glowPix, FX_SIDE, FX_SIDE) &&
+           gpu_draw_image_create(&imgShadow, shadowPix, FX_SIDE, FX_SIDE) &&
+           gpu_draw_image_create(&imgWhite, whitePix, 2, 2);
+}
+
+// ---- 3D: the camera looks along +z, x right, y up, the floor is y = 0 -------
+
+#define FX_FOCAL 320.0f
+#define FX_HORIZON 190.0f
+#define FX_EYE 1.6f
+#define FX_NEAR 0.8f
+#define FX_FAR 20.0f
+#define FX_FOG 0x887060u
+#define FX_SOLID (NARM_GPU_COLOR_WRITE | NARM_GPU_DEPTH_TEST | NARM_GPU_DEPTH_WRITE)
+#define FX_BLENDED (NARM_GPU_COLOR_WRITE | NARM_GPU_DEPTH_TEST)
+#define FX_REPEAT (NARM_GPU_U_REPEAT | NARM_GPU_V_REPEAT)
+
+int fxWater = 1, fxGlow = 1, fxShadow = 1, fxFog = 1;
+float fxCamX, fxCamZ;           // fxCamZ runs from 0 to 8; the hall repeats
+struct GpuDrawVertex fxV[4];
+
+FX_HOT uint fx_scale(uint rgb, float k) {
+    uint m = (uint)(k * 256.0f);
+    return ((rgb & 255u) * m >> 8) | ((rgb >> 8 & 255u) * m >> 8 << 8) | ((rgb >> 16 & 255u) * m >> 8 << 16);
+}
+
+// Fog amount 0..255 at distance z.
+FX_HOT uint fx_fog(float z) {
+    if (!fxFog || z <= 3.0f) return 0;
+    float fog = (z - 3.0f) * 18.0f;
+    return fog > 255.0f ? 255u : (uint)fog;
+}
+
+FX_HOT uint fx_depth(float z) {
+    return (uint)((1.0f - FX_NEAR / z) * 16700000.0f);
+}
+
+// Corner i of fxV; x is in the hall, z is the distance from the camera.
+FX_HOT void fx_corner(int i, float x, float y, float z, float u, float v, uint rgb) {
+    struct GpuDrawVertex *p = &fxV[i];
+    float q = 1.0f / z;
+    p->x = gd_round_even((320.0f + (x - fxCamX) * FX_FOCAL * q) * 16.0f);
+    p->y = gd_round_even((FX_HORIZON + (FX_EYE - y) * FX_FOCAL * q) * 16.0f);
+    p->z = fx_depth(z) << 8;
+    p->rgb = gpu_draw_fog(rgb, fx_fog(z));
+    p->u = u; p->v = v; p->q = q;
+}
+
+FX_HOT void fx_quad(uint flags, struct GpuDrawImage *image) {
+    gpu_draw_triangle_ex(&fxV[0], &fxV[1], &fxV[2], flags, NARM_GPU_SHADE_TEXTURE_GOURAUD_MODULATE, 0,
+                         image, FX_REPEAT, 0);
+    gpu_draw_triangle_ex(&fxV[0], &fxV[2], &fxV[3], flags, NARM_GPU_SHADE_TEXTURE_GOURAUD_MODULATE, 0,
+                         image, FX_REPEAT, 0);
+}
+
+// ---- The hall --------------------------------------------------------------
+// Torches hang on pillars every 4 units; surfaces are cut every 2 units, so
+// their corners are at the torches or halfway between them.
+
+float fxFlicker = 1.0f;
+
+FX_HOT uint fx_light(uint rgb, float world) {
+    float at = world * 0.25f;
+    at = (at - gd_floorf(at)) * 2.0f - 1.0f;
+    if (at < 0.0f) at = -at;                    // 1 at a torch, 0 between two
+    return fx_scale(rgb, 0.42f + 0.5f * at * fxFlicker);
+}
+
+// One strip along the hall, from (xa, ya) to (xb, yb) across it. Texels run
+// 32 per unit; ua, ub are across.
+FX_HOT void fx_strip(float xa, float ya, float xb, float yb, float ua, float ub, float scroll,
+                     uint rgb, uint flags, struct GpuDrawImage *image) {
+    float first = -(fxCamZ - gd_floorf(fxCamZ * 0.5f) * 2.0f);
+    for (float start = first; start < FX_FAR; start += 2.0f) {
+        float za = start < FX_NEAR ? FX_NEAR : start, zb = start + 2.0f;
+        if (zb < FX_NEAR + 0.05f) continue;
+        float va = (za - start) * 32.0f + scroll, vb = 64.0f + scroll;
+        uint near = fx_light(rgb, za + fxCamZ), far = fx_light(rgb, zb + fxCamZ);
+        fx_corner(0, xa, ya, za, ua, va, near);
+        fx_corner(1, xa, ya, zb, ua, vb, far);
+        fx_corner(2, xb, yb, zb, ub, vb, far);
+        fx_corner(3, xb, yb, za, ub, va, near);
+        fx_quad(flags, image);
+    }
+}
+
+FX_HOT void fx_hall() {
+    fx_strip(-4.0f, 0.0f, -1.4f, 0.0f, 0.0f, 83.2f, 0.0f, 0xd0e0f0u, FX_SOLID, &imgStone);
+    fx_strip(1.4f, 0.0f, 4.0f, 0.0f, 0.0f, 83.2f, 0.0f, 0xd0e0f0u, FX_SOLID, &imgStone);
+    fx_strip(-1.4f, -0.7f, 1.4f, -0.7f, 0.0f, 89.6f, 0.0f, 0xffffffu, FX_SOLID, &imgTile);
+    fx_strip(-1.4f, 0.0f, -1.4f, -0.7f, 0.0f, 22.4f, 0.0f, 0xb0c0d0u, FX_SOLID, &imgStone);
+    fx_strip(1.4f, 0.0f, 1.4f, -0.7f, 0.0f, 22.4f, 0.0f, 0xb0c0d0u, FX_SOLID, &imgStone);
+    fx_strip(-4.0f, 3.6f, -4.0f, 0.0f, 0.0f, 115.2f, 0.0f, 0xc0d8ffu, FX_SOLID, &imgStone);
+    fx_strip(4.0f, 3.6f, 4.0f, 0.0f, 0.0f, 115.2f, 0.0f, 0xc0d8ffu, FX_SOLID, &imgStone);
+    fx_strip(-4.0f, 3.6f, 4.0f, 3.6f, 0.0f, 256.0f, 0.0f, 0x8090a0u, FX_SOLID, &imgStone);
+    // The far end.
+    fx_corner(0, -4.0f, 3.6f, FX_FAR, 0.0f, 0.0f, 0x303840u);
+    fx_corner(1, 4.0f, 3.6f, FX_FAR, 256.0f, 0.0f, 0x303840u);
+    fx_corner(2, 4.0f, -0.7f, FX_FAR, 256.0f, 137.6f, 0x303840u);
+    fx_corner(3, -4.0f, -0.7f, FX_FAR, 0.0f, 137.6f, 0x303840u);
+    fx_quad(FX_SOLID, &imgStone);
+}
+
+#define FX_PILLAR_X 3.1f
+#define FX_PILLAR_R 0.35f
+#define FX_BLOCK_X 2.35f
+#define FX_BLOCK_R 0.36f
+
+// Distance of pillar pair n = 0..5 from the camera.
+FX_HOT float fx_pillar_z(int n) {
+    return (float)(n * 4) - (fxCamZ - gd_floorf(fxCamZ * 0.25f) * 4.0f);
+}
+
+FX_HOT void fx_pillars() {
+    for (int n = 5; n >= 0; --n) {
+        float z = fx_pillar_z(n), za = z - FX_PILLAR_R, zb = z + FX_PILLAR_R;
+        if (za < FX_NEAR || zb > FX_FAR) continue;
+        for (int side = -1; side <= 1; side += 2) {
+            float inner = (float)side * (FX_PILLAR_X - FX_PILLAR_R), outer = (float)side * (FX_PILLAR_X + FX_PILLAR_R);
+            uint front = 0x90a8c8u, lit = fx_scale(0xb0d8ffu, 0.7f + 0.3f * fxFlicker);
+            fx_corner(0, inner, 3.6f, za, 0.0f, 0.0f, front);
+            fx_corner(1, outer, 3.6f, za, 32.0f, 0.0f, front);
+            fx_corner(2, outer, 0.0f, za, 32.0f, 164.0f, front);
+            fx_corner(3, inner, 0.0f, za, 0.0f, 164.0f, front);
+            fx_quad(FX_SOLID, &imgStone);
+            fx_corner(0, inner, 3.6f, za, 0.0f, 0.0f, lit);
+            fx_corner(1, inner, 3.6f, zb, 32.0f, 0.0f, lit);
+            fx_corner(2, inner, 0.0f, zb, 32.0f, 164.0f, lit);
+            fx_corner(3, inner, 0.0f, za, 0.0f, 164.0f, lit);
+            fx_quad(FX_SOLID, &imgStone);
+        }
+    }
+}
+
+// Block n floats halfway between two pillars, on alternating sides.
+FX_HOT float fx_block_side(int n) {
+    return ((n + (int)(fxCamZ * 0.25f)) & 1) ? -1.0f : 1.0f;
+}
+
+FX_HOT float fx_block_y(int n, float t) {
+    return 0.95f + 0.16f * narm_sin(t * 1.6f + fx_block_side(n));
+}
+
+// Turns about y only, so its sides and top are enough.
+FX_HOT void fx_blocks(float t) {
+    float c = narm_cos(t * 0.9f) * FX_BLOCK_R, s = narm_sin(t * 0.9f) * FX_BLOCK_R;
+    float cx[4], cz[4];
+    cx[0] = c - s; cz[0] = s + c;
+    cx[1] = -c - s; cz[1] = -s + c;
+    cx[2] = -cx[0]; cz[2] = -cz[0];
+    cx[3] = -cx[1]; cz[3] = -cz[1];
+    for (int n = 4; n >= 0; --n) {
+        float z = fx_pillar_z(n) + 2.0f, x = fx_block_side(n) * FX_BLOCK_X, y = fx_block_y(n, t);
+        if (z < FX_NEAR + 0.6f || z > FX_FAR - 1.0f) continue;
+        for (int f = 0; f < 4; ++f) {
+            int g = (f + 1) & 3;
+            uint rgb = f & 1 ? 0x40a0ffu : 0x3070d0u;
+            fx_corner(0, x + cx[f], y + FX_BLOCK_R, z + cz[f], 0.0f, 0.0f, rgb);
+            fx_corner(1, x + cx[g], y + FX_BLOCK_R, z + cz[g], 32.0f, 0.0f, rgb);
+            fx_corner(2, x + cx[g], y - FX_BLOCK_R, z + cz[g], 32.0f, 32.0f, rgb);
+            fx_corner(3, x + cx[f], y - FX_BLOCK_R, z + cz[f], 0.0f, 32.0f, rgb);
+            fx_quad(FX_SOLID, &imgTile);
+        }
+        for (int f = 0; f < 4; ++f)
+            fx_corner(f, x + cx[f], y + FX_BLOCK_R, z + cz[f], f == 1 || f == 2 ? 32.0f : 0.0f,
+                      f >= 2 ? 32.0f : 0.0f, 0x70c0ffu);
+        fx_quad(FX_SOLID, &imgTile);
+    }
+}
+
+// ---- Blended things ----------------------------------------------------------
+
+// A square of side 2r lying at height y.
+FX_HOT void fx_patch(float x, float y, float z, float rx, float rz, uint rgb, struct GpuDrawImage *image) {
+    fx_corner(0, x - rx, y, z + rz, 0.0f, 0.0f, rgb);
+    fx_corner(1, x + rx, y, z + rz, 64.0f, 0.0f, rgb);
+    fx_corner(2, x + rx, y, z - rz, 64.0f, 64.0f, rgb);
+    fx_corner(3, x - rx, y, z - rz, 0.0f, 64.0f, rgb);
+    fx_quad(FX_BLENDED, image);
+}
+
+// White changes nothing in darken mode, so shadows fade into white, not into
+// the fog color, with distance.
+FX_HOT void fx_shadows(float t) {
+    if (!fxShadow) return;
+    gpu_draw_set_blend(NARM_GPU_BLEND_DARKEN, 0);
+    gpu_draw_set_added_color(0xffffffu);
+    for (int n = 5; n >= 0; --n) {
+        float z = fx_pillar_z(n);
+        if (z - 0.9f >= FX_NEAR && z + 0.9f < FX_FAR) {
+            fx_patch(-FX_PILLAR_X, 0.01f, z, 0.9f, 0.9f, 0xffffffu, &imgShadow);
+            fx_patch(FX_PILLAR_X, 0.01f, z, 0.9f, 0.9f, 0xffffffu, &imgShadow);
+        }
+        z += 2.0f;
+        if (n < 5 && z - 0.8f >= FX_NEAR && z + 0.8f < FX_FAR) {
+            float r = 0.45f + 0.3f * fx_block_y(n, t);
+            fx_patch(fx_block_side(n) * FX_BLOCK_X, 0.01f, z, r, r, 0xffffffu, &imgShadow);
+        }
+    }
+}
+
+FX_HOT void fx_water(float t) {
+    gpu_draw_set_blend(fxWater ? NARM_GPU_BLEND_OPACITY : NARM_GPU_BLEND_REPLACE, 9);
+    gpu_draw_set_added_color(FX_FOG);
+    float scroll = t * 0.35f;
+    scroll = (scroll - gd_floorf(scroll)) * 64.0f;
+    fx_strip(-1.4f, -0.16f, 1.4f, -0.16f, 0.0f, 89.6f, scroll, 0xffffffu, FX_BLENDED, &imgWater);
+}
+
+// Light fades out in fog: black adds nothing.
+FX_HOT void fx_glows(float t) {
+    if (!fxGlow) return;
+    gpu_draw_set_added_color(0);
+    for (int n = 5; n >= 0; --n) {
+        float z = fx_pillar_z(n);
+        if (z < 1.4f || z > FX_FAR - 2.0f) continue;
+        float seen = 1.0f - (float)fx_fog(z) / 255.0f;
+        if (seen <= 0.02f) continue;
+        for (int side = -1; side <= 1; side += 2) {
+            float flicker = 1.0f + 0.12f * narm_sin(t * 11.0f + (float)(side * 2)) * narm_sin(t * 6.7f + (float)side);
+            float x = (float)side * 2.62f, q = FX_FOCAL / z;
+            float sx = 320.0f + (x - fxCamX) * q, sy = FX_HORIZON + (FX_EYE - 1.95f) * q;
+            // Its light on the water. Its near edge stays before the camera.
+            gpu_draw_set_blend(NARM_GPU_BLEND_ADDITIVE, 10);
+            if (z > 2.4f) {
+                // Fogged by its color, so without an amount.
+                int fog = fxFog;
+                fxFog = 0;
+                fx_patch((float)side * 0.75f, -0.155f, z - 0.2f, 0.62f, 1.3f,
+                         fx_scale(0x3080ffu, seen * 0.9f), &imgGlow);
+                fxFog = fog;
+            }
+            gpu_draw_set_2d_depth(NARM_GPU_DEPTH_TEST, fx_depth(z - 0.55f));
+            gpu_draw_set_blend(NARM_GPU_BLEND_ADDITIVE, 12);
+            float scale = 1.9f * q * flicker / 64.0f;
+            gpu_draw_sprite_ex(&imgGlow, sx, sy, 0.0f, scale, scale, GPU_DRAW_NO_KEY, fx_scale(0x2070ffu, seen));
+            gpu_draw_set_blend(NARM_GPU_BLEND_ADDITIVE, 16);
+            gpu_draw_sprite_ex(&imgGlow, sx, sy, 0.0f, scale * 0.22f, scale * 0.42f, GPU_DRAW_NO_KEY,
+                               fx_scale(0x90e0ffu, seen));
+            gpu_draw_set_2d_depth(0, 0);
+        }
+    }
+}
+
+// ---- The check strip -----------------------------------------------------------
+
+#define FX_PATCHES 8
+#define FX_PATCH_W 28
+#define FX_STRIP_X 12
+#define FX_STRIP_Y 450
+#define FX_OLD 0x9850c0u
+#define FX_NEW 0x40c868u
+#define FX_ADDED 0xe07020u
+
+uint fxPatchMode[FX_PATCHES] = { 1, 1, 1, 2, 2, 3, 0, 1 };
+uint fxPatchOpacity[FX_PATCHES] = { 4, 8, 12, 8, 16, 0, 0, 8 };
+uint fxPatchAmount[FX_PATCHES] = { 0, 0, 0, 0, 0, 0, 90, 150 };
+uint fxRow[128];
+int fxResult;                   // 0 not checked, 1 right, or -patch
+
+// GPU_CONTROL.md, "Blending and added color", for one patch.
+uint fx_expected(int patch) {
+    uint out = 0, mode = fxPatchMode[patch], amount = fxPatchAmount[patch];
+    for (uint c = 0; c < 24u; c += 8u) {
+        uint drop = c == 8u ? 2u : 3u, top = 255u >> drop;
+        uint value = FX_NEW >> c & 255u;
+        // A white texture, so texture * corner is 255 * corner.
+        if (amount) value = (uint)gd_min((int)255u, (int)(255u * value + (FX_ADDED >> c & 255u) * amount + 127u) / 255u);
+        value >>= drop;
+        uint old = (FX_OLD >> c & 255u) >> drop;
+        if (mode) {
+            uint wide = value << drop | value >> (8u - 2u * drop);
+            uint a = mode == NARM_GPU_BLEND_DARKEN ? 0u : 16u * fxPatchOpacity[patch];
+            uint b = mode == NARM_GPU_BLEND_OPACITY ? 256u - a :
+                     mode == NARM_GPU_BLEND_ADDITIVE ? 256u : wide + (wide >> 7);
+            value = (uint)gd_min((int)top, (int)(value * a + old * b + 128u) >> 8);
+        }
+        out |= value << drop << c;
+    }
+    return out;
+}
+
+void fx_check_strip() {
+    int y = FX_STRIP_Y;
+    gpu_draw_set_added_color(FX_ADDED);
+    for (int i = 0; i < FX_PATCHES; ++i) {
+        int x = FX_STRIP_X + i * FX_PATCH_W, right = x + FX_PATCH_W;
+        gpu_draw_set_blend(NARM_GPU_BLEND_REPLACE, 0);
+        gpu_draw_rect(x, y, right - 1, y + 11, fx_expected(i));
+        gpu_draw_rect(x, y + 12, right - 1, y + 23, FX_OLD);
+        gpu_draw_set_blend(fxPatchMode[i], fxPatchOpacity[i]);
+        if (!fxPatchAmount[i]) {
+            gpu_draw_rect(x, y + 12, right - 1, y + 23, FX_NEW);
+            continue;
+        }
+        for (int k = 0; k < 4; ++k) {
+            fxV[k].x = (k == 1 || k == 2 ? right : x) * 16;
+            fxV[k].y = (k >= 2 ? y + 24 : y + 12) * 16;
+            fxV[k].z = 0;
+            fxV[k].rgb = FX_NEW | fxPatchAmount[i] << 24;
+            fxV[k].u = 1.0f; fxV[k].v = 1.0f; fxV[k].q = 1.0f;
+        }
+        gpu_draw_triangle_ex(&fxV[0], &fxV[1], &fxV[2], NARM_GPU_COLOR_WRITE,
+                             NARM_GPU_SHADE_TEXTURE_GOURAUD_MODULATE, 0, &imgWhite, 0, 0);
+        gpu_draw_triangle_ex(&fxV[0], &fxV[2], &fxV[3], NARM_GPU_COLOR_WRITE,
+                             NARM_GPU_SHADE_TEXTURE_GOURAUD_MODULATE, 0, &imgWhite, 0, 0);
+    }
+    gpu_draw_set_blend(NARM_GPU_BLEND_REPLACE, 0);
+    gpu_draw_set_added_color(0);
+}
+
+// Reads one row of each half from the frame on screen. Returns 0 on a GPU fault.
+int fx_check() {
+    uint base = (uint)(narm_gpu_back_target() ^ 1) * NARM_GPU_COLOR1_BASE;
+    fxResult = 1;
+    for (int half = 0; half < 2; ++half) {
+        uint at = base + (uint)((FX_STRIP_Y + 6 + half * 12) * 640 + FX_STRIP_X) * 2u;
+        if (narm_gpu_read_memory(at, FX_PATCHES * FX_PATCH_W * 2, fxRow) != 0) return 0;
+        const unsigned short *row = (const unsigned short *)fxRow;
+        for (int x = FX_PATCHES * FX_PATCH_W - 1; x >= 0; --x)
+            if (row[x] != (unsigned short)gpu_rgb565(fx_expected(x / FX_PATCH_W))) fxResult = -(x / FX_PATCH_W) - 1;
+        if (fxResult < 0) return 1;
+    }
+    return 1;
+}
+
+// ---- Text ----------------------------------------------------------------------
+
+uint fpsValue, fpsFrames, fpsLastMs;
+
+FX_HOT void fx_text(const char *text, int x, int y, uint rgb) {
+    for (int i = 0; text[i]; ++i) {
+        const uint *glyph = fx_glyph((int)text[i]);
+        if (glyph) gpu_draw_mask(x + i * 12, y, 5, 7, glyph, 2, rgb);
+    }
+}
+
+FX_HOT void fx_number(uint value, int x, int y, uint rgb) {
+    char digits[6];
+    int n = 5;
+    digits[5] = 0;
+    do { digits[--n] = (char)(48 + value % 10u); value /= 10u; } while (value && n > 0);
+    fx_text(&digits[n], x, y, rgb);
+}
+
+FX_HOT void fx_label(const char *name, int y, int on) {
+    fx_text(name, 16, y, on ? 0xffffffu : 0x707070u);
+    fx_text(on ? "ON" : "OFF", 136, y, on ? 0x80ff80u : 0x6060ffu);
+}
+
+FX_HOT void fx_hud() {
+    gpu_draw_set_blend(NARM_GPU_BLEND_OPACITY, 9);
+    gpu_draw_rect(8, 8, 179, 91, 0x201008u);
+    gpu_draw_rect(0, 442, 639, 479, 0x201008u);
+    gpu_draw_set_blend(NARM_GPU_BLEND_REPLACE, 0);
+    fx_label("1 WATER", 16, fxWater);
+    fx_label("2 GLOW", 35, fxGlow);
+    fx_label("3 SHADOW", 54, fxShadow);
+    fx_label("4 FOG", 73, fxFog);
+    fx_check_strip();
+    fx_text("C CHECK:", 252, 455, 0xffffffu);
+    if (fxResult > 0) fx_text("PASS", 360, 455, 0x80ff80u);
+    else if (fxResult < 0) {
+        fx_text("FAIL", 360, 455, 0x6060ffu);
+        fx_number((uint)-fxResult, 420, 455, 0x6060ffu);
+    }
+    fx_text("FPS", 540, 455, 0x60e0ffu);
+    fx_number(fpsValue, 588, 455, 0xffffffu);
+}
+
+// ---- Main ----------------------------------------------------------------------
+
+FX_HOT void fx_render(float t) {
+    fxCamX = 0.35f * narm_sin(t * 0.45f);
+    float walk = t * (1.1f / 8.0f);
+    fxCamZ = (walk - gd_floorf(walk)) * 8.0f;
+    fxFlicker = 0.9f + 0.1f * narm_sin(t * 9.0f) * narm_sin(t * 5.3f);
+    gpu_draw_clear(FX_FOG);
+    gpu_draw_set_added_color(FX_FOG);
+    fx_hall();
+    fx_pillars();
+    fx_blocks(t);
+    fx_shadows(t);
+    fx_water(t);
+    fx_glows(t);
+    fx_hud();
+}
+
+#define FX_KEY_1 0x1eu          // USB HID codes: 1, 2, 3, 4 follow each other
+
+// 1 when key was just pressed; slot remembers its state.
+int fxKeys[6];
+int fx_pressed(int slot, uint key) {
+    int down = narm_key_down(key) != 0, was = fxKeys[slot];
+    fxKeys[slot] = down;
+    return down && !was;
+}
+
+int main() {
+    uint caps[16];
+    if (narm_gpu_get_caps(caps) != 0) return 1;
+    int supported = (caps[NARM_GPU_CAPS_FEATURE_MASK / 4] & NARM_GPU_FEATURE_EFFECTS) != 0;
+    if (!fx_create_images()) return 1;
+    uint previous = narm_millis();
+    fpsLastMs = previous;
+    float t = 0.0f;
+    int paused = 0, check = 1;
+#ifdef FX_FRAMES
+    // Test builds: a few frames from a given time, with chosen effects.
+    t = FX_T0;
+    fxWater = FX_ON & 1; fxGlow = FX_ON >> 1 & 1; fxShadow = FX_ON >> 2 & 1; fxFog = FX_ON >> 3 & 1;
+    for (int frame = 0; frame < FX_FRAMES; ++frame) {
+#else
+    while (1) {
+#endif
+        int event = narm_poll_system_event();
+        if (event == NARM_EVENT_CLOSE_REQUESTED) return 0;
+        if (event == NARM_EVENT_FOCUS_GAINED) {
+            gpu_draw_invalidate_assets();
+            previous = narm_millis();
+        }
+        if (!narm_has_focus()) { narm_sleep_ms(20); continue; }
+        if (narm_key_down(NARM_KEY_ESCAPE)) return 0;
+        if (!supported) {
+            // An older GPU image faults on the first blended draw.
+            gpu_draw_clear(0x301808u);
+            fx_text("THIS GPU IMAGE HAS NO BLENDING", 140, 220, 0xffffffu);
+            fx_text("ESC EXITS", 266, 250, 0xffffffu);
+            if (!gpu_draw_present()) return 2;
+            continue;
+        }
+        if (fx_pressed(0, NARM_KEY_SPACE)) paused = !paused;
+        if (fx_pressed(1, FX_KEY_1)) fxWater = !fxWater;
+        if (fx_pressed(2, FX_KEY_1 + 1u)) fxGlow = !fxGlow;
+        if (fx_pressed(3, FX_KEY_1 + 2u)) fxShadow = !fxShadow;
+        if (fx_pressed(4, FX_KEY_1 + 3u)) fxFog = !fxFog;
+        if (fx_pressed(5, NARM_KEY_C)) check = 1;
+
+        uint now = narm_millis(), elapsed = now - previous;
+        previous = now;
+        if (elapsed > 100u) elapsed = 100u;
+        if (!paused) t += (float)elapsed * 0.001f;
+
+        fx_render(t);
+        if (check) {
+            // This frame must be on screen before its pixels are read.
+            if (!gpu_draw_present() || !fx_check()) return 2;
+            check = 0;
+        } else if (!gpu_draw_prepare_frame() || !gpu_draw_submit_frame()) {
+            return 2;
+        }
+
+        ++fpsFrames;
+        if (now - fpsLastMs >= 1000u) {
+            fpsValue = (fpsFrames * 1000u + (now - fpsLastMs) / 2u) / (now - fpsLastMs);
+            fpsFrames = 0;
+            fpsLastMs = now;
+        }
+    }
+#ifdef FX_FRAMES
+    if (!gpu_draw_present_submitted()) return 3;
+    return fxResult > 0 ? 0 : 10 - fxResult;
+#endif
+}
