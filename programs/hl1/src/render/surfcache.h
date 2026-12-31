@@ -18,15 +18,18 @@ int  surf_plain(int texture, int small, GpuTexture *out);
 // it as the budget allows; surf_tint has what is missing to the light now.
 void surf_set_light(const float now[64], const float most[64]);
 uint32_t surf_light_at(int face, float s, float t);     // now, 0xBBGGRR
+uint32_t surf_light_near(int face, float s, float t);   // of the closest sample: for corners of a surface that is still to be made
 int  surf_tint(int face, const ScreenVert *v, int count, uint32_t *colors);     // for each corner. 0: nothing is missing
 // Lights that move or last a moment. Surfaces near them change in place, as a second budget allows.
 typedef struct { float origin[3], radius; uint8_t rgb[3], zero; } SurfSpot;
 enum { MAX_SPOTS = 12 };
 void surf_set_spots(const SurfSpot *from, int count);
 uint32_t surf_spots_at(const float p[3]);               // what they add to the light at a point, 0xBBGGRR
+void surf_unlit(int on);                                // the next faces are at full brightness, with their decals
 void surf_moved(const float origin[3]);                 // the brush model that the next faces belong to; NULL: the world
 void surf_touch(int face, int low, int high);           // these rows of light samples have new decals
 // Room for the texture of a sprite's frame. Returns 0: none now; 1: it is there; 2: fill `texels`, width * height.
+int  surf_holds(int owner);              // is it there now?
 int  surf_sprite(int owner, int width, int height, GpuTexture *out, uint16_t **texels);
 enum { SPRITE_OWNERS = 8192 };
 int  surf_flush(void);                          // sends this frame's new texels; negative on failure

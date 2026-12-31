@@ -48,7 +48,7 @@ wall = time.time()
 def chunk_base(i): return g.gaddr('mc_runtime_chunks') + i*CHUNK_BYTES
 def slot_of(x, z):
     cx, cz = x >> 4, z >> 4
-    for i in range(12):  # MC_RUNTIME_CHUNKS
+    for i in range(26):  # MC_RUNTIME_CHUNKS
         b = chunk_base(i)
         state = struct.unpack('<i', bytes(g.uc.mem_read(b+STATE_OFFSET, 4)))[0]
         px, pz = struct.unpack('<ii', bytes(g.uc.mem_read(b+20, 8)))

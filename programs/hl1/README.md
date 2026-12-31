@@ -9,7 +9,7 @@ A single-player port built from Valve's published game code and parts of Xash3D.
 | `docs/` | [Design](docs/2026-12-23-hl1-port-design.md) and [step 1 plan](docs/2026-12-23-step1-converter-plan.md) |
 | `src/` | The program: `core/` map, collision and movement; `engine/` the engine side of Valve's game code; `render/` drawing; `sound/` sounds and speech; `platform/` everything board-specific |
 | `tools/hlconv/` | PC converter and memory report |
-| `tools/` | `build_hl1.py` builds the programs, `bench.py` estimates frame times, `cachebench.py` shows where the CPU waits for PSRAM, `narm_emu.py` runs a `.narm` on the PC, `make_font.py` copies the firmware font |
+| `tools/` | `build_hl1.py` builds the programs, `bench.py` estimates frame times, `start_maps.py` starts every map and plays a moment in it, `cachebench.py` shows where the CPU waits for PSRAM, `narm_emu.py` runs a `.narm` on the PC, `make_font.py` copies the firmware font |
 | `tools/tests/`, `tests/pc/` | Tests, and the C programs they build |
 | `vendor/` | Third-party source, unmodified. Git-ignored. |
 | `data/` | Converted game data and `report.md`. Git-ignored: never commit or share it. |

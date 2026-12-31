@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from build_hl1 import MAPS, ROOT, build_walk, copy_card_files
+from build_hl1 import INSTALL, MAPS, ROOT, build_walk, copy_card_files
 from narm_emu import Emu
 from tests.fixtures import TempCase
 
@@ -106,8 +106,21 @@ class Game(Emu):
             if not t.free and (name is None or t.string("classname") == name) and all(t.string(k) == v for k, v in fields.items()):
                 yield t
 
+    def without_figure(self):
+        """After run: what the map shows as a plain box, because the program cannot find its model."""
+        shown = {(t.string("classname"), t.string("model"), t.whole("model")) for t in self.things()
+                 if t.number > 1 and t.string("model").endswith(".mdl") and t.whole("modelindex") and not t.whole("effects") & 128}      # EF_NODRAW
+        return sorted({(who, name) for who, name, at in shown if self.call("figure_find", self.address("no_text") + at)[0] < 0})
+
     def put_player(self, origin, yaw=0.0, fly=False):
         self.uc.mem_write(self.address("go_to"), struct.pack("<i4f", 1 if fly else 2, *origin, yaw))
+
+
+def load_bsp(name):
+    """The bounds of a map's models, as they are in Valve's file."""
+    raw = (INSTALL / f"maps/{name}.bsp").read_bytes()
+    at, size = struct.unpack_from("<ii", raw, 4 + 8 * 14)
+    return [(struct.unpack_from("<3f", raw, i), struct.unpack_from("<3f", raw, i + 12)) for i in range(at, at + size, 64)]
 
 
 def middle(thing):
@@ -200,6 +213,38 @@ class WorkingsTest(GameCase):
         self.assertEqual(len(seen["doors"]), 4)
         for number, origin in seen["doors"].items():
             self.assertNotEqual(Thing(game, number).vector("origin"), origin)
+
+    def test_moving_parts_are_a_unit_larger(self):
+        """The game's doors and lifts subtract that unit again when they work out how far to go."""
+        name = "c1a0d"
+        game = self.start(name, frames=4)
+        models = load_bsp(name)
+        doors = list(game.things("func_door"))
+        self.assertGreater(len(doors), 3)
+        for door in doors:
+            low, high = models[int(door.string("model")[1:])]
+            self.assertEqual(door.vector("mins"), tuple(v - 1 for v in low))
+            self.assertEqual(door.vector("maxs"), tuple(v + 1 for v in high))
+
+    def test_cart_into_the_beam(self):
+        """c1a0e: the lift brings the cart up, and the player pushes it off the lift until the map itself stops it."""
+        seen = {}
+
+        def order(game):
+            trigger = next(game.things("trigger_once", target="portal_begin_mm"))
+            manager, = game.things(targetname="sample_cart_liftmm")
+            trigger.put("target", struct.pack("<i", manager.whole("targetname")))
+            game.put_player(middle(trigger))
+
+        def behind(game):
+            cart, = game.things("func_pushable", targetname="sample_cart2")
+            seen["lifted"] = cart.vector("origin")
+            game.put_player((1160, 624, -340))
+        game = self.start("c1a0e", limit=12_000_000_000, frames=108, frame_us=100000, script={4: order, 68: behind}, keys={W: [(72, 108)]})
+        cart, = game.things("func_pushable", targetname="sample_cart2")
+        self.assertGreater(seen["lifted"][2], -360, "the lift came up")
+        self.assertGreater(cart.vector("origin")[0], 1645)
+        self.assertEqual(list(game.things("trigger_once", target="probe_arm_mm")), [], "the cart did not set off the accident")
 
     def test_trigger_once(self):
         seen = {}
@@ -297,6 +342,34 @@ class WorkingsTest(GameCase):
         _, length, hold = game.floats("fade", 3)
         self.assertEqual((length, hold), (2, 3))
         self.assertEqual(triangles[14] - triangles[6], 2)
+
+    def test_one_step_of_the_world_in_a_slow_frame(self):
+        """A frame of 80 ms moves the player twice but everything else once: work must not grow with the time a frame takes."""
+        game = self.start("c1a0d", frames=8, frame_us=80000)
+        self.assertAlmostEqual(game.floats("globals", 2)[1], 0.08, places=4)
+
+    def test_figure_behind_the_player(self):
+        """Models outside the view are not worked on."""
+        seen = {}
+
+        def look(yaw):
+            def then(game):
+                x, y, z = middle(next(game.things("monster_scientist")))
+                game.put_player((x - 100, y, z), yaw, fly=True)
+            return then
+
+        def count(game):
+            seen[game.frame] = struct.unpack("<i", game.uc.mem_read(game.address("figure_count"), 4))[0]
+        game = self.start("c1a0d", frames=17, script={3: look(0), 9: count, 10: look(180), 16: count})
+        figures = sum(t.string("model").endswith(".mdl") for t in game.things())
+        self.assertGreater(seen[9], 0)
+        self.assertLessEqual(seen[9] + seen[16], figures, "each is in one of two opposite views at most")
+
+    def test_the_dead_in_xen(self):
+        """monster_hevsuit_dead wears the player's own model, which nothing else shows."""
+        game = self.start("c4a2a", frames=5)
+        self.assertGreater(len(list(game.things("monster_hevsuit_dead"))), 0)
+        self.assertEqual(game.without_figure(), [])
 
     def test_walk(self):
         still = self.start("c1a0d", frames=20)

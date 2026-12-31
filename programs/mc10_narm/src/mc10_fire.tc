@@ -1,0 +1,159 @@
+/* Fire, flint and steel and the frame of a Nether portal, from Minecraft 1.0:
+ * BlockFire, ItemFlintAndSteel, World.onBlockHit and BlockPortal.
+ *
+ * Lava lights fires in mc_fluid_tick (BlockStationary). What fire does to who
+ * stands in it is in mc10_survival.tc and mc10_world_items.tc.
+ * Placeholder: a portal leads nowhere, the Nether is not ported; the player who
+ * waits in one is told so. Its smoke is in mc10_particles.tc. */
+#ifdef MC10_WORLD_EDIT
+#include "mc10_blast_table.tc"
+
+/* BlockFire.chanceToEncourageFire and abilityToCatchFire */
+uint mc_fire_encourages(int x,int y,int z){return mc_fire_rates[mc_pop_id(x,y,z)&255];}
+/* BlockFire.func_263_h: something that burns beside it */
+int mc_fire_fuel(int x,int y,int z)
+{
+    return mc_fire_encourages(x+1,y,z)||mc_fire_encourages(x-1,y,z)||mc_fire_encourages(x,y-1,z)||
+           mc_fire_encourages(x,y+1,z)||mc_fire_encourages(x,y,z-1)||mc_fire_encourages(x,y,z+1);
+}
+int mc_fire_can_stay(int x,int y,int z){return mc_edit_normal_cube(x,y-1,z)||mc_fire_fuel(x,y,z);}
+/* BlockFire.getChanceOfNeighborsEncouragingFire */
+uint mc_fire_around(int x,int y,int z)
+{
+    uint best,v;
+    if(mc_pop_id(x,y,z))return 0;
+    best=mc_fire_encourages(x+1,y,z);
+    v=mc_fire_encourages(x-1,y,z);if(v>best)best=v;
+    v=mc_fire_encourages(x,y-1,z);if(v>best)best=v;
+    v=mc_fire_encourages(x,y+1,z);if(v>best)best=v;
+    v=mc_fire_encourages(x,y,z-1);if(v>best)best=v;
+    v=mc_fire_encourages(x,y,z+1);if(v>best)best=v;
+    return best;
+}
+/* World.scheduleBlockUpdate; at the edge of the loaded chunks it waits. */
+void mc_fire_schedule(int x,int y,int z)
+{if(mc_sched_wait||mc_edit_chunks_exist(x-8,0,z-8,x+8,0,z+8))mc_sched_insert(x,y,z,51,40);}
+
+/* BlockPortal.tryToCreatePortal: fire inside a frame of obsidian 4 wide and 5
+ * high becomes the portal. The frame's corners may be anything. */
+int mc_portal_create(int x,int y,int z)
+{
+    int dx=0,dz=0,i,k,edge;uint id;
+    if(mc_pop_id(x-1,y,z)==49||mc_pop_id(x+1,y,z)==49)dx=1;
+    if(mc_pop_id(x,y,z-1)==49||mc_pop_id(x,y,z+1)==49)dz=1;
+    if(dx==dz)return 0;
+    if(mc_pop_id(x-dx,y,z-dz)==0){x=x-dx;z=z-dz;}
+    for(i=-1;i<=2;i=i+1)for(k=-1;k<=3;k=k+1)
+    {
+        edge=i==-1||i==2||k==-1||k==3;
+        if((i==-1||i==2)&&(k==-1||k==3))continue;
+        id=mc_pop_id(x+dx*i,y+k,z+dz*i);
+        if(edge?id!=49:id!=0&&id!=51)return 0;
+    }
+    mc_edit_editing=1;
+    for(i=0;i<2;i=i+1)for(k=0;k<3;k=k+1)mc_edit_set_notify(x+dx*i,y+k,z+dz*i,90);
+    mc_edit_editing=0;
+    return 1;
+}
+/* BlockPortal.onNeighborBlockChange: without its whole frame it goes out. */
+void mc_portal_neighbor(int x,int y,int z)
+{
+    int dx=0,dz=1,low=y,n=1,stays=0;
+    int along_x=mc_pop_id(x-1,y,z)==90||mc_pop_id(x+1,y,z)==90,along_z=mc_pop_id(x,y,z-1)==90||mc_pop_id(x,y,z+1)==90;
+    if(along_x){dx=1;dz=0;}
+    while(mc_pop_id(x,low-1,z)==90)low=low-1;
+    if(mc_pop_id(x,low-1,z)==49)
+    {
+        while(n<4&&mc_pop_id(x,low+n,z)==90)n=n+1;
+        if(n==3&&mc_pop_id(x,low+3,z)==49&&!(along_x&&along_z))
+            stays=(mc_pop_id(x+dx,y,z+dz)==49&&mc_pop_id(x-dx,y,z-dz)==90)||(mc_pop_id(x-dx,y,z-dz)==49&&mc_pop_id(x+dx,y,z+dz)==90);
+    }
+    if(!stays)mc_edit_set_notify(x,y,z,0);
+}
+
+/* BlockFire.onBlockAdded and onNeighborBlockChange */
+void mc_fire_added(int x,int y,int z)
+{
+    if(mc_pop_id(x,y-1,z)==49&&mc_portal_create(x,y,z))return;
+    if(!mc_fire_can_stay(x,y,z))mc_edit_set_notify(x,y,z,0);
+    else mc_fire_schedule(x,y,z);
+}
+void mc_fire_neighbor(int x,int y,int z){if(!mc_fire_can_stay(x,y,z))mc_edit_set_notify(x,y,z,0);}
+
+uint mc_fire_older(uint age){age=age+(uint)mc_tick_int(5)/4;return age>15?15:age;}
+/* BlockFire.tryToCatchBlockOnFire */
+void mc_fire_catch(int x,int y,int z,int limit,uint age)
+{
+    uint id=mc_pop_id(x,y,z);
+    if(mc_tick_int(limit)>=(int)mc_fire_rates[256+(id&255)])return;
+    if(mc_tick_int((int)age+10)<5&&!mc_tick_rained_on(x,y,z))mc_edit_set_meta_notify_block(x,y,z,51,mc_fire_older(age));
+    else mc_edit_set_notify(x,y,z,0);
+    if(id==46)mc_tnt_light(x,y,z);
+}
+/* BlockFire.updateTick, every 40 ticks and at random ones */
+void mc_fire_tick(int x,int y,int z)
+{
+    int endless=mc_pop_id(x,y-1,z)==87,wet=mc_tick_raining(),fx,fy,fz,limit,chance;uint age;
+    if(!mc_fire_can_stay(x,y,z))mc_edit_set_notify(x,y,z,0);
+    if(!endless&&wet&&(mc_tick_rained_on(x,y,z)||mc_tick_rained_on(x-1,y,z)||mc_tick_rained_on(x+1,y,z)||
+                       mc_tick_rained_on(x,y,z-1)||mc_tick_rained_on(x,y,z+1)))
+    {mc_edit_set_notify(x,y,z,0);return;}
+    age=mc_edit_meta(x,y,z);
+    if(age<15)mc_edit_set_metadata(x,y,z,age+(uint)mc_tick_int(3)/2);
+    mc_fire_schedule(x,y,z);
+    if(!endless&&!mc_fire_fuel(x,y,z))
+    {
+        if(!mc_edit_normal_cube(x,y-1,z)||age>3)mc_edit_set_notify(x,y,z,0);
+        return;
+    }
+    if(!endless&&!mc_fire_encourages(x,y-1,z)&&age==15&&mc_tick_int(4)==0){mc_edit_set_notify(x,y,z,0);return;}
+    mc_fire_catch(x+1,y,z,300,age);mc_fire_catch(x-1,y,z,300,age);
+    mc_fire_catch(x,y-1,z,250,age);mc_fire_catch(x,y+1,z,250,age);
+    mc_fire_catch(x,y,z-1,300,age);mc_fire_catch(x,y,z+1,300,age);
+    for(fx=x-1;fx<=x+1;fx=fx+1)for(fz=z-1;fz<=z+1;fz=fz+1)for(fy=y-1;fy<=y+4;fy=fy+1)
+    {
+        if(fx==x&&fy==y&&fz==z)continue;
+        chance=(int)mc_fire_around(fx,fy,fz);if(chance<=0)continue;
+        limit=fy>y+1?(fy-y)*100:100;
+        chance=(chance+40)/((int)age+30);
+        if(chance<=0||mc_tick_int(limit)>chance)continue;
+        /* The z of the fire itself in the second test is the source's own. */
+        if(wet&&(mc_tick_rained_on(fx,fy,fz)||mc_tick_rained_on(fx-1,fy,z)||mc_tick_rained_on(fx+1,fy,fz)||
+                 mc_tick_rained_on(fx,fy,fz-1)||mc_tick_rained_on(fx,fy,fz+1)))continue;
+        mc_edit_set_meta_notify_block(fx,fy,fz,51,mc_fire_older(age));
+    }
+}
+
+/* World.onBlockHit: a hit on a block puts out the fire on that side of it. */
+void mc_fire_put_out(int x,int y,int z,int side)
+{
+    if(side==0)y=y-1;if(side==1)y=y+1;if(side==2)z=z-1;
+    if(side==3)z=z+1;if(side==4)x=x-1;if(side==5)x=x+1;
+    if(mc_pop_id(x,y,z)!=51)return;
+    mc_fluid_fizz(x,y,z); /* playAuxSFX 1004 */
+    mc_edit_set_notify(x,y,z,0);
+}
+/* ItemFlintAndSteel.onItemUse */
+int mc_fire_strike(struct MCItemStack *stack,int x,int y,int z,int side)
+{
+    if(side==0)y=y-1;if(side==1)y=y+1;if(side==2)z=z-1;
+    if(side==3)z=z+1;if(side==4)x=x-1;if(side==5)x=x+1;
+    if(mc_pop_id(x,y,z)==0)
+    {
+        float pitch=mc_items_randf(&mc_tick_item_rand)*.4f+.8f;
+#ifdef MC10_SOUND
+        mc_sound_at_block(MC_SND_FIRE_IGNITE,x,y,z,1.0f,pitch);
+#endif
+        mc_edit_set_notify(x,y,z,51);
+    }
+    mc_mine_damage_item(stack,1);
+    return 1;
+}
+/* EntityPlayerSP.onLivingUpdate: 80 ticks in a portal and it takes you. */
+int mc_portal_ticks;
+void mc_portal_stand(int inside)
+{
+    if(!inside){if(mc_portal_ticks>0)mc_portal_ticks=mc_portal_ticks>4?mc_portal_ticks-4:0;return;}
+    if(mc_portal_ticks<80){mc_portal_ticks=mc_portal_ticks+1;if(mc_portal_ticks==80)mc_edit_say("The Nether is not ported yet");}
+}
+#endif

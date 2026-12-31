@@ -351,10 +351,13 @@ NarmStatus narm_decode_header(const NarmReader &reader,
     section.file_offset = read_le32(entry + 4);
     section.file_bytes = read_le32(entry + 8);
     section.memory_bytes = read_le32(entry + 12);
-    const uint8_t allowed_flags = type == NARM_SECTION_FAST_DATA ? NARM_SECTION_FLAG_PREFER : 0u;
+    const bool ram_code = type == NARM_SECTION_CODE_SRAM || type == NARM_SECTION_CODE_PSRAM;
+    const uint8_t allowed_flags = type == NARM_SECTION_FAST_DATA ? NARM_SECTION_FLAG_PREFER :
+        (ram_code && !section.file_bytes && section.memory_bytes ? NARM_SECTION_FLAG_OPTIONAL : 0u);
     if ((section.flags & ~allowed_flags) != 0 || section.memory_bytes < section.file_bytes ||
         (narm_section_is_code(type) &&
-         (section.memory_bytes != section.file_bytes || (section.file_bytes & 1u) != 0)))
+         (((section.file_bytes | section.memory_bytes) & 1u) != 0 ||
+          (!ram_code && section.memory_bytes != section.file_bytes))))
     {
       return fail(diagnostic, NARM_ERR_FORMAT, 0x24u, i);
     }
@@ -558,7 +561,9 @@ NarmStatus narm_validate_image(const NarmReader &reader,
   uint32_t code_bytes = 0;
   for (uint8_t type = NARM_SECTION_CODE_FLASH; type <= NARM_SECTION_CODE_SRAM_PREFER; ++type)
   {
-    if (!add_u32(code_bytes, header.sections[type].file_bytes, code_bytes))
+    // Include reservations in the limit before the loader aligns and
+    // combines SRAM sections into one MPU allocation.
+    if (!add_u32(code_bytes, header.sections[type].memory_bytes, code_bytes))
     {
       return fail(diagnostic, NARM_ERR_SIZE, 0x24u, type);
     }

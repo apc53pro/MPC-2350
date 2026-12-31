@@ -62,7 +62,7 @@ if len(sys.argv) > 1:
             'if (x->next != NULL && *p == 0) return -1; /* ok */',
             'error: undeclared identifier ' + "'" + 'count' + "'" + ' (line 42)',
             'Il1| O0o gjpqy {[()]} ;:,. "' + "'`" + ' ~-_=+ my_var__x',
-            '#include "con.h"   printf("%d\\n", x & 0xFF);']
+            '#include "console.h"   printf("%d\\n", x & 0xFF);']
     S = 3
     img = Image.new('RGB', (8 * 64 * S, 16 * len(text) * S), (0, 0, 172))
     px = img.load()

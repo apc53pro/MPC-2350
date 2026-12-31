@@ -9,20 +9,28 @@
 #endif
 #include "src/mc10_types.tc"
 #ifdef MC10_NANO_GPU
+#include "src/mc10_sound_calls.tc"
+#endif
+#ifdef MC10_NANO_GPU
 #include "src/mc10_gpu.tc"
 #endif
 #include "src/mc10_paths.tc"
 #include "src/mc10_u64.tc"
 #include "src/mc10_java_double.tc"
 #include "src/mc10_fp64.tc"
+#if defined(MC10_NANO_GPU) && defined(MC10_WORLD_EDIT)
+#include "src/mc10_particle_calls.tc"
+#endif
 #include "src/mc10_nbt.tc"
 #include "src/mc10_java_random.tc"
 #include "src/mc10_noise_perlin.tc"
 #ifdef MC10_WORLD_SYSTEMS
 #define MC10_GENERATION_CARVERS 1
-/* GenLayer cooperatively yields only between complete cells, never while a
- * shared binary64 expression is live. Do not consume gameplay's input queue. */
-int mc_biome_yield(void){narm_yield();return 1;}
+/* The generator's cancel check, between complete cells. It does not yield:
+ * the firmware preempts a program every 5 ms by itself, and each yield is a
+ * whole pass of the firmware's main loop (about 1,600 of them per chunk took
+ * as long as generating it). */
+int mc_biome_yield(void){return 1;}
 #include "src/mc10_biome.tc"
 #include "src/mc10_generation_noise.tc"
 #include "src/mc10_generation.tc"
@@ -48,6 +56,7 @@ int mc_biome_yield(void){narm_yield();return 1;}
 #include "src/mc10_recipes_table.tc"
 #include "src/mc10_recipes.tc"
 #include "src/mc10_furnace_table.tc"
+#include "src/mc10_creative_table.tc"
 #include "src/mc10_container.tc"
 #endif
 #include "src/mc10_startup_trace.tc"
@@ -65,6 +74,9 @@ int mc_biome_yield(void){narm_yield();return 1;}
 #include "src/mc10_player.tc"
 #include "src/mc10_profile.tc"
 #include "src/mc10_ui.tc"
+#ifdef MC10_NANO_GPU
+#include "src/mc10_texture_fx.tc"
+#endif
 #include "src/mc10_render.tc"
 #ifdef MC10_WORLD_SYSTEMS
 #include "src/mc10_sky.tc"
@@ -74,6 +86,9 @@ int mc_biome_yield(void){narm_yield();return 1;}
 #include "src/mc10_atan.tc"
 #include "src/mc10_viewmodel.tc"
 #include "src/mc10_third_person.tc"
+#ifdef MC10_WORLD_EDIT
+#include "src/mc10_effects.tc"
+#endif
 #include "src/mc10_stream.tc"
 #ifdef MC10_WORLD_EDIT
 #include "src/mc10_edit.tc"
@@ -82,9 +97,23 @@ int mc_biome_yield(void){narm_yield();return 1;}
 #include "src/mc10_tiles.tc"
 #include "src/mc10_survival.tc"
 #include "src/mc10_populate.tc"
+#include "src/mc10_bed.tc"
 #include "src/mc10_ticks.tc"
+#include "src/mc10_fluids.tc"
+#include "src/mc10_falling.tc"
+#include "src/mc10_fire.tc"
+#include "src/mc10_tnt.tc"
+#include "src/mc10_animals.tc"
+#include "src/mc10_arrow.tc"
+#include "src/mc10_animal_draw.tc"
+#include "src/mc10_particles.tc"
+#include "src/mc10_spawner.tc"
+#include "src/mc10_weather.tc"
 #include "src/mc10_create_world.tc"
 #endif
+#endif
+#ifdef MC10_SOUND
+#include "src/mc10_sound.tc"
 #endif
 #include "src/mc10_game.tc"
 #include "src/mc10_benchmark.tc"

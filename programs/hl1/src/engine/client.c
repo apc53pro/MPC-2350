@@ -21,7 +21,9 @@ Changes for the MPC-2350: written anew for a single local player.
 #include "pm_movevars.h"
 #include "../platform/plat.h"
 
-enum { STEP_MS = 50, MAX_MS = 200 };    // a longer frame slows the game down instead
+// The player moves in steps of STEP_MS at most; everything else once in a frame, unless that is longer than WORLD_MS. Work
+// done for each 50 ms would make slow frames slower still.
+enum { STEP_MS = 50, WORLD_MS = 100, MAX_MS = 200 };    // a longer frame slows the game down instead
 float view_angles[3];
 int view_fov = 90;
 static float kick[3];
@@ -32,7 +34,8 @@ static float leftover_ms;
 static int add_thing(physent_t *to, const edict_t *e) {
     const Model *m = model_get(e->v.modelindex);
     if (!m) return 0;
-    memset(to, 0, sizeof *to);
+    // The other fields stay zero: clearing all of them takes longer than the rest of this.
+    to->model = to->studiomodel = NULL;
     to->info = edict_index(e);
     VectorCopy(e->v.origin, to->origin);
     VectorCopy(e->v.angles, to->angles);
@@ -42,6 +45,7 @@ static int add_thing(physent_t *to, const edict_t *e) {
     } else {
         VectorCopy(e->v.mins, to->mins);
         VectorCopy(e->v.maxs, to->maxs);
+        if (body_blocks(e)) to->studiomodel = (struct model_s *)e;     // only tells that it has boxes of its own
     }
     to->solid = e->v.solid;
     to->rendermode = e->v.rendermode;
@@ -49,6 +53,10 @@ static int add_thing(physent_t *to, const edict_t *e) {
     to->movetype = e->v.movetype;
     to->takedamage = (int)e->v.takedamage;
     return 1;
+}
+
+static int meet_body(int entity, const float *start, const float *end, const float *half, struct Trace *out, int *group) {
+    return body_trace(edict_num(entity), start, end, half, out, group);
 }
 
 // For Valve's movement code: steps, and the floor they are on.
@@ -102,6 +110,7 @@ static void move_begin(edict_t *e, const usercmd_t *cmd) {
     pm.dead = e->v.health <= 0;
     pm.spectator = 0;
     pm.maxspeed = pm.movevars->maxspeed;
+    move_body = meet_body;
     pm.PM_PlaySound = step_sound;
     pm.PM_TraceTexture = floor_texture;
     pm.clientmaxspeed = e->v.maxspeed;
@@ -260,12 +269,15 @@ void game_frame(const MoveInput *in, float seconds) {
     settle_kick(seconds);
     MoveInput step = *in;
     while (ms > 0 && !game_events.next_map[0]) {        // an exit ends the frame: nothing may happen twice
-        int part = ms > STEP_MS ? STEP_MS : ms;
-        client_command(&step, part);
-        step.impulse = 0;
+        int part = ms > WORLD_MS ? WORLD_MS : ms;
+        for (int left = part, one; left > 0 && !game_events.next_map[0]; left -= one) {
+            one = left > STEP_MS ? STEP_MS : left;
+            client_command(&step, one);
+            step.impulse = 0;
+            clock_ms += (uint32_t)one;
+        }
         physics_frame((float)part * 0.001f);
         follow_angles(e);
-        clock_ms += (uint32_t)part;
         server.time = (float)clock_ms * 0.001f;
         ms -= part;
     }

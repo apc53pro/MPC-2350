@@ -2,6 +2,10 @@
 #include <stdint.h>
 #include <stdio.h>
 typedef unsigned int uint;
+#ifndef __prefer_sram
+#define __prefer_sram
+#endif
+#define narm_sqrtf __builtin_sqrtf /* one VSQRT on the board */
 static uint fixture_us;
 static int fixture_micros_calls;
 uint narm_micros(void){fixture_micros_calls++;return fixture_us;}

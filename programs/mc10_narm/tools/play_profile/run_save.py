@@ -18,7 +18,7 @@ from mc10_play import Game
 
 FW = Path(__file__).resolve().parents[2]
 ENTER = 0x28; KEY_Q = 0x14
-CHUNK_BYTES = 116; STATE_OFFSET = 92; ITEM_BYTES = 180
+CHUNK_BYTES = 116; STATE_OFFSET = 92; ITEM_BYTES = 184
 
 # ------------------------------------------------------------ NBT reader
 def nbt_payload(d, at, t):
@@ -97,7 +97,7 @@ def check(cond, what):
     if not cond: failures.append(what)
 def chunk_base(i): return g.gaddr('mc_runtime_chunks') + i*CHUNK_BYTES
 def slot_of(x, z):
-    for i in range(12):  # MC_RUNTIME_CHUNKS
+    for i in range(26):  # MC_RUNTIME_CHUNKS
         b = chunk_base(i)
         state = struct.unpack('<i', bytes(g.uc.mem_read(b+STATE_OFFSET, 4)))[0]
         px, pz = struct.unpack('<ii', bytes(g.uc.mem_read(b+20, 8)))

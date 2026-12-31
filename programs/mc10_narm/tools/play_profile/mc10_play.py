@@ -5,12 +5,14 @@ per instruction for PSRAM text (--cpi-text) and SRAM text (--cpi-fast) at
 375 MHz. GPU services are acknowledged instantly; uploads/passes/fences are
 counted per frame so bus and GPU time can be modelled separately.
 """
-import argparse, bisect, collections, json, math, os, struct, sys, time
+import argparse, bisect, collections, ctypes, json, math, os, shutil, struct, subprocess, sys, tempfile, time, zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "Compiler_For_NARM" / "tools"))
 import narm_image
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import check_fit
 from native_numeric_probe import install as install_numeric, invoke as numeric_invoke
 
 from unicorn import Uc, UC_ARCH_ARM, UC_MODE_THUMB, UC_HOOK_CODE, UC_HOOK_BLOCK, UcError
@@ -34,11 +36,60 @@ def wire_size(data):
     return size + 16
 
 
+class ClockState(ctypes.Structure):  # struct clock of blockclock.c
+    _fields_ = [('cycles', ctypes.c_double), ('cpi_text', ctypes.c_double), ('cpi_fast', ctypes.c_double),
+                ('instr_text', ctypes.c_uint64), ('instr_fast', ctypes.c_uint64),
+                ('fast_begin', ctypes.c_uint32), ('fast_end', ctypes.c_uint32),
+                ('profile', ctypes.c_int32), ('used', ctypes.c_uint32)]
+
+
+def load_clock():
+    """The native block hook, built on first use; None without a compiler."""
+    if os.environ.get('MC10_PYTHON_CLOCK'): return None
+    src = Path(__file__).with_name('blockclock.c')
+    out = Path(tempfile.gettempdir()) / f'mc10_blockclock_{zlib.crc32(src.read_bytes()):08x}.dll'
+    if not out.exists():
+        gcc = shutil.which('gcc') or next((c for c in (r'C:\msys64\ucrt64\bin\gcc.exe', r'C:\msys64\mingw64\bin\gcc.exe') if Path(c).exists()), None)
+        if not gcc: print('no gcc: slow Python clock'); return None
+        made = out.with_name(f'{out.stem}_{os.getpid()}.dll')
+        env = dict(os.environ, PATH=str(Path(gcc).parent) + os.pathsep + os.environ['PATH'])
+        r = subprocess.run([gcc, '-O2', '-shared', '-static-libgcc', '-o', str(made), str(src)], env=env, capture_output=True, text=True)
+        if r.returncode: print('slow Python clock:', r.stderr); return None
+        try: made.replace(out)
+        except OSError: pass  # another run was first
+    dll = ctypes.CDLL(str(out))
+    dll.clock_new.restype = ctypes.POINTER(ClockState); dll.clock_new.argtypes = [ctypes.c_void_p]
+    dll.clock_take.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32]
+    return dll
+
+
 class Game:
+    # With the native clock, cycles and the profile live in its memory.
+    native = None
+    @property
+    def cycles(s): return s.native.contents.cycles if s.native else s._cycles
+    @cycles.setter
+    def cycles(s, v):
+        if s.native: s.native.contents.cycles = v
+        else: s._cycles = v
+    @property
+    def prof(s):
+        if s.native and s._prof is not None:
+            n = s.clock.clock_take(s.native, s.taken, len(s.taken) // 2)
+            for i in range(0, 2 * n, 2): s._prof[s.taken[i]] += s.taken[i + 1]
+        return s._prof
+    @prof.setter
+    def prof(s, v):
+        s.prof  # what was counted belongs to the old one
+        s._prof = v
+        if s.native: s.native.contents.profile = int(v is not None)
+
     def __init__(s, args):
+        s._prof = None
         s.a = args
         s.root = Path(args.root)
         img = Path(args.image).read_bytes(); s.img = img
+        for what, used, limit in check_fit.fit(img): assert used <= limit, f'does not fit the board: {what} {used:,} of {limit:,}'
         u32 = lambda o: struct.unpack_from('<I', img, o)[0]
         al = lambda n, a: (n + a - 1) & ~(a - 1)
         s.text, s.arena, s.ctx, s.stack, s.stop = 0x100000, 0x2000000, 0x3000000, 0x4000000, 0x3001000
@@ -136,6 +187,7 @@ class Game:
 
         def service(u, r):
             cmd, ptr, n = r[1], r[2], r[3]; args = words(u, ptr, n)
+            if s.sound: s.sound.advance()
             if cmd == 0x12: return numeric_invoke(u, ptr, n)
             if cmd == 0:
                 if not s.__dict__.get('free_yields'): s.cycles += 375*20
@@ -179,10 +231,10 @@ class Game:
             if cmd == 2:
                 p = s.path(a[0]); p.parent.mkdir(parents=True, exist_ok=True); p.touch(); return 0
             if cmd == 3:
-                p = s.path(a[0])
+                p = s.path(a[0]); s.files.pop(p, None)
                 if p.exists(): p.unlink(); return 0
                 return -3  # FILE_IO_ERR_NOT_FOUND
-            if cmd == 4: s.path(a[0]).replace(s.path(a[1])); return 0
+            if cmd == 4: s.files.pop(s.path(a[0]), None); s.files.pop(s.path(a[1]), None); s.path(a[0]).replace(s.path(a[1])); return 0
             if cmd == 5:
                 p = s.path(a[0])
                 if not p.is_file(): return -3  # FILE_IO_ERR_NOT_FOUND
@@ -205,7 +257,10 @@ class Game:
                 if len(b) < end: b.extend(b'\0'*(end-len(b)))
                 b[a[2]:end] = data; p.write_bytes(bytes(b)); return a[3]
             if cmd == 8: s.path(a[0]).mkdir(parents=True, exist_ok=True); return 0
-            if cmd == 9: return 0
+            if cmd == 9:
+                p = s.path(a[0])
+                if not p.is_dir() or any(p.iterdir()): return -3
+                p.rmdir(); return 0
             if cmd == 10:
                 p = s.path(a[0])
                 if not p.is_dir(): return -3  # FILE_IO_ERR_NOT_FOUND
@@ -220,7 +275,7 @@ class Game:
             cmd, ptr, n = r[1], r[2], r[3]; a = words(u, ptr, n); f = s.frame
             if cmd == 1:
                 u.mem_write(a[0], pack(0x20080400, 0x800000, 0x258000, 1024, 100, 1048576,
-                                       50400000, 0, 2, 256, 2, 1024, 2048, 640, 480, 511)); return 0
+                                       50400000, 0, 2, 256, 2, 1024, 2048, 640, 480, 1023)); return 0
             if cmd == 0x100: return s.back
             if cmd in (3, 0x10b):
                 data = bytes(u.mem_read(a[1], a[2]))
@@ -244,7 +299,10 @@ class Game:
                 f['fences'] += 1; s.drawing_bank = None
                 if s.trace is not None: s.trace.extend(pack(6, a[0], 0))
                 return 0
-            if cmd == 5: f['copies'] += 1; return 0
+            if cmd == 5:
+                f['copies'] += 1
+                if s.trace is not None: s.trace.extend(pack(5, a[0], 56)); s.trace.extend(pack(*a[:14]))
+                return 0
             if cmd == 0x10a: return 0
             if cmd in (7, 0x109):
                 if s.trace is not None: s.trace.extend(pack(0x108, a[0], a[1]))
@@ -258,11 +316,20 @@ class Game:
         def kdown(u, r): return 1 if r[1] in s.held else 0
         def knext(u, r):
             if not s.keys: return 0
-            key, action = s.keys.popleft()
+            key, action, *char = s.keys.popleft()  # a third part: the character it types
             if action == 1: s.held.add(key)
             elif action == 2: s.held.discard(key)
-            u.mem_write(r[1], pack(key | (action << 16), 0)); return 1
+            u.mem_write(r[1], pack(key | (action << 16), char[0] if char else 0)); return 1
 
+        z0 = hook(0x1b00, lambda u, r: 0); s.sound = None
+        if not os.environ.get('MC10_SILENT') and 'mc_sound_bank' in s.globals:
+            from sound import Sound
+            s.sound = Sound(s)
+            if not s.sound.dll: s.sound = None
+        if s.sound:
+            aud = ctx+0x260
+            uc.mem_write(ctx+60, pack(aud))
+            uc.mem_write(aud, pack(20, 2, hook(0x1a00, lambda u, r: 3), hook(0x1a80, lambda u, r: s.sound.register(r[1], r[2])), z0))
         uc.mem_write(ctx+8, pack(api))
         uc.mem_write(api+16, pack(hook(0x1400, service)))
         uc.mem_write(api+24, pack(hook(0x1480, exit_)))
@@ -281,12 +348,27 @@ class Game:
             s.cycles += n * (s.a.cpi_fast if fast else s.a.cpi_text)
             s.frame['instr_fast' if fast else 'instr_text'] += n
             if s.prof is not None: s.prof[address] += n
-        uc.hook_add(UC_HOOK_BLOCK, block)
+        s.clock = load_clock()
+        if not s.clock: uc.hook_add(UC_HOOK_BLOCK, block); return
+        from unicorn.unicorn_py3 import unicorn as binding
+        lib = binding.uclib; address = lambda f: ctypes.cast(f, ctypes.c_void_p).value
+        start = s._cycles; s.native = s.clock.clock_new(address(lib.uc_mem_read)); c = s.native.contents
+        c.cycles = start; c.cpi_text, c.cpi_fast = s.a.cpi_text, s.a.cpi_fast
+        c.fast_begin, c.fast_end = s.fast_text, fast_end
+        s.taken = (ctypes.c_uint64 * (2 << 17))(); s.counted = (0, 0)
+        handle = ctypes.c_size_t()
+        # begin > end: every block
+        err = lib.uc_hook_add(uc._uch, ctypes.byref(handle), UC_HOOK_BLOCK, ctypes.c_void_p(address(s.clock.clock_block)),
+                              ctypes.cast(s.native, ctypes.c_void_p), ctypes.c_uint64(1), ctypes.c_uint64(0))
+        if err: raise UcError(err)
 
     # --------------- frame bookkeeping
     def on_present(s):
         s.presents += 1; s.back ^= 1
         f = s.frame; f['t_us'] = s.now_us()
+        if s.native:
+            now = (s.native.contents.instr_text, s.native.contents.instr_fast)
+            f['instr_text'], f['instr_fast'] = now[0] - s.counted[0], now[1] - s.counted[1]; s.counted = now
         s.frames.append(dict(f)); s.frame = collections.Counter()
         if s.on_frame: s.on_frame(s)
         # Unicorn 2.1 on Windows corrupts host memory once the translation
@@ -323,6 +405,7 @@ class Game:
             uc.emu_start(uc.reg_read(UC_ARM_REG_PC) | 1, s.stop)
         # The stack starts zeroed, so the lowest written byte is its deepest use.
         used = bytes(uc.mem_read(s.stack, 0xf000)); s.stack_used = len(used.lstrip(b'\0'))
+        if s.sound: s.sound.advance(); s.sound.save()
         print(f'stack used {s.stack_used} bytes', flush=True)
 
     def func_of(s, address):

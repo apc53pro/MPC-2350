@@ -11,7 +11,8 @@
 //
 //   0  gate page    read-only, executable   (shared, always loaded)
 //   1  context page read-only, no execute   (NativeContextV1 + API tables)
-//   2+ text, fast text, data, fast data, stack of the running process
+//   2+ flash block, PSRAM code, SRAM code, data, fast data, stack
+//      (empty allocations are skipped).
 //
 // Everything else faults for the process: firmware SRAM and flash, other
 // processes, PSRAM outside its allocations, the bootrom, every peripheral,
@@ -51,5 +52,8 @@ void narm_mpu_clear_process();
 // The whole range must lie in one region. Firmware services use this before
 // touching memory on a process's behalf.
 bool narm_mpu_user_access(const void *address, uint32_t bytes, bool write);
+
+// SVC dispatcher only, after checking the owner's private code and source.
+bool narm_mpu_publish(uint32_t *to, const uint32_t *from, uint32_t bytes);
 
 #endif

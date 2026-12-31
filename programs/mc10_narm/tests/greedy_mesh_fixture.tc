@@ -49,7 +49,7 @@ int main(void)
     struct MCResidentChunk *r=&mc_runtime_chunks[0];
     mc_blocks_init();
     mc_blocks_set_graphics_level(mc_options.fancy_graphics);
-    mc_runtime_center_x=-1;mc_runtime_center_z=2;
+    mc_runtime_center_x=-1;mc_runtime_center_z=2;mc_window_place(-1,2);
     mc_nibble_array_bind(&r->data,mc_chunk_metadata,7);
     mc_nibble_array_bind(&r->skylight,mc_chunk_skylight,7);
     mc_nibble_array_bind(&r->blocklight,mc_chunk_blocklight,7);

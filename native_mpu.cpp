@@ -1,4 +1,5 @@
 #include "native_mpu.h"
+#include "native_code_write.h"
 #include "sram_hot.h"
 
 #include <Arduino.h>
@@ -25,7 +26,7 @@ const uint32_t kMair0 = (0xffu << (kAttrSram * 8u)) | (0xaau << (kAttrXip * 8u))
 
 // RBAR.AP: 0b01 read/write at any privilege, 0b11 read-only at any privilege.
 // Armv8-M has no "privileged RW, unprivileged RO" encoding; the firmware
-// never writes a read-only region while it is loaded.
+// changes a code region to privileged-only RW, XN before publishing.
 const uint32_t kApReadWriteAny = 1u;
 const uint32_t kApReadOnlyAny = 3u;
 
@@ -193,4 +194,47 @@ SRAM_HOT(narm_mpu_user_access) bool narm_mpu_user_access(const void *address,
          (last_response & kTtRegionValid) != 0u &&
          (first_response & kTtRegionMask) == (last_response & kTtRegionMask) &&
          (first_response & needed) != 0u && (last_response & needed) != 0u;
+}
+
+// Core 0, privileged dispatcher stack, process suspended. Never disable
+// the MPU or the gate. Only the matched code slot changes. Keep the
+// masked interval short even if the source is slow PSRAM.
+SRAM_HOT(narm_mpu_publish) bool narm_mpu_publish(uint32_t *to, const uint32_t *from,
+                                                 uint32_t bytes)
+{
+  if (!bytes || bytes > NARM_CODE_CHUNK || (((uintptr_t)to | (uintptr_t)from | bytes) & 3u) ||
+      !narm_mpu_user_access(to, bytes, false) || !narm_mpu_user_access(from, bytes, true))
+    return false;
+  const uint32_t slot = tt_unprivileged((uintptr_t)to) & kTtRegionMask;
+  if (slot < kFirstProcessRegion || slot >= kRequiredRegions) return false;
+  for (uint32_t first = 0; first < bytes / 4u; )
+  {
+    const uint32_t saved = save_and_disable_interrupts();
+    const uint32_t previous = mpu_hw->rnr;
+    mpu_hw->rnr = slot;
+    const uint32_t rx = mpu_hw->rbar;
+    const uint32_t permissions = M33_MPU_RBAR_AP_BITS | M33_MPU_RBAR_XN_BITS;
+    if ((rx & permissions) != (kApReadOnlyAny << M33_MPU_RBAR_AP_LSB))
+    {
+      mpu_hw->rnr = previous;
+      restore_interrupts(saved);
+      return false;
+    }
+    // AP=00 denies all unprivileged accesses. XN also excludes execution
+    // by privileged code. This function itself lives in firmware SRAM.
+    __dsb();
+    mpu_hw->rbar = (rx & ~permissions) | M33_MPU_RBAR_XN_BITS;
+    __dsb();
+    __isb();
+    const uint32_t end = first + 32u < bytes / 4u ? first + 32u : bytes / 4u;
+    for (; first < end; ++first)
+      ((volatile uint32_t *)to)[first] = ((const volatile uint32_t *)from)[first];
+    __dsb();
+    mpu_hw->rbar = rx;
+    mpu_hw->rnr = previous;
+    __dsb();
+    __isb();
+    restore_interrupts(saved);
+  }
+  return true;
 }

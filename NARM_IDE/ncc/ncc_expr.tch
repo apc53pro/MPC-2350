@@ -2355,6 +2355,11 @@ void builtins_init()
     add_builtin("narm_dir_make", BI_SUBMIT, 8, 64, 2, TY_INT, 8, 7, 0x300, 1);
     add_builtin("narm_dir_delete", BI_SUBMIT, 9, 64, 2, TY_INT, 8, 7, 0x300, 1);
     add_builtin("narm_dir_entry", BI_SUBMIT, 10, 64, 7, TY_INT, 8, 7, 0x300, 1);
+    add_builtin("narm_file_open", BI_SUBMIT, 11, 64, 3, TY_INT, 8, 23, 0x300, 1);
+    add_builtin("narm_file_read_open", BI_SUBMIT, 12, 64, 4, TY_INT, 8, 23, 0x300, 1);
+    add_builtin("narm_file_write_open", BI_SUBMIT, 13, 64, 4, TY_INT, 8, 23, 0x300, 1);
+    add_builtin("narm_file_sync", BI_SUBMIT, 14, 64, 1, TY_INT, 8, 23, 0x300, 1);
+    add_builtin("narm_file_close", BI_SUBMIT, 15, 64, 1, TY_INT, 8, 23, 0x300, 1);
     /* GPU: command, context offset 56 */
     add_builtin("narm_gpu_get_caps", BI_SUBMIT, 1, 56, 1, TY_INT, 64, 22, 0x500, 2);
     add_builtin("narm_gpu_get_status", BI_SUBMIT, 2, 56, 1, TY_INT, 64, 22, 0x500, 2);

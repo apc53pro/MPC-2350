@@ -14,29 +14,39 @@ using FirmwareVolume = ExFatVolume;
 using FirmwareVolume = FsVolume;
 #endif
 
-// SdFat's own SdFat class with only the SPI card. The stock class also holds an
-// RP2040 PIO SDIO card, whose driver costs about 2.3 KB of internal SRAM here
-// even though the SD card is wired for SPI.
+// Keep a single card behind the same SdFat volume and file APIs.
+#if MPC_SD_USE_SPI1
+using FirmwareCard = SdSpiCard;
+using FirmwareCardConfig = SdSpiConfig;
+#else
+#include "MpcSdioCard.h"
+using FirmwareCard = MpcSdioCard;
+using FirmwareCardConfig = SdioConfig;
+#endif
+
 class FirmwareSd : public FirmwareVolume
 {
 public:
-  bool begin(SdSpiConfig config)
+  bool begin(FirmwareCardConfig config)
   {
-    card_.begin(config);
+    const bool ready = card_.begin(config);
     started_ = true;
-    return !card_.errorCode() &&
+    return ready && !card_.errorCode() &&
            (FirmwareVolume::begin(&card_) || FirmwareVolume::begin(&card_, true, 0));
   }
 
-  // Null until the first begin(), as in SdFat.
-  SdSpiCard *card() { return started_ ? &card_ : nullptr; }
+  FirmwareCard *card() { return started_ ? &card_ : nullptr; }
+  // Keep the last card error available to SD_INFO after a failed mount.
+  uint8_t cardErrorCode() const { return card_.errorCode(); }
 
   void end()
   {
     FirmwareVolume::end();
     if(started_) card_.end();
+    started_ = false;
   }
 
+#if MPC_SD_USE_SPI1
   uint32_t freeClusterCount()
   {
     const bool switch_spi = started_ && card_.hasDedicatedSpi() && !card_.isDedicatedSpi();
@@ -45,9 +55,10 @@ public:
     if(switch_spi && !card_.setDedicatedSpi(false)) return 0;
     return count;
   }
+#endif
 
 private:
-  SdSpiCard card_;
+  FirmwareCard card_;
   bool started_ = false;
 };
 

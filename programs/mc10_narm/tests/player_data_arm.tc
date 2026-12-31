@@ -13,6 +13,7 @@ typedef unsigned int uint;
 #include "mc10_inventory.tc"
 #include "mc10_recipes_table.tc"
 #include "mc10_recipes.tc"
+#include "mc10_creative_table.tc"
 #include "mc10_container.tc"
 #include "probe_vectors.tc"
 

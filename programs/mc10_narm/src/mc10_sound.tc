@@ -1,0 +1,432 @@
+/* Minecraft 1.0's sound: SoundManager, SoundPool and the part of the
+ * paulscode library that decides how loud a source is.
+ *
+ * The sounds are in the program (MC10/sounds.mc10, tools/mc10_sound_pack.py),
+ * 4 bits a sample. A voice unpacks its sound into its own 16-bit buffer and
+ * the firmware's mixer plays that, the way HL1 does it. A sound that fits the
+ * buffer is unpacked once and stays there: the next step on the same grass
+ * costs nothing. A longer one goes round the buffer, filled each frame.
+ *
+ * Music and records are files on the card (MC10/music, MC10/records), read
+ * 7 KB at a time into a ring of a second and a half. Without them the game
+ * is the same, only without music.
+ *
+ * Loudness: 1 - distance/16 (16 times the volume, if that is over 1), times
+ * the volume (1 at most) and the Sound setting, followed as the player moves.
+ * Adaptations: 16 voices instead of 28, and when all are taken the quietest
+ * one stops, not the next in turn; the random choices use a Random of their
+ * own. The sounds of water, fire and portals start in mc_part_around. */
+const unsigned char mc_sound_bank[] = {
+#embed "../MC10/sounds.mc10"
+};
+#define MC_SOUND_VOICES 16
+#define MC_SOUND_FRAMES 11264  /* half a second at 22,050 Hz */
+#define MC_SOUND_MARGIN 128
+#define MC_MUSIC_RING 32768
+#define MC_MUSIC_BLOCK 1024
+#define MC_MUSIC_SAMPLES 1017
+#define MC_MUSIC_BLOCKS 7
+#define MC_MUSIC_RATE 22050.0f
+#define MC_SOUND_LOUD .7f      /* room for several at once */
+
+struct NarmAudioVoice mc_sound_voices[MC_SOUND_VOICES+1]; /* the last is the music's */
+short mc_sound_buffers[MC_SOUND_VOICES][MC_SOUND_FRAMES];
+struct MCSoundVoice {
+    int entry;             /* the sound in the buffer, -1 none */
+    int whole;             /* the buffer holds all of it */
+    int busy;              /* started and not seen to end */
+    int flat;              /* playSoundFX: heard from everywhere */
+    uint used;
+    float x;float y;float z;float volume;float range;
+    float loud;            /* what the listener hears of it */
+    /* unpacking */
+    uint at;uint count;int value;int index;
+    uint written;uint played;uint last;
+};
+struct MCSoundVoice mc_sound_state[MC_SOUND_VOICES];
+int mc_sound_ready;
+uint mc_sound_used,mc_sound_pumped,mc_music_pumped;
+uint mc_sound_seed=1;
+int mc_sound_mood;         /* World.soundCounter */
+float mc_sound_ear[3],mc_sound_right[2];
+
+struct MCMusic {
+    int kind;              /* 0 nothing, 1 the music, 2 a record */
+    int on;                /* the voice plays */
+    int wait;              /* SoundManager.ticksBeforeMusic */
+    uint bytes;uint at;uint written;uint played;uint last;uint silent;
+    float x;float y;float z;
+};
+struct MCMusic mc_music;
+char mc_music_path[MC_GAME_PATH_CAP],mc_music_folder[MC_GAME_PATH_CAP],mc_record_folder[MC_GAME_PATH_CAP];
+short mc_music_ring[MC_MUSIC_RING*2];
+uint mc_music_data[MC_MUSIC_BLOCK*MC_MUSIC_BLOCKS/4];
+
+const short mc_sound_steps_ima[89]={7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,
+    80,88,97,107,118,130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,
+    963,1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,
+    7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,27086,29794,32767};
+const signed char mc_sound_moves[16]={-1,-1,-1,-1,2,4,6,8,-1,-1,-1,-1,2,4,6,8};
+
+uint mc_sound_word(uint at){return *(const uint *)&mc_sound_bank[at];}
+int mc_sound_int(int bound)
+{
+    mc_sound_seed=mc_sound_seed*1664525u+1013904223u;
+    return (int)(((mc_sound_seed>>16)*(uint)bound)>>16);
+}
+float mc_sound_float(void){return (float)mc_sound_int(65536)*(1.0f/65536.0f);}
+/* The pitch most sounds have: 1 + (r - r) * spread. */
+float mc_sound_spread(float spread){float a=mc_sound_float();return (a-mc_sound_float())*spread+1.0f;}
+
+/* count samples of 4 bits from data, beginning at sample at. */
+void mc_sound_unpack(const unsigned char *data,uint at,short *out,int step,uint count,int *value_io,int *index_io)
+{
+    int value=*value_io,index=*index_io,code,size,change;uint end=at+count;
+    while(at<end)
+    {
+        code=data[at>>1];
+        if(at&1)code=code>>4;
+        code=code&15;size=mc_sound_steps_ima[index];change=size>>3;
+        if(code&4)change=change+size;
+        if(code&2)change=change+(size>>1);
+        if(code&1)change=change+(size>>2);
+        if(code&8){value=value-change;if(value<-32768)value=-32768;}
+        else{value=value+change;if(value>32767)value=32767;}
+        index=index+mc_sound_moves[code];
+        if(index<0)index=0;
+        if(index>88)index=88;
+        *out=(short)value;out=out+step;at=at+1;
+    }
+    *value_io=value;*index_io=index;
+}
+
+/* ---------------------------------------------------------------- voices */
+int mc_sound_idle(int v)
+{
+    struct NarmAudioVoice *voice=&mc_sound_voices[v];
+    return voice->seen_start==voice->start&&voice->seen_stop==voice->stop&&voice->state!=NARM_AUDIO_VOICE_PLAYING;
+}
+void mc_sound_stop(int v)
+{mc_sound_voices[v].stop=mc_sound_voices[v].stop+1;mc_sound_state[v].busy=0;}
+/* Left and right of a source, by its place around the listener. */
+void mc_sound_hear(int v)
+{
+    struct MCSoundVoice *s=&mc_sound_state[v];float dx,dy,dz,d,side=0,loud,gain=s->volume*mc_options.sound_volume*MC_SOUND_LOUD;
+    if(s->flat){gain=gain*.70710678f;s->loud=gain; /* as one straight ahead */ mc_sound_voices[v].gain_left=gain;mc_sound_voices[v].gain_right=gain;return;}
+    dx=s->x-mc_sound_ear[0];dy=s->y-mc_sound_ear[1];dz=s->z-mc_sound_ear[2];
+    d=narm_sqrtf(dx*dx+dy*dy+dz*dz);
+    loud=1.0f-d/s->range;if(loud<0.0f)loud=0.0f;
+    if(d>.01f)side=(dx*mc_sound_right[0]+dz*mc_sound_right[1])/d;
+    if(side<-1.0f)side=-1.0f;if(side>1.0f)side=1.0f;
+    gain=gain*loud;s->loud=gain;
+    mc_sound_voices[v].gain_left=gain*narm_sqrtf((1.0f-side)*.5f);
+    mc_sound_voices[v].gain_right=gain*narm_sqrtf((1.0f+side)*.5f);
+}
+/* More of a sound longer than its buffer, up to what is being played. */
+void mc_sound_fill(int v)
+{
+    struct MCSoundVoice *s=&mc_sound_state[v];struct NarmAudioVoice *voice=&mc_sound_voices[v];
+    short *buffer=&mc_sound_buffers[v][0];const unsigned char *data;uint position,moved,room,at,part,i,record;
+    if(voice->seen_start==voice->start&&s->written)
+    {
+        position=voice->position;
+        moved=position>=s->last?position-s->last:position+MC_SOUND_FRAMES-s->last;
+        s->played=s->played+moved;s->last=position;
+        if(s->played>=s->count){mc_sound_stop(v);return;}
+        if(s->played>s->written)s->written=s->played; /* too late: what was missed stays silent */
+    }
+    record=16+8*MC_SOUND_POOLS+16*(uint)s->entry;data=&mc_sound_bank[mc_sound_word(record)];
+    room=s->played+MC_SOUND_FRAMES-MC_SOUND_MARGIN-s->written;
+    while(room>0)
+    {
+        at=s->written%MC_SOUND_FRAMES;part=MC_SOUND_FRAMES-at;if(part>room)part=room;
+        if(s->at<s->count)
+        {
+            if(part>s->count-s->at)part=s->count-s->at;
+            mc_sound_unpack(data,s->at,&buffer[at],1,part,&s->value,&s->index);
+            s->at=s->at+part;
+        }
+        else for(i=0;i<part;i=i+1)buffer[at+i]=0;
+        s->written=s->written+part;room=room-part;
+    }
+}
+int mc_sound_find_voice(int entry)
+{
+    int v,best=-1;
+    for(v=0;v<MC_SOUND_VOICES;v=v+1)
+    {
+        if(!mc_sound_idle(v))continue;
+        if(mc_sound_state[v].entry==entry&&mc_sound_state[v].whole)return v;
+        if(best<0||mc_sound_state[v].used<mc_sound_state[best].used)best=v;
+    }
+    return best;
+}
+/* SoundManager.playSound after its pool lookup. */
+void mc_sound_start(int pool,float x,float y,float z,float volume,float pitch,int flat)
+{
+    struct MCSoundVoice *s;struct NarmAudioVoice *voice;uint record;int v,i,first,count,entry,quiet,free;float dx,dy,dz,range;
+    if(!mc_sound_ready||mc_options.sound_volume<=0.0f||volume<=0.0f)return;
+    range=volume>1.0f?16.0f*volume:16.0f;
+    if(!flat)
+    {
+        /* RenderGlobal.playSound */
+        dx=x-mc_sound_ear[0];dy=y-mc_sound_ear[1];dz=z-mc_sound_ear[2];
+        if(dx*dx+dy*dy+dz*dz>=range*range)return;
+    }
+    record=16+8*(uint)pool;first=(int)mc_sound_word(record);count=(int)mc_sound_word(record+4);
+    entry=first+mc_sound_int(count);
+    v=mc_sound_find_voice(entry);if(v<0)return;
+    record=16+8*MC_SOUND_POOLS+16*(uint)entry;
+    s=&mc_sound_state[v];voice=&mc_sound_voices[v];
+    mc_sound_used=mc_sound_used+1;s->used=mc_sound_used;s->busy=1;s->flat=flat;
+    s->x=x;s->y=y;s->z=z;s->volume=volume>1.0f?1.0f:volume;s->range=range;s->played=0;s->last=0;
+    if(s->entry!=entry||!s->whole)
+    {
+        s->entry=entry;s->count=mc_sound_word(record+4);s->index=(int)mc_sound_word(record+12);
+        s->value=0;s->at=0;s->written=0;s->whole=s->count<=MC_SOUND_FRAMES;
+        if(s->whole)mc_sound_unpack(&mc_sound_bank[mc_sound_word(record)],0,&mc_sound_buffers[v][0],1,s->count,&s->value,&s->index);
+        else mc_sound_fill(v);
+    }
+    if(pitch<.5f)pitch=.5f;
+    if(pitch>2.0f)pitch=2.0f; /* Source.setPitch */
+    voice->samples=&mc_sound_buffers[v][0];voice->channels=1;
+    voice->frames=s->whole?s->count:MC_SOUND_FRAMES;
+    voice->loop_start=0;voice->loop_end=s->whole?0:MC_SOUND_FRAMES;voice->start_frame=0;
+    voice->rate=(float)mc_sound_word(record+8)*pitch/(float)NARM_AUDIO_RATE_HZ;
+    mc_sound_hear(v);
+    voice->start=voice->start+1;
+    /* Keep one voice free: a stopped one still fades out for a moment. */
+    quiet=-1;free=0;
+    for(i=0;i<MC_SOUND_VOICES;i=i+1)
+    {
+        if(!mc_sound_state[i].busy||mc_sound_idle(i))free=1;
+        else if(i!=v&&(quiet<0||mc_sound_state[i].loud<mc_sound_state[quiet].loud))quiet=i;
+    }
+    if(!free&&quiet>=0)mc_sound_stop(quiet);
+}
+
+/* ------------------------------------------------------- music and records */
+void mc_music_stop(void)
+{
+    if(mc_music.on)mc_sound_voices[MC_SOUND_VOICES].stop=mc_sound_voices[MC_SOUND_VOICES].stop+1;
+    mc_music.on=0;mc_music.kind=0;
+}
+int mc_music_open(int kind,char *folder,char *names,int n)
+{
+    char name[16];
+    mc_music_stop();mc_name_at(name,"",names,n,".adp");
+    if(!mc_game_join_path(mc_music_path,folder,name))return 0;
+    mc_music.bytes=0;
+    if(narm_file_size(mc_music_path,mc_game_storage,&mc_music.bytes)<0||mc_music.bytes<MC_MUSIC_BLOCK)return 0;
+    mc_music.bytes=mc_music.bytes/MC_MUSIC_BLOCK*MC_MUSIC_BLOCK;
+    mc_music.at=0;mc_music.written=0;mc_music.played=0;mc_music.last=0;mc_music.silent=0;mc_music.kind=kind;
+    return 1;
+}
+/* One block of an IMA ADPCM WAV file: 8 samples of a side, then 8 of the other. */
+void mc_music_unpack(const unsigned char *block)
+{
+    int side,value,index,i;uint at;short *out;
+    for(side=0;side<2;side=side+1)
+    {
+        value=*(const short *)&block[side*4];index=block[side*4+2];if(index>88)index=88;
+        at=mc_music.written&(MC_MUSIC_RING-1);mc_music_ring[at*2+side]=(short)value;
+        for(i=0;i<(MC_MUSIC_SAMPLES-1)/8;i=i+1)
+        {
+            at=(mc_music.written+1+i*8)&(MC_MUSIC_RING-1);out=&mc_music_ring[at*2+side];
+            if(at<=MC_MUSIC_RING-8)mc_sound_unpack(&block[8+i*8+side*4],0,out,2,8,&value,&index);
+            else
+            {
+                mc_sound_unpack(&block[8+i*8+side*4],0,out,2,MC_MUSIC_RING-at,&value,&index);
+                mc_sound_unpack(&block[8+i*8+side*4],MC_MUSIC_RING-at,&mc_music_ring[side],2,8-(MC_MUSIC_RING-at),&value,&index);
+            }
+        }
+    }
+    mc_music.written=mc_music.written+MC_MUSIC_SAMPLES;
+}
+void mc_music_pump(void)
+{
+    struct NarmAudioVoice *voice=&mc_sound_voices[MC_SOUND_VOICES];uint position,held,bytes,i,at,now;int late;float gain,dx,dy,dz;
+    now=narm_millis();late=now-mc_music_pumped>1300;mc_music_pumped=now;
+    if(!mc_music.kind)return;
+    if(late&&mc_music.on)
+    {
+        /* The ring went round meanwhile: go on with what comes next. */
+        voice->stop=voice->stop+1;mc_music.on=0;mc_music.written=0;mc_music.played=0;mc_music.last=0;mc_music.silent=0;
+    }
+    if(mc_music.kind==1&&mc_options.music_volume<=0.0f){mc_music_stop();return;} /* onSoundOptionsChanged */
+    if(mc_music.on&&voice->seen_start==voice->start)
+    {
+        position=voice->position;
+        mc_music.played=mc_music.played+((position-mc_music.last)&(MC_MUSIC_RING-1));mc_music.last=position;
+        if((int)(mc_music.played-mc_music.written)>0)
+        {
+            if(mc_music.at>=mc_music.bytes){mc_music_stop();return;} /* the end */
+            mc_music.written=mc_music.played;
+        }
+    }
+    held=mc_music.written-mc_music.played;
+    if(mc_music.at<mc_music.bytes&&held+MC_MUSIC_SAMPLES*MC_MUSIC_BLOCKS+MC_SOUND_MARGIN<=MC_MUSIC_RING)
+    {
+        bytes=mc_music.bytes-mc_music.at;if(bytes>MC_MUSIC_BLOCK*MC_MUSIC_BLOCKS)bytes=MC_MUSIC_BLOCK*MC_MUSIC_BLOCKS;
+        if(narm_file_read(mc_music_path,(unsigned char *)mc_music_data,mc_music.at,bytes,mc_game_storage)<0){mc_music_stop();return;}
+        for(i=0;i<bytes;i=i+MC_MUSIC_BLOCK)mc_music_unpack((unsigned char *)mc_music_data+i);
+        mc_music.at=mc_music.at+bytes;
+    }
+    if(mc_music.at>=mc_music.bytes)
+    {
+        /* Nothing old after the end. */
+        if((int)(mc_music.silent-mc_music.written)<0)mc_music.silent=mc_music.written;
+        while(mc_music.silent-mc_music.played<MC_MUSIC_RING-MC_SOUND_MARGIN)
+        {at=mc_music.silent&(MC_MUSIC_RING-1);mc_music_ring[at*2]=0;mc_music_ring[at*2+1]=0;mc_music.silent=mc_music.silent+1;}
+    }
+    if(mc_music.kind==1)gain=mc_options.music_volume;
+    else
+    {
+        /* playStreaming: half as loud, heard 64 blocks away. */
+        dx=mc_music.x-mc_sound_ear[0];dy=mc_music.y-mc_sound_ear[1];dz=mc_music.z-mc_sound_ear[2];
+        gain=1.0f-narm_sqrtf(dx*dx+dy*dy+dz*dz)/64.0f;if(gain<0.0f)gain=0.0f;
+        gain=gain*.5f*mc_options.sound_volume;
+    }
+    voice->gain_left=gain*MC_SOUND_LOUD;voice->gain_right=gain*MC_SOUND_LOUD;
+    if(!mc_music.on&&mc_music.written!=mc_music.played&&mc_sound_idle(MC_SOUND_VOICES))
+    {
+        voice->samples=&mc_music_ring[0];voice->frames=MC_MUSIC_RING;voice->channels=2;
+        voice->loop_start=0;voice->loop_end=MC_MUSIC_RING;voice->start_frame=mc_music.played&(MC_MUSIC_RING-1);
+        voice->rate=MC_MUSIC_RATE/(float)NARM_AUDIO_RATE_HZ;
+        mc_music.last=voice->start_frame;voice->start=voice->start+1;mc_music.on=1;
+    }
+}
+/* SoundManager.playRandomMusicIfReady, once per tick in a world. */
+void mc_music_tick(void)
+{
+    if(!mc_sound_ready||mc_options.music_volume<=0.0f||mc_music.kind)return;
+    if(mc_music.wait>0){mc_music.wait=mc_music.wait-1;return;}
+    mc_music.wait=mc_sound_int(12000)+12000;
+    mc_music_open(1,mc_music_folder,"calm1 calm2 calm3 hal1 hal2 hal3 hal4 nuance1 nuance2 piano1 piano2 piano3",mc_sound_int(12));
+}
+/* SoundManager.playStreaming: item 0 stops the record. */
+void mc_sound_record(int item,int x,int y,int z)
+{
+    if(!mc_sound_ready||mc_options.sound_volume<=0.0f)return;
+    if(mc_music.kind==2)mc_music_stop();
+    if(item<2256||item>2266)return;
+    if(mc_music_open(2,mc_record_folder,"13 cat blocks chirp far mall mellohi stal strad ward 11",item-2256))
+    {mc_music.x=(float)x;mc_music.y=(float)y;mc_music.z=(float)z;}
+}
+
+/* ----------------------------------------------------------------- upkeep */
+void mc_sound_init(char *directory)
+{
+    int i;
+    for(i=0;i<MC_SOUND_VOICES;i=i+1){mc_sound_state[i].entry=-1;mc_sound_state[i].busy=0;}
+    mc_sound_seed=narm_micros()|1u;mc_music.kind=0;mc_music.on=0;mc_music.wait=mc_sound_int(12000);
+    mc_sound_mood=mc_sound_int(12000);
+    mc_game_join_path(mc_music_folder,directory,"music");mc_game_join_path(mc_record_folder,directory,"records");
+    if(mc_sound_word(0)!=0x3153434du||mc_sound_word(4)!=MC_SOUND_BANK_ID)return; /* another bank */
+    if(!narm_audio_ready())return;
+    mc_sound_ready=narm_audio_voices(&mc_sound_voices[0],MC_SOUND_VOICES+1)>=0;
+}
+/* Every loop of the program calls this: menus, loading and the world. */
+void mc_sound_pump(void)
+{
+    int v;uint now;
+    if(!mc_sound_ready)return;
+    if(!mc_sound_busy)mc_music_pump();
+    now=narm_millis();if(now-mc_sound_pumped<8)return;
+    mc_sound_pumped=now;
+    for(v=0;v<MC_SOUND_VOICES;v=v+1)if(mc_sound_state[v].busy)
+    {
+        if(mc_sound_idle(v)){mc_sound_state[v].busy=0;continue;}
+        if(!mc_sound_state[v].whole){mc_sound_fill(v);if(!mc_sound_state[v].busy)continue;}
+        mc_sound_hear(v);
+    }
+}
+/* SoundManager.func_338_a: where the player's eyes are and look. */
+void mc_sound_listen(float x,float y,float z,float yaw)
+{
+    float a=yaw*(3.1415927f/180.0f);
+    mc_sound_ear[0]=x;mc_sound_ear[1]=y;mc_sound_ear[2]=z;
+    mc_sound_right[0]=0.0f-narm_cos(a);mc_sound_right[1]=0.0f-narm_sin(a);
+}
+void mc_sound_quiet(void)
+{
+    int v;
+    if(!mc_sound_ready)return;
+    for(v=0;v<MC_SOUND_VOICES;v=v+1)if(mc_sound_state[v].busy)mc_sound_stop(v);
+}
+
+/* ------------------------------------------------------- what the game says */
+/* GuiScreen's buttons: playSoundFX("random.click", 1, 1), a quarter as loud. */
+void mc_sound_click(void){mc_sound_start(MC_SND_RANDOM_CLICK,0,0,0,.25f,1.0f,1);}
+/* World.playSoundEffect at a block's middle. */
+void mc_sound_at_block(int pool,int x,int y,int z,float volume,float pitch)
+{mc_sound_start(pool,(float)x+.5f,(float)y+.5f,(float)z+.5f,volume,pitch,0);}
+#ifdef MC10_WORLD_EDIT
+/* World.playSoundAtEntity for the player: at the feet. */
+void mc_sound_at_player(int pool,float volume,float pitch)
+{
+    int mark=mc_fp_next;
+    mc_sound_start(pool,mc_fp_to_f32(0),mc_fp_to_f32(1)-mc_player.y_offset,mc_fp_to_f32(2),volume,pitch,0);
+    mc_fp_next=mark;
+}
+float mc_sound_block_pitch(uint id){return mc_sound_steps[id&255]&64?1.5f:1.0f;}
+/* A block's own sound: placing, hoeing (volume 1, pitch .8), hitting. */
+void mc_sound_of_block(uint id,int x,int y,int z,float volume,float pitch)
+{mc_sound_at_block(mc_sound_steps[id&255]&7,x,y,z,volume,mc_sound_block_pitch(id)*pitch);}
+/* playAuxSFX 2001: a block breaks. */
+void mc_sound_broken(uint id,int x,int y,int z)
+{if(id)mc_sound_at_block((mc_sound_steps[id&255]>>3)&7,x,y,z,1.0f,mc_sound_block_pitch(id)*.8f);}
+/* playAuxSFX 1003: doors, trapdoors and gates. The caller's World.rand draw. */
+void mc_sound_door(int x,int y,int z)
+{mc_sound_at_block(mc_sound_int(2)?MC_SND_RANDOM_DOOR_OPEN:MC_SND_RANDOM_DOOR_CLOSE,x,y,z,1.0f,mc_sound_float()*.1f+.9f);}
+/* Entity.func_41002_a: a step on this block, heard from the feet of who takes it. */
+void mc_sound_step_from(uint id,int x,int y,int z,float at_x,float at_y,float at_z)
+{
+    if(mc_pop_id(x,y+1,z)==78)id=78;
+    else if(mc_sound_steps[id&255]&128)return;
+    mc_sound_start(mc_sound_steps[id&255]&7,at_x,at_y,at_z,.15f,mc_sound_block_pitch(id),0);
+}
+/* The player's */
+void mc_sound_step(uint id,int x,int y,int z)
+{
+    int mark=mc_fp_next;
+    mc_sound_step_from(id,x,y,z,mc_fp_to_f32(0),mc_fp_to_f32(1)-mc_player.y_offset,mc_fp_to_f32(2));mc_fp_next=mark;
+}
+/* EntityLiving.fall */
+void mc_sound_fall(int damage)
+{
+    int mark=mc_fp_next;uint id;
+    mc_sound_at_player(damage>4?MC_SND_DAMAGE_FALLBIG:MC_SND_DAMAGE_FALLSMALL,1.0f,1.0f);
+    id=mc_pop_id(mc_fp_floor(0),mc_fp_floor(mc_fp_sub(1,mc_fp_f32(.2f+mc_player.y_offset))),mc_fp_floor(2));
+    if(id)mc_sound_at_player(mc_sound_steps[id&255]&7,.5f,mc_sound_block_pitch(id)*.75f);
+    mc_fp_next=mark;
+}
+/* Entity.onEntityUpdate: into the water. */
+void mc_sound_splash(void)
+{
+    float x=mc_fp_to_f32(3),y=mc_fp_to_f32(4),z=mc_fp_to_f32(5),v=narm_sqrtf(x*x*.2f+y*y+z*z*.2f)*.2f;
+    mc_sound_at_player(MC_SND_RANDOM_SPLASH,v>1.0f?1.0f:v,mc_sound_spread(.4f));
+}
+/* World.updateBlocksAndPlayCaveSounds: one try per chunk and tick once the
+ * counter is out. Only the chunks around the player can be near enough. */
+void mc_sound_cave(int chunk_x,int chunk_z)
+{
+    int x,y,z;float dx,dy,dz,d;
+    x=chunk_x*16+mc_sound_int(16);y=mc_sound_int(MC_WORLD_HEIGHT);z=chunk_z*16+mc_sound_int(16);
+    dx=(float)x+.5f-mc_sound_ear[0];dy=(float)y+.5f-mc_sound_ear[1];dz=(float)z+.5f-mc_sound_ear[2];d=dx*dx+dy*dy+dz*dz;
+    if(d>=64.0f||d<=4.0f||mc_pop_id(x,y,z)||mc_edit_light(1,x,y,z)>0||mc_edit_light(0,x,y,z)>mc_sound_int(8))return;
+    mc_sound_at_block(MC_SND_AMBIENT_CAVE_CAVE,x,y,z,.7f,.8f+mc_sound_float()*.2f);
+    mc_sound_mood=mc_sound_int(12000)+6000;
+}
+void mc_sound_tick(void)
+{
+    int dx,dz,cx,cz;
+    if(!mc_sound_ready)return;
+    mc_music_tick();
+    if(mc_options.sound_volume<=0.0f)return;
+    if(mc_sound_mood>0)mc_sound_mood=mc_sound_mood-1;
+    cx=mc_region_floor_div(mc_runtime_player.block_x,16);cz=mc_region_floor_div(mc_runtime_player.block_z,16);
+    for(dx=-1;dx<=1;dx=dx+1)for(dz=-1;dz<=1;dz=dz+1)
+        if(!mc_sound_mood&&mc_runtime_chunk_exists(cx+dx,cz+dz))mc_sound_cave(cx+dx,cz+dz);
+}
+#endif

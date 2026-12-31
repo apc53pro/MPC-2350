@@ -23,6 +23,7 @@ struct MCSurvival {
     float food_exhaustion;int food_timer;int prev_food;
     int use_count;int use_slot;int use_id;
     int bed_set;int bed_x;int bed_y;int bed_z;
+    int sleeping;int sleep_timer;int sleep_x;int sleep_y;int sleep_z; /* mc10_bed.tc */
 };
 struct MCSurvival mc_survival;
 void mc_inventory_empty(struct MCItemStack *stack)
@@ -106,6 +107,8 @@ int mc_inventory_load_player_nbt(int player)
            mc_nbt_get_int(player,"SpawnZ",&mc_survival.bed_z)<0){mc_inventory_error=-1;return 0;}
         mc_survival.bed_set=1;
     }
+    if(mc_nbt_compound_find(player,"Sleeping")>=0&&mc_nbt_get_boolean(player,"Sleeping",&mc_survival.sleeping)<0){mc_inventory_error=-1;return 0;}
+    if(mc_nbt_compound_find(player,"SleepTimer")>=0&&mc_nbt_get_short(player,"SleepTimer",&mc_survival.sleep_timer)<0){mc_inventory_error=-1;return 0;}
     if(mc_nbt_get_short(player,"Air",&mc_inventory_air)<0){mc_inventory_error=-1;return 0;}
     if(mc_nbt_get_int(player,"XpLevel",&mc_inventory_xp_level)<0||mc_nbt_get_int(player,"XpTotal",&mc_inventory_xp_total)<0||mc_nbt_get_float_bits(player,"XpP",&bits)<0||(bits&0x7f800000)==0x7f800000){mc_inventory_error=-1;return 0;}
     mc_inventory_xp_progress=*(float *)&bits;

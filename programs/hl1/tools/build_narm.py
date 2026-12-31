@@ -19,15 +19,21 @@ from pathlib import Path
 
 FIRMWARE = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(FIRMWARE.parent / "Compiler_For_NARM/tools"))
-from narm_image import (CODE_FLASH, CODE_SRAM_PREFER, DATA, FAST_DATA, FLAGS, RELOC_ADDRESS, RODATA,  # noqa: E402
+from narm_image import (CODE_FLASH, CODE_PSRAM, CODE_SRAM, CODE_SRAM_PREFER, DATA, FAST_DATA, FLAGS, RELOC_ADDRESS, RODATA,  # noqa: E402
                         REQUIRED_FLAGS, SECTION_FLAG_PREFER, Relocation, write_image)
 
 TEXT_BASE, HOT_BASE, DATA_BASE, FAST_BASE = 0x10000000, 0x18000000, 0x20000000, 0x28000000
+# Link addresses only. The loader relocates pointers into these optional
+# executable sections and writes null for any section that could not fit.
+RX_SRAM_BASE, RX_PSRAM_BASE = 0x1a000000, 0x1c000000
+SECTION_FLAG_OPTIONAL = 2
 LINKER_SCRIPT = """
 ENTRY(main)
 SECTIONS {
   .text 0x10000000 : { *(.text .text.*) . = ALIGN(4); *(.rodata .rodata.*) . = ALIGN(4); }
   .hot 0x18000000 : { *(.hot .hot.*) . = ALIGN(4); }
+  .rx_sram 0x1a000000 (NOLOAD) : { *(.bss.rx.sram) . = ALIGN(4); _rx_sram_end = .; }
+  .rx_psram 0x1c000000 (NOLOAD) : { *(.bss.rx.psram) . = ALIGN(4); _rx_psram_end = .; }
   .fast 0x28000000 (NOLOAD) : { _fast_start = .; *(.bss.fast) . = ALIGN(4); _fast_end = .; }
   .data 0x20000000 : {
     _got_start = .; *(.got.plt) *(.got) _got_end = .;
@@ -119,6 +125,8 @@ class BuildInfo:
     fast: int
     relocations: int
     symbols: dict = field(repr=False)       # name: (section, offset)
+    rx_sram: int = 0                       # zero-filled code, excluded from flash
+    rx_psram: int = 0
 
 
 def toolchain():
@@ -140,7 +148,8 @@ def _run(tool, *args):
 
 
 def _section(address):
-    for base, kind in ((FAST_BASE, FAST_DATA), (DATA_BASE, DATA), (HOT_BASE, CODE_SRAM_PREFER), (TEXT_BASE, CODE_FLASH)):
+    for base, kind in ((FAST_BASE, FAST_DATA), (DATA_BASE, DATA), (RX_PSRAM_BASE, CODE_PSRAM),
+                       (RX_SRAM_BASE, CODE_SRAM), (HOT_BASE, CODE_SRAM_PREFER), (TEXT_BASE, CODE_FLASH)):
         if address >= base:
             return kind, address - base
     return None, address
@@ -241,6 +250,11 @@ def build(sources, out, *, name, includes=(), defines=(), stack=16384, flags=(),
         text, hot, data = (bytes(contents[s]) for s in (".text", ".hot", ".data"))
         bss = symbols["_bss_end"] - DATA_BASE - len(data)
         sections = [(CODE_FLASH, 0, text, 0)]
+        rx_sram = symbols["_rx_sram_end"] - RX_SRAM_BASE
+        rx_psram = symbols["_rx_psram_end"] - RX_PSRAM_BASE
+        for kind, size in ((CODE_SRAM, rx_sram), (CODE_PSRAM, rx_psram)):
+            if size:
+                sections.append((kind, SECTION_FLAG_OPTIONAL, b"", size))
         if hot:
             sections.append((CODE_SRAM_PREFER, 0, hot, 0))
         if assets:
@@ -254,11 +268,12 @@ def build(sources, out, *, name, includes=(), defines=(), stack=16384, flags=(),
         image = write_image(sections, relocations, sorted(SERVICES.items()), name=name,
                             entry_offset=(symbols["main"] & ~1) - TEXT_BASE, stack_bytes=stack,
                             flags=sum(FLAGS[f] for f in REQUIRED_FLAGS | {"uses_fpu"}),
-                            api_minor=22, capabilities_low=CAPABILITIES)
+                            api_minor=26 if rx_sram or rx_psram else 22, capabilities_low=CAPABILITIES)
     Path(out).parent.mkdir(parents=True, exist_ok=True)
     Path(out).write_bytes(image)
     return BuildInfo(len(text), len(hot), len(data), bss, fast, len(relocations),
-                     {s: _section(a & ~1 if a < DATA_BASE else a) for s, a in symbols.items() if a >= TEXT_BASE})
+                     {s: _section(a & ~1 if a < DATA_BASE else a) for s, a in symbols.items() if a >= TEXT_BASE},
+                     rx_sram, rx_psram)
 
 
 def _relocations(elf, data, symbols):

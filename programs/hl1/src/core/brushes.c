@@ -13,7 +13,6 @@ static uint8_t kind(const char *name, int render_mode, int render_amount, int sp
     if (!strcmp(name, "func_ladder")) return BRUSH_LADDER;
     uint8_t flags = 0;
     if (render_mode == 0 || render_amount > 0) flags |= BRUSH_DRAWN;
-    if (render_mode == 1 || render_mode == 2 || render_mode == 5) flags |= render_amount < 255 ? BRUSH_GLASS : 0;
     if (!strcmp(name, "func_water")) return flags | BRUSH_LIQUID;
     if (!strcmp(name, "func_illusionary")) return flags;
     // Doors, trains and rotating brushes can be marked "not solid".
@@ -21,6 +20,14 @@ static uint8_t kind(const char *name, int render_mode, int render_amount, int sp
     if (!strcmp(name, "func_train") && spawnflags & 8) return flags;
     if (!strcmp(name, "func_rotating") && spawnflags & 64) return flags;
     return flags | BRUSH_SOLID;
+}
+
+void brush_shown(HlBrush *b, int render_mode, int amount, uint32_t color, int liquid) {
+    enum { NORMAL, COLOR, TEXTURE, GLOW, HOLES, ADD };
+    b->mix = render_mode == NORMAL || render_mode == HOLES ? MIX_SOLID : render_mode == ADD ? MIX_ADD : MIX_OVER;
+    b->amount = (uint8_t)(b->mix == MIX_SOLID ? 255 : amount);
+    if (render_mode == COLOR) { b->flags |= BRUSH_FLAT; b->color = color; }
+    else if (render_mode == ADD || (b->mix == MIX_OVER && !liquid)) b->flags |= BRUSH_UNLIT;
 }
 
 void brushes_load(const HlMap *map) {
@@ -39,6 +46,7 @@ void brushes_load(const HlMap *map) {
             if (model <= 0 || model >= (int)map->count[SEC_SUBMODELS] || brush_count >= MAX_BRUSHES) continue;
             b.model = (uint16_t)model;
             b.flags = kind(name, mode, amount, spawnflags);
+            brush_shown(&b, mode, amount < 0 ? 0 : amount > 255 ? 255 : amount, 0, b.flags & BRUSH_LIQUID);
             if (b.flags & BRUSH_LADDER) b.contents = -16;
             if (b.flags & BRUSH_LIQUID) b.contents = (int8_t)(skin ? skin : -3);
             if (b.flags) brushes[brush_count++] = b;

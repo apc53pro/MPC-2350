@@ -6,6 +6,10 @@
 #include <string.h>
 #include "narm.tch"
 typedef unsigned int uint;
+#ifndef __prefer_sram
+#define __prefer_sram
+#endif
+#define narm_sqrtf __builtin_sqrtf /* one VSQRT on the board */
 #define MC10_STARTUP_DIAGNOSTIC 1
 #define MC_COLOR_BLACK 0
 #define FIXTURE_PROFILES "/Games/Diagnostics/profiles"

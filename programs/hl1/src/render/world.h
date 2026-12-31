@@ -14,7 +14,8 @@ typedef struct { float x, y, z, inv_w, s, t; } ScreenVert;     // pixels, depth 
 typedef void (*FaceSink)(int face, int brush, const ScreenVert *v, int count, float nearest);
 
 int  world_init(const HlMap *map);                          // 0 if the arena is full
-void world_draw(const float eye[3], const float angles[3], float fov, FaceSink sink);
+void world_draw(const float eye[3], const float angles[3], float fov, FaceSink sink);     // the map and the solid brushes
+void world_brush(int index);                                // one of the others, after world_draw
 // A box turned about its upright axis, after world_draw. Not drawn if no visible part of the map holds it.
 void world_box(int number, const float origin[3], const float mins[3], const float maxs[3], float yaw);
 // For models, after world_draw. The corner in view space and, if it is in view, on screen. Returns the sides it is
@@ -22,6 +23,9 @@ void world_box(int number, const float origin[3], const float mins[3], const flo
 int  world_corner(const float p[3], ViewVert *view, ScreenVert *screen);
 int  world_cut(const ViewVert *v, int count, ScreenVert *out);
 int  world_box_seen(const float low[3], const float high[3]);       // in a visible part of the map, whether or not it is ahead
+int  world_box_ahead(const float low[3], const float high[3]);      // not outside the view, whether or not a wall hides it
+// For those two before world_draw, which does the same.
+void world_look(const float eye[3], const float angles[3], float fov);
 // The lit surface below a point: its face, and where on it. Returns -1 if there is none.
 int  world_below(const float p[3], float *s, float *t);
 void world_axes(const float angles[3], float forward[3], float right[3], float up[3]);

@@ -6,7 +6,7 @@
 
 enum { TEMP_ENTITY = 23, WEAPON_ANIMATION = 35, FIRST_USER_MESSAGE = 64, TITLE_CHANNEL = 4 };
 enum { MSG_HUD_TEXT = FIRST_USER_MESSAGE, MSG_FADE, MSG_TITLE, MSG_TEXT, MSG_OTHER };
-enum { FADE_OUT = 1, FADE_STAY = 4 };
+enum { FADE_OUT = 1, FADE_TIMES = 2, FADE_STAY = 4 };
 
 static GameText shown_texts[MESSAGE_CHANNELS];
 static struct { float start, length, hold; int flags; uint8_t color[4]; } fade;
@@ -72,7 +72,7 @@ static int find_title(const char *name, GameText *to) {
             if (!strcmp(word, "position")) { t.x = v[0]; t.y = v[1]; }
             else if (!strcmp(word, "color")) for (int i = 0; i < 3; ++i) t.color[i] = (uint8_t)v[i];
             else if (!strcmp(word, "color2")) for (int i = 0; i < 3; ++i) t.start_color[i] = (uint8_t)v[i];
-            else if (!strcmp(word, "effect")) written = v[0] == 2;
+            else if (!strcmp(word, "effect")) { written = v[0] == 2; t.flicker = v[0] == 1; }
             else if (!strcmp(word, "fxtime")) t.bright = v[0];
             else if (!strcmp(word, "fadein")) t.fade_in = v[0];
             else if (!strcmp(word, "fadeout")) t.fade_out = v[0];
@@ -131,6 +131,7 @@ void message_end(void) {
         memcpy(t->color, buffer + 7, 3);
         memcpy(t->start_color, buffer + 11, 3);
         t->letter = 0;
+        t->flicker = buffer[6] == 1;
         t->fade_in = time_at(15);
         t->fade_out = time_at(17);
         t->hold = time_at(19);
@@ -159,7 +160,8 @@ const GameText *message_shown(int channel, float *strength) {
     return t;
 }
 
-int message_fade(uint8_t color[3]) {
+int message_fade(uint8_t color[3], int *times) {
+    *times = fade.flags & FADE_TIMES;
     float at = server.time - fade.start, part;
     memcpy(color, fade.color, 3);
     if (!fade.color[3] || at < 0) return 0;

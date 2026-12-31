@@ -32,7 +32,7 @@ class FontTest(unittest.TestCase):
                     self.assertTrue(part[0].any() and part[-1].any() and part[:, 0].any() and part[:, -1].any(), (font, chr(32 + c)))
 
     def test_pictures(self):
-        names = [name for name, _, _ in menu_pictures(INSTALL)]
+        names = [name for name, _ in menu_pictures(INSTALL)]
         self.assertEqual(len(names), len(set(names)))
         self.assertLessEqual({f"glow_{i}" for i in range(len(ENTRIES))} | {"pointer"}, set(names))
         self.assertEqual(len(loading_picture(INSTALL)), 512 + 64000)

@@ -28,7 +28,7 @@ int main(void)
         mc_nibble_array_bind(&r->skylight,&mc_runtime_skylight[slot*16384],7);
         mc_nibble_array_bind(&r->blocklight,&mc_runtime_blocklight[slot*16384],7);
         mc_chunk_bind(&r->chunk,&mc_runtime_blocks[slot*32768],&mc_runtime_heightmap[slot*256],&r->data,&r->skylight,&r->blocklight,cx+x,cz+z);
-        r->chunk.is_terrain_populated=1;r->state=1;++slot;
+        r->chunk.is_terrain_populated=1;r->state=1;mc_runtime_arrived();++slot;
     }
     mc_items_reset();mc_edit_reset();mc_items_seed();mc_tick_seed();
     mc_java_random_seed_u32(&mc_world_rand,(uint)in[5]);mc_java_random_seed_u32(&mc_tick_item_rand,(uint)in[6]);

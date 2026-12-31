@@ -1,0 +1,22 @@
+/* The sound calls of the rest of the program (mc10_sound.tc). */
+#define MC10_SOUND 1
+int mc_sound_busy; /* a frame is being drawn: no card reads */
+void mc_sound_pump(void);
+void mc_sound_click(void);
+float mc_sound_float(void);
+float mc_sound_spread(float spread);
+void mc_sound_at_block(int pool,int x,int y,int z,float volume,float pitch);
+void mc_sound_at_player(int pool,float volume,float pitch);
+void mc_sound_start(int pool,float x,float y,float z,float volume,float pitch,int flat);
+void mc_sound_of_block(uint id,int x,int y,int z,float volume,float pitch);
+void mc_sound_broken(uint id,int x,int y,int z);
+void mc_sound_door(int x,int y,int z);
+void mc_sound_step(uint id,int x,int y,int z);
+void mc_sound_step_from(uint id,int x,int y,int z,float at_x,float at_y,float at_z);
+void mc_sound_fall(int damage);
+void mc_sound_splash(void);
+void mc_sound_record(int item,int x,int y,int z);
+void mc_sound_tick(void);
+void mc_sound_listen(float x,float y,float z,float yaw);
+void mc_sound_init(char *directory);
+#include "mc10_sound_table.tc"

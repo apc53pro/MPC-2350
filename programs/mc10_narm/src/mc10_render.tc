@@ -23,6 +23,7 @@ uint mc_surface_last_ms;
 #endif
 void mc_wait_for_return(void);
 void mc_game_run(struct MCWorldInfo *world);
+int mc_world_left; /* a game has ended: on to the title screen, as GuiIngameMenu */
 #ifdef MC10_PLAYER_FOUNDATION
 float mc_game_partial_tick(void);
 void mc_hud_draw(void);
@@ -32,6 +33,7 @@ int mc_game_draw_overlay(void);
 void mc_edit_draw_selection(void);
 void mc_edit_draw_message(void);
 void mc_items_draw(float partial);
+void mc_falling_draw(float partial);
 void mc_mine_draw_cracks(float partial);
 #endif
 void mc_viewmodel_capture_frame(float partial);
@@ -42,8 +44,15 @@ void mc_third_adjust_camera(void);
 void mc_third_capture_frame(float partial);
 void mc_third_draw(void);
 int mc_third_current_frame_mode(void);
+int mc_tp_frame_sleeping;
+#ifdef MC10_WORLD_EDIT
+float mc_bow_zoom(float partial);
+#endif
 float mc_third_current_frame_partial(void);
 void mc_sky_draw(float partial);
+#ifdef MC10_NANO_GPU
+void mc_clouds_draw(float partial,int below);
+#endif
 int mc_tp_world_tesr(int id,int metadata,int x,int y,int z,float partial);
 int mc_render_block_in_view(int x,int y,int z);
 #define MC_RENDER_TESR_CAPACITY 4096
@@ -55,7 +64,6 @@ void mc_render_tesr_add(int c,int index,uint id,uint metadata)
     if(mc_render_tesr_count>=MC_RENDER_TESR_CAPACITY){mc_render_tesr_overflow=1;return;}
     mc_render_tesr_keys[mc_render_tesr_count]=(uint)index|((uint)c<<15)|(id<<19)|(metadata<<27);
     mc_render_tesr_count=mc_render_tesr_count+1;
-    if((mc_render_tesr_count&63)==0)narm_yield();
 }
 void mc_render_tesr_key(uint key,float partial)
 {
@@ -74,7 +82,7 @@ void mc_render_draw_tesr(float partial)
     {for(i=0;i<mc_render_tesr_count;i=i+1)mc_render_tesr_key(mc_render_tesr_keys[i],partial);return;}
     /* Bounded-list overflow never omits models. The exact resident scan is
      * deliberately slower, and remains synchronous before hand/HUD drawing. */
-    for(c=0;c<MC_RUNTIME_CHUNKS;c=c+1)if(mc_runtime_chunks[c].state==1)
+    for(c=0;c<MC_SURFACE_SLOTS;c=c+1)if(mc_runtime_chunks[c].state==1)
         for(i=0;i<MC_CHUNK_BLOCK_COUNT;i=i+1)
         {
             id=mc_chunk_get_block_id(&mc_runtime_chunks[c].chunk,i>>11,i&127,(i>>7)&15);
@@ -83,7 +91,6 @@ void mc_render_draw_tesr(float partial)
                 metadata=mc_chunk_get_block_metadata(&mc_runtime_chunks[c].chunk,i>>11,i&127,(i>>7)&15);
                 mc_render_tesr_key((uint)i|((uint)c<<15)|(id<<19)|(metadata<<27),partial);
             }
-            if((i&1023)==1023)narm_yield();
         }
 }
 #endif
@@ -139,7 +146,7 @@ float mc_render_view_z;
 uint mc_render_cached_keys[MC_RENDER_CACHE_GROUPS];
 uint mc_render_cached_style[MC_RENDER_CACHE_GROUPS];
 /* The groups of each resident slot: [start,end). */
-int mc_render_seg_start[MC_RUNTIME_CHUNKS],mc_render_seg_end[MC_RUNTIME_CHUNKS];
+int mc_render_seg_start[MC_SURFACE_SLOTS],mc_render_seg_end[MC_SURFACE_SLOTS];
 int mc_render_cache_ready;
 int mc_render_cache_error;
 int mc_render_cache_group_count;
@@ -187,7 +194,7 @@ void mc_render_draw_fps(void)
 /* Eight-block spatial sections, indexed without reordering the display list.
  * Run ends allow a rejected contiguous range to be skipped in one operation. */
 uint mc_render_run_end[MC_RENDER_CACHE_GROUPS];
-#define MC_RENDER_SECTIONS (MC_RUNTIME_CHUNKS*64)
+#define MC_RENDER_SECTIONS (MC_SURFACE_SLOTS*64)
 char mc_render_section_state[MC_RENDER_SECTIONS];
 int mc_render_sections_enabled=1;
 int mc_render_groups_visited,mc_render_groups_skipped;
@@ -260,7 +267,7 @@ int mc_render_free_take(int start,int n)
  * first quad index. Empty groups and all incomplete groups use the old path. */
 int mc_render_submit_optimized=1;
 /* Center of each slot's first column in render coordinates, this frame. */
-__prefer_sram float mc_render_slot_x[MC_RUNTIME_CHUNKS],mc_render_slot_z[MC_RUNTIME_CHUNKS];
+__prefer_sram float mc_render_slot_x[MC_SURFACE_SLOTS],mc_render_slot_z[MC_SURFACE_SLOTS];
 int mc_render_geometry_origin_x,mc_render_geometry_origin_z;
 /* EntityRenderer.renderWorld enables GL_CULL_FACE for terrain pass 0, while
  * pass 1 water disables it. Restrict this early proof to RenderBlocks ordinary
@@ -326,6 +333,16 @@ uint mc_render_occ_flags;
  * area, as for the hand) are rejected per triangle on the CPU, so the
  * second winding of crossed plants and other two-sided shapes is not drawn. */
 uint mc_render_pass_cull=0x100u;
+/* Block.getRenderBlockPass 1: water 8 and 9, ice 79, portal 90. Their opacity
+ * in sixteenths, in the bits of MC_GPU_OPACITY_MASK, or 0. The GPU has one
+ * opacity per draw, so each is its texture's average alpha: water 154 of 255
+ * (TextureWaterFX: 146 + 50 v^2), ice 159, portal 192 (TexturePortalFX). */
+#ifdef MC10_NANO_GPU
+#define MC_RENDER_PASS_BLEND(id) (((id)==8u||(id)==9u||(id)==79u)?10u<<MC_GPU_OPACITY_SHIFT:(id)==90u?12u<<MC_GPU_OPACITY_SHIFT:0u)
+#else
+#define MC_RENDER_PASS_BLEND(id) 0u
+#endif
+uint mc_render_pass_blend;
 #ifdef MC10_TILE_PROFILE
 /* Bounded synchronous submission preserves quad order and original floats.
  * Cached vertices remain in the world display list; dynamic shapes own a
@@ -407,6 +424,7 @@ __prefer_sram int mc_render_block_hidden(float cx,float cy,float cz)
  * and no upload. Tags: recipe r -> 2r+masked+2; static s -> 0x10000+2s+masked.
  * Light is carried by the draw state, so the tile does not depend on it. */
 uint mc_render_tile_pixels[128];
+#define MC_RENDER_TILE_REPEAT(slot) ((slot)>=MC_TFX_TOP?MC_GPU_REPEAT_TILE:0u)
 uint mc_render_tile_mask[8];
 __prefer_sram int mc_render_gpu_tile(int masked)
 {
@@ -416,6 +434,7 @@ __prefer_sram int mc_render_gpu_tile(int masked)
         if(mc_render_source_recipe<=0)return -1;
         tag=(uint)mc_render_source_recipe*2u+(uint)masked+2u;
     }
+    else if(mc_render_source_tint_slot>=MC_TFX_SLOT)return mc_tfx_tile((uint)mc_render_source_tint_slot);
     else tag=0x10000u+(uint)mc_render_source_tint_slot*2u+(uint)masked;
     slot=mc_gpu_tile_find(tag);
     if(slot>=0)return slot;
@@ -423,6 +442,7 @@ __prefer_sram int mc_render_gpu_tile(int masked)
     {
         /* Queued commands and GPU records may still sample the old tile. */
         mc_render_list_flush();
+        if(mc_gpu_water_uses(mc_gpu_tile_slot(tag)))mc_gpu_water_flush();
         if(mc_render_list_error||!mc_gpu_flush())return -2;
     }
     if(mc_render_source_dynamic)
@@ -462,6 +482,7 @@ __prefer_sram int mc_render_gpu_grass_side(int recipe)
     if(mc_gpu_tile_busy(tag))
     {
         mc_render_list_flush();
+        if(mc_gpu_water_uses(mc_gpu_tile_slot(tag)))mc_gpu_water_flush();
         if(mc_render_list_error||!mc_gpu_flush())return -2;
     }
     if(!mc_tint_compute(key,15,(MCPixel *)mc_render_tile_pixels,mc_render_tile_mask))return -2;
@@ -501,28 +522,28 @@ __prefer_sram void mc_render_list_queue(float *vertices,int masked)
     mc_render_list_commands[base+1]=(uint)MC_RENDER_ATLAS;
     mc_render_list_commands[base+2]=masked&&MC_RENDER_MASK_BYTES?(uint)MC_RENDER_MASK:0;
     mc_render_list_commands[base+3]=256;mc_render_list_commands[base+4]=256;
-    mc_render_list_commands[base+5]=MC_RENDER_LIGHT;
+    mc_render_list_commands[base+5]=MC_RENDER_LIGHT|mc_render_pass_blend;
 #ifdef MC10_WORLD_SYSTEMS
     if(mc_render_source_tint_slot)
     {
         mc_render_list_commands[base+1]=(uint)mc_block_mesh_tint_pixels(mc_render_source_tint_slot,mc_render_atlas_variant);
         mc_render_list_commands[base+2]=masked?(uint)mc_block_mesh_tint_mask(mc_render_source_tint_slot):0;
         mc_render_list_commands[base+3]=16;mc_render_list_commands[base+4]=16;
-        mc_render_list_commands[base+5]=MC_RENDER_LIGHT;
+        mc_render_list_commands[base+5]=MC_RENDER_LIGHT|mc_render_pass_blend;
     }
     if(dynamic_slot>=0)
     {
         mc_render_list_commands[base+1]=(uint)&mc_tint_lru_pixels[dynamic_slot*64*MC_PIXEL_BYTES];
         mc_render_list_commands[base+2]=masked?(uint)&mc_tint_lru_masks[dynamic_slot*8]:0;
         mc_render_list_commands[base+3]=16;mc_render_list_commands[base+4]=16;
-        mc_render_list_commands[base+5]=MC_RENDER_LIGHT;
+        mc_render_list_commands[base+5]=MC_RENDER_LIGHT|mc_render_pass_blend;
     }
 #ifdef MC10_NANO_GPU
     if(gpu_tile>=0)
     {
         mc_render_list_commands[base+1]=(uint)gpu_tile;mc_render_list_commands[base+2]=0;
         mc_render_list_commands[base+3]=16;mc_render_list_commands[base+4]=16;
-        mc_render_list_commands[base+5]=MC_RENDER_LIGHT|MC_GPU_RESIDENT|mc_render_occ_flags;
+        mc_render_list_commands[base+5]=MC_RENDER_LIGHT|MC_GPU_RESIDENT|MC_RENDER_TILE_REPEAT(mc_render_source_tint_slot)|mc_render_occ_flags|mc_render_pass_blend;
     }
 #endif
 #endif
@@ -541,11 +562,12 @@ __prefer_sram int mc_render_section_id(uint key)
 #ifdef MC10_NANO_GPU
 /* The runs of each slot's segment, sorted by section, so a frame skips a
  * hidden section without reading its runs. A run is one word: its first group
- * relative to the segment (bits 0..14), x, z and y inside the section (15..23)
- * and its length less one (24..26). mc_render_section_runs[slot*65+s] is the
+ * relative to the segment (bits 0..14), x, z and y inside the section (15..23),
+ * its groups less one (24..26) and the height from its first to its last block
+ * (27..29), which is more where the column has a gap. mc_render_section_runs[slot*65+s] is the
  * first run of section s, relative to the segment too. */
 uint mc_render_runs[MC_RENDER_CACHE_GROUPS];
-__prefer_sram unsigned short mc_render_section_runs[MC_RUNTIME_CHUNKS*65];
+__prefer_sram unsigned short mc_render_section_runs[MC_SURFACE_SLOTS*65];
 void mc_render_index_runs(int slot)
 {
     int s,i,end,start=mc_render_seg_start[slot],last=mc_render_seg_end[slot],at,n;uint key,step;
@@ -562,7 +584,8 @@ void mc_render_index_runs(int slot)
     {
         end=(int)mc_render_run_end[i];key=mc_render_cached_keys[i];s=mc_render_section_id(key)&63;
         step=(uint)first[s];first[s]=(unsigned short)(step+1u);
-        mc_render_runs[start+(int)step]=(uint)(i-start)|(((key>>11)&7u)<<15)|(((key>>7)&7u)<<18)|((key&7u)<<21)|((uint)(end-i-1)<<24);
+        mc_render_runs[start+(int)step]=(uint)(i-start)|(((key>>11)&7u)<<15)|(((key>>7)&7u)<<18)|((key&7u)<<21)|((uint)(end-i-1)<<24)|
+            (((mc_render_cached_keys[end-1]&127u)-(key&127u))<<27);
     }
     for(s=64;s>0;s=s-1)first[s]=first[s-1];
     first[0]=0;
@@ -579,7 +602,7 @@ void mc_render_build_runs(void)
         {if(i)mc_render_run_end[first]=(uint)i;first=i;previous=section;}
     }
     if(mc_render_cache_group_count)mc_render_run_end[first]=(uint)mc_render_cache_group_count;
-    for(i=0;i<MC_RUNTIME_CHUNKS;i=i+1){mc_render_seg_start[i]=0;mc_render_seg_end[i]=0;}
+    for(i=0;i<MC_SURFACE_SLOTS;i=i+1){mc_render_seg_start[i]=0;mc_render_seg_end[i]=0;}
     for(i=0;i<mc_render_cache_group_count;i=i+1)
     {
         section=(int)((mc_render_cached_keys[i]>>15)&15);
@@ -587,7 +610,7 @@ void mc_render_build_runs(void)
         mc_render_seg_end[section]=i+1;
     }
 #ifdef MC10_NANO_GPU
-    for(i=0;i<MC_RUNTIME_CHUNKS;i=i+1)mc_render_index_runs(i);
+    for(i=0;i<MC_SURFACE_SLOTS;i=i+1)mc_render_index_runs(i);
 #endif
 }
 __prefer_sram float mc_render_abs(float value){return value<0?0-value:value;}
@@ -642,6 +665,9 @@ void mc_render_prepare_daylight(void)
 {
     int sky,block,side,level;
     mc_render_sky_subtracted=mc_world_skylight;
+#ifdef MC10_WEATHER
+    if(mc_weather_flash>0)mc_render_sky_subtracted=0; /* EntityRenderer.updateLightmap */
+#endif
     if(mc_render_daylight_previous==mc_render_sky_subtracted)return;
     for(sky=0;sky<16;sky=sky+1)for(block=0;block<16;block=block+1)
     {
@@ -850,14 +876,18 @@ void mc_render_setup_camera(void)
      */
     mc_render_camera[12] = 171.375f;
     mc_render_camera[13] = 171.375f;
+#ifdef MC10_WORLD_EDIT
+    mc_render_camera[12] = mc_render_camera[12] * mc_bow_zoom(mc_game_partial_tick());
+    mc_render_camera[13] = mc_render_camera[12];
+#endif
     mc_render_camera[14] = 160.0f;
     mc_render_camera[15] = 120.0f;
     mc_render_camera[16] = 0.05f;
-    /* View distance: Minecraft's 256>>setting blocks, capped at the 48 blocks
-     * the resident 3x3 chunk window covers. Far/Normal/Short keep 48; Tiny
-     * draws 32 blocks, as in the original, for faster frames. */
+    /* View distance: Minecraft's 256>>setting blocks, capped at what the
+     * window of drawn chunks covers: 64 blocks for its 4x4 (Far), 48 for the
+     * 3x3 (Normal, Short). Tiny draws 32 blocks, as in the original. */
     mc_render_camera[17] = (256 >> mc_options.render_distance) < 48 ?
-                           (float)(256 >> mc_options.render_distance) : 48.0f;
+                           (float)(256 >> mc_options.render_distance) : mc_window_side == 4 ? 64.0f : 48.0f;
     mc_render_view_x=camera_x;mc_render_view_y=camera_y;mc_render_view_z=camera_z;
 #ifdef MC10_WORLD_SYSTEMS
     mc_third_adjust_camera();
@@ -874,6 +904,21 @@ __prefer_sram void mc_render_quad(float x0, float y0, float z0, float u0, float 
                     int masked)
 {
     uint profile_started;struct MCCachedQuad *cached;
+#if defined(MC10_NANO_GPU) && defined(MC10_WORLD_SYSTEMS)
+    if(!mc_render_source_tint_slot&&!mc_render_source_dynamic)
+    {
+        /* An animated picture: its own tile instead of the atlas. */
+        int tu=(int)((u0+u2)*.5f)>>4,tv=(int)((v0+v2)*.5f)>>4,animated=mc_tfx_capture(tv*16+tu);
+        if(animated)
+        {
+            float du=(float)(tu*16),dv=(float)(tv*16);
+            mc_render_source_tint_slot=animated;
+            mc_render_quad(x0,y0,z0,u0-du,v0-dv,x1,y1,z1,u1-du,v1-dv,
+                           x2,y2,z2,u2-du,v2-dv,x3,y3,z3,u3-du,v3-dv,masked);
+            mc_render_source_tint_slot=0;return;
+        }
+    }
+#endif
     if(mc_render_capture)
     {
         if(mc_render_geometry_count>=mc_render_geometry_limit)
@@ -1420,9 +1465,45 @@ float mc_render_fluid_height(int material,int x,int y,int z)
     return 1.0f-total/(float)count;
 }
 
+/* BlockFluid.shouldSideBeRendered for the sides and the bottom: not against
+ * the same fluid, ice or an opaque block. */
+int mc_render_fluid_side(int material,int x,int y,int z)
+{
+    uint id;if(!mc_runtime_try_get_block(x,y,z,&id)||!id||id>255||!mc_blocks[id].present)return 1;
+    return mc_blocks[id].material!=material&&mc_blocks[id].material!=MC_MATERIAL_ICE&&!mc_block_is_opaque(id);
+}
+/* BlockFluid.getEffectiveFlowDecay, and -1 or -2 (a solid block) elsewhere. */
+int mc_render_fluid_decay(int material,int x,int y,int z)
+{
+    uint id,metadata;
+    if(!mc_runtime_try_get_block(x,y,z,&id)||!id||id>255||!mc_blocks[id].present)return -1;
+    if(mc_blocks[id].material!=material)return mc_materials[mc_blocks[id].material].solid?-2:-1;
+    metadata=0;mc_runtime_try_get_metadata(x,y,z,&metadata);
+    return metadata>=8?0:(int)metadata;
+}
+/* The horizontal part of BlockFluid.getFlowVector, before it is normalized:
+ * the pull of falling fluid is vertical and does not turn the picture. */
+int mc_render_fluid_flow(int material,int x,int y,int z,int *flow_x,int *flow_z)
+{
+    int side,dx,dz,decay,own=mc_render_fluid_decay(material,x,y,z),fx=0,fz=0;
+    for(side=0;side<4;side=side+1)
+    {
+        dx=side==0?-1:(side==2?1:0);dz=side==1?-1:(side==3?1:0);
+        decay=mc_render_fluid_decay(material,x+dx,y,z+dz);
+        if(decay==-2)continue;
+        if(decay==-1)
+        {
+            decay=mc_render_fluid_decay(material,x+dx,y-1,z+dz);if(decay<0)continue;
+            decay=decay+8;
+        }
+        decay=decay-own;fx=fx+dx*decay;fz=fz+dz*decay;
+    }
+    *flow_x=fx;*flow_z=fz;return fx!=0||fz!=0;
+}
+
 void mc_render_fluid(uint id,uint metadata,int x,int y,int z)
 {
-    int material=mc_blocks[id].material; int side; uint neighbor;
+    int material=mc_blocks[id].material; int side,flow_x,flow_z;
     float h00=mc_render_fluid_height(material,x,y,z);
     float h01=mc_render_fluid_height(material,x,y,z+1);
     float h11=mc_render_fluid_height(material,x+1,y,z+1);
@@ -1433,17 +1514,32 @@ void mc_render_fluid(uint id,uint metadata,int x,int y,int z)
     float tu=(float)((top_texture&15)*16); float tv=(float)(top_texture&240);
     if (!mc_render_same_material(material,x,y+1,z))
     {
+        h00=h00-epsilon;h01=h01-epsilon;h11=h11-epsilon;h10=h10-epsilon; /* the sides too */
         mc_render_set_light(x,y,z,1,mc_blocks[id].light_value);
-        mc_render_quad(bx,by+h00-epsilon,bz,tu,tv,bx,by+h01-epsilon,bz+1,tu,tv+15.99f,
-                       bx+1,by+h11-epsilon,bz+1,tu+15.99f,tv+15.99f,bx+1,by+h10-epsilon,bz,tu+15.99f,tv,0);
+#if defined(MC10_NANO_GPU) && defined(MC10_WORLD_SYSTEMS)
+        if(mc_render_fluid_flow(material,x,y,z,&flow_x,&flow_z))
+        {
+            /* RenderBlocks.renderBlockFluids turns the flowing picture by
+             * atan2(z,x) - PI/2 around the middle of its 2x2 tiles, which
+             * repeat one picture. */
+            float length=8.0f/mc_math_sqrt_float((float)(flow_x*flow_x+flow_z*flow_z)),s=(float)(0-flow_x)*length,c=(float)flow_z*length;
+            mc_render_source_tint_slot=MC_TFX_TOP+(material==MC_MATERIAL_LAVA?1:0);
+            mc_render_quad(bx,by+h00,bz,16.0f-c-s,16.0f-c+s,bx,by+h01,bz+1,16.0f-c+s,16.0f+c+s,
+                           bx+1,by+h11,bz+1,16.0f+c+s,16.0f+c-s,bx+1,by+h10,bz,16.0f+c-s,16.0f-c-s,0);
+            mc_render_source_tint_slot=0;
+        }
+        else
+#endif
+        mc_render_quad(bx,by+h00,bz,tu,tv,bx,by+h01,bz+1,tu,tv+15.99f,
+                       bx+1,by+h11,bz+1,tu+15.99f,tv+15.99f,bx+1,by+h10,bz,tu+15.99f,tv,0);
     }
-    if (!mc_render_same_material(material,x,y-1,z))
+    if (mc_render_fluid_side(material,x,y-1,z))
     { mc_render_set_light(x,y,z,0,mc_blocks[id].light_value); mc_render_box_face(id,metadata,x,y,z,0,0,epsilon,0,1,1,1); }
     for (side=0;side<4;side=side+1)
     {
         int nx=x,nz2=z; float ha,hb,x0,x1,z0,z1; int texture;
         if (side==0) nz2=z-1; else if (side==1) nz2=z+1; else if (side==2) nx=x-1; else nx=x+1;
-        if (mc_render_same_material(material,nx,y,nz2)) continue;
+        if (!mc_render_fluid_side(material,nx,y,nz2)) continue;
         texture=mc_block_texture(id,side+2,metadata,x,y,z); tu=(float)((texture&15)*16); tv=(float)(texture&240);
         if (side==0) { ha=h00;hb=h10;x0=bx;x1=bx+1;z0=bz+epsilon;z1=z0; }
         else if (side==1) { ha=h11;hb=h01;x0=bx+1;x1=bx;z0=bz+1-epsilon;z1=z0; }
@@ -1508,7 +1604,12 @@ void mc_render_block(uint id, uint metadata, int x, int y, int z)
     }
     else if (block->render_type == 1) mc_render_crossed(id,metadata,x,y,z,0);
     else if (block->render_type == 2) mc_render_torch(id,metadata,x,y,z);
-    else if (block->render_type == 4) mc_render_fluid(id,metadata,x,y,z);
+    else if (block->render_type == 4)
+    {
+        int faces=mc_render_faces+mc_render_geometry_count;
+        mc_render_fluid(id,metadata,x,y,z);
+        if(faces==mc_render_faces+mc_render_geometry_count)return; /* inside the fluid or the ground */
+    }
     else if (block->render_type == 6) mc_render_crossed(id,metadata,x,y,z,1);
     else if (block->render_type == 7) mc_render_door(id,metadata,x,y,z);
     else if (block->render_type == 8) mc_render_ladder(metadata,x,y,z);
@@ -1538,7 +1639,7 @@ int mc_render_build_cache(void)
     mc_tint_reset();
 #endif
     mc_render_refresh_light_lookup();
-    for(c=0;c<MC_RUNTIME_CHUNKS&&!mc_render_cache_error;c=c+1)
+    for(c=0;c<MC_SURFACE_SLOTS&&!mc_render_cache_error;c=c+1)
     {
         resident=&mc_runtime_chunks[c];if(resident->state!=1)continue;
         for(index=0;index<MC_CHUNK_BLOCK_COUNT&&!mc_render_cache_error;index=index+1)
@@ -1580,7 +1681,6 @@ int mc_render_build_cache(void)
                     mc_render_cache_group_count=mc_render_cache_group_count+1;
                 }
             }
-            if((index&1023)==1023)narm_yield();
         }
     }
     mc_render_cache_ready=!mc_render_cache_error;
@@ -1596,6 +1696,7 @@ void mc_render_cached_group_legacy(int cursor)
 {
     uint key,id,metadata,range;int index,c,x,z;
     key=mc_render_cached_keys[cursor];id=(key>>19)&255;metadata=(key>>27)&15;
+    mc_render_pass_blend=MC_RENDER_PASS_BLEND(id);
     index=(int)(key&32767);c=(int)((key>>15)&15);
     x=mc_runtime_chunks[c].chunk.x_position*16+(index>>11);
     z=mc_runtime_chunks[c].chunk.z_position*16+((index>>7)&15);
@@ -1612,7 +1713,7 @@ void mc_render_cached_group_legacy(int cursor)
                 mc_render_cull_face_mask=mc_render_opaque_front_mask((float)(x-mc_render_origin_x)+.5f,
                                        (float)(index&127)+.5f,(float)(z-mc_render_origin_z)+.5f);
             mc_render_replay_geometry(range);mc_render_cull_face_mask=63;
-            if(mc_profile_enabled)mc_render_blocks_drawn=mc_render_blocks_drawn+1;
+            if(mc_profile_enabled&&MC_RENDER_RANGE_COUNT(range))mc_render_blocks_drawn=mc_render_blocks_drawn+1;
         }
     }
     else mc_render_block(id,metadata,x,index&127,z);
@@ -1657,7 +1758,8 @@ __prefer_sram void mc_render_cached_group(int cursor)
     uint range,key=mc_render_cached_keys[cursor],id=(key>>19)&255u;
     float bx,by,bz,depth,screen_x,screen_y,bound,*m=mc_render_camera;
     int slot=(int)((key>>15)&15);
-    mc_render_pass_cull=(id==8u||id==9u||id==79u)?0u:0x100u;
+    mc_render_pass_blend=MC_RENDER_PASS_BLEND(id);
+    mc_render_pass_cull=(id==8u||id==9u||id==79u||id==90u)?0u:0x100u;
     if(!mc_render_submit_optimized||mc_render_capture||!mc_render_geometry_enabled||
        mc_render_origin_x!=mc_render_geometry_origin_x||mc_render_origin_z!=mc_render_geometry_origin_z)
     {mc_render_cached_group_legacy(cursor);return;}
@@ -1682,9 +1784,8 @@ __prefer_sram void mc_render_cached_group(int cursor)
 #ifdef MC10_NANO_GPU
     /* The sphere around the block (its cell and a small margin) behind the
      * occluders recorded so far: every quad of the block would fail the same
-     * test. Blocks drawn from the SD mesh file are captured on first view
-     * even when hidden: a later capture would read the SD card mid-turn. */
-    if(mc_occ_active&&depth-.92f>m[16]&&((range&0x80000000)||!mc_block_mesh_has(id)))
+     * test. */
+    if(mc_occ_active&&depth-.92f>m[16])
     {
         float near_inv=1.0f/(depth-.92f),far_inv=1.0f/(depth+.92f),l=screen_x-.92f,h=screen_x+.92f,t=screen_y+.92f,b=screen_y-.92f;
         if(mc_occ_hidden_rect(2.0f*(m[14]+m[12]*l*(l<0?near_inv:far_inv)),2.0f*(m[15]-m[13]*t*(t>0?near_inv:far_inv)),
@@ -1696,11 +1797,8 @@ __prefer_sram void mc_render_cached_group(int cursor)
     {
 #ifdef MC10_NANO_GPU
         /* Pending quads may hold the occluders just in front of this block. */
-        if(!mc_block_mesh_has(id)||range!=MC_RENDER_GEOMETRY_UNBUILT)
-        {
-            mc_render_list_flush();
-            if(mc_render_block_hidden(bx,by,bz))return;
-        }
+        mc_render_list_flush();
+        if(mc_render_block_hidden(bx,by,bz))return;
 #endif
 #ifdef MC_RENDER_LAZY_STREAM_GEOMETRY
         if(range==MC_RENDER_GEOMETRY_UNBUILT||
@@ -1761,7 +1859,6 @@ void mc_render_build_geometry(void)
                 }
             }
         }
-        if((i&63)==63)narm_yield();
     }
     mc_options.fancy_graphics=fancy;mc_render_capture=0;mc_render_capture_fancy=0;
     mc_render_cached_block=0;mc_render_cached_standard=0;
@@ -1786,7 +1883,7 @@ void mc_render_replay_geometry(uint range)
         mc_render_source_dynamic=(style&0x80000000)!=0;
         if(mc_render_source_dynamic)
         {mc_render_source_tint_slot=0;mc_render_source_dynamic_key=mc_tint_recipes[((style>>18)&8191)-1];}
-        else mc_render_source_tint_slot=(int)((style>>18)&63);
+        else mc_render_source_tint_slot=(int)((style>>18)&127);
 #else
         mc_render_atlas_variant=(int)mc_render_light_lookup[style&127];
 #endif
@@ -1827,7 +1924,7 @@ __prefer_sram void mc_render_replay_geometry_fast(uint range)
 #ifdef MC10_NANO_GPU
         /* Every terrain quad is tested against the occlusion buffer; an
          * unmasked ordinary full-cube face (512) also occludes. */
-        mc_render_occ_flags=MC_GPU_OCC_TEST|mc_render_pass_cull|(((style&512)&&!(style&128))?MC_GPU_OCCLUDER:0u);
+        mc_render_occ_flags=MC_GPU_OCC_TEST|mc_render_pass_cull|mc_render_pass_blend|(((style&512)&&!(style&128)&&!mc_render_pass_blend)?MC_GPU_OCCLUDER:0u);
 #endif
 #ifdef MC10_WORLD_SYSTEMS
         mc_render_atlas_variant=mc_render_geometry_light_variant(style);
@@ -1876,7 +1973,7 @@ __prefer_sram void mc_render_replay_geometry_fast(uint range)
         command[2]=(style&128)?mask:0;
         command[5]=MC_RENDER_LIGHT|mc_render_occ_flags;
 #ifdef MC10_WORLD_SYSTEMS
-        mc_render_source_tint_slot=(int)((style>>18)&63);
+        mc_render_source_tint_slot=(int)((style>>18)&127);
         command[3]=256;command[4]=256;
 #ifdef MC10_NANO_GPU
         if(mc_render_source_tint_slot)
@@ -1887,7 +1984,7 @@ __prefer_sram void mc_render_replay_geometry_fast(uint range)
             command=&mc_render_list_commands[mc_render_list_count*7];
             command[0]=(uint)&quad->vertex[0];
             command[1]=(uint)gpu_tile;command[2]=0;
-            command[3]=16;command[4]=16;command[5]=MC_RENDER_LIGHT|MC_GPU_RESIDENT|mc_render_occ_flags;
+            command[3]=16;command[4]=16;command[5]=MC_RENDER_LIGHT|MC_GPU_RESIDENT|MC_RENDER_TILE_REPEAT(mc_render_source_tint_slot)|mc_render_occ_flags;
         }
 #else
         if(mc_render_source_tint_slot)
@@ -1942,6 +2039,9 @@ int mc_render_prepare_assets(void)
 #ifdef MC10_NANO_GPU
     mc_gpu_invalidate_atlas(MC_RENDER_ATLAS);
 #endif
+#if defined(MC10_NANO_GPU) && defined(MC10_WORLD_SYSTEMS)
+    mc_tfx_start();
+#endif
     mc_render_refresh_light_lookup();
     mc_render_terrain_ready = 1;
     mc_render_texture_override=-1;
@@ -1991,6 +2091,9 @@ void mc_render_begin_frame(void)
 #ifdef MC10_NANO_GPU
     mc_occ_reset();
     mc_render_build_order();
+    mc_gpu_eye[0]=(float)mc_fx_floor(mc_render_view_x)+.5f;mc_gpu_eye[1]=(float)mc_fx_floor(mc_render_view_y)+.5f;
+    mc_gpu_eye[2]=(float)mc_fx_floor(mc_render_view_z)+.5f;
+    mc_gpu_water_every_layer=!mc_options.fancy_graphics;
 #endif
     if(mc_render_lookup_gamma!=mc_options.gamma_setting)mc_render_refresh_light_lookup();
 #ifdef MC10_WORLD_SYSTEMS
@@ -2023,49 +2126,46 @@ void mc_render_profile_pair(char *first,uint first_us,char *second,uint second_u
  * sorted by chunk, x, z and y, so each run of one section is one (x,z)
  * column segment. Visible runs are queued by the view distance of their
  * center (half-block buckets) once per frame, and each run is walked from
- * its end nearer the eye. Runs beyond the queue's capacity follow in table
- * order. Only the order changes; every visible run is still drawn. */
-#define MC_RENDER_ORDER_MAX 3072
+ * its end nearer the eye. The chunks enter the queue nearest first. Runs
+ * beyond its capacity wait until it is empty and then fill it again: the
+ * ground at the player's feet never comes after the caves below it. Only the
+ * order changes; every visible run is still drawn. */
+#define MC_RENDER_ORDER_MAX 2048
 #define MC_RENDER_ORDER_BUCKETS 128
 #define MC_RENDER_ORDER_NONE 0xffffu
 __prefer_sram unsigned short mc_render_order_start[MC_RENDER_ORDER_MAX]; /* first group */
-__prefer_sram unsigned short mc_render_order_span[MC_RENDER_ORDER_MAX];  /* y, then the length less one from bit 7 */
+__prefer_sram unsigned short mc_render_order_span[MC_RENDER_ORDER_MAX];  /* y, the groups less one from bit 7, the height from bit 10 */
 __prefer_sram unsigned short mc_render_order_next[MC_RENDER_ORDER_MAX];
 __prefer_sram unsigned short mc_render_order_head[MC_RENDER_ORDER_BUCKETS],mc_render_order_tail[MC_RENDER_ORDER_BUCKETS];
 int mc_render_order_count,mc_render_order_bucket,mc_render_order_at;
-int mc_render_order_rest,mc_render_order_rest_slot,mc_render_order_rest_section;
+int mc_render_order_slots[MC_SURFACE_SLOTS],mc_render_order_slot_count; /* window chunks, nearest first */
+int mc_render_order_rest,mc_render_order_rest_slot,mc_render_order_rest_section; /* where the next filling starts */
+int mc_render_order_fills;
 int mc_render_run_cursor,mc_render_run_left,mc_render_run_step,mc_render_order_active;
+int mc_render_run_height; /* from the first to the last block of the run just taken */
+int mc_render_run_fresh; /* the run is not looked at yet */
 __prefer_sram int mc_render_order_section_visible(int slot,int s)
 {
     return mc_render_section_visible(((uint)slot<<15)|((uint)(s&32)<<9)|((uint)(s&16)<<6)|((uint)(s&15)<<3));
 }
-__prefer_sram void mc_render_build_order(void)
+/* Queue the runs from the rest position on. 0: there were none. */
+__prefer_sram int mc_render_fill_order(void)
 {
-    int b,n=0,slot,s,k,last,seg,full=0;uint word,y;
+    int b,n=0,at,slot,s,k,last,seg;uint word,y;
     float *m=mc_render_camera;float m8=m[8],m9=m[9],m10=m[10],sx,sz,base,d;
     const uint *run;const unsigned short *first;
-    mc_render_order_count=0;mc_render_order_at=(int)MC_RENDER_ORDER_NONE;mc_render_order_bucket=-1;mc_render_run_left=0;
-    mc_render_order_rest_slot=MC_RUNTIME_CHUNKS;
-    mc_render_order_active=mc_render_cache_ready&&mc_render_sections_enabled;
-    for(slot=0;slot<MC_RUNTIME_CHUNKS;slot=slot+1)
-    {
-        mc_render_slot_x[slot]=(float)(mc_runtime_chunks[slot].chunk.x_position*16-mc_render_origin_x)+.5f;
-        mc_render_slot_z[slot]=(float)(mc_runtime_chunks[slot].chunk.z_position*16-mc_render_origin_z)+.5f;
-    }
-    if(!mc_render_order_active)return;
+    mc_render_order_at=(int)MC_RENDER_ORDER_NONE;mc_render_order_bucket=-1;
     for(b=0;b<MC_RENDER_ORDER_BUCKETS;b=b+1)mc_render_order_head[b]=MC_RENDER_ORDER_NONE;
-    for(slot=0;slot<MC_RUNTIME_CHUNKS;slot=slot+1)
+    at=mc_render_order_rest_slot;s=mc_render_order_rest_section;k=mc_render_order_rest;
+    for(;at<mc_render_order_slot_count;at=at+1)
     {
-        seg=mc_render_seg_start[slot];
-        if(mc_render_seg_end[slot]<=seg)continue;
-#ifdef MC_RENDER_LAZY_STREAM_GEOMETRY
-        if(!mc_surface_in_window(slot))continue;
-#endif
+        slot=mc_render_order_slots[at];seg=mc_render_seg_start[slot];
         first=&mc_render_section_runs[slot*65];sx=mc_render_slot_x[slot];sz=mc_render_slot_z[slot];
-        for(s=0;s<64;s=s+1)
+        for(;s<64;s=s+1)
         {
-            k=(int)first[s];last=(int)first[s+1];
-            if(k==last)continue;
+            if(k<(int)first[s])k=(int)first[s];
+            last=(int)first[s+1];
+            if(k>=last)continue;
             if(!mc_render_order_section_visible(slot,s))
             {if(mc_profile_enabled)mc_render_groups_skipped=mc_render_groups_skipped+last-k;continue;}
             base=(sx+(float)((s&32)>>2))*m8+(sz+(float)((s&16)>>1))*m10+m[11];
@@ -2073,26 +2173,57 @@ __prefer_sram void mc_render_build_order(void)
             for(;k<last;k=k+1)
             {
                 if(n==MC_RENDER_ORDER_MAX)
-                {mc_render_order_rest=k;mc_render_order_rest_section=s;mc_render_order_rest_slot=slot;full=1;break;}
+                {
+                    mc_render_order_rest=k;mc_render_order_rest_section=s;mc_render_order_rest_slot=at;
+                    mc_render_order_count=n;return 1;
+                }
                 word=*run;run=run+1;y=((uint)(s&15)<<3)|((word>>21)&7u);
                 d=base+(float)((word>>15)&7u)*m8+(float)((word>>18)&7u)*m10+
-                  ((float)y+(float)((word>>24)+1u)*.5f)*m9;
+                  ((float)y+(float)((word>>27)+1u)*.5f)*m9;
                 b=d<=0?0:(int)(d*2.0f);if(b>=MC_RENDER_ORDER_BUCKETS)b=MC_RENDER_ORDER_BUCKETS-1;
                 mc_render_order_start[n]=(unsigned short)(seg+(int)(word&0x7fffu));
-                mc_render_order_span[n]=(unsigned short)(y|((word>>24)<<7));
+                mc_render_order_span[n]=(unsigned short)(y|((word>>24)<<7)); /* groups and height */
                 mc_render_order_next[n]=MC_RENDER_ORDER_NONE;
                 if(mc_render_order_head[b]==MC_RENDER_ORDER_NONE)mc_render_order_head[b]=(unsigned short)n;
                 else mc_render_order_next[mc_render_order_tail[b]]=(unsigned short)n;
                 mc_render_order_tail[b]=(unsigned short)n;n=n+1;
             }
-            if(full)break;
         }
-        if(full)break;
+        s=0;k=0;
     }
+    mc_render_order_rest_slot=at;mc_render_order_rest_section=0;mc_render_order_rest=0;
     mc_render_order_count=n;
+    return n>0;
+}
+void mc_render_build_order(void)
+{
+    int slot,i;float dx,dz,far[MC_SURFACE_SLOTS];
+    mc_render_order_count=0;mc_render_order_at=(int)MC_RENDER_ORDER_NONE;mc_render_order_bucket=-1;mc_render_run_left=0;
+    mc_render_order_slot_count=0;mc_render_order_rest_slot=0;mc_render_order_rest_section=0;mc_render_order_rest=0;mc_render_order_fills=1;
+    mc_render_order_active=mc_render_cache_ready&&mc_render_sections_enabled;
+    for(slot=0;slot<MC_SURFACE_SLOTS;slot=slot+1)
+    {
+        mc_render_slot_x[slot]=(float)(mc_runtime_chunks[slot].chunk.x_position*16-mc_render_origin_x)+.5f;
+        mc_render_slot_z[slot]=(float)(mc_runtime_chunks[slot].chunk.z_position*16-mc_render_origin_z)+.5f;
+    }
+    if(!mc_render_order_active)return;
+    for(slot=0;slot<MC_SURFACE_SLOTS;slot=slot+1)
+    {
+        if(mc_render_seg_end[slot]<=mc_render_seg_start[slot])continue;
+#ifdef MC_RENDER_LAZY_STREAM_GEOMETRY
+        if(!mc_surface_in_window(slot))continue;
+#endif
+        /* From the eye to the chunk's square, 0 inside. */
+        dx=mc_render_abs(mc_render_slot_x[slot]+7.5f-mc_render_view_x)-8.0f;if(dx<0)dx=0;
+        dz=mc_render_abs(mc_render_slot_z[slot]+7.5f-mc_render_view_z)-8.0f;if(dz<0)dz=0;
+        dx=dx*dx+dz*dz;
+        for(i=mc_render_order_slot_count;i>0&&far[i-1]>dx;i=i-1){far[i]=far[i-1];mc_render_order_slots[i]=mc_render_order_slots[i-1];}
+        far[i]=dx;mc_render_order_slots[i]=slot;mc_render_order_slot_count=mc_render_order_slot_count+1;
+    }
+    mc_render_fill_order();
 }
 
-/* Bucket of the next queued run; 255 when only unordered runs remain. */
+/* Bucket of the next queued run; 255 when the queue is empty. */
 __prefer_sram int mc_render_order_peek(void)
 {
     while(mc_render_order_at==(int)MC_RENDER_ORDER_NONE)
@@ -2107,35 +2238,50 @@ __prefer_sram int mc_render_order_peek(void)
 /* Next run to draw; 0 when none is left. */
 __prefer_sram int mc_render_next_run(void)
 {
-    int start,y,slot,s,k;uint word;
-    if(mc_render_order_peek()!=255)
+    int start,y,k;uint word;
+    if(mc_render_order_peek()==255)
     {
-        k=mc_render_order_at;mc_render_order_at=(int)mc_render_order_next[k];
-        start=(int)mc_render_order_start[k];word=(uint)mc_render_order_span[k];
-        y=(int)(word&127u);mc_render_run_left=(int)(word>>7)+1;
+        if(mc_render_order_rest_slot>=mc_render_order_slot_count||!mc_render_fill_order())return 0;
+        mc_render_order_fills=mc_render_order_fills+1;mc_render_order_peek();
     }
-    else for(;;)
-    {
-        slot=mc_render_order_rest_slot;
-        if(slot>=MC_RUNTIME_CHUNKS)return 0;
-        s=mc_render_order_rest_section;k=mc_render_order_rest;
-        if(s==64||mc_render_seg_end[slot]<=mc_render_seg_start[slot]
-#ifdef MC_RENDER_LAZY_STREAM_GEOMETRY
-           ||!mc_surface_in_window(slot)
-#endif
-          ){mc_render_order_rest_slot=slot+1;mc_render_order_rest_section=0;mc_render_order_rest=0;continue;}
-        if(k>=(int)mc_render_section_runs[slot*65+s+1]||!mc_render_order_section_visible(slot,s))
-        {mc_render_order_rest_section=s+1;mc_render_order_rest=(int)mc_render_section_runs[slot*65+s+1];continue;}
-        mc_render_order_rest=k+1;
-        word=mc_render_runs[mc_render_seg_start[slot]+k];
-        start=mc_render_seg_start[slot]+(int)(word&0x7fffu);
-        y=((s&15)<<3)|(int)((word>>21)&7u);mc_render_run_left=(int)(word>>24)+1;
-        break;
-    }
-    if(mc_render_view_y>(float)y+(float)mc_render_run_left*.5f)
+    k=mc_render_order_at;mc_render_order_at=(int)mc_render_order_next[k];
+    start=(int)mc_render_order_start[k];word=(uint)mc_render_order_span[k];
+    y=(int)(word&127u);mc_render_run_left=(int)((word>>7)&7u)+1;mc_render_run_height=(int)(word>>10);
+    mc_render_run_fresh=mc_render_run_left>1;
+    if(mc_render_view_y>(float)y+(float)(mc_render_run_height+1)*.5f)
     {mc_render_run_cursor=start+mc_render_run_left-1;mc_render_run_step=-1;}
     else {mc_render_run_cursor=start;mc_render_run_step=1;}
     return 1;
+}
+/* 1: every block of the run just taken is outside the view or behind the
+ * occluders: the tests of mc_render_cached_group on the two ends hold for
+ * the blocks between them. A column with a gap is higher than it has groups:
+ * the far end comes from mc_render_run_height, never from the count. Most of a view into the ground ends here, without
+ * reading each block's key and range from PSRAM. */
+__prefer_sram int mc_render_run_hidden(void)
+{
+    uint key=mc_render_cached_keys[mc_render_run_cursor];int slot=(int)((key>>15)&15u);
+    float *m=mc_render_camera,len=(float)(mc_render_run_height*mc_render_run_step),lim_x=1.6f*(160.0f+m[12]),lim_y=1.6f*(120.0f+m[13]);
+    float bx,by,bz,d0,d1,x0,x1,y0,y1,b0,b1,n0,n1,f0,f1,l,r,t,b,v;
+    mc_render_run_fresh=0;
+    if(!mc_render_submit_optimized||!mc_render_geometry_enabled||!mc_occ_active||
+       mc_render_origin_x!=mc_render_geometry_origin_x||mc_render_origin_z!=mc_render_geometry_origin_z)return 0;
+    bx=mc_render_slot_x[slot]+(float)((key>>11)&15u);by=(float)(key&127u)+.5f;bz=mc_render_slot_z[slot]+(float)((key>>7)&15u);
+    d0=bx*m[8]+by*m[9]+bz*m[10]+m[11];d1=d0+len*m[9];
+    if((d0+1.6f<m[16]&&d1+1.6f<m[16])||(d0-1.6f>m[17]&&d1-1.6f>m[17]))return 1;
+    x0=bx*m[0]+by*m[1]+bz*m[2]+m[3];x1=x0+len*m[1];
+    b0=160.0f*d0+lim_x;b1=160.0f*d1+lim_x;
+    if((x0*m[12]>b0&&x1*m[12]>b1)||(-x0*m[12]>b0&&-x1*m[12]>b1))return 1;
+    y0=bx*m[4]+by*m[5]+bz*m[6]+m[7];y1=y0+len*m[5];
+    b0=120.0f*d0+lim_y;b1=120.0f*d1+lim_y;
+    if((y0*m[13]>b0&&y1*m[13]>b1)||(-y0*m[13]>b0&&-y1*m[13]>b1))return 1;
+    if((d0<d1?d0:d1)-.92f<=m[16])return 0;
+    n0=1.0f/(d0-.92f);f0=1.0f/(d0+.92f);n1=1.0f/(d1-.92f);f1=1.0f/(d1+.92f);
+    l=x0-.92f;l=l*(l<0?n0:f0);v=x1-.92f;v=v*(v<0?n1:f1);if(v<l)l=v;
+    r=x0+.92f;r=r*(r>0?n0:f0);v=x1+.92f;v=v*(v>0?n1:f1);if(v>r)r=v;
+    t=y0+.92f;t=t*(t>0?n0:f0);v=y1+.92f;v=v*(v>0?n1:f1);if(v>t)t=v;
+    b=y0-.92f;b=b*(b<0?n0:f0);v=y1-.92f;v=v*(v<0?n1:f1);if(v<b)b=v;
+    return mc_occ_hidden_rect(2.0f*(m[14]+m[12]*l),2.0f*(m[15]-m[13]*t),2.0f*(m[14]+m[12]*r),2.0f*(m[15]-m[13]*b),(d0<d1?d0:d1)-.92f);
 }
 #endif
 
@@ -2155,7 +2301,7 @@ __prefer_sram int mc_render_step_frame(void)
 #ifdef MC10_NANO_GPU
           )
 #endif
-          ):mc_render_frame_chunk<MC_RUNTIME_CHUNKS)
+          ):mc_render_frame_chunk<MC_SURFACE_SLOTS)
     {
 #ifdef MC10_GREEDY_TERRAIN
         /* Rectangles go in front of every run of a farther bucket. */
@@ -2174,6 +2320,11 @@ __prefer_sram int mc_render_step_frame(void)
             /* Reached with no run in progress only when an ordered run is
              * nearer than the next rectangle, so one is always available. */
             if(!mc_render_run_left&&!mc_render_next_run())continue;
+            if(mc_render_run_fresh&&mc_render_run_hidden())
+            {
+                if(mc_profile_enabled)mc_render_groups_skipped=mc_render_groups_skipped+mc_render_run_left;
+                mc_render_run_left=0;scanned=scanned+1;continue;
+            }
             int group=mc_render_run_cursor;
             if(mc_profile_enabled)mc_render_groups_visited=mc_render_groups_visited+1;
 #ifdef MC10_GREEDY_TERRAIN
@@ -2222,6 +2373,7 @@ __prefer_sram int mc_render_step_frame(void)
         {
             metadata=mc_chunk_get_block_metadata(&resident->chunk,lx,y,lz);
             x=resident->chunk.x_position*16+lx;z=resident->chunk.z_position*16+lz;
+            mc_render_pass_blend=MC_RENDER_PASS_BLEND(id);
             mc_render_block(id,metadata,x,y,z);
         }
         }
@@ -2265,14 +2417,41 @@ __prefer_sram int mc_render_step_frame(void)
      * HUD is required content even with optional F3 diagnostics disabled. */
     profile_started=0;if(mc_profile_active)profile_started=narm_micros();
 #ifdef MC10_WORLD_SYSTEMS
+#ifdef MC10_NANO_GPU
+    mc_gpu_fog_model=mc_gpu_fog_matrix?mc_vm_transform:0; /* what stands in the world is in its fog */
+#endif
     mc_render_draw_tesr(mc_third_current_frame_partial());
 #ifdef MC10_WORLD_EDIT
+    /* EntityRenderer.renderWorld: opaque blocks, entities, then water, ice
+     * and portals over them, then the hand. The block that is being looked at
+     * is marked after the water, or before it when the eyes are in water. */
     mc_items_draw(mc_third_current_frame_partial());
-    mc_mine_draw_cracks(mc_third_current_frame_partial());
-    mc_edit_draw_selection();
+    mc_falling_draw(mc_third_current_frame_partial());
 #endif
-    if(mc_third_current_frame_mode()>0)mc_third_draw();
-    else mc_viewmodel_draw(mc_game_partial_tick());
+    if(mc_third_current_frame_mode()>0||mc_tp_frame_sleeping)mc_third_draw();
+#ifdef MC10_NANO_GPU
+    mc_gpu_fog_model=0;
+#endif
+#ifdef MC10_PARTICLES
+    mc_bolt_draw(mc_third_current_frame_partial());
+    mc_part_draw(mc_third_current_frame_partial());
+#endif
+#ifdef MC10_WORLD_EDIT
+    if(mc_hud_underwater){mc_mine_draw_cracks(mc_third_current_frame_partial());mc_edit_draw_selection();}
+#endif
+#ifdef MC10_NANO_GPU
+    mc_gpu_water_flush();
+#endif
+#ifdef MC10_WORLD_EDIT
+    if(!mc_hud_underwater){mc_mine_draw_cracks(mc_third_current_frame_partial());mc_edit_draw_selection();}
+#endif
+#ifdef MC10_WEATHER
+    mc_weather_draw(mc_third_current_frame_partial());
+#endif
+#ifdef MC10_NANO_GPU
+    mc_clouds_draw(mc_game_partial_tick(),0);
+#endif
+    if(mc_third_current_frame_mode()<=0&&!mc_tp_frame_sleeping)mc_viewmodel_draw(mc_game_partial_tick());
 #else
     mc_viewmodel_draw(mc_game_partial_tick());
 #endif
@@ -2386,6 +2565,7 @@ __prefer_sram int mc_render_step_frame(void)
 void mc_render_static_world_wait(struct MCWorldInfo *world)
 {
     mc_game_run(world);
+    mc_world_left=1;
 }
 #ifdef MC_RENDER_LAZY_STREAM_GEOMETRY
 /* Scanning one resident chunk into the surface cache (mc10_surface.tc). It
@@ -2398,9 +2578,9 @@ unsigned char mc_render_rebuild_kind[256]; /* 0 air, 1 plain full cube, 2 other 
 /* Greedy meshing clears visible bits in the style, so the unmerged face mask
  * of every group is kept apart. */
 unsigned char mc_render_cached_mask[MC_RENDER_CACHE_GROUPS];
-char *mc_render_slot_near[MC_RUNTIME_CHUNKS*4]; /* -x,+x,-z,+z neighbor blocks */
-int mc_surface_portal[MC_RUNTIME_CHUNKS]; /* the chunk holds portal blocks */
-unsigned char mc_surface_dynamic[MC_RUNTIME_CHUNKS*256]; /* unported blocks per column */
+char *mc_render_slot_near[MC_SURFACE_SLOTS*4]; /* -x,+x,-z,+z neighbor blocks */
+int mc_surface_portal[MC_SURFACE_SLOTS]; /* the chunk holds portal blocks */
+unsigned char mc_surface_dynamic[MC_SURFACE_SLOTS*256]; /* unported blocks per column */
 
 /* The full-cube visibility predicate reduces to adjacent opacity for these
  * ordinary IDs inside the chunk. Borders and source overrides use the

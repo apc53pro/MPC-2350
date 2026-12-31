@@ -6,7 +6,7 @@ import sys
 
 from session import Session
 
-MAIN = '#include "con.h"\n#include "util.h"\n\nint main()\n{\n    con_init();\n    con_int(twice(21));\n    return twice(3);\n}\n'
+MAIN = '#include "console.h"\n#include "util.h"\n\nint main()\n{\n    con_init();\n    con_int(twice(21));\n    return twice(3);\n}\n'
 UTIL = 'int twice(int x)\n{\n    return x * 2;\n}\n'
 OTHER = 'int main() { return 7; }\n'
 s = Session('files', sys.argv[1] if len(sys.argv) > 1 else None)
@@ -136,7 +136,7 @@ s.equal(S['b_top'].panel()[:4], ['v big', '  f000.txt', '  f001.txt', '  f002.tx
 s.equal(S['b_end'].panel()[-2:], ['  f698.txt', '  f699.txt'], 'its end')
 s.equal(S['b_wheel'].panel()[0], '  f014.txt', 'the wheel scrolls the panel')
 s.equal(S['b_new'].panel()[-2:], ['  f699.txt', '  new.c'], 'a new file is saved in the folder and listed')
-s.check(s.file('big/new.c').startswith('#include "con.h"'), 'new.c saved')
+s.check(s.file('big/new.c').startswith('#include "console.h"'), 'new.c saved')
 
 s.file('gone/a.txt', 'a\n')
 s.file('gone/b.txt', 'b\n')

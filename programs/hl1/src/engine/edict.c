@@ -30,11 +30,17 @@ static struct Text { struct Text *next; char text[]; } *bucket[STRING_BUCKETS];
 const char *string_text(string_t s) { return no_text + (int)s; }
 string_t string_of(const char *text) { return (string_t)((uintptr_t)text - (uintptr_t)no_text); }
 
+static uint32_t hash_of(const char *text, uint32_t *length) {
+    uint32_t hash = 2166136261u;
+    const char *s = text;
+    for (; *s; ++s) hash = (hash ^ (uint8_t)*s) * 16777619u;
+    *length = (uint32_t)(s - text);
+    return (hash ^ hash >> 15) % STRING_BUCKETS;
+}
+
 string_t string_alloc(const char *text) {
     if (!text || !*text) return 0;
-    uint32_t hash = 2166136261u, length = 0;
-    for (const char *s = text; *s; ++s, ++length) hash = (hash ^ (uint8_t)*s) * 16777619u;
-    hash = (hash ^ hash >> 15) % STRING_BUCKETS;
+    uint32_t length, hash = hash_of(text, &length);
     uint32_t need = ((uint32_t)sizeof(struct Text) + length + 4) & ~3u;
     if (need + (uint32_t)game_stats.string_bytes > STRING_BYTES) return 0;
     struct Text *t = (struct Text *)(string_pool + game_stats.string_bytes);
@@ -164,10 +170,17 @@ edict_t *edict_find(edict_t *after, const char *field, const char *value) {
     int offset = -1;
     for (unsigned i = 0; i < sizeof fields / sizeof *fields; ++i) if (!strcmp(field, fields[i].name)) offset = fields[i].offset;
     if (offset < 0 || !value || !*value) return edict_num(0);
+    // A text in the pool is there once: another place in the pool is another text. No need to read it.
+    uint32_t length, hash = hash_of(value, &length);
+    const char *same = NULL;
+    for (struct Text *u = bucket[hash]; u && !same; u = u->next) if (!strcmp(u->text, value)) same = u->text;
     for (int i = edict_index(after) + 1; i < server.count; ++i) {
         edict_t *e = edict_num(i);
         string_t s = *(string_t *)((char *)&e->v + offset);
-        if (s && !e->free && !strcmp(string_text(s), value)) return e;
+        if (!s) continue;
+        const char *text = string_text(s);
+        int pooled = text >= string_pool && text < string_pool + STRING_BYTES;
+        if ((pooled ? text == same : !strcmp(text, value)) && !e->free) return e;
     }
     return edict_num(0);
 }

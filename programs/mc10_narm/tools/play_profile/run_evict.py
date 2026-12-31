@@ -17,7 +17,7 @@ from check_regions import check_root, find
 ENTER = 0x28
 p = argparse.ArgumentParser()
 p.add_argument('image'); p.add_argument('map'); p.add_argument('--root', required=True)
-p.add_argument('--distance', type=float, default=60); p.add_argument('--speed', type=float, default=1.5)
+p.add_argument('--distance', type=float, default=130); p.add_argument('--speed', type=float, default=1.5)
 p.add_argument('--copies', type=int, default=24)
 p.add_argument('--cpi-text', type=float, default=3.0); p.add_argument('--cpi-fast', type=float, default=1.3)
 a = p.parse_args()
@@ -32,7 +32,7 @@ def rd(name):
 def dbl(slot): return struct.unpack('<d', bytes(g.uc.mem_read(g.gaddr('mc_fp_values') + slot * 8, 8)))[0]
 def put(slot, v): g.uc.mem_write(g.gaddr('mc_fp_values') + slot * 8, struct.pack('<d', v))
 def slot_of(cx, cz):
-    for i in range(12):
+    for i in range(26):
         b = g.gaddr('mc_runtime_chunks') + i * 116
         if struct.unpack('<i', bytes(g.uc.mem_read(b + 92, 4)))[0] == 1 and struct.unpack('<ii', bytes(g.uc.mem_read(b + 20, 8))) == (cx, cz): return i
     return -1
@@ -54,7 +54,7 @@ def on_frame(g):
     if st['s'] != 2 or not g.rd('mc_render_terrain_ready'): return
     st['n'] += 1
     if st['n'] < 4: return
-    if g.rd('mc_stream_status') < 0: check(False, f"stream error {g.rd('mc_stream_status')}"); g.uc.emu_stop(); return
+    if g.rd('mc_stream_status') < 0: check(False, f"stream error {g.rd('mc_stream_status')} at chunk ({rd('mc_stream_failed_x')}, {rd('mc_stream_failed_z')})"); g.uc.emu_stop(); return
     state = (rd('mc_save_io'), rd('mc_save_io_left'), rd('mc_save_level_part'))
     if (state[0] or state[2]) and state != st.get('state') and len(copies) < a.copies:
         c = root.parent / f'{root.name}_cut{len(copies)}'
@@ -66,7 +66,8 @@ def on_frame(g):
         g.wr('mc_inventory_creative', 1); g.uc.mem_write(g.gaddr('mc_player') + 24, struct.pack('<ff', 0.0, 90.0)); st['step'] = 1; st['wait'] = 3
     elif step in (1, 2):
         st['wait'] -= 1
-        if st['wait']: return
+        if step == 1 and not g.rd('mc_edit_hit_valid') and st['wait'] > -40: return  # nothing picked yet
+        if st['wait'] > 0: return
         if step == 1:
             st['hole'] = tuple(g.rd('mc_edit_hit_' + c) for c in 'xyz'); st['old'] = block(*st['hole'])
             g.wr('mc_edit_attack_presses', 1); st['step'] = 2; st['wait'] = 3

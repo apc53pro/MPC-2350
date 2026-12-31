@@ -17,8 +17,9 @@
  * random sequence of the features that follow them in a chunk without
  * structures. Mobs are not spawned (SpawnerAnimals), as mobs are deferred.
  *
- * The world is the resident 3x3 window: population runs when the source
- * would run it, once the chunk's +x, +z and +x+z neighbors are resident.
+ * Population runs when the source would run it, once the chunk's +x, +z and
+ * +x+z neighbors are resident. mc10_stream.tc brings those in so that the
+ * chunks in view are complete before they are seen.
  */
 #ifdef MC10_WORLD_EDIT
 struct MCJavaRandom mc_pop_rand,mc_pop_tree_rand;
@@ -40,7 +41,7 @@ int mc_pop_floor(double d){int i=(int)d;return d<(double)i?i-1:i;}
 /* a - b with a drawn first (C does not order operand evaluation). */
 int mc_pop_spread(int n){int a=mc_pop_int(n);int b=mc_pop_int(n);return a-b;}
 int mc_pop_abs(int v){return v<0?-v:v;}
-uint mc_pop_id(int x,int y,int z){if(y<0||y>=MC_WORLD_HEIGHT)return 0;return mc_edit_id(x,y,z);}
+__prefer_sram uint mc_pop_id(int x,int y,int z){if(y<0||y>=MC_WORLD_HEIGHT)return 0;return mc_edit_id(x,y,z);}
 uint mc_pop_meta(int x,int y,int z){if(y<0||y>=MC_WORLD_HEIGHT)return 0;return mc_edit_meta(x,y,z);}
 int mc_pop_material(int x,int y,int z){uint id=mc_pop_id(x,y,z);return id?mc_blocks[id].material:MC_MATERIAL_AIR;}
 int mc_pop_solid(int x,int y,int z){return mc_materials[mc_pop_material(x,y,z)].solid;}
@@ -121,15 +122,25 @@ int mc_pop_cactus_stays(int x,int y,int z)
 /* ------------------------------------------------------- small features */
 #ifndef MC10_REFERENCE_GENERATION
 /* WorldGenMinable with the same decisions and random draws, without
- * per-block binary64. Per step the centre and radius are estimated in
- * binary32 relative to an integer origin, with a rigorous bound against the
- * source's binary64 values; a step whose block bounds (floors) are not
- * certain takes the source's binary64 step setup (mc_fp, integer
- * arithmetic). Per block the ellipsoid value dx^2+dy^2+dz^2 is computed in
- * binary32 with a running error bound; a block within its bound of 1 takes
- * the source's binary64 expression. The source's row/column early-outs only
- * skip blocks whose full value is >= 1 too (adding squares never decreases a
- * binary64 sum), so the float pass prunes only when that is certain. */
+ * per-block binary64. Everything is computed in binary32 relative to an
+ * integer origin, and two constants bound the distance to the source's
+ * binary64 values; what lies within them of a decision takes the source's
+ * binary64 steps (mc_fp, integer arithmetic).
+ *
+ * The bounds hold for count <= 32, u = 2^-24. Offsets are then at most 4
+ * and their differences 8, the half radius h is between 0.5 and 2.5:
+ *   centre: 1.01u(4 + 4*8 + 4) + binary64 rounding below 4e-9 < 2.5e-6
+ *   h: (3.02u*4 + 5u)/2 < 5.2e-7; centre -+ h, rounded: < 4.4e-6
+ *     -> MC_POP_EDGE for the block bounds (floors)
+ *   block centre - centre: 2.5e-6 + 11.5u + 3.5u < 3.5e-6
+ *   divided by h (at least 0.5; relative error of h below 4u): < 8.4e-6
+ *     for a quotient up to 3, of which only those up to 1.01 matter
+ *   its square: < 1.8e-5; the sum of three, rounded: < 5.6e-5
+ *     -> MC_POP_NEAR for the comparison with 1
+ * The source's row/column early-outs only skip blocks whose full value is
+ * >= 1 too (adding squares never decreases a binary64 sum). */
+#define MC_POP_EDGE 5e-6f
+#define MC_POP_NEAR 6e-5f
 struct MCJDouble mc_pop_m_c[3],mc_pop_m_half,mc_pop_m_ends[6],mc_pop_m_rd;
 int mc_pop_m_floor[6];
 /* The source's binary64 centre, half radius and block bounds of step i. */
@@ -164,14 +175,12 @@ int mc_pop_minable_exact(int bx,int by,int bz)
 }
 /* floor of a binary32 value well inside the int range */
 #define MC_POP_FFLOOR(v,r) {r=(int)(v);if((float)r>(v))r=r-1;}
-#define MC_POP_P50 8.8817841970012523e-16f /* 2^-50 */
 uint mc_pop_minable_fallbacks,mc_pop_minable_step_fallbacks;
 void mc_pop_minable(uint id,int count,int x,int y,int z)
 {
-    float angle=mc_pop_float()*3.1415927f,s=mc_math_sin(angle),c=mc_math_cos(angle),wave,hf,inv,eh,ehi;
-    float base[3],eb[3],nx,ny,nz,ex_,ey_,ez_,dxf,dyf,dzf,edx,edy,edz,sx,sy,sz,esx,esy,esz,q,eq,u=MC_GF_U;
-    float ef[4],r0[3],df[3],of[3],rdf,sizef,w1,rhf,erh,crel,ec,lo,hi,elo,ehh;
-    uint rdbits;
+    float angle=mc_pop_float()*3.1415927f,s=mc_math_sin(angle),c=mc_math_cos(angle),wave,hf,inv,crel,lo,hi,rdf,d,q;
+    float base[3],ef[4],r0[3],df[3],square[32]; /* y terms, then z terms at 16 */
+    uint rdbits;struct MCResidentChunk *resident;char *rows[2],*row;
     int i,k,bx,by,bz,ax,ay,az,ex,ey,ez,org[3],far,exact,ready,f0,f1,f2,f3,y0i,y1i;
     ef[0]=(float)(x+8)+s*(float)count/8.0f;ef[1]=(float)(x+8)-s*(float)count/8.0f;
     ef[2]=(float)(z+8)+c*(float)count/8.0f;ef[3]=(float)(z+8)-c*(float)count/8.0f;
@@ -180,12 +189,11 @@ void mc_pop_minable(uint id,int count,int x,int y,int z)
     for(k=0;k<4;k=k+1)mc_gen_store(&mc_pop_m_ends[k],mc_fp_f32(ef[k]));
     mc_gen_store(&mc_pop_m_ends[4],mc_fp_i32(y0i));mc_gen_store(&mc_pop_m_ends[5],mc_fp_i32(y1i));
     org[0]=x+8;org[1]=y0i;org[2]=z+8;
-    far=org[0]>4000000||org[0]<-4000000||org[2]>4000000||org[2]<-4000000;
+    far=count>32||org[0]>4000000||org[0]<-4000000||org[2]>4000000||org[2]<-4000000;
     /* centre - origin = r0 + df*i/count (the y ends are integers) */
     r0[0]=ef[0]-(float)org[0];df[0]=ef[1]-ef[0];
     r0[1]=0.0f;df[1]=(float)(y1i-y0i);
     r0[2]=ef[2]-(float)org[2];df[2]=ef[3]-ef[2];
-    for(k=0;k<3;k=k+1)of[k]=MC_GF_ABS((float)org[k])+1.0f;
     for(i=0;i<=count;i=i+1)
     {
         mc_java_random_next_double_bits(&mc_pop_rand,&mc_pop_m_rd);
@@ -194,22 +202,16 @@ void mc_pop_minable(uint id,int count,int x,int y,int z)
         if(!exact)
         {
             rdbits=mc_sd_to_f32(mc_pop_m_rd.lo,mc_pop_m_rd.hi);rdf=*((float *)&rdbits);
-            sizef=rdf*(float)count/16.0f;w1=wave+1.0f;
-            rhf=w1*sizef+1.0f;erh=3.02f*u*w1*sizef+u*rhf+MC_POP_P50*rhf;
-            hf=rhf*0.5f;eh=erh*0.5f;
+            hf=((wave+1.0f)*(rdf*(float)count/16.0f)+1.0f)*0.5f;
             for(k=0;k<3;k=k+1)
             {
                 crel=r0[k]+df[k]*(float)i/(float)count;
-                ec=1.01f*u*(MC_GF_ABS(r0[k])+4.0f*MC_GF_ABS(df[k])+MC_GF_ABS(crel))+MC_POP_P50*(of[k]+MC_GF_ABS(crel)+MC_GF_ABS(df[k]));
                 lo=crel-hf;hi=crel+hf;
-                elo=(ec+eh+u*MC_GF_ABS(lo)+MC_POP_P50*(of[k]+MC_GF_ABS(lo)))*1.01f+2.0f*u*(MC_GF_ABS(lo)+1.0f);
-                ehh=(ec+eh+u*MC_GF_ABS(hi)+MC_POP_P50*(of[k]+MC_GF_ABS(hi)))*1.01f+2.0f*u*(MC_GF_ABS(hi)+1.0f);
-                MC_POP_FFLOOR(lo-elo,f0);MC_POP_FFLOOR(lo+elo,f1);
-                MC_POP_FFLOOR(hi-ehh,f2);MC_POP_FFLOOR(hi+ehh,f3);
+                MC_POP_FFLOOR(lo-MC_POP_EDGE,f0);MC_POP_FFLOOR(lo+MC_POP_EDGE,f1);
+                MC_POP_FFLOOR(hi-MC_POP_EDGE,f2);MC_POP_FFLOOR(hi+MC_POP_EDGE,f3);
                 if(f0!=f1||f2!=f3){exact=1;break;}
                 mc_pop_m_floor[k]=org[k]+f0;mc_pop_m_floor[k+3]=org[k]+f2;
                 base[k]=((float)f0+0.5f)-crel;
-                eb[k]=ec+u*(MC_GF_ABS(base[k])+MC_GF_ABS((float)f0)+0.5f);
             }
         }
         if(exact)
@@ -217,41 +219,42 @@ void mc_pop_minable(uint id,int count,int x,int y,int z)
             mc_pop_minable_step_fallbacks=mc_pop_minable_step_fallbacks+1;
             mc_pop_minable_setup_exact(i,count,wave);ready=1;
             for(k=0;k<3;k=k+1)
-            {
                 base[k]=mc_fp_to_f32(mc_fp_sub(mc_fp_add(mc_fp_i32(mc_pop_m_floor[k]),D05),mc_gen_load(&mc_pop_m_c[k])));
-                eb[k]=u*MC_GF_ABS(base[k]);
-            }
-            hf=mc_fp_to_f32(mc_gen_load(&mc_pop_m_half));eh=u*hf;
+            hf=mc_fp_to_f32(mc_gen_load(&mc_pop_m_half));
         }
         ax=mc_pop_m_floor[0];ay=mc_pop_m_floor[1];az=mc_pop_m_floor[2];
         ex=mc_pop_m_floor[3];ey=mc_pop_m_floor[4];ez=mc_pop_m_floor[5];
-        inv=1.0f/hf;ehi=eh*inv*inv*1.01f;
+        inv=1.0f/hf;
+        for(k=0;k<=ey-ay;k=k+1){d=(base[1]+(float)k)*inv;square[k]=d*d;}
+        for(k=0;k<=ez-az;k=k+1){d=(base[2]+(float)k)*inv;square[16+k]=d*d;}
+        if(ay<0)ay=0;if(ey>=MC_WORLD_HEIGHT)ey=MC_WORLD_HEIGHT-1; /* no stone beyond */
         for(bx=ax;bx<=ex;bx=bx+1)
         {
-            nx=base[0]+(float)(bx-ax);ex_=eb[0]+u*MC_GF_ABS(nx)+1e-12f;
-            dxf=nx/hf;edx=ex_*inv+(MC_GF_ABS(nx)+ex_)*ehi+u*MC_GF_ABS(dxf);
-            sx=dxf*dxf;esx=2.0f*MC_GF_ABS(dxf)*edx+edx*edx+u*sx;
-            if(sx-esx*1.01f>1.0f)continue;
+            d=(base[0]+(float)(bx-ax))*inv;s=d*d;
+            if(s>1.0f+MC_POP_NEAR)continue;
+            for(k=0;k<2;k=k+1)
+            {
+                resident=mc_runtime_find_chunk(bx>>4,(k?ez:az)>>4);
+                rows[k]=resident?&resident->chunk.blocks[(bx&15)<<11]:(char *)0;
+            }
             for(by=ay;by<=ey;by=by+1)
             {
-                ny=base[1]+(float)(by-ay);ey_=eb[1]+u*MC_GF_ABS(ny)+1e-12f;
-                dyf=ny/hf;edy=ey_*inv+(MC_GF_ABS(ny)+ey_)*ehi+u*MC_GF_ABS(dyf);
-                sy=dyf*dyf;esy=2.0f*MC_GF_ABS(dyf)*edy+edy*edy+u*sy;
-                if((sx+sy)-(esx+esy+2.0f*u*(sx+sy))*1.01f>1.0f)continue;
+                c=s+square[by-mc_pop_m_floor[1]];
+                if(c>1.0f+MC_POP_NEAR)continue;
                 for(bz=az;bz<=ez;bz=bz+1)
                 {
-                    nz=base[2]+(float)(bz-az);ez_=eb[2]+u*MC_GF_ABS(nz)+1e-12f;
-                    dzf=nz/hf;edz=ez_*inv+(MC_GF_ABS(nz)+ez_)*ehi+u*MC_GF_ABS(dzf);
-                    sz=dzf*dzf;esz=2.0f*MC_GF_ABS(dzf)*edz+edz*edz+u*sz;
-                    q=(sx+sy)+sz;eq=(esx+esy+esz+3.0f*u*q)*1.01f+1e-12f;
-                    if(q>1.0f+eq)continue;
-                    if(q>=1.0f-eq)
+                    q=c+square[16+bz-az];
+                    if(q>1.0f+MC_POP_NEAR)continue;
+                    /* Only stone is replaced. */
+                    row=rows[(bz>>4)!=(az>>4)];
+                    if(!row||row[(bz&15)<<7|by]!=1)continue;
+                    if(q>=1.0f-MC_POP_NEAR)
                     {
                         mc_pop_minable_fallbacks=mc_pop_minable_fallbacks+1;
                         if(!ready){mc_pop_minable_setup_exact(i,count,wave);ready=1;}
                         if(!mc_pop_minable_exact(bx,by,bz))continue;
                     }
-                    if(mc_pop_id(bx,by,bz)==1)mc_pop_set(bx,by,bz,id);
+                    mc_pop_set(bx,by,bz,id);
                 }
             }
         }
@@ -383,7 +386,8 @@ void mc_pop_cacti(int x,int y,int z)
         }
     }
 }
-/* WorldGenLiquids: springs need the fluid simulation (placeholder). */
+void mc_fluid_spring(uint id,int x,int y,int z);
+/* WorldGenLiquids */
 void mc_pop_spring(uint id,int x,int y,int z)
 {
     int stone=0,air=0;uint at;
@@ -393,8 +397,7 @@ void mc_pop_spring(uint id,int x,int y,int z)
     if(mc_pop_id(x,y,z-1)==1)stone=stone+1;if(mc_pop_id(x,y,z+1)==1)stone=stone+1;
     if(mc_pop_air(x-1,y,z))air=air+1;if(mc_pop_air(x+1,y,z))air=air+1;
     if(mc_pop_air(x,y,z-1))air=air+1;if(mc_pop_air(x,y,z+1))air=air+1;
-    if(stone==3&&air==1)mc_pop_pending=mc_pop_pending+1;
-    id=id;
+    if(stone==3&&air==1)mc_fluid_spring(id,x,y,z);
 }
 
 /* --------------------------------------------------------------- trees */
@@ -789,7 +792,7 @@ int mc_pop_lake_edge(int a,int c,int b)
 }
 void mc_pop_lakes(uint fluid,int x,int y,int z)
 {
-    int n,i,a,b,c,m;double sx,sy,sz,cx,cy,cz,dx,dy,dz;
+    int n,i,a,b,c,m;double sx,sy,sz,cx,cy,cz,dx,dy,dz,squares[24];
     x=x-8;z=z-8;
     while(y>0&&mc_pop_air(x,y,z))y=y-1;
     y=y-4;
@@ -801,10 +804,20 @@ void mc_pop_lakes(uint fluid,int x,int y,int z)
         cx=mc_pop_double()*(16.0-sx-2.0)+1.0+sx/2.0;
         cy=mc_pop_double()*(8.0-sy-4.0)+2.0+sy/2.0;
         cz=mc_pop_double()*(16.0-sz-2.0)+1.0+sz/2.0;
-        for(a=1;a<15;a=a+1)for(c=1;c<15;c=c+1)for(b=1;b<7;b=b+1)
+        /* The source's sum, with each axis' square computed once; a sum that
+         * is 1 already stays at least 1. */
+        for(a=1;a<15;a=a+1){dz=((double)a-cz)/(sz/2.0);squares[a]=dz*dz;}
+        for(b=1;b<7;b=b+1){dy=((double)b-cy)/(sy/2.0);squares[16+b]=dy*dy;}
+        for(a=1;a<15;a=a+1)
         {
-            dx=((double)a-cx)/(sx/2.0);dy=((double)b-cy)/(sy/2.0);dz=((double)c-cz)/(sz/2.0);
-            if(dx*dx+dy*dy+dz*dz<1.0)mc_pop_lake[(a*16+c)*8+b]=1;
+            dx=((double)a-cx)/(sx/2.0);dx=dx*dx;
+            if(!(dx<1.0))continue;
+            for(b=1;b<7;b=b+1)
+            {
+                dy=dx+squares[16+b];
+                if(!(dy<1.0))continue;
+                for(c=1;c<15;c=c+1)if(dy+squares[c]<1.0)mc_pop_lake[(a*16+c)*8+b]=1;
+            }
         }
     }
     for(a=0;a<16;a=a+1)for(c=0;c<16;c=c+1)for(b=0;b<8;b=b+1)
@@ -926,10 +939,12 @@ int mc_pop_dungeon(int x,int y,int z)
     }
     mc_pop_set_notify(x,y,z,52);
     k=mc_pop_int(4);
-    if(mc_edit_id(x,y,z)==52)
+    k=mc_animal_kind(k==0?"Skeleton":(k==3?"Spider":"Zombie"));
+    if(mc_edit_id(x,y,z)==52&&mc_spawner_new(k,x,y,z,20)<0)
     {
+        /* No room: it waits as a saved one. */
         mc_pop_tile_head("MobSpawner",x,y,z);
-        mc_pop_tstring("EntityId",k==0?"Skeleton":(k==3?"Spider":"Zombie"));
+        mc_pop_tstring("EntityId",mc_animal_name(k));
         mc_pop_tshort("Delay",20);mc_pop_tb(0);
         mc_save_add_tile(mc_edit_slot(x,z),mc_pop_tile,mc_pop_tile_len);
     }
@@ -974,7 +989,7 @@ int mc_pop_ore_high[MC_POP_ORES]={128,128,128,64,32,16,16};
 #define MC_POP_STAGE_ORE 3
 #define MC_POP_STAGE_REST 10 /* MC_POP_STAGE_ORE+MC_POP_ORES */
 #define MC_POP_STAGE_TREES 15
-#define MC_POP_STAGES 30
+#define MC_POP_STAGES 31
 int mc_pop_stage,mc_pop_at,mc_pop_bx,mc_pop_bz,mc_pop_here;
 int mc_pop_count[MC_POP_STAGES]; /* operations of each stage */
 void mc_pop_populate_begin(int cx,int cz)
@@ -982,7 +997,7 @@ void mc_pop_populate_begin(int cx,int cz)
     struct MCU64 a,b,xs,zs,seed;int bx=cx*16,bz=cz*16,biome,i,*n=&mc_pop_count[MC_POP_STAGE_REST];
     int slot=mc_edit_slot(bx,bz);
     if(slot<0)return;
-    mc_runtime_chunks[slot].chunk.is_terrain_populated=1;mc_edit_modified[slot]=1;
+    mc_runtime_chunks[slot].chunk.is_terrain_populated=1;mc_edit_generating=1;mc_edit_touch(slot);mc_edit_generating=0;
     biome=mc_pop_biome(bx+16,bz+16);
     mc_java_random_seed_u64(&mc_pop_rand,&mc_pop_seed);
     mc_java_random_next_long(&mc_pop_rand,&a);mc_pop_odd(&a);
@@ -1015,14 +1030,15 @@ void mc_pop_populate_begin(int cx,int cz)
     n[16]=0;    /* cacti */
     n[17]=50;   /* springs */
     n[18]=20;
-    n[19]=16;   /* ice and snow, a row each */
+    n[19]=1;    /* SpawnerAnimals */
+    n[20]=16;   /* ice and snow, a row each */
     if(biome==4){n[5]=10;n[8]=2;}
     if(biome==5){n[5]=10;n[8]=1;}
     if(biome==6){n[5]=2;n[7]=-999;n[9]=1;n[11]=8;n[13]=10;n[2]=1;n[10]=4;}
     if(biome==2){n[5]=-999;n[9]=2;n[13]=50;n[16]=10;}
     if(biome==1){n[5]=-999;n[7]=4;n[8]=10;}
     if(biome==14||biome==15){n[5]=-100;n[7]=-100;n[8]=-100;n[11]=1;n[6]=1;}
-    mc_pop_stage=0;mc_pop_at=0;mc_pop_bx=bx;mc_pop_bz=bz;mc_pop_here=biome;mc_pop_active=1;
+    mc_pop_stage=0;mc_pop_at=0;mc_pop_bx=bx;mc_pop_bz=bz;mc_pop_here=biome;mc_pop_active=1;mc_sand_made_count=0;
 }
 /* One operation. */
 void mc_pop_operation(int stage,int at)
@@ -1088,10 +1104,12 @@ void mc_pop_operation(int stage,int at)
     if(stage==16){x=cx+mc_pop_int(16)+8;y=mc_pop_int(128);z=cz+mc_pop_int(16)+8;mc_pop_cacti(x,y,z);return;}
     if(stage==17){x=cx+mc_pop_int(16)+8;y=mc_pop_int(mc_pop_int(120)+8);z=cz+mc_pop_int(16)+8;mc_pop_spring(8,x,y,z);return;}
     if(stage==18){x=cx+mc_pop_int(16)+8;y=mc_pop_int(mc_pop_int(mc_pop_int(112)+8)+8);z=cz+mc_pop_int(16)+8;mc_pop_spring(10,x,y,z);return;}
-    /* SpawnerAnimals.func_35957_a: mobs are deferred. Ice and snow. */
+    if(stage==19){mc_animal_populate(&mc_pop_rand,cx+8,cz+8,mc_pop_here);return;}
+    /* Ice and snow */
     x=cx+8+at;
     for(z=cz+8;z<cz+24;z=z+1)
     {
+        if(mc_pop_temperature(x,z)>0.15f)continue; /* neither freezes nor snows */
         y=mc_pop_precipitation(x,z);
         if(mc_pop_can_freeze(x,y-1,z))mc_pop_set_notify(x,y-1,z,79);
         if(mc_pop_can_snow(x,y,z))mc_pop_set_notify(x,y,z,78);
@@ -1106,14 +1124,19 @@ int mc_pop_populate_step(uint ms)
         if(mc_pop_at>=mc_pop_count[mc_pop_stage])
         {
             mc_pop_stage=mc_pop_stage+1;mc_pop_at=0;
-            if(mc_pop_stage==MC_POP_STAGES){mc_pop_active=0;mc_pop_populated=mc_pop_populated+1;}
+            if(mc_pop_stage==MC_POP_STAGES){mc_pop_active=0;mc_pop_populated=mc_pop_populated+1;mc_sand_generated();}
             continue;
         }
-        mc_pop_operation(mc_pop_stage,mc_pop_at);mc_pop_at=mc_pop_at+1;
+        mc_edit_generating=1;mc_pop_operation(mc_pop_stage,mc_pop_at);mc_edit_generating=0;mc_pop_at=mc_pop_at+1;
         if((uint)(narm_millis()-started)>=ms)return 0;
     }
     return 1;
 }
+/* Chunk (cx,cz) is being populated: its features reach the chunks up to
+ * (cx+1,cz+1). */
+int mc_pop_working(int cx,int cz){return mc_pop_active&&cx*16==mc_pop_bx&&cz*16==mc_pop_bz;}
+int mc_pop_reaches(int cx,int cz)
+{return mc_pop_active&&(cx*16==mc_pop_bx||cx*16==mc_pop_bx+16)&&(cz*16==mc_pop_bz||cz*16==mc_pop_bz+16);}
 /* The world is about to be saved whole. */
 void mc_pop_populate_finish(void){while(!mc_pop_populate_step(1000)){}}
 int mc_pop_resident(int cx,int cz){return mc_runtime_chunk_exists(cx,cz);}
@@ -1171,11 +1194,18 @@ int mc_pop_generate_step(int cx,int cz,char *blocks,char *metadata,char *sky,cha
     for(i=x+4;x<i;x=x+1)for(z=0;z<16;z=z+1)
     {
         char *column=&blocks[x<<11|z<<7];int at;
-        base=x<<11|z<<7;y=MC_WORLD_HEIGHT-1;
+        base=x<<11|z<<7;y=MC_WORLD_HEIGHT;
+        while(y>=8&&*((int *)&column[y-4])==0)y=y-4; /* air, four at a time */
+        if(y>MC_WORLD_HEIGHT-1)y=MC_WORLD_HEIGHT-1;
         while(y>0&&(column[y-1]==0||mc_edit_opacity((uint)column[y-1]&255)==0))y=y-1;
         height[z<<4|x]=(char)y;
-        level=15;y=MC_WORLD_HEIGHT-1;
-        do
+        /* Nothing from here up takes light (the source never sets y 0). */
+        if(y<1)y=1;
+        at=base+y;
+        if(at&1){sky[at>>1]=(char)((uint)sky[at>>1]|0xf0);at=at+1;}
+        memset(&sky[at>>1],0xff,(uint)(base+MC_WORLD_HEIGHT-at)>>1);
+        level=15;y=y-1;
+        while(y>0&&level>0)
         {
             id=(uint)column[y]&255;
             if(id)level=level-mc_edit_opacity(id);
@@ -1186,7 +1216,7 @@ int mc_pop_generate_step(int cx,int cz,char *blocks,char *metadata,char *sky,cha
                 else sky[at>>1]=(char)(((uint)sky[at>>1]&0xf0)|(uint)level);
             }
             y=y-1;
-        }while(y>0&&level>0);
+        }
     }
     if(x<16)return 0;
     mc_pop_generated=mc_pop_generated+1;
@@ -1217,6 +1247,6 @@ void mc_pop_mark_generated(int slot)
     mc_runtime_chunks[slot].chunk.entity_count=0;mc_runtime_chunks[slot].chunk.tile_entity_count=0;
     mc_runtime_chunks[slot].chunk.tile_tick_count=0;mc_runtime_chunks[slot].chunk.has_entities=0;
     for(i=0;i<8;i=i+1)mc_edit_columns[slot*8+i]=0xffffffff;
-    mc_edit_modified[slot]=1;
+    mc_edit_modified[slot]=2;
 }
 #endif

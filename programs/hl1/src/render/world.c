@@ -8,9 +8,28 @@
 
 static const HlMap *map;
 static int16_t *node_parent, *leaf_parent;
-static uint16_t *node_seen, *leaf_seen, *face_seen;     // stamps
-static uint16_t vis_stamp, frame_stamp;
-static int vis_leaf;                                    // the leaf vis_stamp was made for
+// A bit for each: visible from vis_leaf, and in this frame.
+enum { KEPT_NODES = 512, KEPT_WORDS = 9216, KEPT_FACES = 2048, KEPT_SCALES = 256 };     // powers of two, but for the words
+enum { MAX_NODES = 8192, MAX_LEAFS = 8192, MAX_FACES = 16384 };
+HL_FAST uint32_t world_nodes[MAX_NODES / 32], world_leafs[MAX_LEAFS / 32], world_faces[MAX_FACES / 32];
+static int vis_leaf;                                    // the leaf the first two were made for
+static inline int has(const uint32_t *bits, int i) { return bits[i >> 5] >> (i & 31) & 1; }
+static inline void set(uint32_t *bits, int i) { bits[i >> 5] |= 1u << (i & 31); }
+
+// Copies of what the walk reads: at random places in slow memory it takes longer than the arithmetic.
+typedef struct { int16_t node, child[2], mins[3], maxs[3]; uint16_t first_face, faces, zero; HlPlane plane; } KeptNode;
+HL_FAST KeptNode world_node[KEPT_NODES];                // by the low bits of the node's number, plus 1 in `node`
+// Faces, one after the other: number | corners << 16 | side << 24, the number of its scale, then the place of each corner:
+// whole numbers in 16 bits as most are, or floats if the face is WIDE.
+enum { WIDE = 1 << 25 };
+HL_FAST uint32_t world_kept[KEPT_WORDS];
+HL_FAST uint16_t world_kept_at[KEPT_FACES];             // by one of two mixes of the face's number: its place plus 1, 0 for none
+// How places become s and t, by the low bits of the texinfo's number, plus 1 in `info`.
+typedef struct { int32_t info; float vecs[2][4]; } KeptScale;
+HL_FAST KeptScale world_scale[KEPT_SCALES];
+static uint32_t kept_words;
+static int kept_full;                                   // there was no room for a face
+static int kept_new, kept_used;                         // faces read from the map in this frame, and found here
 static FaceSink emit;
 static float eye[3], rows[3][3];                        // screen right, screen up, forward
 static float side_plane[4][3];                          // pointing into the view, through the eye
@@ -27,39 +46,50 @@ static void link_parents(int node, int parent) {
     }
 }
 
+static void kept_forget(void) {
+    memset(world_kept_at, 0, sizeof world_kept_at);
+    kept_words = 0;
+    kept_full = 0;
+}
+
+HL_HOT static const KeptNode *node_at(int i) {
+    KeptNode *k = &world_node[i & (KEPT_NODES - 1)];
+    if (k->node == i + 1) return k;
+    const HlNode *n = &map->nodes[i];
+    k->node = (int16_t)(i + 1);
+    memcpy(k->child, n->child, 16);                     // child, mins and maxs
+    k->first_face = n->first_face;
+    k->faces = n->faces;
+    k->plane = map->planes[n->plane];
+    return k;
+}
+
 int world_init(const HlMap *m) {
     uint32_t nodes = m->count[SEC_NODES], leafs = m->count[SEC_LEAFS], faces = m->count[SEC_FACES];
     map = m;
     node_parent = arena_alloc(nodes * 2);
     leaf_parent = arena_alloc(leafs * 2);
-    node_seen = arena_alloc(nodes * 2);
-    leaf_seen = arena_alloc(leafs * 2);
-    face_seen = arena_alloc(faces * 2);
-    if (!node_parent || !leaf_parent || !node_seen || !leaf_seen || !face_seen) return 0;
-    memset(node_seen, 0, nodes * 2);
-    memset(leaf_seen, 0, leafs * 2);
-    memset(face_seen, 0, faces * 2);
+    if (!node_parent || !leaf_parent || nodes > MAX_NODES || leafs > MAX_LEAFS || faces > MAX_FACES) return 0;
+    memset(world_node, 0, sizeof world_node);
+    memset(world_scale, 0, sizeof world_scale);
+    kept_forget();
     for (uint32_t i = 0; i < leafs; ++i) leaf_parent[i] = -1;
-    vis_stamp = frame_stamp = 0;
     vis_leaf = -1;
     if (m->submodels[0].head[0] >= 0) link_parents(m->submodels[0].head[0], -1);
     return 1;
 }
 
 static void see_leaf(int leaf) {
-    leaf_seen[leaf] = vis_stamp;
-    for (int n = leaf_parent[leaf]; n >= 0 && node_seen[n] != vis_stamp; n = node_parent[n]) node_seen[n] = vis_stamp;
+    set(world_leafs, leaf);
+    for (int n = leaf_parent[leaf]; n >= 0 && !has(world_nodes, n); n = node_parent[n]) set(world_nodes, n);
 }
 
 // Marks what the map's visibility data says can be seen from a leaf.
 static void mark_visible(int leaf) {
     if (leaf == vis_leaf) return;
     vis_leaf = leaf;
-    if (!++vis_stamp) {
-        memset(node_seen, 0, map->count[SEC_NODES] * 2);
-        memset(leaf_seen, 0, map->count[SEC_LEAFS] * 2);
-        vis_stamp = 1;
-    }
+    memset(world_nodes, 0, sizeof world_nodes);
+    memset(world_leafs, 0, sizeof world_leafs);
     int count = map->submodels[0].vis_leafs, last = (int)map->count[SEC_LEAFS] - 1;
     if (count > last) count = last;
     const HlLeaf *l = &map->leafs[leaf];
@@ -179,23 +209,67 @@ HL_HOT static void project(int face, const ViewVert *v, int count) {
     to_screen(v, count, out);
     emit(face, current_brush, out, count, nearest);
 }
-HL_HOT static void draw_face(int index) {
+// The words of a face, from the map or from last time.
+HL_HOT static const uint32_t *face_at(int index) {
+    static uint32_t one[2 + 3 * MAX_POLY];              // for when there is no room
+    int a = index & (KEPT_FACES - 1), b = (index ^ index >> 11 << 5 ^ KEPT_FACES / 2) & (KEPT_FACES - 1), at = world_kept_at[a];
+    if (at && (world_kept[at - 1] & 0xffff) == (uint32_t)index) { ++kept_used; return &world_kept[at - 1]; }
+    if (at) {                                           // another face is there: the second place
+        at = world_kept_at[a = b];
+        if (at && (world_kept[at - 1] & 0xffff) == (uint32_t)index) { ++kept_used; return &world_kept[at - 1]; }
+    }
+    ++kept_new;
     const HlFace *f = &map->faces[index];
-    if (f->flags & FACE_NOT_DRAWN || f->nverts < 3 || f->nverts > MAX_POLY - 8) return;
-    const HlTexInfo *info = &map->texinfo[f->texinfo];
     const uint16_t *index_of = &map->face_verts[f->first_vert];
+    uint32_t count = f->flags & FACE_NOT_DRAWN || f->nverts < 3 || f->nverts > MAX_POLY - 8 ? 0 : f->nverts, wide = 0;
+    float corner[MAX_POLY][3];
+    for (uint32_t i = 0; i < count; ++i) for (int k = 0; k < 3; ++k) {
+        corner[i][k] = map->verts[index_of[i]].p[k];
+        if ((float)(int16_t)(int)corner[i][k] != corner[i][k]) wide = WIDE;
+    }
+    uint32_t *to = one, words = 2 + (wide ? count * 3 : (count * 3 + 1) / 2);
+    if (kept_words + words <= KEPT_WORDS) {
+        to = &world_kept[kept_words];
+        world_kept_at[a] = (uint16_t)(kept_words + 1);
+        kept_words += words;
+    } else kept_full = 1;
+    to[0] = (uint32_t)index | count << 16 | (uint32_t)(f->side != 0) << 24 | wide;
+    to[1] = f->texinfo;
+    if (wide) memcpy(to + 2, corner, count * sizeof *corner);
+    else for (uint32_t i = 0; i < count * 3; ++i) ((int16_t *)(to + 2))[i] = (int16_t)corner[i / 3][i % 3];
+    return to;
+}
+
+HL_HOT static const KeptScale *scale_at(int info) {
+    KeptScale *k = &world_scale[info & (KEPT_SCALES - 1)];
+    if (k->info != info + 1) {
+        k->info = info + 1;
+        memcpy(k->vecs, map->texinfo[info].vecs, sizeof k->vecs);
+    }
+    return k;
+}
+
+// Only if its side is the one given.
+HL_HOT static void draw_face(int index, int facing) {
+    const uint32_t *kept = face_at(index);
     ViewVert buffer[2][MAX_POLY];
-    int count = f->nverts, cross = 0, gone = 31;
+    int count = kept[0] >> 16 & 255, cross = 0, gone = 31;
+    if (!count || (int)(kept[0] >> 24 & 1) != facing) return;
+    const float *wide = kept[0] & WIDE ? (const float *)(kept + 2) : NULL;
+    const int16_t *narrow = (const int16_t *)(kept + 2);
+    const KeptScale *scale = scale_at((int)kept[1]);
     for (int i = 0; i < count; ++i) {
-        const float *p = map->verts[index_of[i]].p;
         ViewVert *v = &buffer[0][i];
+        float p[3];
+        if (wide) { p[0] = wide[0]; p[1] = wide[1]; p[2] = wide[2]; wide += 3; }
+        else { p[0] = narrow[0]; p[1] = narrow[1]; p[2] = narrow[2]; narrow += 3; }
         float a = p[0] + current_origin[0] - eye[0], b = p[1] + current_origin[1] - eye[1];
         float c = p[2] + current_origin[2] - eye[2];
         v->x = rows[0][0] * a + rows[0][1] * b + rows[0][2] * c;
         v->y = rows[1][0] * a + rows[1][1] * b + rows[1][2] * c;
         v->w = rows[2][0] * a + rows[2][1] * b + rows[2][2] * c;
-        v->s = p[0] * info->vecs[0][0] + p[1] * info->vecs[0][1] + p[2] * info->vecs[0][2] + info->vecs[0][3];
-        v->t = p[0] * info->vecs[1][0] + p[1] * info->vecs[1][1] + p[2] * info->vecs[1][2] + info->vecs[1][3];
+        v->s = p[0] * scale->vecs[0][0] + p[1] * scale->vecs[0][1] + p[2] * scale->vecs[0][2] + scale->vecs[0][3];
+        v->t = p[0] * scale->vecs[1][0] + p[1] * scale->vecs[1][1] + p[2] * scale->vecs[1][2] + scale->vecs[1][3];
         int out = (v->x > v->w) | (v->x < -v->w) << 1 | (v->y > v->w) << 2 | (v->y < -v->w) << 3 | (v->w < NEAR_W) << 4;
         cross |= out;
         gone &= out;
@@ -219,37 +293,39 @@ static inline float eye_side(const HlPlane *p, const float origin[3]) {
 HL_HOT static void walk_world(int node, int planes) {
     static const float zero[3];
     while (node >= 0) {
-        const HlNode *n = &map->nodes[node];
-        if (node_seen[node] != vis_stamp) return;
+        if (!has(world_nodes, node)) return;
+        const KeptNode *n = node_at(node);
+        int first = n->first_face, faces = n->faces, child[2] = {n->child[0], n->child[1]};     // another may take its place
         if (planes) {
             float low[3], high[3];
             for (int i = 0; i < 3; ++i) { low[i] = (float)n->mins[i] - eye[i]; high[i] = (float)n->maxs[i] - eye[i]; }
             if (!box_in_view(low, high, &planes)) return;
         }
-        int back = eye_side(&map->planes[n->plane], zero) < 0;
-        walk_world(n->child[back], planes);
-        for (int i = n->first_face, end = i + n->faces; i < end; ++i)
-            if (face_seen[i] == frame_stamp && map->faces[i].side == back) draw_face(i);
-        node = n->child[back ^ 1];
+        int back = eye_side(&n->plane, zero) < 0;
+        walk_world(child[back], planes);
+        for (int i = first, end = i + faces; i < end; ++i) if (has(world_faces, i)) draw_face(i, back);
+        node = child[back ^ 1];
     }
+    if (!has(world_leafs, ~node)) return;
     const HlLeaf *leaf = &map->leafs[~node];
-    if (leaf_seen[~node] != vis_stamp || leaf->contents == CONTENTS_SOLID) return;
+    if (leaf->contents == CONTENTS_SOLID) return;
     const uint16_t *mark = &map->marks[leaf->first_mark];
-    for (int i = leaf->marks; i; --i) face_seen[*mark++] = frame_stamp;
+    for (int i = leaf->marks; i; --i) set(world_faces, *mark++);
 }
 
 // Does the box reach any leaf that can be seen?
 HL_HOT static int box_visible(int node, const float low[3], const float high[3]) {
     while (node >= 0) {
-        if (node_seen[node] != vis_stamp) return 0;
-        const HlPlane *p = &map->planes[map->nodes[node].plane];
+        if (!has(world_nodes, node)) return 0;
+        const KeptNode *n = node_at(node);
+        const HlPlane *p = &n->plane;
         float least = -p->dist, most = -p->dist;
         for (int i = 0; i < 3; ++i) {
             float a = p->normal[i] * low[i], b = p->normal[i] * high[i];
             least += a < b ? a : b;
             most += a < b ? b : a;
         }
-        const int16_t *child = map->nodes[node].child;
+        int child[2] = {n->child[0], n->child[1]};
         if (least >= 0) node = child[0];
         else if (most < 0) node = child[1];
         else {
@@ -257,7 +333,7 @@ HL_HOT static int box_visible(int node, const float low[3], const float high[3])
             node = child[1];
         }
     }
-    return leaf_seen[~node] == vis_stamp && map->leafs[~node].contents != CONTENTS_SOLID;
+    return has(world_leafs, ~node) && map->leafs[~node].contents != CONTENTS_SOLID;
 }
 
 static float radius_of(const float mins[3], const float maxs[3]) {
@@ -266,7 +342,7 @@ static float radius_of(const float mins[3], const float maxs[3]) {
     return sqrtf(sum);
 }
 
-static void draw_brush(int index) {
+void world_brush(int index) {
     const HlBrush *b = &brushes[index];
     const HlSubmodel *m = &map->submodels[b->model];
     float low[3], high[3], old_eye[3], old_rows[3][3];
@@ -293,7 +369,7 @@ static void draw_brush(int index) {
     }
     for (int i = 0; i < m->faces; ++i) {
         const HlFace *f = &map->faces[m->first_face + i];
-        if ((eye_side(&map->planes[f->plane], current_origin) < 0) == f->side) draw_face(m->first_face + i);
+        if ((eye_side(&map->planes[f->plane], current_origin) < 0) == f->side) draw_face(m->first_face + i, f->side);
     }
     if (turned) {
         memcpy(eye, old_eye, sizeof eye);
@@ -372,6 +448,13 @@ int world_cut(const ViewVert *v, int count, ScreenVert *out) {
 
 int world_box_seen(const float low[3], const float high[3]) { return box_visible(map->submodels[0].head[0], low, high); }
 
+int world_box_ahead(const float low[3], const float high[3]) {
+    float a[3], b[3];
+    int planes = 15;
+    for (int i = 0; i < 3; ++i) { a[i] = low[i] - eye[i]; b[i] = high[i] - eye[i]; }
+    return box_in_view(a, b, &planes);
+}
+
 static int face_below(int node, float x, float y, float top, float bottom, float *s, float *t) {
     while (node >= 0) {
         const HlNode *n = &map->nodes[node];
@@ -409,9 +492,8 @@ void world_axes(const float angles[3], float forward[3], float right[3], float u
     up[0] = cr * sp * cy + sr * sy; up[1] = cr * sp * sy - sr * cy; up[2] = cr * cp;
 }
 
-HL_HOT void world_draw(const float from[3], const float angles[3], float fov, FaceSink sink) {
+void world_look(const float from[3], const float angles[3], float fov) {
     float half = fov * (3.14159265f / 360.0f), wide = cosf(half) / sinf(half);
-    emit = sink;
     memcpy(eye, from, sizeof eye);
     world_axes(angles, rows[2], rows[0], rows[1]);
     for (int i = 0; i < 3; ++i) {
@@ -423,12 +505,20 @@ HL_HOT void world_draw(const float from[3], const float angles[3], float fov, Fa
         side_plane[3][i] = rows[2][i] + rows[1][i];
         current_origin[i] = 0;
     }
-    if (!++frame_stamp) {
-        memset(face_seen, 0, map->count[SEC_FACES] * 2);
-        frame_stamp = 1;
-    }
     mark_visible(trace_leaf(eye));
+}
+
+HL_HOT void world_draw(const float from[3], const float angles[3], float fov, FaceSink sink) {
+    emit = sink;
+    world_look(from, angles, fov);
+    memset(world_faces, 0, sizeof world_faces);
+    // Full of faces from elsewhere: start again. If it was full right after that, the view has more than fit, and only
+    // when most are new is it worth it.
+    static int fresh, small;
+    if (fresh) { small = kept_full; fresh = 0; }
+    else if (kept_full && kept_new > (small ? kept_used : 32)) { kept_forget(); fresh = 1; }
+    kept_new = kept_used = 0;
     current_brush = -1;
     walk_world(map->submodels[0].head[0], 15);
-    for (int i = 0; i < brush_count; ++i) if (brushes[i].flags & BRUSH_DRAWN) draw_brush(i);
+    for (int i = 0; i < brush_count; ++i) if (brushes[i].flags & BRUSH_DRAWN && brushes[i].mix == MIX_SOLID) world_brush(i);
 }

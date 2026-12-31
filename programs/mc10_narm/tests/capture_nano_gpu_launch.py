@@ -138,7 +138,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("image",type=Path)
     parser.add_argument("trace",type=Path)
-    parser.add_argument("--features",type=lambda value:int(value,0),default=511)
+    parser.add_argument("--features",type=lambda value:int(value,0),default=0x3ff)
     parser.add_argument("--back",type=int,choices=(0,1),default=1)
     parser.add_argument("--seed",type=lambda value:int(value,0),default=41)
     parser.add_argument("--faults",type=int,choices=(0,1),default=0)

@@ -127,7 +127,7 @@ __prefer_sram uint mc_chunk_get_block_id(struct MCChunk *chunk, int x, int y, in
     return (uint)chunk->blocks[x << 11 | z << 7 | y] & 255;
 }
 
-uint mc_chunk_get_block_metadata(struct MCChunk *chunk, int x, int y, int z)
+__prefer_sram uint mc_chunk_get_block_metadata(struct MCChunk *chunk, int x, int y, int z)
 {
     return mc_nibble_array_get(chunk->data, x, y, z);
 }

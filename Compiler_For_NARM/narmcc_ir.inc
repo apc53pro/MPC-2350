@@ -204,6 +204,13 @@
     }
 
     // ------------------------------------------------------------ variables
+    static bool irWideProduct(const Expr* e) {
+        return (e->text == "narm_umul32" || e->text == "narm_smul32") ? e->args.size() == 4u
+             : e->text == "narm_mul_u64" && e->args.size() == 6u;
+    }
+    static bool irProductOutput(const Expr* e) {
+        return e->kind == ExprKind::Unary && e->text == "&" && e->lhs && e->lhs->kind == ExprKind::Variable;
+    }
     void irCollectExposed(const Expr* e, bool address) {
         if (!e) return;
         if (e->kind == ExprKind::Variable && address) irExposed_.insert(e->text);
@@ -219,7 +226,12 @@
             irCollectExposed(e->rhs.get(), false);
         }
         irCollectExposed(e->third.get(), false);
-        for (const auto& a : e->args) irCollectExposed(a.get(), false);
+        const bool wideProduct = e->kind == ExprKind::Call && irWideProduct(e);
+        for (size_t i = 0; i < e->args.size(); ++i) {
+            // narm_umul32(a, b, &lo, &hi) assigns lo and hi: they stay in registers.
+            if (wideProduct && i + 2u >= e->args.size() && irProductOutput(e->args[i].get())) continue;
+            irCollectExposed(e->args[i].get(), false);
+        }
     }
     void irCollectExposed(const Stmt* s) {
         if (!s) return;
@@ -256,6 +268,10 @@
         if (!tryLookupVariable(e->text, location)) irFail("unknown variable");
         IrLv lv; lv.type = location.type; lv.vol = location.type.volatileValue;
         if (location.global) {
+            if (location.rx) {
+                lv.base = irLoad(irMemAt(kPR9, NType{BaseType::U32, 0}, location.offset)).v;
+                return lv;
+            }
             lv.base = location.base;
             lv.off = location.offset;
             return lv;
@@ -1042,8 +1058,53 @@
             if (name == "narm_clz32" || name == "narm_ctz32") x = irUn(I_CLZ, x);
             return {x, NType{BaseType::U32, 0}};
         }
+        if (irWideProduct(e)) {
+            const size_t inputs = e->args.size() - 2u;
+            int in[4];
+            IrLv out[2];
+            for (size_t i = 0; i < inputs; ++i) {
+                NType t = inferExpressionType(e->args[i].get());
+                if (t.isFloat() || t.isPointer() || t.isWide() || t.isVoid()) irFail("wide product input");
+                IrVal v = irExpr(e->args[i].get());
+                in[i] = irNewVreg();  // a later argument may change the variable
+                irCopy(in[i], v.v);
+            }
+            for (size_t i = 0; i < 2u; ++i) {
+                Expr* a = e->args[inputs + i].get();
+                rejectReadOnlyDestination(a);
+                NType t = inferExpressionType(a);
+                if (!t.isPointer() || t.pointers != 1u || t.isArray() || t.function ||
+                    (t.base != BaseType::I32 && t.base != BaseType::U32)) irFail("wide product output");
+                if (irProductOutput(a)) out[i] = irLvalue(a->lhs.get());
+                else {
+                    IrVal v = irExpr(a);
+                    int address = irNewVreg();
+                    irCopy(address, v.v);
+                    t.pointers = 0;
+                    out[i] = irMemAt(address, t);
+                }
+            }
+            const bool full = inputs == 4u;
+            const int a = in[0], b = full ? in[2] : in[1];
+            const int lo = irBin(I_MUL, a, b);
+            int hi;
+            if (name == "narm_smul32") hi = irBin(I_SMMUL, a, b);
+            else {
+                IrInst i; i.op = I_UMULH; i.d = irNewVreg(); i.e = irNewVreg(); ir_.vregs[i.e].noSpill = true;
+                i.a = a; i.b = b; irEmit(i);
+                hi = i.d;
+            }
+            if (full) {
+                hi = irBin(I_ADD, hi, irBin(I_MUL, a, in[3]));
+                hi = irBin(I_ADD, hi, irBin(I_MUL, in[1], b));
+            }
+            irStore(out[0], lo);
+            irStore(out[1], hi);
+            return {-1, NType{BaseType::Void, 0}};
+        }
         if (name == "memcpy" || name == "memmove" || name == "memset") {
             if (e->args.size() != 3u) irFail("arity");
+            rejectReadOnlyDestination(e->args[0].get());
             std::vector<int> words;
             for (unsigned i = 0; i < 3u; ++i) {
                 IrVal v = irExpr(e->args[i].get());

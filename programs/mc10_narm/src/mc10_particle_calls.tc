@@ -1,0 +1,59 @@
+/* The particle and weather calls of the rest of the program
+ * (mc10_particles.tc, mc10_weather.tc). */
+#define MC10_PARTICLES 1
+#define MC10_WEATHER 1
+/* The kinds of particles, as World.spawnParticle names them. */
+#define MC_PART_SMOKE 1
+#define MC_PART_LARGE_SMOKE 2
+#define MC_PART_FLAME 3
+#define MC_PART_LAVA 4
+#define MC_PART_EXPLODE 5
+#define MC_PART_LARGE_EXPLODE 6
+#define MC_PART_HUGE_EXPLOSION 7
+#define MC_PART_DIG 8        /* tilecrack */
+#define MC_PART_RAIN 9
+#define MC_PART_SPLASH 10
+#define MC_PART_BUBBLE 11
+#define MC_PART_PORTAL 12
+#define MC_PART_REDDUST 13
+#define MC_PART_DRIP_WATER 14
+#define MC_PART_DRIP_LAVA 15
+#define MC_PART_CRACK 16     /* iconcrack */
+#define MC_PART_SUSPENDED 17
+#define MC_PART_AURA 18      /* townaura, depthsuspend */
+#define MC_PART_NOTE 19
+#define MC_PART_ENCHANT 20
+#define MC_PART_CRIT 21 /* EntityCritFX */
+#define MC_PART_HEART 22
+#define MC_PART_KINDS 23
+/* At a block, moved by dx, dy, dz: a float alone is too coarse far out. */
+void mc_part_at(int kind,int x,int y,int z,float dx,float dy,float dz,float vx,float vy,float vz);
+/* At a position kept as doubles. */
+void mc_part_from(int kind,struct MCJDouble *pos,float dx,float dy,float dz,float vx,float vy,float vz);
+void mc_part_broken(uint id,uint meta,int x,int y,int z);
+void mc_part_hit(int x,int y,int z,int side);
+void mc_part_blast(int *center);
+void mc_part_blast_block(int *center,int x,int y,int z);
+void mc_part_splash(void);
+void mc_part_drown(void);
+void mc_part_sprint(void);
+void mc_part_item(int item,int count);
+void mc_part_note(int x,int y,int z,int note);
+void mc_part_fizz(int x,int y,int z,int count,float height,float spread);
+void mc_part_draw(float partial);
+void mc_part_tick(void);
+void mc_part_reset(void);
+
+/* World.updateWeather, before the sky's light and the time. */
+void mc_weather_tick(void);
+/* The lightning bolts, before the other entities. */
+void mc_bolt_tick(void);
+void mc_bolt_try(int bx,int bz);
+void mc_bolt_far(void);
+void mc_rain_tick(void);
+void mc_weather_reset(void);
+void mc_weather_draw(float partial);
+void mc_bolt_draw(float partial);
+void mc_rain_changed(int x,int z);
+int mc_rain_column(int x,int z);
+int mc_weather_flash; /* World.lightningFlash */

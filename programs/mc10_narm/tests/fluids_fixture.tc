@@ -1,0 +1,428 @@
+/* Flowing water and lava, scheduled updates, buckets, springs and falling
+ * blocks, fire and TNT: the whole game's code, driven by tests/test_fluids.py,
+ * tests/test_falling.py, tests/test_fire.py (FIRE_TEST), tests/test_bow.py
+ * (BOW_TEST), tests/test_animals.py (ANIMAL_TEST) and tests/test_mobs.py (and
+ * MOB_TEST). One 3x3 window is loaded from
+ * 0x5100000, then each operation runs and the runner reads the world. */
+#ifdef FIRE_TEST /* no limits, and the way lit TNT hops is the oracle's */
+#define MC_ITEM_MAX 3000
+#define MC_TNT_MAX 1200
+#define MC_TNT_ANGLE(x,y,z) ((float)(((x)*31+(y)*17+(z)*7)&1023)*.006135923f)
+#endif
+#ifdef MOB_TEST /* all that a charged creeper's rays reach */
+#define MC_BLAST_OUT 11
+#define MC_BLAST_CELLS 12167
+#define MC_BLAST_BUCKETS 16384
+#endif
+#ifdef ANIMAL_TEST
+#define BOW_TEST 1 /* its helpers */
+#ifndef ANIMAL_LIMITS
+#define MC_ITEM_MAX 1000
+#define MC_PATH_NODES 6000
+#define MC_SCRATCH_BYTES 160608 /* room for them */
+#define MC_ANIMAL_WAY 400
+#endif
+#endif
+#define main mc10_unused_entry
+#include "mc10_narm.tc"
+#undef main
+
+struct MCWorldInfo fixture_info;
+int fixture_order[MC_SCHED_MAX];
+void fixture_copy(char *to,char *from,int n){for(int i=0;i<n;++i)to[i]=from[i];}
+void fixture_put(int *to,struct MCJDouble *d){to[0]=(int)d->hi;to[1]=(int)d->lo;}
+#ifdef FIRE_TEST
+int fixture_rand;
+int fixture_next(int n){fixture_rand=fixture_rand*1103515245+12345;return (fixture_rand>>16&32767)%n;}
+int fixture_sixteenths(int v){return mc_fp_f32((float)v*.0625f);}
+/* An explosion among six items and the player. */
+void fixture_blast(int *op)
+{
+    struct MCWorldItem *e;int i,k,c[3],p;
+    fixture_rand=op[4];
+    for(i=0;i<6;++i)
+    {
+        for(k=0;k<3;++k)c[k]=fixture_sixteenths(op[1+k]+fixture_next(k==1?100:160)-(k==1?40:80));
+        e=mc_items_spawn(c[0],c[1],c[2],264,1,0,0,0);
+        for(k=0;k<3;++k)mc_items_store(&e->motion[k],D0);
+    }
+    for(k=0;k<3;++k)
+    {
+        mc_fp_store(k,fixture_sixteenths(op[1+k]+fixture_next(k==1?70:120)-(k==1?20:60)));mc_fp_store(3+k,D0);
+        p=k==1?mc_fp_sub(k,mc_fp_f32(1.62f)):mc_fp_sub(k,mc_fp_f32(.3f));
+        mc_fp_store(6+k,p);mc_player.box.low[k]=6+k;
+        mc_fp_store(9+k,k==1?mc_fp_add(6+k,mc_fp_f32(1.8f)):mc_fp_add(k,mc_fp_f32(.3f)));mc_player.box.high[k]=9+k;
+    }
+    mc_inventory_health=1000;mc_survival.hearts_life=0;mc_survival.last_damage=0;mc_survival.dead=0;
+    for(k=0;k<3;++k)c[k]=fixture_sixteenths(op[1+k]);
+    mc_blast(c,4.0f);
+}
+#endif
+#ifdef BOW_TEST
+/* Entity.setPosition of the player, at 1/16 blocks */
+void fixture_stand(int x,int y,int z)
+{
+    int k;mc_bed_body((float)x*.0625f,(float)y*.0625f,(float)z*.0625f);
+    for(k=3;k<6;++k)mc_fp_store(k,D0);
+}
+void fixture_double(int *to,double v){to[0]=(int)(uint)((*(unsigned long long *)&v)>>32);to[1]=(int)(uint)(*(unsigned long long *)&v);}
+void fixture_int(int *to,int v){int mark=mc_fp_next,h=mc_fp_i32(v);to[0]=(int)mc_fp_values[h].hi;to[1]=(int)mc_fp_values[h].lo;mc_fp_next=mark;}
+void fixture_float(int *to,float v){int mark=mc_fp_next,h=mc_fp_f32(v);to[0]=(int)mc_fp_values[h].hi;to[1]=(int)mc_fp_values[h].lo;mc_fp_next=mark;}
+void fixture_bow(int *op,int n,int *result,int *shown)
+{
+    int i,k,x=op[1],y=op[2],z=op[3],it=op[4],o=op[0],r=0,st=0,mark=mc_fp_next;struct MCItemStack *s=&mc_inventory_slots[0];struct MCArrow *a;
+    mc_edit_message[0]=0;
+    mc_inventory_health=1000;mc_survival.hearts_life=0;mc_inventory_creative=op[7]&1;
+    for(i=0;i<36;++i)mc_inventory_empty(&mc_inventory_slots[i]);
+    mc_inventory_selected=0;mc_sv_clear_use();s->id=o==2?261:(o==4?355:(o==9?374:267));s->count=o==9?it:1;
+    if(o==2&&it){mc_inventory_slots[9].id=262;mc_inventory_slots[9].count=1+n%3;}
+    if((o==0||o==5)&&(op[7]&2)){mc_survival.use_count=72000;mc_survival.use_id=267;}
+    if((o==2||o==4||o==5||o==7||o==9)&&mc_survival.sleeping)mc_bed_wake(1,0);
+    if(o==0)for(i=0;i<x;++i)
+    {mc_fp_next=mark;mc_arrow_tick();fixture_info.world_time_lo=fixture_info.world_time_lo+1;mc_fp_next=mark;mc_sched_run();}
+    else if(o==1)r=mc_edit_set_notify(x,y,z,(uint)it);
+    else if(o==2)
+    {
+        fixture_stand(x,y,z);mc_player.yaw=(float)op[5]*.25f;mc_player.pitch=(float)op[6]*.25f;
+        mc_bow_release(it);st=s->damage;
+    }
+    else if(o==3)
+    {
+        mc_world_skylight=it;if(!mc_survival.sleeping)fixture_stand(x*16+op[5]*2,y*16+16+op[6],z*16+op[5]);
+        r=mc_bed_activate(x,y,z);
+    }
+    else if(o==4){mc_player.yaw=(float)op[5]*.25f;r=mc_bed_place(s,x,y,z,it);}
+    else if(o==5)fixture_stand(x,y,z);
+    else if(o==6)
+    {
+        mc_world_skylight=it;
+        for(i=0;i<x;++i){mc_bed_update();mc_bed_night();fixture_info.world_time_lo=fixture_info.world_time_lo+1;}
+    }
+    else if(o==7)
+    {
+        struct MCAABB area;fixture_stand(x,y,z);mc_box_expand(&area,&mc_player.box,D1,D0,D1);mc_arrow_pickup(&area);
+        k=0;for(i=0;i<mc_arrow_count;++i)if(mc_arrows[i].e.active){if(k!=i)memcpy(&mc_arrows[k],&mc_arrows[i],sizeof(struct MCArrow));++k;}
+        mc_arrow_count=k;
+    }
+    else if(o==8)for(i=0;i<mc_arrow_count;++i)
+    {a=&mc_arrows[i];a->by=0;a->critical=0;a->ticks_ground=0;a->ticks_air=0;a->prev_yaw=a->e.yaw;a->prev_pitch=a->e.rise;a->e.age=0;}
+    else if(op[6]==9999)r=mc_tick_activate(118,x,y,z);
+    else{fixture_stand(x,y,z);mc_player.yaw=(float)op[5]*.25f;mc_player.pitch=(float)op[6]*.25f;mc_fluid_bottle(s);}
+    for(i=0;i<36;++i)if(mc_inventory_slots[i].count<=0)mc_inventory_empty(&mc_inventory_slots[i]);
+    if(o==3)st=mc_edit_message[0]=='T'?1:(mc_edit_message[0]=='Y'?2:0);
+    *result=r;*shown=st;mc_fp_next=mark;
+}
+int fixture_bow_state(int *to)
+{
+    int i,k,mark;long long inv=0;struct MCArrow *a;struct MCItemStack *s;
+    for(i=0;i<mc_arrow_count;++i)
+    {
+        a=&mc_arrows[i];to[0]=a->ticks_ground;
+        for(k=0;k<3;++k){fixture_put(&to[1+k*2],&a->e.pos[k]);fixture_put(&to[7+k*2],&a->e.motion[k]);}
+        fixture_float(&to[13],a->e.yaw);fixture_float(&to[15],a->e.rise);fixture_float(&to[17],a->prev_yaw);fixture_float(&to[19],a->prev_pitch);
+        fixture_int(&to[21],a->tile_x);fixture_int(&to[23],a->tile_y);fixture_int(&to[25],a->tile_z);fixture_int(&to[27],a->in_tile*16+a->in_data);
+        fixture_int(&to[29],a->shake+100*a->in_ground+1000*a->critical+2000*(a->by==-1)+4000*a->player);fixture_int(&to[31],a->ticks_air);
+        to=to+33;
+    }
+    to[0]=mc_inventory_health;
+    for(k=0;k<6;++k){to[1+k*2]=(int)mc_fp_values[k].hi;to[2+k*2]=(int)mc_fp_values[k].lo;}
+    for(k=0;k<6;++k){to[13+k*2]=(int)mc_fp_values[6+k].hi;to[14+k*2]=(int)mc_fp_values[6+k].lo;}
+    fixture_float(&to[25],mc_survival.attacked_yaw);fixture_int(&to[27],mc_survival.sleep_timer+1000*mc_survival.sleeping);
+    mark=mc_fp_next;
+    k=mc_survival.bed_set?mc_fp_add(mc_fp_mul(mc_fp_i32(mc_survival.bed_x),mc_fp_i32(1048576)),mc_fp_i32(mc_survival.bed_z*1024+mc_survival.bed_y)):D0;
+    to[29]=(int)mc_fp_values[k].hi;to[30]=(int)mc_fp_values[k].lo;
+    k=D0;for(i=0;i<36;++i)
+    {s=&mc_inventory_slots[i];if(s->count>0)k=mc_fp_add(k,mc_fp_i32((i+1)*(s->id*64+s->count)+s->damage*100000));}
+    to[31]=(int)mc_fp_values[k].hi;to[32]=(int)mc_fp_values[k].lo;mc_fp_next=mark;
+    to=to-33*mc_arrow_count;for(i=0;i<=mc_arrow_count;++i)for(k=1;k<33;k=k+2)if(to[i*33+k]==(int)0x80000000u&&!to[i*33+k+1])to[i*33+k]=0; /* -0 */
+    return mc_arrow_count+1;
+}
+#endif
+#ifdef ANIMAL_TEST
+/* The 42 numbers of a row, as tests/test_animals.py writes them */
+int *fixture_at;
+void fixture_i(int v){fixture_int(fixture_at,v);fixture_at=fixture_at+2;}
+void fixture_f(float v){fixture_float(fixture_at,v);fixture_at=fixture_at+2;}
+void fixture_j(struct MCJDouble *v){fixture_put(fixture_at,v);fixture_at=fixture_at+2;}
+void fixture_h(int slot){fixture_at[0]=(int)mc_fp_values[slot].hi;fixture_at[1]=(int)mc_fp_values[slot].lo;fixture_at=fixture_at+2;}
+void fixture_seed(struct MCJavaRandom *r)
+{
+    int mark=mc_fp_next;uint lo=(uint)r->d0,hi=(uint)r->d1&65535u;
+    fixture_h(mc_fp_add(mc_fp_mul(mc_fp_i32((int)((hi<<8)|(lo>>24))),mc_fp_i32(16777216)),mc_fp_i32((int)(lo&0xffffffu))));mc_fp_next=mark;
+}
+void fixture_reload(void)
+{
+    int i,n=mc_animal_count,root,ok=1,mark=mc_fp_next;uint d0=mc_entity_rand.d0,d1=mc_entity_rand.d1,total;static unsigned char data[60][600];static uint length[60];char id[16];
+    if(mc_animal_ride)mc_animal_mount(mc_animal_find(mc_animal_ride));
+    for(i=0;i<n;++i)
+    {
+        mc_save_begin(0,"",0);mc_save_u8(10);mc_save_u16(0);mc_animal_emit_one(&mc_animals[i]);total=mc_save_total;
+        mc_save_begin(1,"",0);mc_save_u8(10);mc_save_u16(0);mc_animal_emit_one(&mc_animals[i]);
+        for(uint k=0;k<total;++k)data[i][k]=mc_save_buffer[5+k];length[i]=total;
+    }
+    mc_animal_count=0;
+    for(i=0;i<n;++i)
+    {
+        if(mc_nbt_parse(&data[i][0],length[i],&root)!=MC_NBT_OK||mc_nbt_get_string_ascii(root,"id",id,16)<0||!mc_animal_restore(root,id))ok=0;
+    }
+    mc_entity_rand.d0=d0;mc_entity_rand.d1=d1;mc_fp_next=mark;if(!ok)mc_sched_lost=9999;
+}
+void fixture_animal(int *op,int n,int *result,int *shown)
+{
+    int i,k,x=op[1],y=op[2],z=op[3],it=op[4],o=op[0],r=0,st=0,mark=mc_fp_next;struct MCItemStack *s=&mc_inventory_slots[0];struct MCAnimal *a;struct MCJavaRandom land;
+    mc_edit_message[0]=0;
+    mc_inventory_health=1000;mc_survival.hearts_life=0;mc_inventory_creative=0;mc_player.fall_distance=0;mc_player.grounded=1;mc_player.water=0;mc_player.sprint=0;
+    for(i=0;i<36;++i)mc_inventory_empty(&mc_inventory_slots[i]);
+    mc_inventory_selected=0;mc_sv_clear_use();
+    if((o==0||o==4||o==5)&&it){s->id=it;s->count=it==296||it==351||it==329||(it==325&&(op[6]&1))?1+n%3:1;s->damage=o==0?0:op[5];}
+    if(o==0)for(i=0;i<x;++i)
+    {
+        mc_fp_next=mark;mc_animal_ride_still();if(!mc_animal_ride)mc_animal_player_crowd();
+        mc_animal_tick();mc_fp_next=mark;mc_arrow_tick();fixture_info.world_time_lo=fixture_info.world_time_lo+1;mc_fp_next=mark;mc_sched_run();
+    }
+    else if(o==1)r=mc_edit_set_notify(x,y,z,(uint)it);
+    else if(o==2)
+    {
+        a=mc_animal_put(it,x,y,z,(float)op[5]*.25f);
+        if(it>=MC_PIG){if(op[6]==1)a->growing=-24000+(op[7]>>4)*1500;if(op[6]==2)a->growing=6000;if(op[6]==3)a->love=600;}
+        if(it==MC_CREEPER)a->charged=(unsigned char)(op[7]&1);if(it==MC_SPIDER&&(op[7]&1))mc_monster_jockey(a);
+        if(it==MC_PIG)a->saddle=(unsigned char)(op[7]&1);if(it==MC_SHEEP){a->sheared=(unsigned char)(op[7]&1);a->color=(unsigned char)(op[7]>>4);}
+    }
+    else if(o==3||o==7)
+    {
+        if(o==3||!(op[7]&2)){if(mc_animal_ride)mc_animal_mount(mc_animal_find(mc_animal_ride));fixture_stand(x,y,z);}
+        if(o==7)
+        {
+            mc_player.yaw=(float)op[5]*.25f;mc_player.pitch=(float)op[6]*.25f;mc_inventory_creative=op[7]&1;
+            mc_animal_aim=0;mc_edit_pick();r=mc_edit_hit_valid?-1:0;for(i=0;i<mc_animal_count;++i)if(mc_animal_aim&&mc_animals[i].serial==mc_animal_aim)r=1+i;
+        }
+    }
+    else if(o==4)
+    {
+        a=&mc_animals[x];if(mc_animal_ride==a->serial)mc_animal_mount(a);
+        mc_player.yaw=(float)((op[6]*7)%360-180);mc_player.fall_distance=(op[6]&3)?0.0f:.5f;mc_player.grounded=(op[6]&3)!=0;mc_player.sprint=(op[6]&12)==0;
+        mc_animal_hit(a);st=mc_player.sprint;
+    }
+    else if(o==5)mc_animal_interact(&mc_animals[x]);
+    else if(o==6)r=mc_edit_can_be_placed(it,0,x,y,z,1);
+    else if(o==8){fixture_reload();mc_arrow_count=0;}
+    else if(o==10){mc_world_skylight=op[5];mc_options.difficulty=op[6];}
+    else if(o==11)
+    {
+        k=mc_world_skylight;mc_world_skylight=op[5];mc_world_rain_strength=(float)op[6];mc_world_thunder_strength=(float)op[6];
+        r=mc_animal_fits(mc_animal_put(it,x,y,z,0));mc_animal_count=mc_animal_count-1;
+        mc_world_skylight=k;mc_world_rain_strength=0;mc_world_thunder_strength=0;
+    }
+    else if(o==12)
+    {
+        static struct MCSpawner cage;
+        fixture_stand(x*16+8+op[6]*16,y*16+op[7]*16,z*16+8);
+        cage.kind=it;cage.x=x;cage.y=y;cage.z=z;cage.delay=20;cage.turn=0;
+        for(i=0;i<op[5];++i)mc_spawner_tick_one(&cage);
+        r=cage.delay;
+    }
+    else{mc_java_random_seed_u32(&land,(uint)op[5]);mc_animal_populate(&land,mc_runtime_center_x*16-8+x*16,mc_runtime_center_z*16-8+z*16,it);}
+    for(i=0;i<36;++i)if(mc_inventory_slots[i].count<=0)mc_inventory_empty(&mc_inventory_slots[i]);
+    if(mc_fp_error)st=70+mc_fp_error;
+    *result=r;*shown=st;mc_fp_next=mark;
+}
+int fixture_animal_state(int *to)
+{
+    int i,k,t,mark=mc_fp_next,*row;struct MCAnimal *a;struct MCItemStack *s;
+    for(i=0;i<=mc_animal_count;++i)
+    {
+        row=&to[i*85];for(k=0;k<85;++k)row[k]=0;fixture_at=row+1;
+        if(i==mc_animal_count)break;
+        a=&mc_animals[i];row[0]=a->e.health*100+a->e.id;
+        for(k=0;k<3;++k)fixture_j(&a->e.pos[k]);for(k=0;k<3;++k)fixture_j(&a->e.motion[k]);
+        fixture_j(&a->e.low[0]);fixture_j(&a->e.low[1]);fixture_j(&a->e.high[1]);fixture_j(&a->e.high[2]);
+        fixture_f(a->e.yaw);fixture_f(a->pitch);fixture_f(a->prev_yaw);fixture_f(a->prev_pitch);fixture_f(a->body);fixture_f(a->prev_body);
+        fixture_f(a->old_limb);fixture_f(a->limb);fixture_f(a->phase);fixture_f(a->fall);fixture_f(a->y_size);fixture_f(a->walked);
+        fixture_f(a->strafe);fixture_f(a->forward);fixture_f(a->spin);fixture_i(a->e.fire);fixture_i(a->air);
+        fixture_i(a->hearts_life+100*a->last_damage+10000*a->hurt_time+1000000*a->death_time);
+        fixture_i(a->sound_time+1000+10000*a->jump_delay+1000000*(a->look_ticks+1));fixture_i(a->flee+100*a->love_count+10000*a->love);fixture_i(a->growing);
+        fixture_i(a->jumping+2*a->look+4*a->attacked+8*a->e.ground+16*a->e.water+32*a->e.web+64*a->saddle+128*a->sheared+256*a->horizontal+512*a->color);
+        t=a->target;if(t>0){t=-2;for(k=0;k<mc_animal_count;++k)if(mc_animals[k].serial==a->target)t=k+1;}fixture_i(t);
+        fixture_i(a->idle);
+        {
+            int h=0;for(k=0;k<a->way_length;++k)h=(h*31+((a->way_x+a->way[k*3])&15)+((a->way_y+a->way[k*3+1])&127)*16+((a->way_z+a->way[k*3+2])&15)*2048)%9973;
+            fixture_h(mc_fp_add(mc_fp_mul(mc_fp_i32(h),mc_fp_i32(1000000)),mc_fp_i32(a->way_length?a->way_length*1000+a->way_at+1:0)));mc_fp_next=mark;
+        }
+        fixture_i(a->next_step);
+        if(a->e.id==MC_CHICKEN){fixture_f(a->wing);fixture_f(a->old_wing);fixture_f(a->spread);fixture_f(a->old_spread);fixture_f(a->flap);fixture_i(a->egg);}
+        if(a->e.id<MC_PIG){fixture_i(a->fuse);fixture_i(a->old_fuse);fixture_i(a->swelling>0);fixture_i(a->charged|(a->e.id==MC_SPIDER&&a->climbs));fixture_i(a->armor_rest);fixture_i(a->attack_time);}
+    }
+#ifdef ANIMAL_DEBUG
+    for(i=0;i<mc_animal_count;++i)
+    {
+        int *d=(int *)(0x50A0000+i*4096);a=&mc_animals[i];*d++=a->way_length;
+        for(k=0;k<a->way_length&&k<300;++k){*d++=a->way_x+a->way[k*3];*d++=a->way_y+a->way[k*3+1];*d++=a->way_z+a->way[k*3+2];}
+    }
+#endif
+    row[0]=mc_inventory_health;for(k=0;k<12;++k)fixture_h(k);
+    t=0;for(k=0;k<mc_animal_count;++k)if(mc_animal_ride&&mc_animals[k].serial==mc_animal_ride)t=k+1;fixture_i(t);
+    k=D0;for(i=0;i<36;++i)
+    {s=&mc_inventory_slots[i];if(s->count>0)k=mc_fp_add(k,mc_fp_i32((i+1)*(s->id*64+s->count)+s->damage*100000));}
+    fixture_h(k);fixture_seed(&mc_world_rand);fixture_seed(&mc_entity_rand);mc_fp_next=mark;
+    fixture_i(mc_arrow_count);
+    for(k=0;k<5;++k)
+    {
+        t=D0;for(i=0;i<mc_arrow_count;++i)t=mc_fp_add(t,k<3?mc_items_load(&mc_arrows[i].e.pos[k]):(k==3?mc_items_load(&mc_arrows[i].e.motion[1]):mc_fp_i32(mc_arrows[i].ticks_air+1000*mc_arrows[i].in_ground)));
+        fixture_h(t);mc_fp_next=mark;
+    }
+    for(i=0;i<=mc_animal_count;++i)for(k=1;k<85;k=k+2)if(to[i*85+k]==(int)0x80000000u&&!to[i*85+k+1])to[i*85+k]=0; /* -0 */
+    return mc_animal_count+1;
+}
+#endif
+int main(void)
+{
+    int *in=(int *)0x5000000,*out=(int *)0x5001000,*op=(int *)0x5010000,*list=(int *)0x5080000,*falling=(int *)0x5090000;char *state=(char *)0x5100000;
+    int ops=in[0],slot=0,cx=in[1],cz=in[2];
+    mc_options_defaults();mc_blocks_init();mc_blocks_set_graphics_level(1);
+    mc_fp_reset();
+#ifdef FIRE_TEST
+    {struct MCU64 seed;seed.lo=(uint)in[6];seed.hi=(uint)in[7];mc_biome_seed(&seed);}
+    mc_world_rain_strength=in[8]?1.0f:0.0f;mc_tnt_budget=0xffffffffu;
+#endif
+    mc_runtime_world.info=&fixture_info;fixture_info.world_time_lo=(uint)in[5];
+    mc_runtime_center_x=cx;mc_runtime_center_z=cz;
+    mc_window_x0=-100000;mc_window_z0=-100000;mc_window_x1=100000;mc_window_z1=100000; /* all of the land counts as drawn */
+    for(int i=0;i<MC_RUNTIME_CHUNKS;++i)mc_runtime_chunks[i].state=0;
+    for(int x=-1;x<=1;++x)for(int z=-1;z<=1;++z)
+    {
+        struct MCResidentChunk *r=&mc_runtime_chunks[slot];
+        fixture_copy(&mc_runtime_blocks[slot*32768],state,32768);state=state+32768;
+        fixture_copy(&mc_runtime_metadata[slot*16384],state,16384);state=state+16384;
+        fixture_copy(&mc_runtime_skylight[slot*16384],state,16384);state=state+16384;
+        fixture_copy(&mc_runtime_blocklight[slot*16384],state,16384);state=state+16384;
+        fixture_copy(&mc_runtime_heightmap[slot*256],state,256);state=state+256;
+        mc_nibble_array_bind(&r->data,&mc_runtime_metadata[slot*16384],7);
+        mc_nibble_array_bind(&r->skylight,&mc_runtime_skylight[slot*16384],7);
+        mc_nibble_array_bind(&r->blocklight,&mc_runtime_blocklight[slot*16384],7);
+        mc_chunk_bind(&r->chunk,&mc_runtime_blocks[slot*32768],&mc_runtime_heightmap[slot*256],&r->data,&r->skylight,&r->blocklight,cx+x,cz+z);
+        r->chunk.is_terrain_populated=1;r->state=1;mc_runtime_arrived();++slot;
+    }
+    mc_items_reset();mc_edit_reset();mc_sched_reset();mc_items_seed();mc_tick_seed();
+    mc_java_random_seed_u32(&mc_world_rand,(uint)in[3]);
+    mc_sched_wait=0;
+    for(int i=0;i<3;++i){mc_player.box.low[i]=mc_fp_i32(1000000);mc_player.box.high[i]=mc_fp_i32(1000001);}
+    mc_player.y_offset=1.62f;
+#ifdef BOW_TEST
+    mc_options.difficulty=in[6];mc_survival.dead=0;mc_survival.bed_set=0;mc_survival.sleeping=0;mc_survival.sleep_timer=0;mc_player.y_size=0;
+    mc_java_random_seed_u32(&mc_entity_rand,(uint)(in[3]*31));mc_world_skylight=0;
+    mc_player.width=.6f;mc_player.height=1.8f;fixture_stand((cx*16+8)*16+8,90*16,(cz*16+8)*16+8);
+#ifdef ANIMAL_TEST
+    mc_java_random_seed_u32(&mc_animal_rand,(uint)(in[3]*31));mc_java_random_seed_u32(&mc_entity_rand,(uint)(in[3]*37));
+#ifdef MOB_TEST
+    mc_options.difficulty=1;
+#endif
+    for(int i=0;i<=15;++i){float level=1.0f-(float)i/15.0f;mc_runtime_world.light_brightness[i]=(1.0f-level)/(level*3.0f+1.0f);}
+#else
+    for(int i=0;i<4;++i)mc_tnt_prime(in[9+i*3],in[10+i*3],in[11+i*3],1000000);
+#endif
+#endif
+    int mark=mc_fp_next;
+    out[1]=(int)&mc_runtime_blocks[0];out[2]=(int)&mc_runtime_metadata[0];out[3]=(int)&mc_runtime_skylight[0];
+    out[4]=(int)&mc_runtime_blocklight[0];out[5]=(int)&mc_runtime_heightmap[0];
+    for(int n=0;n<ops;++n)
+    {
+        int x=op[1],y=op[2],z=op[3],r=0;struct MCItemStack stack;
+        mc_fp_next=mark;stack.id=0;
+#ifdef BOW_TEST
+#ifdef ANIMAL_TEST
+        fixture_animal(op,n,&r,&stack.id);
+#else
+        fixture_bow(op,n,&r,&stack.id);
+#endif
+        if(0)r=0;
+#else
+        if(op[0]==0)for(int t=0;t<x;++t)
+        {
+            mc_fp_next=mark;mc_falling_tick();mc_fp_next=mark;mc_tnt_tick();
+            fixture_info.world_time_lo=fixture_info.world_time_lo+1;mc_fp_next=mark;mc_sched_run();
+        }
+        else if(op[0]==1)r=mc_edit_set_notify(x,y,z,(uint)op[4]);
+        else if(op[0]==2)
+        {
+            /* The eye in 1/16 blocks. */
+            mc_fp_store(0,mc_fp_f32((float)x*.0625f));mc_fp_store(1,mc_fp_f32((float)y*.0625f));mc_fp_store(2,mc_fp_f32((float)z*.0625f));
+            mc_player.yaw=(float)op[5]*.25f;mc_player.pitch=(float)op[6]*.25f;mc_inventory_creative=op[7];
+            stack.id=op[4];stack.count=1;stack.damage=0;stack.tag_offset=0;stack.tag_bytes=0;
+            mc_fluid_bucket(&stack);
+        }
+        else if(op[0]==3)mc_tick_block(mc_edit_id(x,y,z),x,y,z);
+        else if(op[0]==4)mc_pop_spring((uint)op[4],x,y,z);
+        else if(op[0]==5)r=mc_edit_can_be_placed(op[4],0,x,y,z,1);
+#endif
+#ifdef FIRE_TEST
+        else if(op[0]==6)
+        {stack.id=259;stack.count=1;stack.damage=0;stack.tag_offset=0;stack.tag_bytes=0;r=mc_fire_strike(&stack,x,y,z,op[4]);stack.id=stack.damage;}
+        else if(op[0]==7)mc_fire_put_out(x,y,z,op[4]);
+        else if(op[0]==8){mc_edit_set_notify(x,y,z,0);mc_tnt_light(x,y,z);}
+        else if(op[0]==9)fixture_blast(op);
+#endif
+        out[8]=r;out[9]=stack.id;out[10]=(int)mc_world_rand.d0;out[11]=(int)mc_world_rand.d1;
+#ifdef BOW_TEST
+        out[10]=(int)mc_entity_rand.d0;out[11]=(int)mc_entity_rand.d1;
+#ifdef ANIMAL_TEST
+        out[10]=(int)mc_animal_rand.d0;out[11]=(int)mc_animal_rand.d1;
+#endif
+#endif
+        out[12]=mc_sched_lost+mc_fluid_dropped;out[13]=mc_fluid_sp|mc_edit_editing;
+        r=0;
+#ifdef FIRE_TEST
+        for(int i=0;i<mc_tnt_count;++i)
+        {
+            struct MCWorldItem *e=&mc_tnt[i];int *to=&falling[i*25];to[0]=e->age;
+            for(int k=0;k<3;++k){fixture_put(&to[1+k*8],&e->pos[k]);fixture_put(&to[3+k*8],&e->motion[k]);fixture_put(&to[5+k*8],&e->low[k]);fixture_put(&to[7+k*8],&e->high[k]);}
+        }
+        out[15]=mc_tnt_count;
+        if(op[0]==9)
+        {
+            for(int i=0;i<MC_ITEM_MAX;++i)if(mc_items[i].active&&mc_items[i].id==264)
+            {
+                int *to=&falling[out[15]*25];for(int k=0;k<25;++k)to[k]=0;
+                to[0]=mc_items[i].health;for(int k=0;k<3;++k){fixture_put(&to[1+k*4],&mc_items[i].motion[k]);fixture_put(&to[3+k*4],&mc_items[i].pos[k]);}
+                ++out[15];
+            }
+            int *to=&falling[out[15]*25];for(int k=0;k<25;++k)to[k]=0;
+            to[0]=mc_survival.last_damage;for(int k=0;k<3;++k){to[1+k*2]=(int)mc_fp_values[3+k].hi;to[2+k*2]=(int)mc_fp_values[3+k].lo;}
+            ++out[15];
+            for(int i=0;i<3;++i){mc_player.box.low[i]=mc_fp_i32(1000000);mc_player.box.high[i]=mc_fp_i32(1000001);mc_fp_store(i,mc_player.box.low[i]);}
+        }
+#endif
+        for(int i=0;i<MC_ITEM_MAX;++i)if(mc_items[i].active)
+        {out[17+r*3]=mc_items[i].id;out[18+r*3]=mc_items[i].damage;out[19+r*3]=mc_items[i].count;++r;mc_items[i].active=0;}
+        out[16]=r;
+        /* Pending updates, unsorted: the runner orders them. */
+        out[14]=mc_sched_count;
+        for(int i=0;i<mc_sched_count;++i)
+        {
+            struct MCSchedEntry *e=&mc_sched[mc_sched_heap[i]];
+            list[i*4]=(int)(e->time-fixture_info.world_time_lo);list[i*4+1]=(int)e->order;
+            list[i*4+2]=(int)((uint)(e->x&0xffff)|((uint)(e->z&0xffff)<<16));list[i*4+3]=(int)e->key;
+        }
+#ifndef FIRE_TEST
+        out[15]=mc_falling_count;
+#endif
+#ifdef BOW_TEST
+#ifdef ANIMAL_TEST
+        out[15]=fixture_animal_state(falling);
+#else
+        out[15]=fixture_bow_state(falling);
+#endif
+#endif
+#ifndef BOW_TEST
+        for(int i=0;i<mc_falling_count;++i)
+        {
+            struct MCFallingBlock *e=&mc_falling[i];int *to=&falling[i*12];
+            to[0]=e->x;to[1]=e->z;to[2]=e->id;to[3]=e->time;
+            to[4]=(int)e->pos.hi;to[5]=(int)e->pos.lo;to[6]=(int)e->motion.hi;to[7]=(int)e->motion.lo;
+            to[8]=(int)e->low.hi;to[9]=(int)e->low.lo;to[10]=(int)e->high.hi;to[11]=(int)e->high.lo;
+        }
+#endif
+        op=op+8;
+        out[0]=n+1; /* the runner compares here */
+    }
+    return 0;
+}

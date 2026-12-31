@@ -48,5 +48,5 @@ float mc_math_sin(float value)
 {uint bits=mc_math_sine[(int)(value*10430.378f)&65535];return *((float *)&bits);}
 float mc_math_cos(float value)
 {uint bits=mc_math_sine[(int)(value*10430.378f+16384.0f)&65535];return *((float *)&bits);}
-float mc_math_sqrt_float(float value)
-{return mc_fp_to_f32(mc_fp_sqrt(mc_fp_f32(value)));}
+__prefer_sram float mc_math_sqrt_float(float value)
+{return value>0.0f?narm_sqrtf(value):0.0f;} /* the double's root, rounded, is the float's */

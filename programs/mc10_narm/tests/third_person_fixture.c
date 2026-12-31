@@ -4,6 +4,10 @@
 #include <math.h>
 #include <assert.h>
 typedef unsigned int uint;
+#ifndef __prefer_sram
+#define __prefer_sram
+#endif
+#define narm_sqrtf __builtin_sqrtf /* one VSQRT on the board */
 #define MC10_PLAYER_FOUNDATION 1
 #define MC10_WORLD_SYSTEMS 1
 #define NARM_STORAGE_SD 1

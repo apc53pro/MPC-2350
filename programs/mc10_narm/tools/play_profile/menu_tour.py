@@ -54,11 +54,12 @@ script += press(ESC) + [('wait', 0.5)] + phase('pause', 20, 100)
 script += [ptr(160, 150)] + press(ENTER) + [('wait', 0.5)] + phase('options_ingame', 20, 50)
 script += press(ESC) + [('wait', 0.3)] + press(ESC) + [('wait', 1.0)]
 script += press(E) + [('wait', 0.5)] + phase('inventory', 20, 100)
-script += press(ESC) + [('wait', 0.5), ('stop',)]
+script += press(ESC) + [('wait', 0.5)] + press(ESC) + [('wait', 0.5), ptr(160, 174)] + press(ENTER)  # Save and Quit to Title
+script += [('title',), ('wait', 0.5)] + phase('title_again', 20, 150) + [('stop',)]
 
 st = {'i': 0, 'at': None, 'phase': None, 'started': False}
 stats = collections.OrderedDict()
-marks = []
+marks = []; pictures = []  # (phase, present), for the RTL renderer
 wall = time.time()
 
 def step(g):
@@ -74,6 +75,9 @@ def step(g):
         elif s[0] == 'game':
             if not (g.rd('mc_stream_status') == 0 and g.rd('mc_stream_dirty') == 0 and g.rd('mc_render_cache_ready')): return
             print(f'gameplay at {t:.2f}s', flush=True); st['at'] = t
+        elif s[0] == 'title':
+            if g.rd('mc_render_cache_ready') or not g.rd('mc_gpu_panorama_address'): return
+            st['at'] = t
         elif s[0] == 'ptr':
             g.wr('mc_menu_pointer_x', s[1]); g.wr('mc_menu_pointer_y', s[2])
         elif s[0] == 'key':
@@ -96,7 +100,7 @@ def step(g):
                            'passes_per_redraw': round(tot['passes']/max(n, 1), 2)}
             print(s[1], stats[s[1]], flush=True)
             g.report(g.prof, 40, out=f'{a.out}_{s[1]}.txt'); g.prof = None
-            marks.append((s[1] + '_end', len(g.trace) if g.trace is not None else 0))
+            pictures.append(f'{s[1]}\t{g.presents}\n'); marks.append((s[1] + '_end', len(g.trace) if g.trace is not None else 0))
             st['phase'] = None
             if a.only == s[1]: script.insert(st['i']+1, ('stop',))
         elif s[0] == 'stop':
@@ -113,7 +117,9 @@ if a.watch:
               if st['phase']: watch[(st['phase'], name, g.func_of(u.reg_read(UC_ARM_REG_LR)))] += 1
           g.uc.hook_add(UC_HOOK_CODE, wh, begin=ad, end=ad)
 g.on_tick_extra = step
-def on_tick(g): step(g)
+def on_tick(g):
+    step(g)
+    if time.time() - wall > 90: print('TIME LIMIT'); g.uc.emu_stop()
 def on_frame(g):
     if a.fixed_clock: g.cycles += 375*30000  # 30 ms per present, independent of instruction counts
     step(g)
@@ -125,4 +131,4 @@ for k, v in sorted(watch.items()): print('WATCH', k, v)
 print('exit', g.exit_status, 'presents', g.presents, f'wall {time.time()-wall:.0f}s')
 Path(a.out + '_summary.json').write_text(json.dumps(stats, indent=1))
 if a.trace:
-    Path(a.trace).write_bytes(g.trace); Path(a.out + '_marks.json').write_text(json.dumps(marks))
+    Path(a.trace).write_bytes(g.trace); Path(a.out + '_pictures.txt').write_text(''.join(pictures)); Path(a.out + '_marks.json').write_text(json.dumps(marks))

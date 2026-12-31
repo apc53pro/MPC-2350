@@ -1,6 +1,6 @@
-/* con.h: an 80x30 text console for NARM programs on the MPC-2350 (Nano GPU, 640x480).
+/* console.h: an 80x30 text console for NARM programs on the MPC-2350 (Nano GPU, 640x480).
  *
- *   #include "con.h"
+ *   #include "console.h"
  *   int main() {
  *       con_init();
  *       con_puts("Hello, world!\n");

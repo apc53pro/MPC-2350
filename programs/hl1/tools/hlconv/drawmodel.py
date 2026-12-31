@@ -15,6 +15,7 @@ from .textures import rgb565
 
 VERSION = 1
 LEVELS = (360, 160, 70)         # triangles of a whole character at each level
+KEEP = (0.9, 0.78, 0.6)         # of the surface at each level, even if that takes more triangles
 ATLAS_W, ATLAS_H, KEY = 256, 128, 0xF81F
 CHROME, MASKED = 2, 64
 HEADER, BONE, SEQUENCE, PART, MESH, VERTEX, TRIANGLE = 96, 56, 24, 12, 8, 12, 24
@@ -265,7 +266,7 @@ def draw_model(path, levels=LEVELS):
     reach = max((float(np.abs(m[2]).max()) for m in models if len(m[2])), default=1.0)
     scale = max(reach / 32767, 1 / 1024)
     mesh_rows, vertex_rows, triangle_rows = [], [], []
-    for target in levels:
+    for target, keep in zip(levels, KEEP):
         for triangles, owner, local, normal in models:
             world = [pose[b][0] @ p + pose[b][1] for b, p in zip(owner, local)]
             faces = [((*[(c[0], c[2], c[3]) for c in t],) + (ref,)) for t, ref in triangles]
@@ -274,7 +275,7 @@ def draw_model(path, levels=LEVELS):
                 for c in t:
                     sums[c[0]] = sums.get(c[0], 0) + normal[c[1]]
             goal = max(4, round(len(faces) * target / whole)) if whole > target else len(faces)
-            faces = simplify(world, owner, faces, goal) if len(faces) > goal else faces
+            faces = simplify(world, owner, faces, goal, keep) if len(faces) > goal else faces
             numbers = {}
             first_vertex, first_triangle = len(vertex_rows), len(triangle_rows)
             for *corners, ref in faces:

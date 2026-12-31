@@ -21,6 +21,7 @@ float mc_tp_frame_position[3],mc_tp_frame_camera[18];
 float mc_tp_frame_lights[6],mc_tp_frame_light;
 int mc_tp_frame_sneak,mc_tp_frame_armor[4],mc_tp_frame_captured;
 int mc_tp_frame_armor_damage[4];
+int mc_tp_frame_bed; /* mc_tp_frame_sleeping (mc10_render.tc): in bed, and which way it lies */
 struct MCItemStack mc_tp_frame_item;
 struct MCJDouble mc_tp_old_position[3],mc_tp_tick_position[3];
 int mc_third_interpolated_eye_y(float partial)
@@ -31,6 +32,7 @@ int mc_third_interpolated_eye_y(float partial)
     old=mc_fp_bits(mc_tp_old_position[1].lo,mc_tp_old_position[1].hi);
     return mc_fp_add(old,mc_fp_mul(mc_fp_sub(current,old),mc_fp_f32(partial)));
 }
+int mc_animal_ride; /* the serial of the pig the player rides, or 0 */
 float mc_tp_rot[21],mc_tp_pivot[21],mc_tp_base[16];
 uint mc_tp_armor_pixels[512*MC_PIXEL_BYTES],mc_tp_armor_masks[64];
 #ifdef MC10_RGB565_ASSETS
@@ -53,7 +55,7 @@ uint *mc_tp_gui_pixels,*mc_tp_gui_masks;
  * test orders faces by z, as the software rasterizer's depth buffer did. */
 #define MC_TP_GUI_K 262144.0f
 float mc_tp_gui_transform[18];
-__prefer_sram void mc_tp_gui_gpu_quad(float *v,uint *texture,uint *mask,int width,int height,float light,uint tint)
+void mc_tp_gui_gpu_quad(float *v,uint *texture,uint *mask,int width,int height,float light,uint tint)
 {
     float cx=(float)(mc_tp_gui_left+32),cy=(float)(mc_tp_gui_top+40),*t=mc_tp_gui_transform,*m=mc_vm_matrix;
     int i,r,g,b;
@@ -76,7 +78,7 @@ int mc_tp_object_load(int kind);
 
 /* Finite fdlibm atan2 branches, including signed axes, exponent-ratio
  * shortcuts and the pi-low correction. atan is the existing fdlibm port. */
-int mc_tp_atan2(int y,int x)
+__prefer_sram int mc_tp_atan2(int y,int x)
 {
     int angle,k;uint sy=mc_fp_values[y].hi>>31,sx=mc_fp_values[x].hi>>31;
     int pi=mc_fp_bits(0x54442d18,0x400921fb);
@@ -142,13 +144,17 @@ void mc_third_tick(void)
  * and source DDA mutation. Checkpoints reclaim temporaries every cell. The
  * hit block and side are kept for the block picker (objectMouseOver). */
 int mc_tp_ray_side,mc_tp_ray_block[3];
+/* World.rayTraceBlocks_do_do's two flags: also hit source fluids; pass
+ * through blocks without a collision box. */
+int mc_tp_ray_liquids,mc_tp_ray_solid;
 int mc_tp_ray_box(int *start,int *end,int bx,int by,int bz,int *hit)
 {
     uint id=0,metadata=0;float bounds[6];int low[3],high[3],delta[3],local[3],candidate[3];
     int axis,side,i,j,t,dist,best=0,found=0,ok;int coords[3];coords[0]=bx;coords[1]=by;coords[2]=bz;
     if(!mc_runtime_try_get_block(bx,by,bz,&id)){mc_third_status=1;return 0;}
     if(!id)return 0;if(!mc_runtime_try_get_metadata(bx,by,bz,&metadata))return 0;
-    if(!mc_block_ray_collidable((int)id,(int)metadata,0))return 0;
+    if(!mc_block_ray_collidable((int)id,(int)metadata,mc_tp_ray_liquids))return 0;
+    if(mc_tp_ray_solid&&!mc_collision_has_box(id,metadata,bx,by,bz))return 0;
     mc_block_bounds_at(id,metadata,bx,by,bz,&bounds[0],&bounds[1],&bounds[2],&bounds[3],&bounds[4],&bounds[5]);
     for(i=0;i<3;i=i+1){low[i]=mc_fp_f32(bounds[i]);high[i]=mc_fp_f32(bounds[i+3]);local[i]=mc_fp_sub(start[i],mc_fp_i32(coords[i]));delta[i]=mc_fp_sub(end[i],start[i]);}
     for(axis=0;axis<3;axis=axis+1)for(side=0;side<2;side=side+1)
@@ -201,6 +207,21 @@ void mc_third_adjust_camera(void)
     float yaw,pitch,sy,cy,sp,cp,offset[3],ray_offset[3],distance=4,dx,dy,dz,hit_distance;
     int eye[3],start[3],end[3],hit[3],i,ray,mark,delta,total;float camera[3];
     mc_third_frame_mode=mc_third_mode;mc_third_distance=4;mc_third_status=0;
+#ifdef MC10_WORLD_EDIT
+    if(mc_survival.sleeping)
+    {
+        /* From the pillow along the bed; looking around has no effect. */
+        uint bed=0,meta=0;float turn;
+        mc_runtime_try_get_block(mc_survival.sleep_x,mc_survival.sleep_y,mc_survival.sleep_z,&bed);
+        if(bed==26)mc_runtime_try_get_metadata(mc_survival.sleep_x,mc_survival.sleep_y,mc_survival.sleep_z,&meta);
+        turn=(float)(meta&3)*1.5707963f;sy=narm_sin(turn);cy=narm_cos(turn);
+        for(i=0;i<12;i=i+1)mc_render_camera[i]=0;
+        mc_render_camera[0]=cy;mc_render_camera[2]=sy;mc_render_camera[5]=1;mc_render_camera[8]=sy;mc_render_camera[10]=0-cy;
+        mc_render_view_y=mc_render_view_y+.12f;
+        for(i=0;i<3;i=i+1)mc_render_camera[i*4+3]=0-mc_render_view_x*mc_render_camera[i*4]-mc_render_view_y*mc_render_camera[i*4+1]-mc_render_view_z*mc_render_camera[i*4+2];
+        return;
+    }
+#endif
     if(!mc_third_mode)return;
     yaw=mc_render_float_from_bits(mc_runtime_player.yaw_bits);pitch=mc_render_float_from_bits(mc_runtime_player.pitch_bits);
     if(mc_third_mode==2)pitch=pitch+180;
@@ -236,8 +257,17 @@ void mc_third_adjust_camera(void)
     for(i=0;i<3;i=i+1)mc_render_camera[i*4+3]=0-mc_render_view_x*mc_render_camera[i*4]-mc_render_view_y*mc_render_camera[i*4+1]-mc_render_view_z*mc_render_camera[i*4+2];
 }
 
-/* ModelBiped's seven parts: XYZ angles and XYZ pivots. Riding/bow-use states
- * remain absent because this read-only player has no corresponding gameplay. */
+/* ModelBiped's seven parts: XYZ angles and XYZ pivots. held is what the right
+ * arm does: 0 empty, 1 holding, 3 blocking, 5 holding a bow that is drawn.
+ * Nothing can be ridden yet. */
+int mc_tp_held(int holding)
+{
+    int action;if(!holding)return 0;
+#ifdef MC10_WORLD_EDIT
+    if(mc_survival.use_count>0){action=mc_item_use_action(mc_survival.use_id);if(action==3)return 3;if(action==4)return 5;}
+#endif
+    return 1;
+}
 void mc_tp_angles(float phase,float amount,float age,float head_yaw,float head_pitch,float swing,int sneak,int held)
 {
     int i;float body,arc,fall,head;mc_fp_reset();for(i=0;i<21;i=i+1){mc_tp_rot[i]=0;mc_tp_pivot[i]=0;}
@@ -246,7 +276,14 @@ void mc_tp_angles(float phase,float amount,float age,float head_yaw,float head_p
     mc_tp_rot[6]=mc_math_cos(phase*.6662f+3.141592741f)*2*amount*.5f;
     mc_tp_rot[9]=mc_math_cos(phase*.6662f)*2*amount*.5f;
     mc_tp_rot[12]=mc_math_cos(phase*.6662f)*1.4f*amount;mc_tp_rot[15]=mc_math_cos(phase*.6662f+3.141592741f)*1.4f*amount;
-    if(held)mc_tp_rot[6]=mc_tp_rot[6]*.5f-3.141592741f*.1f;
+#ifdef MC10_WORLD_EDIT
+    if(mc_animal_ride)
+    {
+        mc_tp_rot[6]=mc_tp_rot[6]-3.141592741f*.2f;mc_tp_rot[9]=mc_tp_rot[9]-3.141592741f*.2f;
+        mc_tp_rot[12]=-3.141592741f*.4f;mc_tp_rot[15]=-3.141592741f*.4f;mc_tp_rot[13]=3.141592741f*.1f;mc_tp_rot[16]=-3.141592741f*.1f;
+    }
+#endif
+    if(held)mc_tp_rot[6]=mc_tp_rot[6]*.5f-3.141592741f*.1f*(float)(held&3);
     body=mc_math_sin(mc_math_sqrt_float(swing)*3.141592741f*2)*.2f;mc_tp_rot[4]=body;
     mc_tp_pivot[6]=-mc_math_cos(body)*5;mc_tp_pivot[8]=mc_math_sin(body)*5;
     mc_tp_pivot[9]=mc_math_cos(body)*5;mc_tp_pivot[11]=-mc_math_sin(body)*5;mc_tp_pivot[7]=2;mc_tp_pivot[10]=2;
@@ -257,6 +294,11 @@ void mc_tp_angles(float phase,float amount,float age,float head_yaw,float head_p
     mc_tp_rot[7]=mc_tp_rot[7]+body*2;mc_tp_rot[8]=mc_math_sin(swing*3.141592741f)*-.4f;
     mc_tp_pivot[12]=-2;mc_tp_pivot[15]=2;mc_tp_pivot[13]=12;mc_tp_pivot[16]=12;
     if(sneak){mc_tp_rot[3]=.5f;mc_tp_rot[6]=mc_tp_rot[6]+.4f;mc_tp_rot[9]=mc_tp_rot[9]+.4f;mc_tp_pivot[14]=4;mc_tp_pivot[17]=4;mc_tp_pivot[13]=9;mc_tp_pivot[16]=9;mc_tp_pivot[1]=1;}
+    if(held&4)
+    {
+        mc_tp_rot[8]=0;mc_tp_rot[11]=0;mc_tp_rot[7]=mc_tp_rot[1]-.1f;mc_tp_rot[10]=mc_tp_rot[1]+.1f+.4f;
+        mc_tp_rot[6]=mc_tp_rot[0]-1.5707964f;mc_tp_rot[9]=mc_tp_rot[6];
+    }
     mc_tp_rot[8]=mc_tp_rot[8]+(mc_math_cos(age*.09f)*.05f+.05f);
     mc_tp_rot[11]=mc_tp_rot[11]-(mc_math_cos(age*.09f)*.05f+.05f);
     mc_tp_rot[6]=mc_tp_rot[6]+mc_math_sin(age*.067f)*.05f;mc_tp_rot[9]=mc_tp_rot[9]-mc_math_sin(age*.067f)*.05f;
@@ -308,28 +350,55 @@ void mc_tp_held_item(struct MCItemStack *stack)
     uint *pixels,*mask;int id=stack->id,type;float scale;
     if(stack->count<=0)return;type=id<256?mc_vm_block_type(id):-1;
     if(id<256&&type>=0&&type!=100){if(type==22?!mc_tp_object_load(1):!mc_vm_load_block(id,stack->damage)){mc_third_status=3;return;}}
-    else if(!mc_player_ui_icon(stack,&pixels,&mask)){mc_third_status=3;return;}
+    else if(!mc_player_ui_held_icon(stack,&pixels,&mask)){mc_third_status=3;return;}
     mc_tp_restore_base();mc_tp_part_transform(2);mc_vm_translate(-1.0f/16.0f,7.0f/16.0f,1.0f/16.0f);
     if(id<256&&type>=0&&type!=100){mc_vm_translate(0,3.0f/16.0f,-5.0f/16.0f);mc_vm_rotate(0,20);mc_vm_rotate(1,45);mc_vm_scale(.375f,-.375f,.375f);}
-    else if(id==261){mc_vm_translate(0,2.0f/16.0f,5.0f/16.0f);mc_vm_scale(.625f,-.625f,.625f);mc_vm_rotate(0,-100);mc_vm_rotate(1,45);}
+    else if(id==261){mc_vm_translate(0,2.0f/16.0f,5.0f/16.0f);mc_vm_rotate(1,-20);mc_vm_scale(.625f,-.625f,.625f);mc_vm_rotate(0,-100);mc_vm_rotate(1,45);}
     else if(mc_tp_full3d(id))
-    {if(id==346){mc_vm_rotate(2,180);mc_vm_translate(0,-2.0f/16.0f,0);}mc_vm_translate(0,3.0f/16.0f,0);mc_vm_scale(.625f,-.625f,.625f);mc_vm_rotate(0,-100);mc_vm_rotate(1,45);}
+    {if(id==346){mc_vm_rotate(2,180);mc_vm_translate(0,-2.0f/16.0f,0);}
+     if(mc_tp_held(1)==3){mc_vm_translate(.05f,0,-.1f);mc_vm_rotate(1,-50);mc_vm_rotate(0,-10);mc_vm_rotate(2,-60);}
+     mc_vm_translate(0,3.0f/16.0f,0);mc_vm_scale(.625f,-.625f,.625f);mc_vm_rotate(0,-100);mc_vm_rotate(1,45);}
     else{mc_vm_translate(.25f,3.0f/16.0f,-3.0f/16.0f);mc_vm_scale(.375f,.375f,.375f);mc_vm_rotate(2,60);mc_vm_rotate(0,-90);mc_vm_rotate(2,20);}
     if(id<256&&type>=0&&type!=100)mc_vm_block(id,stack->damage,type);
-    else{mc_vm_item_tint=mc_item_icon_color(id,stack->damage);mc_vm_sprite(pixels,mask);}
+    else
+    {
+        mc_vm_item_tint=0xffffff; /* the icon has its color */
+#ifdef MC10_NANO_GPU
+        mc_vm_item_glint=mc_fx_has_glint(stack);
+#endif
+        mc_vm_sprite(pixels,mask);
+    }
+}
+#ifdef MC10_NANO_GPU
+int mc_fx_glint_armor(int layer,float age);
+void mc_fx_shadow(float x,float y,float z,float size,float opaque,float half);
+int mc_tp_frame_glint[4]; /* per armor slot */
+void mc_tp_capture_glint(void)
+{int i;for(i=0;i<4;i=i+1)mc_tp_frame_glint[i]=mc_fx_has_glint(&mc_inventory_slots[36+i]);}
+#endif
+/* RenderPlayer.setArmorModel and ModelBiped: the parts of armor pass 0..3. */
+void mc_tp_armor_pass(int pass,int sheet)
+{
+    int part;float inflation=pass==2?.5f:1.0f;
+    for(part=0;part<7;part=part+1)
+        if((pass==0&&(part==0||part==6))||(pass==1&&(part==1||part==2||part==3))||(pass==2&&(part==1||part==4||part==5))||(pass==3&&(part==4||part==5)))
+            mc_tp_model_box(part,inflation+(part==6?.5f:0),mc_tp_armor_sheet[sheet],mc_tp_armor_sheet_mask[sheet]);
 }
 void mc_tp_render_model(void)
 {
-    int part,pass,id,type,sheet;float inflation;
+    int part,pass,id,type,sheet;
     if(!mc_vm_skin_ready){mc_third_status=2;return;}
     for(part=0;part<7;part=part+1)mc_tp_model_box(part,part==6?.5f:0,mc_vm_skin,mc_vm_skin_mask);
     for(pass=0;pass<4;pass=pass+1)
     {
         id=mc_tp_frame_armor[3-pass];if(id<298||id>317)continue;
-        sheet=mc_tp_load_armor(id,pass==2?2:1);if(sheet<0){mc_third_status=2;continue;}inflation=pass==2?.5f:1.0f;
-        for(part=0;part<7;part=part+1)
-            if((pass==0&&(part==0||part==6))||(pass==1&&(part==1||part==2||part==3))||(pass==2&&(part==1||part==4||part==5))||(pass==3&&(part==4||part==5)))
-                mc_tp_model_box(part,inflation+(part==6?.5f:0),mc_tp_armor_sheet[sheet],mc_tp_armor_sheet_mask[sheet]);
+        sheet=mc_tp_load_armor(id,pass==2?2:1);if(sheet<0){mc_third_status=2;continue;}
+        mc_tp_armor_pass(pass,sheet);
+#ifdef MC10_NANO_GPU
+        if(mc_tp_frame_glint[3-pass])
+            for(part=0;part<2;part=part+1)
+                if(mc_fx_glint_armor(part,mc_tp_frame_age)){mc_tp_armor_pass(pass,sheet);mc_fx_glint_end();}
+#endif
     }
     /* Source RenderPlayer head-slot block path, e.g. a carved pumpkin. Armor
      * models above intentionally ignore non-ItemArmor entries. */
@@ -341,6 +410,21 @@ void mc_tp_render_model(void)
         else mc_third_status=3;
     }
     mc_tp_held_item(&mc_tp_frame_item);
+#if defined(MC10_NANO_GPU) && defined(MC10_WORLD_EDIT)
+    if(mc_survival.hurt_time>0||mc_survival.death_time>0)
+    {
+        /* RenderLiving.doRenderLiving: the body and its armor again, in
+         * (brightness, 0, 0) at alpha 0.4 over themselves (GL_EQUAL). */
+        mc_gpu_blend(MC_GPU_OPACITY(6),0);mc_gpu_tint(0,255u,(uint)(int)(mc_fx_brightness*255.0f+.5f));
+        for(part=0;part<7;part=part+1)mc_tp_model_box(part,part==6?.5f:0,mc_vm_skin,mc_vm_skin_mask);
+        for(pass=0;pass<4;pass=pass+1)
+        {
+            id=mc_tp_frame_armor[3-pass];if(id<298||id>317)continue;
+            sheet=mc_tp_load_armor(id,pass==2?2:1);if(sheet>=0)mc_tp_armor_pass(pass,sheet);
+        }
+        mc_gpu_blend_end();
+    }
+#endif
 }
 void mc_third_capture_frame(float partial)
 {
@@ -350,22 +434,47 @@ void mc_third_capture_frame(float partial)
     mc_tp_frame_pitch=mc_vm_previous_pitch+(mc_player.pitch-mc_vm_previous_pitch)*partial;
     mc_tp_frame_limb=mc_tp_old_limb+(mc_tp_limb-mc_tp_old_limb)*partial;if(mc_tp_frame_limb>1)mc_tp_frame_limb=1;
     mc_tp_frame_phase=mc_tp_limb_phase-mc_tp_limb*(1-partial);mc_tp_frame_age=mc_tp_ticks+partial;mc_tp_frame_swing=mc_vm_swing_progress(partial);mc_tp_frame_sneak=mc_player.sneak;
+    mc_tp_frame_sleeping=0;
+#ifdef MC10_WORLD_EDIT
+    if(mc_survival.sleeping&&mc_inventory_health>0)
+    {
+        uint meta=0;mc_runtime_try_get_metadata(mc_survival.sleep_x,mc_survival.sleep_y,mc_survival.sleep_z,&meta);
+        mc_tp_frame_sleeping=1;mc_tp_frame_bed=(int)(meta&3);
+    }
+#endif
     for(i=0;i<3;i=i+1){old=mc_fp_bits(mc_tp_old_position[i].lo,mc_tp_old_position[i].hi);current=mc_fp_bits(mc_tp_tick_position[i].lo,mc_tp_tick_position[i].hi);position=mc_fp_add(old,mc_fp_mul(mc_fp_sub(current,old),mc_fp_f32(partial)));mc_tp_frame_position[i]=mc_fp_to_f32(position);}
     for(i=0;i<18;i=i+1)mc_tp_frame_camera[i]=mc_render_camera[i];
     mc_vm_prepare_lights(partial);mc_tp_camera_lights(&mc_tp_frame_camera[0]);for(i=0;i<6;i=i+1)mc_tp_frame_lights[i]=mc_vm_lights[i];mc_tp_frame_light=mc_vm_world_light;
     for(i=0;i<4;i=i+1){mc_tp_frame_armor[i]=mc_inventory_slots[36+i].count>0?mc_inventory_slots[36+i].id:0;mc_tp_frame_armor_damage[i]=mc_inventory_slots[36+i].damage;}
+#ifdef MC10_NANO_GPU
+    mc_tp_capture_glint();
+#endif
     mc_inventory_copy(&mc_tp_frame_item,mc_inventory_current());mc_tp_frame_captured=1;
 }
 void mc_third_draw(void)
 {
-    int i;float x,y,z;mc_third_faces=0;if(!mc_tp_frame_captured||!mc_third_frame_mode)return;mc_vm_identity();
+    int i;float x,y,z;mc_third_faces=0;if(!mc_tp_frame_captured||(!mc_third_frame_mode&&!mc_tp_frame_sleeping))return;mc_vm_identity();
     for(i=0;i<12;i=i+1)mc_vm_matrix[i]=(i>=8?-1.0f:1.0f)*mc_tp_frame_camera[i];
     x=mc_tp_frame_position[0]-(float)mc_render_origin_x;y=mc_tp_frame_position[1]-1.62f;z=mc_tp_frame_position[2]-(float)mc_render_origin_z;
-    mc_vm_translate(x,y,z);mc_vm_rotate(1,180-mc_tp_frame_yaw);mc_vm_scale(-.9375f,-.9375f,.9375f);mc_vm_translate(0,-1.5078125f,0);
+    if(mc_tp_frame_sleeping)
+    {
+        /* RenderPlayer: on its back, the feet 1.8 blocks from the pillow */
+        i=mc_tp_frame_bed;
+        mc_vm_translate(x+(i==1?1.8f:(i==3?-1.8f:0.0f)),mc_tp_frame_position[1]-.2f,z+(i==0?-1.8f:(i==2?1.8f:0.0f)));
+        mc_vm_rotate(1,i==0?90.0f:(i==1?0.0f:(i==2?270.0f:180.0f)));mc_vm_rotate(2,90);mc_vm_rotate(1,270);
+    }
+    else{mc_vm_translate(x,y,z);mc_vm_rotate(1,180-mc_tp_frame_yaw);}
+    mc_vm_scale(-.9375f,-.9375f,.9375f);mc_vm_translate(0,-1.5078125f,0);
     for(i=0;i<16;i=i+1)mc_tp_base[i]=mc_vm_matrix[i];for(i=0;i<6;i=i+1)mc_tp_projection[i]=mc_tp_frame_camera[12+i];
     mc_tp_projection_active=1;mc_tp_gui_active=0;for(i=0;i<6;i=i+1)mc_vm_lights[i]=mc_tp_frame_lights[i];mc_vm_world_light=mc_tp_frame_light;
-    mc_tp_angles(mc_tp_frame_phase,mc_tp_frame_limb,mc_tp_frame_age,mc_tp_frame_head,mc_tp_frame_pitch,mc_tp_frame_swing,mc_tp_frame_sneak,mc_tp_frame_item.count>0);
-    mc_viewmodel_faces=0;mc_tp_render_model();mc_third_faces=mc_viewmodel_faces;mc_tp_projection_active=0;mc_tp_frame_captured=0;
+    mc_tp_angles(mc_tp_frame_phase,mc_tp_frame_limb,mc_tp_frame_age,mc_tp_frame_head,mc_tp_frame_pitch,mc_tp_frame_swing,mc_tp_frame_sneak,mc_tp_held(mc_tp_frame_item.count>0));
+    mc_viewmodel_faces=0;mc_tp_render_model();mc_third_faces=mc_viewmodel_faces;mc_tp_projection_active=0;
+#if defined(MC10_NANO_GPU) && defined(MC10_WORLD_EDIT)
+    /* RenderPlayer: shadow size 0.5. As in the source, the local player's
+     * position is at the eyes, so its shadow only falls on what is that high. */
+    mc_fx_shadow(x,mc_tp_frame_position[1],z,.5f,1.0f,mc_tp_frame_sleeping?.1f:.9f);
+#endif
+mc_tp_frame_captured=0;
 }
 
 /* Orthographic GUI adapter. Source GUI does not use camera depth. */
@@ -443,8 +552,11 @@ void mc_third_inventory_preview(int left,int top,int mouse_x,int mouse_y)
     mc_vm_identity();mc_vm_translate((float)(left+51),(float)(top+75),50);mc_vm_scale(-30,30,30);mc_vm_rotate(2,180);mc_vm_rotate(0,pitch);mc_vm_translate(0,1.62f,0);
     mc_vm_translate(0,-1.62f,0);mc_vm_rotate(1,180-body_yaw);mc_vm_scale(-.9375f,-.9375f,.9375f);mc_vm_translate(0,-1.5078125f,0);
     for(i=0;i<16;i=i+1)mc_tp_base[i]=mc_vm_matrix[i];
-    mc_tp_angles(mc_tp_limb_phase,mc_tp_limb,mc_tp_ticks+1,head_yaw-body_yaw,pitch,mc_vm_swing_progress(1),mc_player.sneak,mc_inventory_current()->count>0);
+    mc_tp_angles(mc_tp_limb_phase,mc_tp_limb,mc_tp_ticks+1,head_yaw-body_yaw,pitch,mc_vm_swing_progress(1),mc_player.sneak,mc_tp_held(mc_inventory_current()->count>0));
     for(i=0;i<4;i=i+1){mc_tp_frame_armor[i]=mc_inventory_slots[36+i].count>0?mc_inventory_slots[36+i].id:0;mc_tp_frame_armor_damage[i]=mc_inventory_slots[36+i].damage;}
+#ifdef MC10_NANO_GPU
+    mc_tp_capture_glint();mc_tp_frame_age=mc_tp_ticks+1;
+#endif
     mc_inventory_copy(&item,&mc_tp_frame_item);mc_inventory_copy(&mc_tp_frame_item,mc_inventory_current());
     /* RenderHelper GUI lighting is set while yaw135 is on the matrix. */
     mc_vm_world_light=1;length=mc_math_sqrt_float(.2f*.2f+1+.7f*.7f);c=narm_cos(135*(3.141592741f/180));s=narm_sin(135*(3.141592741f/180));
@@ -457,8 +569,8 @@ int mc_third_block_icon(struct MCItemStack *stack,int x,int y)
     if(stack->count<=0||stack->id<=0||stack->id>=256||type<0||type==100)return 0;
     for(index=0;index<mc_ui_icon_used;index=index+1)if(mc_ui_icon_ids[index]==stack->id&&mc_ui_icon_damage[index]==mc_item_icon_key(stack->id,stack->damage))
     {narm_half_blit_masked(x,y,16,16,&mc_ui_icon_pixels[index*64*MC_PIXEL_BYTES],&mc_ui_icon_masks[index*8]);return 1;}
-    if(mc_ui_icon_used>=MC_UI_ICON_COUNT||(type==22?!mc_tp_object_load(1):!mc_vm_load_block(stack->id,stack->damage)))return 0;
-    index=mc_ui_icon_used;mc_tp_gui_begin(0,0,16,16);mc_tp_gui_output=1;mc_tp_gui_pixels=&mc_ui_icon_pixels[index*64*MC_PIXEL_BYTES];mc_tp_gui_masks=&mc_ui_icon_masks[index*8];
+    if(type==22?!mc_tp_object_load(1):!mc_vm_load_block(stack->id,stack->damage))return 0;
+    index=mc_ui_icon_next();mc_tp_gui_begin(0,0,16,16);mc_tp_gui_output=1;mc_tp_gui_pixels=&mc_ui_icon_pixels[index*64*MC_PIXEL_BYTES];mc_tp_gui_masks=&mc_ui_icon_masks[index*8];
     for(i=0;i<64;i=i+1)mc_tp_gui_pixels[i]=0;for(i=0;i<8;i=i+1)mc_tp_gui_masks[i]=0;
     /* GuiContainer RenderHelper.func_41089_c: directional lights are fixed
      * while Ry(-30),Rx(165) is active, then that matrix is popped. */

@@ -1,0 +1,527 @@
+/* Minecraft 1.0 ItemBow, EntityArrow (a skeleton shoots them too) and RenderArrow, and the view that
+ * narrows while a bow is drawn (EntityPlayerSP.func_35220_u, the bow's part).
+ *
+ * An arrow is a MCWorldItem (position, speed, box, fire) with what an arrow
+ * has besides; its pitch is e.rise and e.delay is -1, which tells it from an
+ * item where only the MCWorldItem is at hand (mc_pickup_draw, mc_save_entity).
+ *
+ * Port limits: an arrow waits while the chunks around it are not loaded, as
+ * lit TNT does, and only MC_ARROW_MAX exist: when full, the oldest one that is
+ * stuck in a block leaves. 1.0's nextGaussian is approximate here, as in
+ * mc10_tiles.tc. */
+#ifdef MC10_WORLD_EDIT
+#define MC_ARROW_MAX 128
+struct MCArrow {
+    struct MCWorldItem e;
+    float prev_yaw;float prev_pitch;
+    int tile_x;int tile_y;int tile_z;int in_tile;int in_data;
+    int shake;int in_ground;int ticks_ground;int ticks_air;
+    int critical;int player; /* the player may pick it up */
+    int by;                  /* shootingEntity: -1 the player, a monster's serial, 0 not known */
+};
+struct MCArrow mc_arrows[MC_ARROW_MAX];
+int mc_arrow_count;
+float mc_bow_view=1.0f,mc_bow_view_before=1.0f;
+
+void mc_arrow_reset(void){mc_arrow_count=0;mc_bow_view=1.0f;mc_bow_view_before=1.0f;}
+/* setPosition: width and height 0.5, yOffset 0 */
+void mc_arrow_box(struct MCWorldItem *e)
+{
+    int i,c,mark=mc_fp_next;
+    for(i=0;i<3;i=i+1)
+    {
+        c=mc_items_load(&e->pos[i]);
+        mc_items_store(&e->low[i],i==1?c:mc_fp_sub(c,mc_fp_f32(.25f)));
+        mc_items_store(&e->high[i],mc_fp_add(c,mc_fp_f32(i==1?.5f:.25f)));
+        mc_fp_next=mark;
+    }
+}
+/* (float)(Math.atan2(y, x) * 180.0D / (double)((float)Math.PI)) */
+__prefer_sram float mc_arrow_angle(int y,int x)
+{return mc_fp_to_f32(mc_fp_div(mc_fp_mul(mc_tp_atan2(y,x),mc_fp_i32(180)),mc_fp_f32(3.1415927f)));}
+/* MathHelper.sqrt_double of a sum of squares, as a double again */
+__prefer_sram int mc_arrow_length(int x,int y,int z)
+{
+    int s=mc_fp_add(mc_fp_mul(x,x),mc_fp_mul(y,y));
+    return mc_fp_f32(mc_fp_to_f32(mc_fp_sqrt(mc_fp_add(s,mc_fp_mul(z,z)))));
+}
+/* Room for one more, or 0. */
+struct MCArrow *mc_arrow_new(void)
+{
+    struct MCArrow *a;int i,j;
+    if(mc_arrow_count>=MC_ARROW_MAX)
+    {
+        i=0;while(i<mc_arrow_count&&mc_arrows[i].e.active&&!mc_arrows[i].in_ground)i=i+1;
+        if(i>=mc_arrow_count)return 0;
+        for(j=i;j+1<mc_arrow_count;j=j+1)memcpy(&mc_arrows[j],&mc_arrows[j+1],sizeof(struct MCArrow));
+        mc_arrow_count=mc_arrow_count-1;
+    }
+    if(!mc_items_seeded)mc_items_seed();
+    a=&mc_arrows[mc_arrow_count];
+    a->e.active=1;a->e.id=262;a->e.count=1;a->e.damage=0;a->e.tag_offset=0;a->e.tag_bytes=0;
+    a->e.ground=0;a->e.age=0;a->e.delay=-1;a->e.health=5;a->e.fire=0;a->e.web=0;a->e.water=0;a->e.spin=0;
+    a->tile_x=-1;a->tile_y=-1;a->tile_z=-1;a->in_tile=0;a->in_data=0;a->shake=0;a->in_ground=0;
+    a->ticks_ground=0;a->ticks_air=0;a->critical=0;a->player=0;a->by=0;
+    return a;
+}
+/* setArrowHeading along m, in fp slots */
+void mc_arrow_head(struct MCArrow *a,int *m,float speed,float spread)
+{
+    struct MCWorldItem *e=&a->e;int i,len=mc_arrow_length(m[0],m[1],m[2]);
+    for(i=0;i<3;i=i+1)m[i]=mc_fp_div(m[i],len);
+    for(i=0;i<3;i=i+1)
+    {
+#ifndef MOB_TEST /* there it flies straight */
+        m[i]=mc_fp_add(m[i],mc_fp_mul(mc_fp_mul(mc_fp_f32(mc_tile_gaussian(&mc_entity_rand,0)),mc_fp_f32(.0075f)),mc_fp_f32(spread)));
+#endif
+        m[i]=mc_fp_mul(m[i],mc_fp_f32(speed));
+    }
+    for(i=0;i<3;i=i+1)mc_items_store(&e->motion[i],m[i]);
+    e->yaw=mc_arrow_angle(m[0],m[2]);e->rise=mc_arrow_angle(m[1],mc_arrow_length(m[0],D0,m[2]));
+    a->prev_yaw=e->yaw;a->prev_pitch=e->rise;
+}
+/* new EntityArrow(world, player, force) */
+struct MCArrow *mc_arrow_shoot(float force,int critical)
+{
+    struct MCArrow *a=mc_arrow_new();struct MCWorldItem *e;int m[3],mark=mc_fp_next;float yaw,pitch;
+    if(!a)return 0;
+    e=&a->e;yaw=mc_player.yaw/180.0f*3.1415927f;pitch=mc_player.pitch/180.0f*3.1415927f;
+    mc_items_store(&e->pos[0],mc_fp_sub(0,mc_fp_f32(mc_math_cos(yaw)*.16f)));
+    mc_items_store(&e->pos[1],mc_fp_sub(mc_fp_add(1,mc_fp_f32(.12f)),mc_fp_f32(.1f)));
+    mc_items_store(&e->pos[2],mc_fp_sub(2,mc_fp_f32(mc_math_sin(yaw)*.16f)));
+    mc_items_keep_prev(e);mc_arrow_box(e);
+    m[0]=mc_fp_f32((0.0f-mc_math_sin(yaw))*mc_math_cos(pitch));
+    m[1]=mc_fp_f32(0.0f-mc_math_sin(pitch));
+    m[2]=mc_fp_f32(mc_math_cos(yaw)*mc_math_cos(pitch));
+    mc_arrow_head(a,m,force*1.5f,1.0f);
+    a->critical=critical;a->player=1;a->by=-1;
+    mc_arrow_count=mc_arrow_count+1;mc_fp_next=mark;
+    return a;
+}
+/* EntitySkeleton.attackEntity: at a target dx and dz away with its eyes at eye */
+void mc_arrow_shot(struct MCAnimal *s,int dx,int eye,int dz)
+{
+    struct MCArrow *a=mc_arrow_new();struct MCWorldItem *e;int m[3],y,mark=mc_fp_next;float yaw=s->e.yaw/180.0f*3.1415927f;
+#ifdef MC10_SOUND
+    mc_items_sound(&s->e,MC_SND_RANDOM_BOW,1.0f,1.0f/(mc_sound_float()*.4f+.8f));
+#endif
+    if(!a)return;
+    e=&a->e;
+    mc_items_store(&e->pos[0],mc_fp_sub(mc_items_load(&s->e.pos[0]),mc_fp_f32(mc_math_cos(yaw)*.16f)));
+    y=mc_fp_sub(mc_fp_add(mc_items_load(&s->e.pos[1]),mc_fp_f32(mc_animal_height(s)*.85f)),mc_fp_f32(.1f));mc_items_store(&e->pos[1],y);
+    mc_items_store(&e->pos[2],mc_fp_sub(mc_items_load(&s->e.pos[2]),mc_fp_f32(mc_math_sin(yaw)*.16f)));
+    mc_items_keep_prev(e);mc_arrow_box(e);
+    m[0]=dx;m[2]=dz;
+    m[1]=mc_fp_add(mc_fp_sub(mc_fp_sub(eye,mc_fp_f32(.7f)),y),mc_fp_f32(mc_fp_to_f32(mc_arrow_length(dx,D0,dz))*.2f));
+    mc_arrow_head(a,m,1.6f,12.0f);
+    a->by=s->serial;mc_arrow_count=mc_arrow_count+1;mc_fp_next=mark;
+}
+int mc_arrow_carried(void)
+{int i;for(i=0;i<36;i=i+1)if(mc_inventory_slots[i].count>0&&mc_inventory_slots[i].id==262)return i;return -1;}
+/* ItemBow.onItemRightClick may draw it. */
+int mc_bow_ready(void){return mc_inventory_creative||mc_arrow_carried()>=0;}
+/* ItemBow.onPlayerStoppedUsing with the ticks it was drawn */
+void mc_bow_release(int used)
+{
+    struct MCItemStack *s=mc_inventory_current();float f=(float)used/20.0f;int slot;
+    if(s->count<=0||s->id!=261||!mc_bow_ready())return;
+    f=(f*f+f*2.0f)/3.0f;
+    if(f<.1f)return;
+    if(f>1.0f)f=1.0f;
+    mc_arrow_shoot(f*2.0f,f==1.0f);
+    mc_mine_damage_item(s,1);
+#ifdef MC10_SOUND
+    mc_sound_at_player(MC_SND_RANDOM_BOW,1.0f,1.0f/(mc_sound_float()*.4f+1.2f)+f*.5f);
+#endif
+    slot=mc_arrow_carried(); /* consumeInventoryItem, in creative mode too */
+    if(slot>=0)
+    {
+        s=&mc_inventory_slots[slot];s->count=s->count-1;if(s->count<=0)mc_inventory_empty(s);
+    }
+    mc_inventory_changed=1;
+}
+/* The part of the view a drawn bow leaves, per tick (updateFovModifierHand). */
+void mc_bow_view_tick(void)
+{
+    float t=1.0f,v;
+    if(mc_survival.use_count>0&&mc_survival.use_id==261)
+    {v=(float)(72000-mc_survival.use_count)/20.0f;if(v>1.0f)v=1.0f;else v=v*v;t=1.0f-v*.15f;}
+    mc_bow_view_before=mc_bow_view;mc_bow_view=mc_bow_view+(t-mc_bow_view)*.5f;
+    if(t==1.0f&&mc_bow_view>.9995f)mc_bow_view=1.0f;
+}
+/* How much larger things look than at the view of 70 degrees. */
+float mc_bow_zoom(float partial)
+{
+    float v=mc_bow_view_before+(mc_bow_view-mc_bow_view_before)*partial,a;
+    if(v==1.0f)return 1.0f;
+    a=v*(35.0f*3.1415927f/180.0f);
+    return .70020754f*narm_cos(a)/narm_sin(a);
+}
+
+/* -------------------------------------------------------------- one tick */
+/* Whether a point is inside the collision box of a block
+ * (getCollisionBoundingBoxFromPool, isVecInside). */
+int mc_arrow_inside(int x,int y,int z,int *pos)
+{
+    uint id=mc_pop_id(x,y,z),meta;float b[6];struct MCAABB q;int i,in=0,mark=mc_fp_next;
+    if(!id)return 0;
+    meta=mc_edit_meta(x,y,z);
+    if(id==29||id==33||id==60||id==78||id==81||id==85||id==88||id==92||id==107||id==113)
+    {
+        for(i=0;i<3;i=i+1){q.low[i]=pos[i];q.high[i]=pos[i];}
+        mc_collision_count=0;mc_collision_error=0;mc_collision_shape(&q,id,meta,x,y,z);in=mc_collision_count>0;
+        mc_collision_count=0;mc_collision_error=0;
+    }
+    else if(mc_collision_has_box(id,meta,x,y,z))
+    {
+        mc_block_bounds_at(id,meta,x,y,z,&b[0],&b[1],&b[2],&b[3],&b[4],&b[5]);in=1;
+        for(i=0;i<3&&in;i=i+1)
+        {
+            int c=mc_fp_i32(i==0?x:(i==1?y:z));
+            in=mc_fp_gt(pos[i],mc_fp_add(c,mc_fp_f32(b[i])))&&mc_fp_lt(pos[i],mc_fp_add(c,mc_fp_f32(b[i+3])));
+        }
+    }
+    mc_fp_next=mark;return in;
+}
+/* AxisAlignedBB.func_1169_a: how far along the way a box is hit, as
+ * Vec3D.distanceTo, or -1. */
+int mc_arrow_clip_box(int *from,int *to,struct MCAABB *box)
+{
+    struct MCAABB b;int d[3],p[3],axis,side,i,t,sum,best=-1,ok;
+    mc_box_copy(&b,box);
+    for(i=0;i<3;i=i+1)d[i]=mc_fp_sub(to[i],from[i]);
+    for(axis=0;axis<3;axis=axis+1)
+    {
+        if(mc_fp_lt(mc_fp_mul(d[axis],d[axis]),mc_fp_f32(.0000001f)))continue;
+        for(side=0;side<2;side=side+1)
+        {
+            t=mc_fp_div(mc_fp_sub(side?b.high[axis]:b.low[axis],from[axis]),d[axis]);
+            if(mc_fp_lt(t,D0)||mc_fp_gt(t,D1))continue;
+            ok=1;for(i=0;i<3;i=i+1)
+            {
+                p[i]=mc_fp_add(from[i],mc_fp_mul(d[i],t));
+                if(i!=axis&&(mc_fp_lt(p[i],b.low[i])||mc_fp_gt(p[i],b.high[i])))ok=0;
+            }
+            if(!ok)continue;
+            sum=D0;for(i=0;i<3;i=i+1){t=mc_fp_sub(p[i],from[i]);sum=mc_fp_add(sum,mc_fp_mul(t,t));}
+            if(best<0||mc_fp_lt(sum,best))best=sum;
+        }
+    }
+    if(best<0)return -1;
+    return mc_fp_f32(mc_fp_to_f32(mc_fp_sqrt(best)));
+}
+int mc_arrow_clip(int *from,int *to,struct MCAABB *box)
+{struct MCAABB b;int near=mc_fp_f32(.3f);mc_box_expand(&b,box,near,near,near);return mc_arrow_clip_box(from,to,&b);}
+int mc_arrow_animal; /* the animal it hits */
+/* The nearest thing an arrow can hit on its way: 1 the player, 2 anything
+ * else (lit TNT and falling blocks, off which it bounces), 4 an animal, 0 none. Items and
+ * arrows are not in its way (canBeCollidedWith). */
+int mc_arrow_target(struct MCArrow *a,int *from,int *to)
+{
+    struct MCAABB box;struct MCWorldItem *e;struct MCFallingBlock *f;
+    int i,j,d,near=D0,found=0,mark;struct MCJDouble keep;float at[3],q;
+    if(!mc_survival.dead&&(a->by!=-1||a->ticks_air>=5))
+    {d=mc_arrow_clip(from,to,&mc_player.box);if(d>=0){found=1;near=d;}}
+    if(!mc_tnt_count&&!mc_falling_count&&!mc_animal_count)return found;
+    for(i=0;i<3;i=i+1)at[i]=mc_fp_to_f32(from[i]);
+    mc_items_store(&keep,near);near=mc_items_load(&keep);mark=mc_fp_next;
+    for(i=0;i<mc_tnt_count+mc_falling_count+mc_animal_count;i=i+1)
+    {
+        mc_fp_next=mark;
+        if(i<mc_tnt_count)
+        {
+            e=&mc_tnt[i];if(!e->active)continue;
+            q=mc_fp_double_f32(&e->pos[0])-at[0];if(q>8.0f||q< -8.0f)continue;
+            q=mc_fp_double_f32(&e->pos[2])-at[2];if(q>8.0f||q< -8.0f)continue;
+            for(j=0;j<3;j=j+1){box.low[j]=mc_items_load(&e->low[j]);box.high[j]=mc_items_load(&e->high[j]);}
+        }
+        else if(i>=mc_tnt_count+mc_falling_count)
+        {
+            e=&mc_animals[i-mc_tnt_count-mc_falling_count].e;if(!e->active)continue;
+            if(a->by>0&&a->ticks_air<5&&mc_animals[i-mc_tnt_count-mc_falling_count].serial==a->by)continue;
+            q=mc_fp_double_f32(&e->pos[0])-at[0];if(q>8.0f||q< -8.0f)continue;
+            q=mc_fp_double_f32(&e->pos[2])-at[2];if(q>8.0f||q< -8.0f)continue;
+            for(j=0;j<3;j=j+1){box.low[j]=mc_items_load(&e->low[j]);box.high[j]=mc_items_load(&e->high[j]);}
+        }
+        else
+        {
+            f=&mc_falling[i-mc_tnt_count];
+            q=(float)f->x+.5f-at[0];if(q>8.0f||q< -8.0f)continue;
+            q=(float)f->z+.5f-at[2];if(q>8.0f||q< -8.0f)continue;
+            mc_falling_box(f,&box);
+        }
+        d=mc_arrow_clip(from,to,&box);if(d<0)continue;
+        /* var13 < var6 || var6 == 0.0D */
+        if(mc_fp_lt(d,near)||mc_fp_zero(near))
+        {found=2;if(i>=mc_tnt_count+mc_falling_count){found=4;mc_arrow_animal=mc_animals[i-mc_tnt_count-mc_falling_count].serial;}mc_items_store(&keep,d);mc_fp_next=near;near=mc_items_load(&keep);mc_fp_next=mark;}
+    }
+    mc_fp_next=mark;return found;
+}
+void mc_arrow_tick_one(struct MCArrow *a)
+{
+    struct MCWorldItem *e=&a->e;struct MCAABB box,q;int pos[3],m[3],end[3],hit[3],i,k,len,what,was_wet,amount;uint id;float drag;
+    for(i=0;i<3;i=i+1)
+    {
+        pos[i]=mc_items_load(&e->pos[i]);m[i]=mc_items_load(&e->motion[i]);
+        box.low[i]=mc_items_load(&e->low[i]);box.high[i]=mc_items_load(&e->high[i]);
+    }
+    /* Entity.onEntityUpdate */
+    mc_items_keep_prev(e);a->prev_yaw=e->yaw;a->prev_pitch=e->rise;
+    mc_box_expand(&q,&box,D0,mc_fp_f32(-.4f),D0);mc_box_expand(&q,&q,mc_fp_neg(D0001),mc_fp_neg(D0001),mc_fp_neg(D0001));
+    was_wet=e->water;e->water=mc_items_liquid(&q,MC_MATERIAL_WATER,m);
+    if(e->water&&!was_wet&&e->age>0)
+    {
+        float mx=mc_fp_to_f32(m[0]),my=mc_fp_to_f32(m[1]),mz=mc_fp_to_f32(m[2]),v=narm_sqrtf(mx*mx*.2f+my*my+mz*mz*.2f)*.2f;
+#ifdef MC10_SOUND
+        mc_items_sound(e,MC_SND_RANDOM_SPLASH,v>1.0f?1.0f:v,mc_sound_spread(.4f));
+#endif
+#ifdef MC10_PARTICLES
+        mc_part_splash_item(e,mx,my,mz);
+#endif
+    }
+    if(e->water)e->fire=0;
+    if(e->fire>0)e->fire=e->fire-1;
+    mc_box_expand(&q,&box,mc_fp_f32(-.1f),mc_fp_f32(-.4f),mc_fp_f32(-.1f));
+    if(mc_player_liquid(&q,MC_MATERIAL_LAVA,0)&&e->fire<300)e->fire=300;
+    if(mc_fp_lt(pos[1],mc_fp_i32(-64)))e->active=0;
+    e->age=1;
+    /* EntityArrow.onUpdate */
+    if(a->prev_pitch==0.0f&&a->prev_yaw==0.0f)
+    {
+        e->yaw=mc_arrow_angle(m[0],m[2]);e->rise=mc_arrow_angle(m[1],mc_arrow_length(m[0],D0,m[2]));
+        a->prev_yaw=e->yaw;a->prev_pitch=e->rise;
+    }
+    id=mc_pop_id(a->tile_x,a->tile_y,a->tile_z);
+    if(!a->in_ground&&id&&mc_arrow_inside(a->tile_x,a->tile_y,a->tile_z,pos))a->in_ground=1;
+    if(a->shake>0)a->shake=a->shake-1;
+    if(a->in_ground)
+    {
+        if((int)id==a->in_tile&&(int)mc_edit_meta(a->tile_x,a->tile_y,a->tile_z)==a->in_data)
+        {a->ticks_ground=a->ticks_ground+1;if(a->ticks_ground==1200)e->active=0;}
+        else
+        {
+            a->in_ground=0;a->ticks_ground=0;a->ticks_air=0;
+            for(i=0;i<3;i=i+1)m[i]=mc_fp_mul(m[i],mc_fp_f32(mc_items_randf(&mc_entity_rand)*.2f));
+        }
+        for(i=0;i<3;i=i+1)mc_items_store(&e->motion[i],m[i]);
+        return;
+    }
+    a->ticks_air=a->ticks_air+1;
+    for(i=0;i<3;i=i+1)end[i]=mc_fp_add(pos[i],m[i]);
+    mc_tp_ray_solid=1;mc_tp_ray_liquids=0;mc_tp_ray_side=-1;
+    what=mc_tp_ray(pos,end,hit)?3:0;
+    mc_tp_ray_solid=0;mc_third_status=0;
+    k=mc_arrow_target(a,pos,what?hit:end);if(k)what=k;
+    if(what==3)
+    {
+        a->tile_x=mc_tp_ray_block[0];a->tile_y=mc_tp_ray_block[1];a->tile_z=mc_tp_ray_block[2];
+        a->in_tile=(int)mc_edit_id(a->tile_x,a->tile_y,a->tile_z);a->in_data=(int)mc_edit_meta(a->tile_x,a->tile_y,a->tile_z);
+        for(i=0;i<3;i=i+1)m[i]=mc_fp_f32(mc_fp_to_f32(mc_fp_sub(hit[i],pos[i])));
+        len=mc_arrow_length(m[0],m[1],m[2]);
+        if(!mc_fp_zero(len))for(i=0;i<3;i=i+1)pos[i]=mc_fp_sub(pos[i],mc_fp_mul(mc_fp_div(m[i],len),mc_fp_f32(.05f)));
+        a->in_ground=1;a->shake=7;a->critical=0;
+    }
+    else if(what)
+    {
+        len=mc_arrow_length(m[0],m[1],m[2]);
+        amount=0-mc_fp_floor(mc_fp_neg(mc_fp_mul(len,mc_fp_i32(2)))); /* Math.ceil */
+        if(a->critical)amount=amount+mc_items_randi(&mc_entity_rand,amount/2+2);
+        /* The one who shot it, or the arrow itself, is what hurt. */
+        struct MCAnimal *s=a->by>0?mc_animal_find(a->by):0;int from_x=pos[0],from_z=pos[2];
+        if(a->by<0){from_x=0;from_z=2;}
+        if(s){from_x=mc_items_load(&s->e.pos[0]);from_z=mc_items_load(&s->e.pos[2]);}
+        k=0;
+        if(what==1)
+        {
+            mc_sv_attack_by=a->by<0?1:2;
+            mc_sv_attack_dx=mc_fp_sub(from_x,0);mc_sv_attack_dz=mc_fp_sub(from_z,2);
+            k=mc_sv_attack(MC_DMG_ARROW,amount);mc_sv_attack_by=0;
+        }
+        else if(what==4)
+        {
+            struct MCAnimal *t=mc_animal_find(mc_arrow_animal);
+            if(e->fire>0&&t)mc_animal_burn(t,5);
+            mc_animal_by=a->by>0?a->by:0;
+            if(t)k=mc_animal_attack(t,amount,a->by<0?1:2,mc_fp_sub(from_x,mc_items_load(&t->e.pos[0])),mc_fp_sub(from_z,mc_items_load(&t->e.pos[2])));
+            mc_animal_by=0;
+        }
+        if(k)e->active=0;
+        else
+        {
+            for(i=0;i<3;i=i+1)m[i]=mc_fp_mul(m[i],mc_fp_f32(-.1f));
+            e->yaw=e->yaw+180.0f;a->prev_yaw=a->prev_yaw+180.0f;a->ticks_air=0;what=0;
+        }
+    }
+#ifdef MC10_SOUND
+    if(what)mc_items_sound(e,MC_SND_RANDOM_BOWHIT,1.0f,1.2f/(mc_sound_float()*.2f+.9f));
+#endif
+#ifdef MC10_PARTICLES
+    if(a->critical)
+    {
+        float mx=mc_fp_to_f32(m[0]),my=mc_fp_to_f32(m[1]),mz=mc_fp_to_f32(m[2]),s;
+        for(k=0;k<4;k=k+1){s=(float)k/4.0f;mc_part_from(MC_PART_CRIT,&e->pos[0],mx*s,my*s,mz*s,0.0f-mx,0.0f-my+.2f,0.0f-mz);}
+    }
+#endif
+    for(i=0;i<3;i=i+1)pos[i]=mc_fp_add(pos[i],m[i]);
+    e->yaw=mc_arrow_angle(m[0],m[2]);e->rise=mc_arrow_angle(m[1],mc_arrow_length(m[0],D0,m[2]));
+    while(e->rise-a->prev_pitch< -180.0f)a->prev_pitch=a->prev_pitch-360.0f;
+    while(e->rise-a->prev_pitch>=180.0f)a->prev_pitch=a->prev_pitch+360.0f;
+    while(e->yaw-a->prev_yaw< -180.0f)a->prev_yaw=a->prev_yaw-360.0f;
+    while(e->yaw-a->prev_yaw>=180.0f)a->prev_yaw=a->prev_yaw+360.0f;
+    e->rise=a->prev_pitch+(e->rise-a->prev_pitch)*.2f;
+    e->yaw=a->prev_yaw+(e->yaw-a->prev_yaw)*.2f;
+    for(i=0;i<3;i=i+1)mc_items_store(&e->pos[i],pos[i]);
+    drag=.99f;
+    if(e->water)
+    {
+#ifdef MC10_PARTICLES
+        float mx=mc_fp_to_f32(m[0]),my=mc_fp_to_f32(m[1]),mz=mc_fp_to_f32(m[2]);
+        for(k=0;k<4;k=k+1)mc_part_from(MC_PART_BUBBLE,&e->pos[0],0.0f-mx*.25f,0.0f-my*.25f,0.0f-mz*.25f,mx,my,mz);
+#endif
+        drag=.8f;
+    }
+    for(i=0;i<3;i=i+1)m[i]=mc_fp_mul(m[i],mc_fp_f32(drag));
+    m[1]=mc_fp_sub(m[1],mc_fp_f32(.05f));
+    for(i=0;i<3;i=i+1)mc_items_store(&e->motion[i],m[i]);
+    mc_arrow_box(e);
+}
+void mc_arrow_tick(void)
+{
+    struct MCArrow *a;int i,n=0,x,z,mark=mc_fp_next;
+    if(!mc_arrow_count)return;
+    for(i=0;i<mc_arrow_count;i=i+1)
+    {
+        a=&mc_arrows[i];if(!a->e.active)continue;
+        x=mc_java_double_floor_i32(&a->e.pos[0]);z=mc_java_double_floor_i32(&a->e.pos[2]);
+        if(!mc_edit_chunks_exist(x-5,0,z-5,x+5,0,z+5))continue;
+        mc_arrow_tick_one(a);mc_fp_next=mark;
+    }
+    for(i=0;i<mc_arrow_count;i=i+1)
+        if(mc_arrows[i].e.active){if(n!=i)memcpy(&mc_arrows[n],&mc_arrows[i],sizeof(struct MCArrow));n=n+1;}
+    mc_arrow_count=n;
+}
+/* onCollideWithPlayer, with the area the player reaches */
+void mc_arrow_pickup(struct MCAABB *area)
+{
+    struct MCArrow *a;struct MCAABB box;struct MCItemStack s;int i,j,mark=mc_fp_next;
+    for(i=0;i<mc_arrow_count;i=i+1)
+    {
+        a=&mc_arrows[i];if(!a->e.active||!a->in_ground||!a->player||a->shake>0)continue;
+        mc_fp_next=mark;
+        for(j=0;j<3;j=j+1){box.low[j]=mc_items_load(&a->e.low[j]);box.high[j]=mc_items_load(&a->e.high[j]);}
+        if(!mc_box_intersects(&box,area))continue;
+        s.id=262;s.count=1;s.damage=0;s.tag_offset=0;s.tag_bytes=0;
+        if(!mc_items_add_to_inventory(&s))continue;
+#ifdef MC10_SOUND
+        mc_items_sound(&a->e,MC_SND_RANDOM_POP,.2f,mc_sound_spread(.7f)*2.0f);
+#endif
+#ifdef MC10_PARTICLES
+        mc_pickup_add(&a->e);
+#endif
+        a->e.active=0;
+    }
+    mc_fp_next=mark;
+}
+/* An explosion only pushes it. */
+void mc_arrow_blast(int *center,float *about)
+{int i;for(i=0;i<mc_arrow_count;i=i+1)mc_blast_items(&mc_arrows[i].e,1,0,center,about);}
+
+/* ------------------------------------------------------------ saved form */
+int mc_arrow_in_chunk(int cx,int cz)
+{int i,n=0;for(i=0;i<mc_arrow_count;i=i+1)if(mc_save_item_chunk(&mc_arrows[i].e,cx,cz))n=n+1;return n;}
+void mc_arrow_emit(int cx,int cz)
+{
+    int i;struct MCArrow *a;
+    for(i=0;i<mc_arrow_count;i=i+1)
+    {
+        a=&mc_arrows[i];if(!mc_save_item_chunk(&a->e,cx,cz))continue;
+        mc_save_entity(&a->e,"Arrow");
+        mc_save_short("xTile",a->tile_x);mc_save_short("yTile",a->tile_y);mc_save_short("zTile",a->tile_z);
+        mc_save_byte("inTile",a->in_tile);mc_save_byte("inData",a->in_data);mc_save_byte("shake",a->shake);
+        mc_save_byte("inGround",a->in_ground);mc_save_byte("player",a->player);
+        mc_save_end();
+    }
+}
+void mc_arrow_evict(int cx,int cz)
+{int i;for(i=0;i<mc_arrow_count;i=i+1)if(mc_save_item_chunk(&mc_arrows[i].e,cx,cz))mc_arrows[i].e.active=0;}
+/* 0: there is no room for it, and its record stays as it is. */
+int mc_arrow_restore(int tag)
+{
+    struct MCArrow *a;struct MCJDouble r[3];int v;
+    if(mc_arrow_count>=MC_ARROW_MAX)return 0;
+    a=mc_arrow_new();
+    if(!a||!mc_save_restore_entity(&a->e,tag,.25f,.5f))return 0;
+    if(!mc_runtime_list_bits(tag,"Rotation",MC_NBT_FLOAT,2,&r[0],&r[1],&r[2]))return 0;
+    a->e.rise=*(float *)&r[1].lo;a->e.delay=-1;
+    /* The turns are undone 360 degrees at a time. */
+    if(!(a->e.yaw>-100000.0f&&a->e.yaw<100000.0f))a->e.yaw=0;
+    if(!(a->e.rise>-100000.0f&&a->e.rise<100000.0f))a->e.rise=0;
+    a->prev_yaw=a->e.yaw;a->prev_pitch=a->e.rise;
+    mc_arrow_box(&a->e);
+    v=0;mc_nbt_get_short(tag,"xTile",&v);a->tile_x=(int)(short)v;
+    v=0;mc_nbt_get_short(tag,"yTile",&v);a->tile_y=(int)(short)v;
+    v=0;mc_nbt_get_short(tag,"zTile",&v);a->tile_z=(int)(short)v;
+    v=0;mc_nbt_get_byte(tag,"inTile",&v);a->in_tile=v&255;
+    v=0;mc_nbt_get_byte(tag,"inData",&v);a->in_data=v&255;
+    v=0;mc_nbt_get_byte(tag,"shake",&v);a->shake=v&255;
+    v=0;mc_nbt_get_byte(tag,"inGround",&v);a->in_ground=(v&255)==1;
+    v=0;mc_nbt_get_byte(tag,"player",&v);a->player=(v&255)!=0;
+    mc_arrow_count=mc_arrow_count+1;
+    return 1;
+}
+
+/* --------------------------------------------------------------- drawing */
+/* One face of the arrow, in texels of the 32x32 sheet. The source culls the
+ * faces turned away; here they are not sent. */
+void mc_arrow_face(float *p,float u0,float v0,float u1,float v1,uint *pixels,uint *mask,float nx,float nz)
+{
+    float q[12],a[3],b[3],n;int i,j;
+    for(i=0;i<4;i=i+1)for(j=0;j<3;j=j+1)
+        q[i*3+j]=mc_vm_matrix[j*4]*p[i*3]+mc_vm_matrix[j*4+1]*p[i*3+1]+mc_vm_matrix[j*4+2]*p[i*3+2]+mc_vm_matrix[j*4+3];
+    for(j=0;j<3;j=j+1){a[j]=q[3+j]-q[j];b[j]=q[9+j]-q[j];}
+    n=(a[1]*b[2]-a[2]*b[1])*q[0]+(a[2]*b[0]-a[0]*b[2])*q[1]+(a[0]*b[1]-a[1]*b[0])*q[2];
+    if(n>=0.0f)return;
+    for(i=0;i<4;i=i+1)mc_vm_vertex(i,p[i*3],p[i*3+1],p[i*3+2],(i==1||i==2)?u1:u0,i>=2?v1:v0);
+    mc_vm_submit(&mc_vm_vertices[0],pixels,mask,32,32,nx,0,nz,0xffffff);
+}
+const float mc_arrow_end[12]={-7,-2,-2,-7,-2,2,-7,2,2,-7,2,-2};
+const float mc_arrow_back[12]={-7,2,-2,-7,2,2,-7,-2,2,-7,-2,-2};
+const float mc_arrow_side[12]={-8,-2,0,8,-2,0,8,2,0,-8,2,0};
+/* RenderArrow.renderArrow at x,y,z from the origin */
+void mc_arrow_model(float *base,float x,float y,float z,float yaw,float pitch,float shake)
+{
+    uint *pixels,*mask;int i;
+    if(!mc_asset_image("item/arrows.png",32,32,&pixels,&mask))return;
+    for(i=0;i<16;i=i+1)mc_vm_matrix[i]=base[i];
+    mc_vm_translate(x,y,z);
+    mc_vm_rotate(1,yaw-90.0f);mc_vm_rotate(2,pitch);
+    if(shake>0.0f)mc_vm_rotate(2,(0.0f-mc_math_sin(shake*3.0f))*shake);
+    mc_vm_rotate(0,45.0f);mc_vm_scale(.05625f,.05625f,.05625f);mc_vm_translate(-4.0f,0,0);
+    mc_arrow_face((float *)mc_arrow_end,0,5,5,10,pixels,mask,1,0);
+    mc_arrow_face((float *)mc_arrow_back,0,5,5,10,pixels,mask,-1,0);
+    for(i=0;i<4;i=i+1){mc_vm_rotate(0,90.0f);mc_arrow_face((float *)mc_arrow_side,0,0,16,5,pixels,mask,0,1);}
+}
+void mc_arrow_light(struct MCWorldItem *e)
+{
+    int mark=mc_fp_next;
+    mc_items_world_light(mc_java_double_floor_i32(&e->pos[0]),mc_fp_floor(mc_fp_add(mc_items_load(&e->pos[1]),mc_fp_f32(.5f*.66f))),
+                         mc_java_double_floor_i32(&e->pos[2]));
+    mc_fp_next=mark;
+}
+void mc_arrow_draw(float *base,float partial)
+{
+    struct MCArrow *a;int i,j;float at[3],p,d,dx,dy,dz;
+    for(i=0;i<mc_arrow_count;i=i+1)
+    {
+        a=&mc_arrows[i];if(!a->e.active)continue;
+        for(j=0;j<3;j=j+1){p=mc_fp_double_f32(&a->e.prev[j]);at[j]=p+(mc_fp_double_f32(&a->e.pos[j])-p)*partial;}
+        at[0]=at[0]-(float)mc_render_origin_x;at[2]=at[2]-(float)mc_render_origin_z;
+        d=mc_render_camera[8]*at[0]+mc_render_camera[9]*at[1]+mc_render_camera[10]*at[2]+mc_render_camera[11];
+        dx=at[0]-mc_render_view_x;dy=at[1]-mc_render_view_y;dz=at[2]-mc_render_view_z;
+        if(d< -1.0f||dx*dx+dy*dy+dz*dz>=32.0f*32.0f)continue; /* behind, or .5 * 64 away */
+        mc_arrow_light(&a->e);
+        mc_arrow_model(base,at[0],at[1],at[2],a->prev_yaw+(a->e.yaw-a->prev_yaw)*partial,
+                       a->prev_pitch+(a->e.rise-a->prev_pitch)*partial,(float)a->shake-partial);
+    }
+}
+#endif

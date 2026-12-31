@@ -323,20 +323,17 @@ MenuAction menu_step(void) {
 // ---- Drawing.
 
 static const uint32_t CONTROL = RGB(76, 88, 68), LIGHT = RGB(136, 145, 128), DARK = RGB(40, 46, 34), WINDOW = RGB(62, 70, 55), CHOSEN = RGB(149, 136, 49);
-enum { INK_ENTRY = INK_MENU, INK_ARMED, INK_SHADOW, INK_HINT, INK_TEXT, INK_BRIGHT, INK_YELLOW, INK_DIM, INK_LIST, INK_CHOSEN, INK_NOTE, INK_HEAD };
+enum { INK_TEXT, INK_BRIGHT, INK_YELLOW, INK_DIM, INK_LIST, INK_CHOSEN };
+_Static_assert(INK_CHOSEN < INKS, "the text of dialogs has its inks");
+enum { GAME_DARKER = 120 };             // of 255: how much the game behind the menu darkens
 
 static void set_inks(void) {
-    ink_set(INK_ENTRY, RGB(238, 174, 0), 0);
-    ink_set(INK_ARMED, RGB(255, 186, 0), RGB(140, 98, 36));     // in front of its glow
-    ink_set(INK_SHADOW, RGB(8, 8, 8), RGB(8, 8, 8));
-    ink_set(INK_HINT, RGB(104, 104, 104), 0);
     ink_set(INK_TEXT, RGB(216, 222, 211), CONTROL);
     ink_set(INK_BRIGHT, RGB(255, 255, 255), CONTROL);
     ink_set(INK_YELLOW, RGB(196, 181, 80), WINDOW);
     ink_set(INK_DIM, RGB(160, 170, 149), CONTROL);
     ink_set(INK_LIST, RGB(216, 222, 211), WINDOW);
     ink_set(INK_CHOSEN, RGB(255, 255, 255), CHOSEN);
-    ink_set(INK_NOTE, RGB(216, 222, 211), 0);
 }
 
 static void border(int x, int y, int w, int h, int raised) {
@@ -353,11 +350,10 @@ static void draw_entry(const Widget *w, int armed) {
     if (armed) {
         char glow[] = "glow_0";
         glow[5] = (char)('0' + w->id);
-        picture_draw(glow, w->x - 16, w->y - 12);
-        type_draw(FONT_HINT, INK_HINT, ENTRY_LEFT + 200, w->y + 5, hints[w->id]);
+        picture_draw(glow, w->x - 16, w->y - 12, RGB(255, 178, 67));
+        type_over(FONT_HINT, ENTRY_LEFT + 200, w->y + 5, hints[w->id], RGB(104, 104, 104));
     }
-    if (menu.in_game && !armed) type_draw(FONT_MENU, INK_SHADOW, w->x + 1, w->y + 1, w->text);
-    type_draw(FONT_MENU, armed ? INK_ARMED : INK_ENTRY, w->x, w->y, w->text);
+    type_over(FONT_MENU, w->x, w->y, w->text, armed ? RGB(255, 186, 0) : RGB(238, 174, 0));
 }
 
 static void draw_list(const Widget *w, int x, int y, int focused) {
@@ -426,17 +422,18 @@ static void draw_widget(const Widget *w, int focused) {
 void menu_draw(void) {
     set_inks();
     rec_all_visible();
-    if (!menu.in_game) {                // the large letters behind it all move slowly
+    if (menu.in_game) shade_screen(0, GAME_DARKER);
+    else {                              // the large letters behind it all move slowly
         static const int16_t place[4][2] = {{262, 118}, {452, 118}, {240, 252}, {450, 252}};
         float t = (float)(plat_micros() >> 10) * 0.0003f;
         for (int i = 0; i < 4; ++i) {
             char name[] = "big_0";
             name[4] = (char)('0' + i);
-            picture_draw(name, place[i][0] + (int)(13 * sinf(t + (float)i * 1.7f)), place[i][1] + (int)(8 * sinf(t * 0.7f + (float)i)));
+            picture_draw(name, place[i][0] + (int)(13 * sinf(t + (float)i * 1.7f)), place[i][1] + (int)(8 * sinf(t * 0.7f + (float)i)), RGB(44, 44, 44));
         }
     }
-    picture_draw("title_half", 64, 40);
-    picture_draw("title_life", 320, 40);
+    picture_draw("title_half", 64, 40, RGB(255, 255, 255));
+    picture_draw("title_life", 320, 40, RGB(255, 255, 255));
     if (page != PAGE_MAIN) {
         rec_box(dialog.x, dialog.y, dialog.w, dialog.h, CONTROL);
         border(dialog.x, dialog.y, dialog.w, dialog.h, 1);
@@ -444,7 +441,7 @@ void menu_draw(void) {
         type_draw(FONT_BOLD, INK_TEXT, dialog.x + dialog.w - 18, dialog.y + 6, "x");
     }
     for (int i = 0; i < count; ++i) draw_widget(&widget[i], i == focus);
-    if (menu.note) type_draw(FONT_HINT, INK_NOTE, ENTRY_LEFT, 90, menu.note);
+    if (menu.note) type_over(FONT_HINT, ENTRY_LEFT, 90, menu.note, RGB(216, 222, 211));
     // At the right and bottom edges the pointer stops where all of it is seen.
-    picture_draw("pointer", pointer_x > SCREEN_W - 12 ? SCREEN_W - 12 : pointer_x, pointer_y > SCREEN_H - 18 ? SCREEN_H - 18 : pointer_y);
+    picture_solid("pointer", pointer_x > SCREEN_W - 12 ? SCREEN_W - 12 : pointer_x, pointer_y > SCREEN_H - 18 ? SCREEN_H - 18 : pointer_y, RGB(255, 255, 255));
 }

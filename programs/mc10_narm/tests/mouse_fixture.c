@@ -1,6 +1,10 @@
 #include <assert.h>
 #include "narm.tch"
 typedef unsigned uint;
+#ifndef __prefer_sram
+#define __prefer_sram
+#endif
+#define narm_sqrtf __builtin_sqrtf /* one VSQRT on the board */
 int mc_menu_pointer_x=160,mc_menu_pointer_y=120;
 static struct NarmMouseState state={320,240,0,3};
 static struct NarmMouseMotion motion;

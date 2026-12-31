@@ -15,7 +15,8 @@ Checks:
   3. heal, addExhaustion and FoodStats.onUpdate on every difficulty
      (saturation, hunger, regeneration, starvation);
   4. fall damage, and eating: canEat, ItemFood/ItemSoup/milk results and the
-     potion-chance draws from World.rand.
+     potion-chance draws from World.rand; potions and their bottles;
+  5. damage while blocking with a sword.
 Enchantments are not part of these scenarios.
 
     python tests/test_survival.py [--minecraft DIR] [--scenarios N]
@@ -27,7 +28,7 @@ HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE / 'tools'))
 import mc10_recipe_table as table_tool
 
-SOURCES = ['inFire', 'onFire', 'lava', 'inWall', 'drown', 'starve', 'cactus', 'fall', 'outOfWorld']
+SOURCES = ['inFire', 'onFire', 'lava', 'inWall', 'drown', 'starve', 'cactus', 'fall', 'outOfWorld', 'explosion']
 
 JAVA = r'''
 import net.minecraft.src.*;import java.io.*;import java.util.*;import java.lang.reflect.*;
@@ -81,6 +82,7 @@ public class SurvivalOracle{
     else if(t[0].equals("heal"))p.heal(Integer.parseInt(t[1]));
     else if(t[0].equals("fall"))method(EntityPlayer.class,"fall",float.class).invoke(p,Float.intBitsToFloat(Integer.parseInt(t[1])));
     else if(t[0].equals("use")){ItemStack s=p.inventory.getCurrentItem();if(s!=null)s.useItemRightClick(w,p);}
+    else if(t[0].equals("stop"))p.clearItemInUse();
     else if(t[0].equals("finish")){if(p.isUsingItem())method(EntityPlayer.class,"func_35208_ae").invoke(p);}
     dump(p);}
   }}
@@ -88,7 +90,7 @@ public class SurvivalOracle{
   FoodStats f=p.getFoodStats();StringBuilder b=new StringBuilder("S");
   b.append(" "+p.getEntityHealth()+" "+p.heartsLife+" "+gi(p,"naturalArmorRating")+" "+p.hurtTime+" "+p.prevHealth+" "+gi(p,"field_40129_bA"));
   b.append(" "+f.getFoodLevel()+" "+Float.floatToIntBits(f.getFoodSaturationLevel())+" "+Float.floatToIntBits((Float)get(f,"foodExhaustionLevel"))+" "+gi(f,"foodTickTimer")+" "+f.getPrevFoodLevel());
-  b.append(" use "+(p.isUsingItem()?1:0)+" held "+st(p.inventory.mainInventory[0])+" armor");
+  b.append(" use "+(p.getEntityHealth()>0&&p.isUsingItem()?1:0)+" held "+st(p.inventory.mainInventory[0])+" armor");
   for(int i=0;i<4;i++)b.append(" "+st(p.inventory.armorInventory[i]));
   b.append(" potions "+potions+" drops "+drops);
   System.out.println(b);}
@@ -100,12 +102,16 @@ C = r'''
 #include <string.h>
 #include <math.h>
 typedef unsigned int uint;
+#define __prefer_sram
 #define MC10_PLAYER_FOUNDATION 1
 #define MC10_WORLD_EDIT 1
 #define MC_WORLD_HEIGHT 128
 #define MC_MATERIAL_WATER 8
 #define D0001 0
 #define D1 0
+#define D0 0
+#define D05 0
+#define D001 0
 @U64@
 @DOUBLE@
 @RANDOM@
@@ -124,22 +130,30 @@ struct {int health,food,block_x,block_y,block_z,flying,on_ground,present;uint ya
  struct MCJDouble pos_x,pos_y,pos_z,motion_x,motion_y,motion_z;} mc_runtime_player;
 struct MCWorldInfo{int spawn_x,spawn_y,spawn_z;};
 struct {struct MCWorldInfo *info;} mc_runtime_world;
-struct {int difficulty;} mc_options;
+struct {int difficulty;} mc_options;int mc_difficulty(void){return mc_options.difficulty;}
 struct MCItemStack mc_inventory_slots[40],mc_inventory_none;
 int mc_inventory_selected,mc_inventory_health,mc_inventory_food,mc_inventory_air,mc_inventory_creative,mc_inventory_changed;
 int mc_inventory_xp_level,mc_inventory_xp_total;float mc_inventory_xp_progress,mc_inventory_food_saturation;
 void mc_inventory_empty(struct MCItemStack *s){s->id=0;s->count=0;s->damage=0;s->tag_offset=0;s->tag_bytes=0;}
 void mc_inventory_copy(struct MCItemStack *t,struct MCItemStack *f){*t=*f;}
 struct MCItemStack *mc_inventory_current(void){return &mc_inventory_slots[mc_inventory_selected];}
+int mc_items_add_to_inventory(struct MCItemStack *s){int i;for(i=0;i<36;i++)if(mc_inventory_slots[i].count>0&&mc_inventory_slots[i].id==s->id&&mc_inventory_slots[i].count<64){mc_inventory_slots[i].count++;return 1;}
+ for(i=0;i<36;i++)if(mc_inventory_slots[i].count<=0){mc_inventory_slots[i]=*s;return 1;}return 0;}
 int mc_inventory_armor_value(void){int i,v=0;for(i=36;i<40;i++)if(mc_inventory_slots[i].count>0)v+=mc_item_armor_points(mc_inventory_slots[i].id);return v;}
 struct MCWorldItem{struct MCJDouble motion[3];int delay;} mc_test_item;
 struct MCJavaRandom mc_world_rand,mc_entity_rand;
 int mc_items_seeded=1;void mc_items_seed(void){}
 float mc_items_randf(struct MCJavaRandom *r){return mc_java_random_next_float(r);}
 int mc_items_randi(struct MCJavaRandom *r,int b){return mc_java_random_next_int_bound(r,b);}
+void mc_fluid_bucket(struct MCItemStack *s){}
+void mc_lily_use(struct MCItemStack *s){} void mc_fluid_bottle(struct MCItemStack *s){}
+void mc_items_need_icon(int id,int damage){} int mc_items_add_to_inventory(struct MCItemStack *s);
+int mc_animal_ride; void mc_bed_wake(int now,int spawn){} void mc_bed_update(void){} void mc_bow_release(int used){} int mc_bow_ready(void){return 1;}
+int mc_tp_atan2(int y,int x){return 0;} int mc_fp_gt(int a,int b){return 0;} int mc_fp_div(int a,int b){return 0;}
 int mc_items_enchant(struct MCItemStack *s,int e){return 0;}
 void mc_items_store(struct MCJDouble *d,int h){}
 struct MCWorldItem *mc_items_spawn(int x,int y,int z,int id,int count,int damage,int to,int tb){return &mc_test_item;}
+void mc_creative_hotbar(void){}
 int potions;void mc_edit_say(char *t){if(strstr(t,"Potion"))potions++;}
 struct MCMenuButton{int id,x_position,y_position,width,height,enabled,draw_button;char *display_string;};
 int mc_hud_hardcore;
@@ -152,6 +166,7 @@ int mc_runtime_try_get_block(int x,int y,int z,uint *id){*id=0;return 1;}
 int mc_runtime_try_get_metadata(int x,int y,int z,uint *m){*m=0;return 1;}
 struct {int material;} mc_blocks[256];
 int mc_player_normal_cube(int x,int y,int z){return 0;} int mc_player_on_ladder(void){return 0;}
+int mc_tick_rained_on(int x,int y,int z){return 0;} void mc_portal_stand(int inside){}
 void mc_vm_rotate(int a,float d){} float narm_cos(float a){return cosf(a);} float narm_sin(float a){return sinf(a);}
 float mc_math_sin(float v){return sinf(v);} float mc_math_cos(float v){return cosf(v);}
 uint narm_micros(void){return 1;} void mc_player_init(void){}
@@ -165,7 +180,7 @@ static void dump(void){char b[64];int i;
  printf("S %d %d %d %d %d %d %d %d %d %d %d",mc_inventory_health,mc_survival.hearts_life,mc_survival.last_damage,mc_survival.hurt_time,
   mc_survival.prev_health,mc_survival.armor_carry,mc_inventory_food,*(int *)&mc_inventory_food_saturation,*(int *)&mc_survival.food_exhaustion,
   mc_survival.food_timer,mc_survival.prev_food);
- st(b,&mc_inventory_slots[0]);printf(" use %d held %s armor",mc_survival.use_count>0,b);
+ st(b,&mc_inventory_slots[0]);printf(" use %d held %s armor",mc_inventory_health>0&&mc_survival.use_count>0,b); /* 1.0 lets go a tick after death */
  for(i=36;i<40;i++){st(b,&mc_inventory_slots[i]);printf(" %s",b);}
  printf(" potions %d drops [%s]\n",potions,drops);}
 int main(int argc,char **argv){
@@ -184,27 +199,30 @@ int main(int argc,char **argv){
   if(!strcmp(cmd,"armor")){sscanf(line,"%*s %d %d %d",&a,&b,&c);struct MCItemStack *s=&mc_inventory_slots[36+a];s->id=b;s->count=1;s->damage=c;s->tag_offset=0;s->tag_bytes=0;continue;}
   if(!strcmp(cmd,"held")){sscanf(line,"%*s %d %d %d",&a,&b,&c);struct MCItemStack *s=&mc_inventory_slots[0];s->id=a;s->count=b;s->damage=c;s->tag_offset=0;s->tag_bytes=0;continue;}
   if(!strcmp(cmd,"food")){sscanf(line,"%*s %d %d",&a,&b);mc_inventory_food=a;mc_inventory_food_saturation=*(float *)&b;continue;}
-  if(!strcmp(cmd,"atk")){static const char *names[9]={@NAMES@};sscanf(line,"%*s %15s %d",src,&a);
-   for(i=0;i<9;i++)if(!strcmp(src,names[i]))mc_sv_attack(i,a);}
+  if(!strcmp(cmd,"atk")){static const char *names[10]={@NAMES@};sscanf(line,"%*s %15s %d",src,&a);
+   for(i=0;i<10;i++)if(!strcmp(src,names[i]))mc_sv_attack(i,a);}
   else if(!strcmp(cmd,"tick")){if(mc_survival.hurt_time>0)mc_survival.hurt_time--;if(mc_survival.hearts_life>0)mc_survival.hearts_life--;}
   else if(!strcmp(cmd,"update"))mc_sv_food_update();
   else if(!strcmp(cmd,"exh")){sscanf(line,"%*s %d",&a);mc_sv_exhaust(*(float *)&a);}
   else if(!strcmp(cmd,"heal")){sscanf(line,"%*s %d",&a);mc_sv_heal(a);}
   else if(!strcmp(cmd,"fall")){sscanf(line,"%*s %d",&a);mc_sv_fall(*(float *)&a);}
   else if(!strcmp(cmd,"use"))mc_sv_use_item_click();
+  else if(!strcmp(cmd,"stop"))mc_sv_clear_use();
   else if(!strcmp(cmd,"finish")){if(mc_survival.use_count>0)mc_sv_finish_eating();}
   dump();
  }
  return 0;}
 '''
 
-FOODS = [260, 282, 297, 319, 320, 322, 349, 350, 357, 360, 363, 364, 365, 366, 367, 375, 335, 1, 280]
+FOODS = [260, 282, 297, 319, 320, 322, 349, 350, 357, 360, 363, 364, 365, 366, 367, 375, 335, 1, 280,
+         (373, 0), (373, 16), (373, 8193), (373, 8197), (373, 8204), (373, 8206), (373, 8260)]
+SWORDS = [267, 268, 272, 276, 283]
 
 
 def run(cmd, **kw):
     r = subprocess.run([str(x) for x in cmd], capture_output=True, text=True, **kw)
     if r.returncode:
-        raise SystemExit(f'{cmd[0]} failed:\n{r.stderr[-4000:]}')
+        raise SystemExit(f'{cmd[0]} failed:\n{r.stderr[-6000:]}')
     return r.stdout
 
 
@@ -238,7 +256,13 @@ def scenarios(rng, count):
             elif r < .84:
                 out.append(f'fall {fbits(rng.uniform(0, 30))}')
             else:
-                out.append(f'held {rng.choice(FOODS)} {rng.randrange(1, 4)} 0')
+                food = rng.choice(FOODS)
+                if rng.random() < .15:  # blows while blocking
+                    out.append(f'held {rng.choice(SWORDS)} 1 0')
+                    out.append('use')
+                    out += [f'atk {rng.choice(SOURCES)} {rng.randrange(1, 20)}'] * rng.randrange(1, 4) + ['stop']
+                    continue
+                out.append(f'held {food[0]} {rng.randrange(1, 4)} {food[1]}' if isinstance(food, tuple) else f'held {food} {rng.randrange(1, 4)} 0')
                 out.append('use')
                 out.append('finish')
             if rng.random() < .1:

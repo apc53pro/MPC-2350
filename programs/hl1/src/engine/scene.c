@@ -69,13 +69,18 @@ int scene_attachment(int entity, int number, float place[3]) {
     return 1;
 }
 
-int scene_bone(const edict_t *e, int number, float place[3]) {
+int scene_pose(const edict_t *e) {
     Model *m = valid_edict(e) ? model_get(e->v.modelindex) : NULL;
     int file = m ? model_figure(m) : -1;
     Figure f;
-    if (file < 0 || number < 0 || number >= 128) return 0;
+    if (file < 0) return 0;
     fill_figure(&f, e, file);
     figure_pose(&f);
+    return 1;
+}
+
+int scene_bone(const edict_t *e, int number, float place[3]) {
+    if (number < 0 || number >= 128 || !scene_pose(e)) return 0;
     for (int k = 0; k < 3; ++k) place[k] = figure_bone[number][k][3];
     return 1;
 }
@@ -138,7 +143,27 @@ static uint32_t light_at(const float p[3], struct Track *t) {
     return t->light = out;
 }
 
-static int add_figure(int number, const edict_t *e, Model *m) {
+// How it mixes with what is behind it, by its rendermode. Of light that is added, `amount` is the brightness.
+static int mix_of(const edict_t *e) {
+    int mode = e->v.rendermode;
+    return mode == kRenderNormal ? MIX_SOLID : mode == kRenderTransAdd || mode == kRenderGlow ? MIX_ADD : MIX_OVER;
+}
+
+// Could any of it be in the view? By the bounds of its animation, turned any way.
+static int figure_ahead(const Figure *f, const studiohdr_t *h) {
+    if (!h || f->sequence < 0 || f->sequence >= h->numseq) return 1;
+    const mstudioseqdesc_t *s = (const mstudioseqdesc_t *)((const byte *)h + h->seqindex) + f->sequence;
+    float square = 0, low[3], high[3];
+    for (int k = 0; k < 3; ++k) {
+        float a = fabsf(s->bbmin[k]), b = fabsf(s->bbmax[k]), far = a > b ? a : b;
+        square += far * far;
+    }
+    float reach = sqrtf(square) + 16;
+    for (int k = 0; k < 3; ++k) { low[k] = f->origin[k] - reach; high[k] = f->origin[k] + reach; }
+    return world_box_ahead(low, high);
+}
+
+static int add_figure(int number, const edict_t *e, Model *m, int amount) {
     int file = model_figure(m);
     if (file < 0) return 0;
     if (figure_count >= MAX_FIGURES) return 1;
@@ -154,7 +179,12 @@ static int add_figure(int number, const edict_t *e, Model *m) {
         high[k] = f->origin[k] + (e->v.maxs[k] > 24 ? e->v.maxs[k] : 24);
     }
     if (server.active && !world_box_seen(low, high)) return 1;
-    if (e->v.flags & FL_MONSTER && server.active) play_flashes(f, model_tables(e->v.modelindex), &t->played, 0);
+    const studiohdr_t *h = model_tables(e->v.modelindex);
+    if (e->v.flags & FL_MONSTER && server.active) play_flashes(f, h, &t->played, 0);
+    if (server.active && !figure_ahead(f, h)) return 1;
+    f->size = (uint8_t)(m->size > 72 ? m->size > 4080 ? 255 : m->size / 16 : 0);
+    f->mix = (uint8_t)(e->v.rendermode == kRenderGlow ? MIX_OVER : mix_of(e));
+    f->amount = (uint8_t)amount;
     f->mouth = (uint8_t)sound_mouth(number);
     f->light = e->v.effects & EF_BRIGHTLIGHT ? 0xffffff : effects_light(f->origin, light_at(f->origin, t));
     ++figure_count;
@@ -181,6 +211,7 @@ static void add_held(void) {
     memset(f, 0, sizeof *f);
     f->file = file;
     f->held = 1;
+    f->amount = 255;
     for (int k = 0; k < 3; ++k) f->origin[k] = eye[k] + ahead[k] * sway * 0.4f - up[k];
     f->angles[0] = -angles[0];
     f->angles[1] = angles[1];
@@ -218,7 +249,7 @@ static uint32_t render_color(const edict_t *e) {
     return (uint32_t)e->v.rendercolor[0] & 255 | ((uint32_t)e->v.rendercolor[1] & 255) << 8 | ((uint32_t)e->v.rendercolor[2] & 255) << 16;
 }
 
-static void add_brush(const edict_t *e, const Model *m) {
+static void add_brush(const edict_t *e, const Model *m, int amount) {
     if (brush_count >= MAX_BRUSHES) return;
     HlBrush *b = &brushes[brush_count++];
     b->model = (uint16_t)m->submodel;
@@ -226,7 +257,7 @@ static void add_brush(const edict_t *e, const Model *m) {
     b->contents = 0;
     VectorCopy(e->v.origin, b->origin);
     VectorCopy(e->v.angles, b->angles);
-    if (e->v.rendermode == kRenderTransColor) { b->flags |= BRUSH_FLAT; b->color = render_color(e); }
+    brush_shown(b, e->v.rendermode, amount, render_color(e), e->v.skin <= CONTENTS_WATER && e->v.skin >= CONTENTS_LAVA);
 }
 
 static void add_box(const edict_t *e) {
@@ -239,17 +270,17 @@ static void add_box(const edict_t *e) {
     b->color = color_of(e);
 }
 
-static void add_sprite(const edict_t *e, Model *m, const float eye[3]) {
-    int sprite = model_sprite(m), amount = effect_strength(e);
-    if (sprite < 0 || amount <= 0 || sprite_count >= MAX_SPRITES_SHOWN) return;
+static void add_sprite(const edict_t *e, Model *m, const float eye[3], int amount) {
+    int sprite = model_sprite(m);
+    if (sprite < 0 || sprite_count >= MAX_SPRITES_SHOWN) return;
     Sprite *s = &sprites_shown[sprite_count];
-    *s = (Sprite){.sprite = sprite, .frame = (int)e->v.frame, .scale = e->v.scale > 0 ? e->v.scale : 1, .rgb = effect_color(e)};
+    *s = (Sprite){.sprite = sprite, .frame = (int)e->v.frame, .scale = e->v.scale > 0 ? e->v.scale : 1, .mix = (uint8_t)mix_of(e), .rgb = effect_color(e)};
     VectorCopy(e->v.origin, s->origin);
     VectorCopy(e->v.angles, s->angles);
     if (e->v.movetype == MOVETYPE_FOLLOW && e->v.skin > 0) scene_attachment(e->v.skin, e->v.body - 1, s->origin);
     const float reach = 64 * s->scale, low[3] = {s->origin[0] - reach, s->origin[1] - reach, s->origin[2] - reach},
                 high[3] = {s->origin[0] + reach, s->origin[1] + reach, s->origin[2] + reach};
-    if (server.active && !world_box_seen(low, high)) return;
+    if (server.active && !(world_box_ahead(low, high) && world_box_seen(low, high))) return;
     if (e->v.rendermode == kRenderGlow) {       // seen as a whole or not at all
         float d[3];
         Trace t;
@@ -274,19 +305,27 @@ void scene_update(void) {
     light_levels(now, most);
     surf_set_light(now, most);
     client_view(eye, angles);
-    effects_update(eye);
+    world_look(eye, angles, (float)view_fov);
+    effects_update(eye, angles);
+    effects_lit_count = 0;
     add_held();                                 // first, so that it is never what a full frame leaves out
     for (int i = PLAYER + 1; i < server.count; ++i) {
         edict_t *e = edict_num(i);
-        if (e->free || !e->v.modelindex || e->v.effects & EF_NODRAW) continue;
+        int effects = e->v.effects, model = e->v.modelindex;    // 0 if the record is free
+        if (effects & EF_LIGHTS && effects_lit_count < MAX_LIT && !e->free) effects_lit[effects_lit_count++] = (uint16_t)i;
+        if (!model || effects & EF_NODRAW) continue;
+        Model *m = model_get(model);
+        float low[3], high[3];
+        // What this sees of a part of the map is in fast memory, all else about it is not.
+        if (m && m->type == MODEL_BRUSH && server.active && link_box(i, low, high) && !(world_box_ahead(low, high) && world_box_seen(low, high))) continue;
         if (e->v.flags & FL_CUSTOMENTITY) { effects_beam(e); continue; }
-        if (e->v.rendermode != kRenderNormal && e->v.renderamt <= 0) continue;
-        Model *m = model_get(e->v.modelindex);
+        int amount = effect_strength(e);
+        if (amount <= 0) continue;
         if (!m) continue;
-        if (m->type == MODEL_BRUSH) add_brush(e, m);
-        else if (m->type == MODEL_SPRITE) add_sprite(e, m, eye);
-        else if (!add_figure(i, e, m)) add_box(e);
-        e->v.effects &= ~EF_MUZZLEFLASH;        // these last for one frame
+        if (m->type == MODEL_BRUSH) add_brush(e, m, amount);
+        else if (m->type == MODEL_SPRITE) add_sprite(e, m, eye, amount);
+        else if (!add_figure(i, e, m, amount)) add_box(e);
+        if (effects & EF_MUZZLEFLASH) e->v.effects &= ~EF_MUZZLEFLASH;         // these last for one frame
     }
     edict_num(PLAYER)->v.effects &= ~EF_MUZZLEFLASH;
     effects_show();

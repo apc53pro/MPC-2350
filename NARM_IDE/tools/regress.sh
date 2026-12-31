@@ -15,18 +15,18 @@ export MSYS_NO_PATHCONV=1
 NEW=${1:-host/ncc_host.exe}
 REF=build/ref/ncc_ref.exe
 R=build/regress
-rm -rf $R && mkdir -p $R/tests $R/err $R/ide $R/lib $R/ncc $R/con
+rm -rf $R && mkdir -p $R/tests $R/err $R/ide $R/lib $R/ncc $R/console
 cp tests/*.c tests/testlib.h $R/tests/
 cp tests/err/*.c $R/err/
 cp ide/*.[ch] $R/ide/ && cp lib/console.h lib/con_font.h $R/lib/
 cp build/ref/src/*.tch build/ref/src/ncc_cli.tc $R/ncc/
 [ -f build/ref/src/ncc_vm.tch ] || cp ncc/ncc_vm.tch $R/ncc/      # the IDE includes it
-cp build/con/hello.c lib/con_font.h $R/con/ && cp lib/console.h $R/con/con.h
+cp build/console/hello.c lib/con_font.h $R/console/ && cp lib/console.h $R/console/console.h
 
 # "file [options]" lines
 list=$R/list.txt
 : > $list
-for f in $R/tests/*.c $R/err/*.c $R/con/hello.c; do echo "${f#$R}" >> $list; done
+for f in $R/tests/*.c $R/err/*.c $R/console/hello.c; do echo "${f#$R}" >> $list; done
 echo "/ide/ide.c --stack 32768" >> $list
 echo "/ncc/ncc_cli.tc --stack 65536 --name ncc" >> $list
 [ -n "$EXTRA" ] && cat "$EXTRA" >> $list

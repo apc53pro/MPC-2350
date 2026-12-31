@@ -1,0 +1,1698 @@
+/* Minecraft 1.0 animals: EntityPig, EntitySheep, EntityCow and EntityChicken
+ * with EntityLiving, EntityCreature and EntityAnimal under them, Pathfinder,
+ * SpawnerAnimals, their models and renderers; and its monsters, as far as they
+ * are ported: EntityZombie, EntitySkeleton, EntitySpider and EntityCreeper with
+ * EntityMob. They share one list. tests/test_animals.py and tests/test_mobs.py compare them with the
+ * original classes.
+ *
+ * An animal is a MCWorldItem (position, speed, box, fire, health, its yaw) with
+ * what else it has. e.id is the number of its kind in EntityList, e.delay is
+ * -1 and e.age counts nothing but the first tick.
+ *
+ * Port limits: an animal waits while the chunks around it are not loaded; only
+ * MC_ANIMAL_MAX exist, and when there is no room a saved one keeps its record
+ * and no new one is made; a path search looks at no more than MC_PATH_NODES
+ * places and then goes the best way found so far, and of a way only the first
+ * MC_ANIMAL_WAY places are kept. Monsters also move on the land that is loaded
+ * but not drawn: most of them appear there. Squid, wolves and mooshrooms, what
+ * lightning makes of a pig, slimes and endermen (their share of the places where
+ * monsters appear stays empty), cave spiders, and experience are not ported
+ * yet. */
+#ifdef MC10_WORLD_EDIT
+#ifndef MC_ANIMAL_MAX
+#define MC_ANIMAL_MAX 80
+#endif
+#ifndef MC_ANIMAL_WAY
+#define MC_ANIMAL_WAY 40
+#endif
+#ifndef MC_PATH_NODES
+#define MC_PATH_NODES 640
+#endif
+#define MC_CREEPER 50
+#define MC_SKELETON 51
+#define MC_SPIDER 52
+#define MC_ZOMBIE 54
+#define MC_PIG 90 /* from here on animals, below it monsters */
+#define MC_SHEEP 91
+#define MC_COW 92
+#define MC_CHICKEN 93
+struct MCAnimal {
+    struct MCWorldItem e;
+    float prev_yaw;float pitch;float prev_pitch;float body;float prev_body;
+    float limb;float old_limb;float phase;
+    float y_size;float fall;float walked;float strafe;float forward;float spin;
+    float wing;float old_wing;float spread;float old_spread;float flap;
+    int serial;int next_step;
+    int target;             /* 0 none, -1 the player, or an animal's serial */
+    int idle;int growing;int love;int egg;
+    short air;short hearts_life;short last_damage;short hurt_time;short death_time;short attack_time;
+    short recent;short sound_time;short jump_delay;short look_ticks;short flee;short love_count;
+    unsigned char jumping;unsigned char look;unsigned char attacked;unsigned char horizontal;
+    unsigned char saddle;unsigned char sheared;unsigned char color;unsigned char lava;
+    short way_length;short way_at;int way_x;int way_y;int way_z; /* no way: length 0 */
+    signed char way[MC_ANIMAL_WAY*3];
+    short fuse;short old_fuse;           /* of a creeper: 30 is the end */
+    signed char swelling;unsigned char charged;
+    short armor_rest;                    /* of a zombie: what its armor left over, in 1/25 */
+    int mount;int rider;                 /* serials: the spider a skeleton sits on, and the reverse */
+    struct MCJDouble ride_turn[2];       /* entityRiderYawDelta, entityRiderPitchDelta */
+    int climbs;                          /* of a spider: it ran into something in the last tick */
+};
+struct MCAnimal mc_animals[MC_ANIMAL_MAX];
+int mc_animal_count,mc_animal_serial;
+float mc_animal_ride_yaw,mc_animal_ride_pitch;
+int mc_animal_aim;                   /* the one under the crosshair, or 0 */
+int mc_animal_by;                     /* mc_animal_attack: the serial of the monster that did it, or 0 */
+int *mc_animal_speed;                 /* the speed of the one whose tick it is, in fp slots */
+int mc_blast_by;                      /* the serial of the creeper that explodes, or 0 */
+const float mc_animal_heights[4]={.9f,1.3f,1.3f,.7f};
+const unsigned char mc_animal_health[4]={10,8,10,4};
+#define MC_HURT_THROUGH 4             /* with who did it: armor is no help */
+
+void mc_animal_reset(void){mc_animal_count=0;mc_animal_ride=0;mc_animal_aim=0;mc_animal_ride_yaw=0;mc_animal_ride_pitch=0;}
+__prefer_sram int mc_animal_int(int bound){return mc_items_randi(&mc_animal_rand,bound);}
+__prefer_sram float mc_animal_float(void){return mc_items_randf(&mc_animal_rand);}
+__prefer_sram float mc_animal_width(struct MCAnimal *a){return a->e.id<MC_PIG?(a->e.id==MC_SPIDER?1.4f:.6f):(a->e.id==MC_CHICKEN?.3f:.9f);}
+__prefer_sram float mc_animal_height(struct MCAnimal *a){return a->e.id<MC_PIG?(a->e.id==MC_SPIDER?.9f:1.8f):mc_animal_heights[a->e.id-MC_PIG];}
+int mc_animal_max_health(int kind){return kind<MC_PIG?(kind==MC_SPIDER?16:20):mc_animal_health[kind-MC_PIG];}
+struct MCAnimal *mc_animal_find(int serial)
+{int i;for(i=0;i<mc_animal_count;i=i+1)if(mc_animals[i].serial==serial&&mc_animals[i].e.active)return &mc_animals[i];return 0;}
+/* Entity.setPosition: the box from the position; yOffset is 0 */
+void mc_animal_box(struct MCAnimal *a)
+{
+    int i,c,mark=mc_fp_next,half=mc_fp_f32(mc_animal_width(a)/2.0f),n;struct MCWorldItem *e=&a->e;
+    n=mc_fp_next;
+    for(i=0;i<3;i=i+1)
+    {
+        c=mc_items_load(&e->pos[i]);
+        if(i==1)
+        {
+            c=mc_fp_add(c,mc_fp_f32(a->y_size));
+            mc_items_store(&e->low[1],c);mc_items_store(&e->high[1],mc_fp_add(c,mc_fp_f32(mc_animal_height(a))));
+        }
+        else{mc_items_store(&e->low[i],mc_fp_sub(c,half));mc_items_store(&e->high[i],mc_fp_add(c,half));}
+        mc_fp_next=n;
+    }
+    mc_fp_next=mark;
+}
+__prefer_sram void mc_animal_load_box(struct MCWorldItem *e,struct MCAABB *box)
+{int i;for(i=0;i<3;i=i+1){box->low[i]=mc_items_load(&e->low[i]);box->high[i]=mc_items_load(&e->high[i]);}}
+/* The constructor, with a position in fp slots; 0 when there is no room. */
+struct MCAnimal *mc_animal_new(int kind,int x,int y,int z,float yaw)
+{
+    struct MCAnimal *a;int i;
+    if(mc_animal_count>=MC_ANIMAL_MAX)return 0;
+    if(!mc_items_seeded)mc_items_seed();
+    a=&mc_animals[mc_animal_count];memset(a,0,sizeof(struct MCAnimal));
+    a->e.active=1;a->e.id=kind;a->e.count=1;a->e.delay=-1;a->e.health=mc_animal_max_health(kind);
+    mc_animal_serial=mc_animal_serial+1;a->serial=mc_animal_serial;
+    a->air=300;a->next_step=1;a->flap=1.0f;
+    mc_items_store(&a->e.pos[0],x);mc_items_store(&a->e.pos[1],y);mc_items_store(&a->e.pos[2],z);
+    for(i=0;i<3;i=i+1)mc_items_store(&a->e.motion[i],D0);
+    mc_items_keep_prev(&a->e);a->e.yaw=yaw;a->prev_yaw=yaw;
+    if(kind==MC_CHICKEN)a->egg=mc_animal_int(6000)+6000;
+    mc_animal_box(a);
+    mc_animal_count=mc_animal_count+1;
+    return a;
+}
+
+/* ------------------------------------------------------------- the way there */
+struct MCPathNode {float total;float left;float key;short previous;short index;short link;signed char x;signed char y;signed char z;unsigned char done;};
+/* What getVerticalOffset found (the place in 24 bits, the answer + 3), the places, their heap
+ * and hash: only for the length of one mc_animal_path, in the scratch space. */
+#define MC_PATH_SEEN_BYTES 4096
+#define MC_PATH_BYTES (MC_PATH_SEEN_BYTES+MC_PATH_NODES*24+MC_PATH_NODES*2+512)
+#ifndef MC_SCRATCH_BYTES
+#define MC_SCRATCH_BYTES MC_PATH_BYTES
+uint mc_scratch[MC_SCRATCH_BYTES/4];
+#endif
+#if MC_PATH_BYTES > MC_SCRATCH_BYTES
+#error "the scratch space is too small for the path finder"
+#endif
+#define mc_path_seen (&mc_scratch[0])
+#define mc_path_nodes ((struct MCPathNode *)&mc_scratch[MC_PATH_SEEN_BYTES/4])
+#define mc_path_heap ((short *)&mc_scratch[(MC_PATH_SEEN_BYTES+MC_PATH_NODES*24)/4])
+#define mc_path_hash ((short *)&mc_scratch[(MC_PATH_SEEN_BYTES+MC_PATH_NODES*26)/4])
+int mc_path_count,mc_path_waiting,mc_path_tall,mc_path_wide,mc_path_full;
+int mc_path_x,mc_path_y,mc_path_z,mc_path_tx,mc_path_ty,mc_path_tz; /* the target from the start */
+/* One of the pathing Material tests: 1 free, 0 closed, -1 water, -2 lava */
+int mc_path_block(int x,int y,int z)
+{
+    uint id,meta;int m;
+    if(!mc_runtime_try_get_block(x,y,z,&id))return 0;
+    if(!id)return 1;
+    if(id==64||id==71){mc_runtime_try_get_metadata(x,y,z,&meta);return (meta&4)!=0;}
+    m=mc_blocks[id].material;
+    if(mc_materials[m].blocks_movement)return 0;
+    if(m==MC_MATERIAL_WATER)return -1;
+    return m==MC_MATERIAL_LAVA?-2:1;
+}
+/* PathFinder.getVerticalOffset. A spider is two blocks wide, the others one. */
+int mc_path_offset(int x,int y,int z)
+{
+    uint key=((uint)(x&255)<<16)|((uint)(z&255)<<8)|(uint)(y&255),*seen;int r,i,j,k;
+    seen=&mc_path_seen[(key^(key>>5)^(key>>12))&1023u];
+    if((*seen>>8)==key&&(*seen&255u))return (int)(*seen&255u)-3;
+    r=mc_path_block(x+mc_path_x,y+mc_path_y,z+mc_path_z);
+    if(mc_path_wide>1)
+    {
+        for(i=0;i<mc_path_wide&&r==1;i=i+1)for(j=0;j<mc_path_tall&&r==1;j=j+1)for(k=0;k<mc_path_wide&&r==1;k=k+1)
+            if(i|j|k)r=mc_path_block(x+i+mc_path_x,y+j+mc_path_y,z+k+mc_path_z);
+    }
+    else if(r==1&&mc_path_tall>1)r=mc_path_block(x+mc_path_x,y+1+mc_path_y,z+mc_path_z);
+    *seen=(key<<8)|(uint)(r+3);
+    return r;
+}
+int mc_path_open(int x,int y,int z)
+{
+    int h=(x*31+z*7+y*83)&255,i;struct MCPathNode *n;
+    for(i=mc_path_hash[h];i>=0;i=mc_path_nodes[i].link)
+    {n=&mc_path_nodes[i];if(n->x==x&&n->y==y&&n->z==z)return i;}
+    if(mc_path_count>=MC_PATH_NODES||x<-127||x>127||y<-127||y>127||z<-127||z>127){mc_path_full=1;return -1;}
+    i=mc_path_count;mc_path_count=i+1;n=&mc_path_nodes[i];
+    n->x=(signed char)x;n->y=(signed char)y;n->z=(signed char)z;n->done=0;n->index=-1;n->previous=-1;
+    n->total=0;n->left=0;n->key=0;n->link=mc_path_hash[h];mc_path_hash[h]=(short)i;
+    return i;
+}
+float mc_path_left(int i)
+{
+    struct MCPathNode *n=&mc_path_nodes[i];
+    float x=(float)(mc_path_tx-n->x),y=(float)(mc_path_ty-n->y),z=(float)(mc_path_tz-n->z);
+    return narm_sqrtf(x*x+y*y+z*z);
+}
+void mc_path_up(int at)
+{
+    int i=mc_path_heap[at],up,p;float key=mc_path_nodes[i].key;
+    while(at>0)
+    {
+        up=(at-1)>>1;p=mc_path_heap[up];if(key>=mc_path_nodes[p].key)break;
+        mc_path_heap[at]=(short)p;mc_path_nodes[p].index=(short)at;at=up;
+    }
+    mc_path_heap[at]=(short)i;mc_path_nodes[i].index=(short)at;
+}
+void mc_path_down(int at)
+{
+    int i=mc_path_heap[at],a,b,p,q;float key=mc_path_nodes[i].key,ka,kb;
+    while(1)
+    {
+        a=1+(at<<1);b=a+1;if(a>=mc_path_waiting)break;
+        p=mc_path_heap[a];ka=mc_path_nodes[p].key;q=-1;kb=1.0e30f;
+        if(b<mc_path_waiting){q=mc_path_heap[b];kb=mc_path_nodes[q].key;}
+        if(ka<kb)
+        {if(ka>=key)break;mc_path_heap[at]=(short)p;mc_path_nodes[p].index=(short)at;at=a;}
+        else
+        {if(kb>=key)break;mc_path_heap[at]=(short)q;mc_path_nodes[q].index=(short)at;at=b;}
+    }
+    mc_path_heap[at]=(short)i;mc_path_nodes[i].index=(short)at;
+}
+/* getSafePoint: at most three down, not into lava; -1 none */
+int mc_path_safe(int x,int y,int z,int step)
+{
+    int n=-1,found=0,deep=0,off=0;
+    if(mc_path_offset(x,y,z)==1)found=1;
+    else if(step>0&&mc_path_offset(x,y+step,z)==1){found=1;y=y+step;}
+    if(!found)return -1;
+    while(y+mc_path_y>0)
+    {
+        off=mc_path_offset(x,y-1,z);if(off!=1)break;
+        deep=deep+1;if(deep>=4)return -1;
+        if(y-1+mc_path_y<=0){n=mc_path_open(x,y,z);y=y-1;break;} /* it stays at 1 */
+        y=y-1;
+    }
+    if(off==-2)return -1;
+    return n>=0?n:mc_path_open(x,y,z);
+}
+/* World.getPathToEntity and getEntityPathToXYZ, with the target's place. */
+void mc_animal_path(struct MCAnimal *a,int tx,int ty,int tz,float range)
+{
+    struct MCPathNode *n,*o;int i,j,now,best,option[4],count,step,length,k;float d,best_left;
+    a->way_length=0;a->way_at=0;
+    mc_path_x=mc_java_double_floor_i32(&a->e.low[0]);mc_path_y=mc_java_double_floor_i32(&a->e.low[1]);mc_path_z=mc_java_double_floor_i32(&a->e.low[2]);
+    mc_path_tx=tx-mc_path_x;mc_path_ty=ty-mc_path_y;mc_path_tz=tz-mc_path_z;
+    mc_path_tall=(int)(mc_animal_height(a)+1.0f);mc_path_wide=(int)(mc_animal_width(a)+1.0f);
+    mc_path_count=0;mc_path_waiting=0;mc_path_full=0;
+    for(i=0;i<256;i=i+1)mc_path_hash[i]=-1;
+    memset(&mc_path_seen[0],0,MC_PATH_SEEN_BYTES);
+    now=mc_path_open(0,0,0);n=&mc_path_nodes[now];
+    n->left=mc_path_left(now);n->key=n->left;mc_path_heap[0]=(short)now;n->index=0;mc_path_waiting=1;
+    best=now;best_left=n->left;
+    while(mc_path_waiting>0)
+    {
+        now=mc_path_heap[0];n=&mc_path_nodes[now];
+        mc_path_waiting=mc_path_waiting-1;mc_path_heap[0]=mc_path_heap[mc_path_waiting];
+        if(mc_path_waiting>0)mc_path_down(0);
+        n->index=-1;
+        if(n->x==mc_path_tx&&n->y==mc_path_ty&&n->z==mc_path_tz){best=now;break;}
+        n->left=mc_path_left(now);
+        if(n->left<best_left){best=now;best_left=n->left;}
+        n->done=1;
+        step=mc_path_offset(n->x,n->y+1,n->z)==1;
+        option[0]=mc_path_safe(n->x,n->y,n->z+1,step);option[1]=mc_path_safe(n->x-1,n->y,n->z,step);
+        option[2]=mc_path_safe(n->x+1,n->y,n->z,step);option[3]=mc_path_safe(n->x,n->y,n->z-1,step);
+        count=0;
+        for(i=0;i<4;i=i+1)
+        {
+            j=option[i];if(j<0||mc_path_nodes[j].done)continue;
+            o=&mc_path_nodes[j];o->left=mc_path_left(j);if(!(o->left<range))continue;
+            option[count]=j;count=count+1;
+        }
+        for(i=0;i<count;i=i+1)
+        {
+            j=option[i];o=&mc_path_nodes[j];
+            k=o->y-n->y;d=n->total+narm_sqrtf((float)(1+k*k)); /* a step is one to the side */
+            if(o->index>=0&&!(d<o->total))continue;
+            o->previous=(short)now;o->total=d;
+            if(o->index>=0)
+            {
+                float was=o->key;o->key=d+o->left;
+                if(o->key<was)mc_path_up(o->index);else mc_path_down(o->index);
+            }
+            else
+            {
+                o->key=d+o->left;mc_path_heap[mc_path_waiting]=(short)j;o->index=(short)mc_path_waiting;
+                mc_path_waiting=mc_path_waiting+1;mc_path_up(mc_path_waiting-1);
+            }
+        }
+        if(mc_path_full&&mc_path_count>=MC_PATH_NODES)break;
+    }
+    if(best==0)
+    {
+        /* Where it stands: a way of one place when that is the target. */
+        if(mc_path_tx||mc_path_ty||mc_path_tz)return;
+    }
+    length=1;for(i=best;mc_path_nodes[i].previous>=0;i=mc_path_nodes[i].previous)length=length+1;
+    a->way_x=mc_path_x;a->way_y=mc_path_y;a->way_z=mc_path_z;
+    k=length;
+    for(i=best;i>=0;i=mc_path_nodes[i].previous)
+    {
+        k=k-1;
+        if(k<MC_ANIMAL_WAY){a->way[k*3]=mc_path_nodes[i].x;a->way[k*3+1]=mc_path_nodes[i].y;a->way[k*3+2]=mc_path_nodes[i].z;}
+    }
+    a->way_length=(short)(length>MC_ANIMAL_WAY?MC_ANIMAL_WAY:length);
+}
+/* The place of a target: 1 its x, y (of the box) and z in fp slots; 0 gone */
+__prefer_sram int mc_animal_target(int target,int *at,int *eye)
+{
+    struct MCAnimal *t;
+    if(target<0)
+    {
+        if(mc_survival.dead)return 0;
+        at[0]=0;at[1]=mc_player.box.low[1];at[2]=2;*eye=mc_fp_add(1,mc_fp_f32(.12f));return 1;
+    }
+    t=mc_animal_find(target);if(!t)return 0;
+    at[0]=mc_items_load(&t->e.pos[0]);at[1]=mc_items_load(&t->e.low[1]);at[2]=mc_items_load(&t->e.pos[2]);
+    *eye=mc_fp_add(mc_items_load(&t->e.pos[1]),mc_fp_f32(mc_animal_height(t)*.85f));return 1;
+}
+int mc_animal_alive(int target)
+{struct MCAnimal *t;if(target<0)return !mc_survival.dead;t=mc_animal_find(target);return t&&t->e.health>0;}
+void mc_animal_path_to(struct MCAnimal *a,int target)
+{
+    int at[3],eye,half,mark=mc_fp_next;
+    a->way_length=0;if(!mc_animal_target(target,at,&eye))return;
+    half=mc_fp_f32(mc_animal_width(a)/2.0f);
+    mc_animal_path(a,mc_fp_floor(mc_fp_sub(at[0],half)),mc_fp_floor(at[1]),mc_fp_floor(mc_fp_sub(at[2],half)),16.0f);
+    mc_fp_next=mark;
+}
+
+/* ---------------------------------------------------------- sounds and hearts */
+void mc_animal_sound(struct MCAnimal *a,int pool)
+{
+#ifdef MC10_SOUND
+    mc_items_sound(&a->e,pool,a->e.id==MC_COW?.4f:1.0f,mc_sound_spread(.2f)+(a->growing<0?.5f:0.0f));
+#endif
+}
+void mc_animal_cry(struct MCAnimal *a,int dying)
+{
+#ifdef MC10_SOUND
+    int kind=a->e.id,pool=MC_SND_MOB_SHEEP;
+    if(kind==MC_PIG)pool=dying?MC_SND_MOB_PIGDEATH:MC_SND_MOB_PIG;
+    if(kind==MC_COW)pool=MC_SND_MOB_COWHURT;
+    if(kind==MC_CHICKEN)pool=MC_SND_MOB_CHICKENHURT;
+    if(kind==MC_ZOMBIE)pool=dying?MC_SND_MOB_ZOMBIEDEATH:MC_SND_MOB_ZOMBIEHURT;
+    if(kind==MC_SKELETON)pool=MC_SND_MOB_SKELETONHURT;
+    if(kind==MC_SPIDER)pool=dying?MC_SND_MOB_SPIDERDEATH:MC_SND_MOB_SPIDER;
+    if(kind==MC_CREEPER)pool=dying?MC_SND_MOB_CREEPERDEATH:MC_SND_MOB_CREEPER;
+    mc_animal_sound(a,pool);
+#endif
+}
+void mc_animal_hearts(struct MCAnimal *a,int count)
+{
+#ifdef MC10_PARTICLES
+    float w=mc_animal_width(a),h=mc_animal_height(a),x,y;int i;
+    for(i=0;i<count;i=i+1)
+    {
+        x=mc_part_rand()*w*2.0f-w;y=.5f+mc_part_rand()*h;
+        mc_part_from(MC_PART_HEART,&a->e.pos[0],x,y,mc_part_rand()*w*2.0f-w,0,0,0);
+    }
+#endif
+}
+
+/* ------------------------------------------------------------ being hurt */
+/* dropItem and entityDropItem */
+struct MCWorldItem *mc_animal_drop(struct MCAnimal *a,int id,int damage,float up)
+{
+    struct MCWorldItem *e;int mark=mc_fp_next;
+    e=mc_items_spawn(mc_items_load(&a->e.pos[0]),mc_fp_add(mc_items_load(&a->e.pos[1]),mc_fp_f32(up)),mc_items_load(&a->e.pos[2]),id,1,damage,0,0);
+    e->delay=10;mc_fp_next=mark;return e;
+}
+/* dropFewItems; the cooked kind when it burns */
+void mc_animal_loot(struct MCAnimal *a,int looting)
+{
+    int n,i,burning=a->e.fire>0,kind=a->e.id;
+    if(kind==MC_SHEEP){if(!a->sheared)mc_animal_drop(a,35,a->color,0);return;}
+    if(kind==MC_SKELETON)
+    {
+        n=mc_animal_int(3+looting);for(i=0;i<n;i=i+1)mc_animal_drop(a,262,0,0);
+        n=mc_animal_int(3+looting);for(i=0;i<n;i=i+1)mc_animal_drop(a,352,0,0);
+        return;
+    }
+    n=mc_animal_int(3);
+    if(kind<=MC_PIG)
+    {
+        if(looting>0)n=n+mc_animal_int(looting+1);
+        kind=kind==MC_PIG?(burning?320:319):(kind==MC_ZOMBIE?367:(kind==MC_SPIDER?287:289));
+        for(i=0;i<n;i=i+1)mc_animal_drop(a,kind,0,0);
+        if(kind==287&&a->recent>0&&(mc_animal_int(3)==0||mc_animal_int(1+looting)>0))mc_animal_drop(a,375,0,0);
+        return;
+    }
+    n=n+mc_animal_int(1+looting);
+    for(i=0;i<n;i=i+1)mc_animal_drop(a,kind==MC_COW?334:288,0,0);
+    if(kind==MC_CHICKEN){mc_animal_drop(a,burning?366:365,0,0);return;}
+    n=mc_animal_int(3)+1;n=n+mc_animal_int(1+looting);
+    for(i=0;i<n;i=i+1)mc_animal_drop(a,burning?364:363,0,0);
+}
+/* func_40115_d: a zombie's skin takes 2 parts of 25. */
+int mc_animal_armor(struct MCAnimal *a,int amount,int by)
+{
+    if((by&MC_HURT_THROUGH)||a->e.id!=MC_ZOMBIE)return amount;
+    amount=amount*23+a->armor_rest;a->armor_rest=(short)(amount%25);return amount/25;
+}
+/* attackEntityFrom: by 0 no one, 1 the player, 2 something else, and
+ * MC_HURT_THROUGH; dx and dz in fp slots lead to who did it. A monster that did
+ * it has its serial in mc_animal_by. */
+int mc_animal_attack(struct MCAnimal *a,int amount,int by,int dx,int dz)
+{
+    int hurt=1,len,m,k=mc_fp_next;struct MCAnimal *t;
+    a->idle=0;if(a->e.id>=MC_PIG){a->flee=60;a->target=0;a->love=0;}
+    if(a->e.health<=0)return 0;
+    a->limb=1.5f;
+    if(a->hearts_life>10)
+    {
+        if(amount<=a->last_damage)return 0;
+        a->e.health=a->e.health-mc_animal_armor(a,amount-a->last_damage,by);a->last_damage=(short)amount;hurt=0;
+    }
+    else{a->last_damage=(short)amount;a->hearts_life=20;a->e.health=a->e.health-mc_animal_armor(a,amount,by);a->hurt_time=10;}
+    by=by&3;
+    if(by==1)a->recent=60;
+    if(hurt&&by)
+    {
+        while(mc_fp_lt(mc_fp_add(mc_fp_mul(dx,dx),mc_fp_mul(dz,dz)),mc_fp_bits(0xeb1c432d,0x3f1a36e2)))
+        {
+            float r=mc_items_randf(&mc_entity_rand);dx=mc_fp_mul(mc_fp_f32(r-mc_items_randf(&mc_entity_rand)),D001);
+            r=mc_items_randf(&mc_entity_rand);dz=mc_fp_mul(mc_fp_f32(r-mc_items_randf(&mc_entity_rand)),D001);
+        }
+        /* knockBack */
+        len=mc_arrow_length(dx,D0,dz);
+        m=mc_fp_mul(mc_items_load(&a->e.motion[0]),D05);mc_items_store(&a->e.motion[0],mc_fp_sub(m,mc_fp_mul(mc_fp_div(dx,len),mc_fp_f32(.4f))));
+        m=mc_fp_mul(mc_items_load(&a->e.motion[2]),D05);mc_items_store(&a->e.motion[2],mc_fp_sub(m,mc_fp_mul(mc_fp_div(dz,len),mc_fp_f32(.4f))));
+        m=mc_fp_add(mc_fp_mul(mc_items_load(&a->e.motion[1]),D05),mc_fp_f32(.4f));if(mc_fp_gt(m,mc_fp_f32(.4f)))m=mc_fp_f32(.4f);
+        mc_items_store(&a->e.motion[1],m);
+    }
+    mc_fp_next=k;
+    if(hurt)mc_animal_cry(a,a->e.health<=0);
+    if(a->e.health<=0&&a->growing>=0)
+    {
+        mc_animal_loot(a,by==1?mc_items_enchant(mc_inventory_current(),21):0);
+        /* EntityCreeper.onDeath: a record, when a skeleton shot it */
+        if(a->e.id==MC_CREEPER&&mc_animal_by){t=mc_animal_find(mc_animal_by);if(t&&t->e.id==MC_SKELETON)mc_animal_drop(a,2256+mc_animal_int(2),0,0);}
+    }
+    /* EntityMob: after the one who did it. Without one it keeps its target: the
+     * source finds that who did it and who rides it are the same, null. */
+    if(a->e.id<MC_PIG)
+    {
+        if(by==1)a->target=-1;
+        else if(mc_animal_by&&mc_animal_by!=a->serial&&mc_animal_by!=a->mount&&mc_animal_by!=a->rider)a->target=mc_animal_by;
+    }
+    return 1;
+}
+void mc_animal_burn(struct MCAnimal *a,int seconds){if(a->e.fire<seconds*20)a->e.fire=seconds*20;}
+/* EntityLiving.fall, and Entity.fall, which hands it on to who rides */
+void mc_animal_fall(struct MCAnimal *a,float deep)
+{
+    int damage,x,y,z;float over=deep-3.0f;struct MCAnimal *r;
+    if(a->e.id==MC_CHICKEN)return;
+    if(mc_animal_ride==a->serial)mc_sv_fall(deep);
+    if(a->rider){r=mc_animal_find(a->rider);if(r)mc_animal_fall(r,deep);}
+    damage=(int)over;if((float)damage<over)damage=damage+1;
+    if(damage<=0)return;
+#ifdef MC10_SOUND
+    mc_items_sound(&a->e,damage>4?MC_SND_DAMAGE_FALLBIG:MC_SND_DAMAGE_FALLSMALL,1.0f,1.0f);
+#endif
+    mc_animal_attack(a,damage,MC_HURT_THROUGH,0,0);
+}
+
+/* ------------------------------------------------------------- the movement */
+/* Entity.moveEntity with a step of half a block. */
+__prefer_sram void mc_animal_move(struct MCAnimal *a,struct MCAABB *box,int *v)
+{
+    struct MCAABB original,query,normal;struct MCWorldItem *e=&a->e;
+    int dx=v[0],dy=v[1],dz=v[2],ox,oy,oz,can_step,nx,ny,nz,fraction,i,x,y,z,x0,y0,z0,x1,y1,z1,burning=0,wet,p[3],was[2];uint id;
+    a->y_size=a->y_size*.4f;
+    was[0]=mc_items_load(&e->pos[0]);was[1]=mc_items_load(&e->pos[2]);
+    if(e->web)
+    {
+        e->web=0;dx=mc_fp_mul(dx,mc_fp_bits(0,0x3fd00000));dy=mc_fp_mul(dy,mc_fp_f32(.05f));dz=mc_fp_mul(dz,mc_fp_bits(0,0x3fd00000));
+        v[0]=D0;v[1]=D0;v[2]=D0;
+    }
+    mc_box_copy(&original,box);ox=dx;oy=dy;oz=dz;
+    mc_collision_error=0;mc_box_sweep(&query,box,dx,dy,dz);mc_collision_query(&query);
+    if(mc_collision_error){mc_collision_error=0;return;}
+    dy=mc_collision_resolve(box,dy,1);mc_box_offset(box,D0,dy,D0);
+    can_step=e->ground||(!mc_fp_eq(oy,dy)&&mc_fp_lt(oy,D0));
+    dx=mc_collision_resolve(box,dx,0);mc_box_offset(box,dx,D0,D0);
+    dz=mc_collision_resolve(box,dz,2);mc_box_offset(box,D0,D0,dz);
+    if(can_step&&a->y_size<.05f&&(!mc_fp_eq(ox,dx)||!mc_fp_eq(oz,dz)))
+    {
+        nx=dx;ny=dy;nz=dz;mc_box_copy(&normal,box);mc_box_copy(box,&original);
+        dx=ox;dy=D05;dz=oz;mc_box_sweep(&query,box,dx,dy,dz);mc_collision_query(&query);
+        if(mc_collision_error){mc_collision_error=0;mc_box_copy(box,&normal);dx=nx;dy=ny;dz=nz;}
+        else
+        {
+            dy=mc_collision_resolve(box,dy,1);mc_box_offset(box,D0,dy,D0);
+            dx=mc_collision_resolve(box,dx,0);mc_box_offset(box,dx,D0,D0);
+            dz=mc_collision_resolve(box,dz,2);mc_box_offset(box,D0,D0,dz);
+            dy=mc_collision_resolve(box,mc_fp_neg(D05),1);mc_box_offset(box,D0,dy,D0);
+            if(mc_fp_ge(mc_fp_add(mc_fp_mul(nx,nx),mc_fp_mul(nz,nz)),mc_fp_add(mc_fp_mul(dx,dx),mc_fp_mul(dz,dz))))
+            {dx=nx;dy=ny;dz=nz;mc_box_copy(box,&normal);}
+            else
+            {
+                fraction=mc_fp_sub(box->low[1],mc_fp_i32(mc_fp_trunc(box->low[1])));
+                if(mc_fp_gt(fraction,D0))a->y_size=mc_fp_to_f32(mc_fp_add(mc_fp_add(mc_fp_f32(a->y_size),fraction),D001));
+            }
+        }
+    }
+    p[0]=mc_fp_mul(mc_fp_add(box->low[0],box->high[0]),D05);
+    p[1]=mc_fp_sub(box->low[1],mc_fp_f32(a->y_size));
+    p[2]=mc_fp_mul(mc_fp_add(box->low[2],box->high[2]),D05);
+    for(i=0;i<3;i=i+1){mc_items_store(&e->pos[i],p[i]);mc_items_store(&e->low[i],box->low[i]);mc_items_store(&e->high[i],box->high[i]);}
+    a->horizontal=(unsigned char)(!mc_fp_eq(ox,dx)||!mc_fp_eq(oz,dz));
+    e->ground=!mc_fp_eq(oy,dy)&&mc_fp_lt(oy,D0);
+    x=mc_fp_floor(p[0]);z=mc_fp_floor(p[2]);y=mc_fp_floor(mc_fp_sub(p[1],mc_fp_f32(.2f)));
+    /* updateFallState */
+    if(e->ground){if(a->fall>0)mc_animal_fall(a,a->fall);a->fall=0;}
+    else if(mc_fp_lt(dy,D0))a->fall=mc_fp_to_f32(mc_fp_sub(mc_fp_f32(a->fall),dy));
+    if(!mc_fp_eq(ox,dx))v[0]=D0;if(!mc_fp_eq(oy,dy))v[1]=D0;if(!mc_fp_eq(oz,dz))v[2]=D0;
+    /* The steps: a sound, and what being walked on does to a block. */
+    y1=e->id!=MC_SPIDER&&!a->mount; /* canTriggerWalking, ridingEntity */
+    if(y1&&(!mc_fp_eq(p[0],was[0])||!mc_fp_eq(p[2],was[1])))
+        a->walked=mc_fp_to_f32(mc_fp_add(mc_fp_f32(a->walked),mc_fp_mul(mc_arrow_length(mc_fp_sub(p[0],was[0]),D0,mc_fp_sub(p[2],was[1])),mc_fp_bits(0x33333333,0x3fe33333))));
+    if(y1&&a->walked>(float)a->next_step)
+    {
+        id=mc_pop_id(x,y,z);if(!id&&mc_pop_id(x,y-1,z)==85)id=85;
+        if(id)
+        {
+            a->next_step=(int)a->walked+1;
+#ifdef MC10_SOUND
+            mc_sound_step_from(id,x,y,z,mc_fp_double_f32(&e->pos[0]),mc_fp_double_f32(&e->pos[1]),mc_fp_double_f32(&e->pos[2]));
+#endif
+            if(id==60){if(mc_tick_int(4)==0)mc_edit_set_notify(x,y,z,3);}
+            else if(id==73)mc_edit_set_notify(x,y,z,74);
+        }
+    }
+    /* onEntityCollidedWithBlock over the box made .001 smaller */
+    x0=mc_fp_floor(mc_fp_add(box->low[0],D0001));y0=mc_fp_floor(mc_fp_add(box->low[1],D0001));z0=mc_fp_floor(mc_fp_add(box->low[2],D0001));
+    x1=mc_fp_floor(mc_fp_sub(box->high[0],D0001));y1=mc_fp_floor(mc_fp_sub(box->high[1],D0001));z1=mc_fp_floor(mc_fp_sub(box->high[2],D0001));
+    if(!mc_edit_chunks_exist(x0,y0,z0,x1,y1,z1))return;
+    for(x=x0;x<=x1;x=x+1)for(y=y0;y<=y1;y=y+1)for(z=z0;z<=z1;z=z+1)
+    {
+        id=mc_edit_id(x,y,z);if(!id)continue;
+        if(id==30)e->web=e->id!=MC_SPIDER;
+        else if(id==81)mc_animal_attack(a,1,0,0,0);
+        else if(id==88){v[0]=mc_fp_mul(v[0],mc_fp_bits(0x9999999a,0x3fd99999));v[2]=mc_fp_mul(v[2],mc_fp_bits(0x9999999a,0x3fd99999));}
+        else if(id==51||id==10||id==11)burning=1;
+    }
+    /* isWet: in water, or out in the rain */
+    wet=e->water||((burning||e->fire>0)&&mc_tick_rained_on(mc_fp_floor(p[0]),mc_fp_floor(p[1]),mc_fp_floor(p[2])));
+    if(burning)
+    {
+        mc_animal_attack(a,1,0,0,0);
+        if(!wet){e->fire=e->fire+1;if(e->fire==0)mc_animal_burn(a,8);}
+    }
+    else if(e->fire<=0)e->fire=-1;
+    if(wet&&e->fire>0)
+    {
+#ifdef MC10_SOUND
+        mc_items_sound(e,MC_SND_RANDOM_FIZZ,.7f,mc_sound_spread(.4f)+.6f);
+#endif
+        e->fire=-1;
+    }
+}
+/* moveFlying */
+__prefer_sram void mc_animal_push_on(struct MCAnimal *a,int *v,float acceleration)
+{
+    float strafe=a->strafe,forward=a->forward,length=narm_sqrtf(strafe*strafe+forward*forward),scale,angle,s,c;
+    if(length<.01f)return;
+    if(length<1.0f)length=1.0f;scale=acceleration/length;strafe=strafe*scale;forward=forward*scale;
+    angle=a->e.yaw*3.141592741f/180.0f;s=mc_math_sin(angle);c=mc_math_cos(angle);
+    v[0]=mc_fp_add(v[0],mc_fp_f32(strafe*c-forward*s));v[2]=mc_fp_add(v[2],mc_fp_f32(forward*c+strafe*s));
+}
+/* isOffsetPositionInLiquid; see mc_player_liquid_escape */
+int mc_animal_climbs_out(struct MCAABB *box,int *v,int up)
+{
+    struct MCAABB test;int x0,x1,y0,y1,z0,z1,x,y,z,m;
+    mc_box_copy(&test,box);mc_box_offset(&test,v[0],up,v[2]);
+    mc_collision_error=0;m=mc_collision_query(&test);
+    if(m||mc_collision_error){mc_collision_error=0;return 0;}
+    x0=mc_fp_floor(test.low[0]);x1=mc_fp_floor(mc_fp_add(test.high[0],D1));
+    y0=mc_fp_floor(test.low[1]);y1=mc_fp_floor(mc_fp_add(test.high[1],D1));
+    z0=mc_fp_floor(test.low[2]);z1=mc_fp_floor(mc_fp_add(test.high[2],D1));
+    if(mc_fp_lt(test.low[0],D0))x0=x0-1;if(mc_fp_lt(test.low[1],D0))y0=y0-1;if(mc_fp_lt(test.low[2],D0))z0=z0-1;
+    for(x=x0;x<x1;x=x+1)for(y=y0;y<y1;y=y+1)for(z=z0;z<z1;z=z+1)
+    {m=mc_player_material(x,y,z);if(m==MC_MATERIAL_WATER||m==MC_MATERIAL_LAVA)return 0;}
+    return 1;
+}
+__prefer_sram int mc_animal_on_ladder(struct MCAnimal *a)
+{if(a->e.id==MC_SPIDER)return a->climbs;return mc_pop_id(mc_java_double_floor_i32(&a->e.pos[0]),mc_java_double_floor_i32(&a->e.low[1]),mc_java_double_floor_i32(&a->e.pos[2]))==65;}
+/* moveEntityWithHeading */
+__prefer_sram void mc_animal_heading(struct MCAnimal *a,struct MCAABB *box,int *v)
+{
+    struct MCWorldItem *e=&a->e;int old_y=mc_items_load(&e->pos[1]),drag,i;float friction=.91f,land;uint id;
+    if(e->water||a->lava)
+    {
+        mc_animal_push_on(a,v,.02f);mc_animal_move(a,box,v);
+        drag=e->water?mc_fp_f32(.8f):D05;
+        for(i=0;i<3;i=i+1)v[i]=mc_fp_mul(v[i],drag);
+        v[1]=mc_fp_sub(v[1],D002);
+        if(a->horizontal&&mc_animal_climbs_out(box,v,mc_fp_add(mc_fp_sub(mc_fp_add(v[1],mc_fp_f32(.6f)),mc_items_load(&e->pos[1])),old_y)))v[1]=mc_fp_f32(.3f);
+    }
+    else
+    {
+        if(e->ground)
+        {
+            id=mc_pop_id(mc_java_double_floor_i32(&e->pos[0]),mc_fp_floor(box->low[1])-1,mc_java_double_floor_i32(&e->pos[2]));
+            friction=id>0?mc_block_slipperiness(id)*.91f:546.0f*.1f*.1f*.1f;
+        }
+        land=.1f;if(a->flee>0)land=land*2.0f;
+        mc_animal_push_on(a,v,e->ground?land*(.16277136f/(friction*friction*friction)):.02f);
+        if(mc_animal_on_ladder(a))
+        {
+            drag=mc_fp_f32(.15f);
+            for(i=0;i<3;i=i+2){if(mc_fp_lt(v[i],mc_fp_neg(drag)))v[i]=mc_fp_neg(drag);if(mc_fp_gt(v[i],drag))v[i]=drag;}
+            a->fall=0;
+            if(mc_fp_lt(v[1],mc_fp_bits(0x33333333,0xbfc33333)))v[1]=mc_fp_bits(0x33333333,0xbfc33333);
+        }
+        mc_animal_move(a,box,v);
+        if(a->horizontal&&mc_animal_on_ladder(a))v[1]=mc_fp_bits(0x9999999a,0x3fc99999);
+        v[1]=mc_fp_mul(mc_fp_sub(v[1],D008),mc_fp_f32(.98f));
+        v[0]=mc_fp_mul(v[0],mc_fp_f32(friction));v[2]=mc_fp_mul(v[2],mc_fp_f32(friction));
+    }
+}
+
+/* ------------------------------------------------------------ what it wants */
+__prefer_sram float mc_animal_turn(float from,float to,float most)
+{
+    float d=to-from;
+    while(d< -180.0f)d=d+360.0f;while(d>=180.0f)d=d-360.0f;
+    if(d>most)d=most;if(d<0.0f-most)d=0.0f-most;
+    return d;
+}
+__prefer_sram void mc_animal_face(struct MCAnimal *a,int target,float yaw,float pitch)
+{
+    int at[3],eye,dx,dy,dz,flat,mark=mc_fp_next;float to_yaw,to_pitch;
+    if(!mc_animal_target(target,at,&eye)){mc_fp_next=mark;return;}
+    dx=mc_fp_sub(at[0],mc_items_load(&a->e.pos[0]));dz=mc_fp_sub(at[2],mc_items_load(&a->e.pos[2]));
+    dy=mc_fp_sub(mc_fp_add(mc_items_load(&a->e.pos[1]),mc_fp_f32(mc_animal_height(a)*.85f)),eye);
+    flat=mc_arrow_length(dx,D0,dz);
+    to_yaw=mc_arrow_angle(dz,dx)-90.0f;to_pitch=0.0f-mc_arrow_angle(dy,flat);
+    a->pitch=0.0f-(a->pitch+mc_animal_turn(a->pitch,to_pitch,pitch));
+    a->e.yaw=a->e.yaw+mc_animal_turn(a->e.yaw,to_yaw,yaw);
+    mc_fp_next=mark;
+}
+/* getDistanceToEntity: from the difference in single precision; the player's
+ * position is at the eyes. */
+__prefer_sram float mc_animal_distance(struct MCAnimal *a,int target)
+{
+    int mark=mc_fp_next,i;float d[3];struct MCAnimal *t=target<0?0:mc_animal_find(target);
+    for(i=0;i<3;i=i+1){d[i]=mc_fp_to_f32(mc_fp_sub(t?mc_items_load(&t->e.pos[i]):i,mc_items_load(&a->e.pos[i])));mc_fp_next=mark;}
+    return narm_sqrtf(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]);
+}
+int mc_animal_sees(struct MCAnimal *a,int target)
+{
+    int at[3],from[3],hit[3],mark=mc_fp_next,seen;
+    if(!mc_animal_target(target,at,&from[1]))return 0;
+    at[1]=from[1];from[0]=mc_items_load(&a->e.pos[0]);from[2]=mc_items_load(&a->e.pos[2]);
+    from[1]=mc_fp_add(mc_items_load(&a->e.pos[1]),mc_fp_f32(mc_animal_height(a)*.85f));
+    mc_tp_ray_solid=0;mc_tp_ray_liquids=0;mc_tp_ray_side=-1;
+    seen=!mc_tp_ray(from,at,hit);mc_third_status=0;mc_fp_next=mark;
+    return seen;
+}
+/* Whether another box is in this one's with 8 more on the far sides. */
+int mc_animal_within(struct MCAnimal *a,struct MCAABB *other)
+{
+    struct MCAABB area;int i,mark=mc_fp_next,r;
+    mc_animal_load_box(&a->e,&area);for(i=0;i<3;i=i+1)area.high[i]=mc_fp_add(area.high[i],mc_fp_i32(8));
+    r=mc_box_intersects(&area,other);mc_fp_next=mark;return r;
+}
+/* getEntityBrightness, two thirds up its box */
+float mc_monster_brightness(struct MCAnimal *a)
+{
+    int x,y,z,mark=mc_fp_next;
+    x=mc_java_double_floor_i32(&a->e.pos[0]);z=mc_java_double_floor_i32(&a->e.pos[2]);
+    y=mc_fp_floor(mc_fp_add(mc_items_load(&a->e.pos[1]),mc_fp_mul(mc_fp_sub(mc_items_load(&a->e.high[1]),mc_items_load(&a->e.low[1])),mc_fp_bits(0x51eb851f,0x3fe51eb8))));
+    mc_fp_next=mark;
+    return mc_runtime_world.light_brightness[mc_tick_light(x,y,z)];
+}
+/* EntityMob.findPlayerToAttack, and EntitySpider's: in the dark, through walls */
+int mc_monster_find_target(struct MCAnimal *a)
+{
+    int i,mark=mc_fp_next,q=D0,d;float x,z;
+    if(mc_survival.dead||mc_inventory_creative)return 0;
+    if(a->e.id==MC_SPIDER&&!(mc_monster_brightness(a)<.5f))return 0;
+    x=mc_fp_to_f32(0)-mc_fp_double_f32(&a->e.pos[0]);z=mc_fp_to_f32(2)-mc_fp_double_f32(&a->e.pos[2]);if(x*x+z*z>257.0f)return 0;
+    for(i=0;i<3;i=i+1){d=mc_fp_sub(i,mc_items_load(&a->e.pos[i]));q=mc_fp_add(q,mc_fp_mul(d,d));}
+    d=mc_fp_lt(q,mc_fp_i32(256));mc_fp_next=mark;
+    return d&&(a->e.id==MC_SPIDER||mc_animal_sees(a,-1))?-1:0;
+}
+int mc_animal_wheat(void){struct MCItemStack *s=mc_inventory_current();return s->count>0&&s->id==296;}
+__prefer_sram int mc_animal_find_target(struct MCAnimal *a)
+{
+    int i,mark=mc_fp_next;struct MCAnimal *t;struct MCAABB box;float d;
+    if(a->e.id<MC_PIG)return mc_monster_find_target(a);
+    if(a->flee>0)return 0;
+    if(a->love<=0&&a->growing==0)return !mc_survival.dead&&mc_animal_wheat()&&mc_animal_within(a,&mc_player.box)?-1:0;
+    if(a->love<=0&&a->growing<0)return 0;
+    for(i=0;i<mc_animal_count;i=i+1)
+    {
+        t=&mc_animals[i];if(t==a||!t->e.active||t->e.id!=a->e.id||!(a->love>0?t->love>0:t->growing<0))continue;
+        d=mc_fp_double_f32(&t->e.pos[0])-mc_fp_double_f32(&a->e.pos[0]);if(d>10.0f||d< -10.0f)continue;
+        mc_animal_load_box(&t->e,&box);
+        if(mc_animal_within(a,&box)){mc_fp_next=mark;return t->serial;}
+        mc_fp_next=mark;
+    }
+    return 0;
+}
+/* func_40144_b */
+void mc_animal_breed(struct MCAnimal *a,struct MCAnimal *t)
+{
+    struct MCAnimal *c;int mark=mc_fp_next,color=a->color;
+    if(a->e.id==MC_SHEEP&&!mc_java_random_next_bits(&mc_animal_rand,1))color=t->color;
+    c=mc_animal_new(a->e.id,mc_items_load(&a->e.pos[0]),mc_items_load(&a->e.pos[1]),mc_items_load(&a->e.pos[2]),a->e.yaw);
+    mc_fp_next=mark;
+    a->growing=6000;t->growing=6000;a->love=0;a->love_count=0;a->target=0;t->target=0;t->love=0;t->love_count=0;
+    if(c){c->growing=-24000;c->pitch=a->pitch;c->prev_pitch=a->pitch;c->color=(unsigned char)color;}
+    mc_animal_hearts(a,7);
+}
+void mc_arrow_shot(struct MCAnimal *s,int dx,int eye,int dz);
+/* EntityMob, EntitySkeleton, EntitySpider and EntityCreeper: attackEntity, and
+ * attackBlockedEntity when it does not see its target. */
+void mc_monster_reach(struct MCAnimal *a,float distance,int seen)
+{
+    int i,center[3],mark=mc_fp_next,was,eye,dx,dz,len,*v;struct MCAnimal *t;
+    if(a->e.id==MC_CREEPER)
+    {
+        if(seen&&distance<(a->swelling>0?7.0f:3.0f))
+        {
+#ifdef MC10_SOUND
+            if(!a->fuse)mc_items_sound(&a->e,MC_SND_RANDOM_FUSE,1.0f,.5f);
+#endif
+            a->swelling=1;a->fuse=(short)(a->fuse+1);a->attacked=1;
+            if(a->fuse>=30)
+            {
+                for(i=0;i<3;i=i+1)center[i]=mc_items_load(&a->e.pos[i]);
+                was=mc_edit_by_tick;mc_edit_by_tick=1;mc_blast_by=a->serial;
+                mc_blast(center,a->charged?6.0f:3.0f);
+                mc_blast_by=0;mc_edit_by_tick=was;a->e.count=0;
+            }
+        }
+        else if(seen||a->fuse>0){a->swelling=-1;if(a->fuse>0)a->fuse=(short)(a->fuse-1);}
+        mc_fp_next=mark;return;
+    }
+    if(!seen||!mc_animal_target(a->target,center,&eye)){mc_fp_next=mark;return;}
+    dx=mc_fp_sub(center[0],mc_items_load(&a->e.pos[0]));dz=mc_fp_sub(center[2],mc_items_load(&a->e.pos[2]));
+    if(a->e.id==MC_SKELETON)
+    {
+        if(distance<10.0f)
+        {
+            if(a->attack_time==0){mc_arrow_shot(a,dx,eye,dz);a->attack_time=60;}
+            a->e.yaw=mc_arrow_angle(dz,dx)-90.0f;a->attacked=1;
+        }
+        mc_fp_next=mark;return;
+    }
+    if(a->e.id==MC_SPIDER)
+    {
+        if(mc_monster_brightness(a)>.5f&&mc_animal_int(100)==0){a->target=0;mc_fp_next=mark;return;}
+        if(distance>2.0f&&distance<6.0f&&mc_animal_int(10)==0)
+        {
+            if(a->e.ground)
+            {
+                /* It leaps. */
+                v=mc_animal_speed;len=mc_arrow_length(dx,D0,dz);
+                mc_fp_store(v[0],mc_fp_add(mc_fp_mul(mc_fp_mul(mc_fp_div(dx,len),D05),mc_fp_f32(.8f)),mc_fp_mul(v[0],mc_fp_f32(.2f))));
+                mc_fp_store(v[2],mc_fp_add(mc_fp_mul(mc_fp_mul(mc_fp_div(dz,len),D05),mc_fp_f32(.8f)),mc_fp_mul(v[2],mc_fp_f32(.2f))));
+                mc_fp_store(v[1],mc_fp_f32(.4f));
+            }
+            mc_fp_next=mark;return;
+        }
+    }
+    t=a->target<0?0:mc_animal_find(a->target);
+    if(a->attack_time<=0&&distance<2.0f&&mc_fp_gt(t?mc_items_load(&t->e.high[1]):mc_player.box.high[1],mc_items_load(&a->e.low[1]))&&
+       mc_fp_lt(center[1],mc_items_load(&a->e.high[1])))
+    {
+        a->attack_time=20;i=a->e.id==MC_SPIDER?2:4;dx=mc_fp_neg(dx);dz=mc_fp_neg(dz);
+        if(t){mc_animal_by=a->serial;mc_animal_attack(t,i,2,dx,dz);mc_animal_by=0;}
+        else{mc_sv_attack_by=2;mc_sv_attack_dx=dx;mc_sv_attack_dz=dz;mc_sv_attack(MC_DMG_MOB,i);mc_sv_attack_by=0;}
+    }
+    mc_fp_next=mark;
+}
+/* EntityAnimal.attackEntity */
+void mc_animal_reach(struct MCAnimal *a,float distance)
+{
+    struct MCAnimal *t;int mark=mc_fp_next;
+    if(a->target<0)
+    {
+        if(distance<3.0f)
+        {
+            a->e.yaw=mc_arrow_angle(mc_fp_sub(2,mc_items_load(&a->e.pos[2])),mc_fp_sub(0,mc_items_load(&a->e.pos[0])))-90.0f;
+            a->attacked=1;mc_fp_next=mark;
+        }
+        if(!mc_animal_wheat())a->target=0;
+        return;
+    }
+    t=mc_animal_find(a->target);if(!t)return;
+    if(a->growing>0&&t->growing<0){if(distance<2.5f)a->attacked=1;return;}
+    if(a->love<=0||t->love<=0){a->love_count=0;return;}
+    if(!t->target)t->target=a->serial;
+    if(t->target==a->serial&&distance<3.5f)
+    {
+        t->love=t->love+1;a->love=a->love+1;a->love_count=(short)(a->love_count+1);
+        if(a->love_count%4==0)mc_animal_hearts(a,1);
+        if(a->love_count==60)mc_animal_breed(a,t);
+    }
+    else a->love_count=0;
+}
+/* World.getLightBrightness */
+float mc_animal_weight(struct MCAnimal *a,int x,int y,int z)
+{return a->e.id<MC_PIG?.5f-mc_runtime_world.light_brightness[mc_tick_light(x,y,z)]:mc_pop_id(x,y-1,z)==2?10.0f:mc_runtime_world.light_brightness[mc_tick_light(x,y,z)]-.5f;}
+void mc_animal_wander(struct MCAnimal *a)
+{
+    int i,k,at[3],best[3],from[3],mark=mc_fp_next,n;float w,most=-99999.0f;
+    best[0]=-1;best[1]=-1;best[2]=-1;
+    for(k=0;k<3;k=k+1)from[k]=mc_items_load(&a->e.pos[k]);
+    n=mc_fp_next;
+    for(i=0;i<10;i=i+1)
+    {
+        for(k=0;k<3;k=k+1)
+        {
+            at[k]=mc_fp_floor(mc_fp_sub(mc_fp_add(from[k],mc_fp_i32(mc_animal_int(k==1?7:13))),mc_fp_i32(k==1?3:6)));
+            mc_fp_next=n;
+        }
+        w=mc_animal_weight(a,at[0],at[1],at[2]);
+        if(w>most){most=w;for(k=0;k<3;k=k+1)best[k]=at[k];}
+    }
+    /* The middle of that block, less half its width */
+    for(k=0;k<3;k=k+2)best[k]=mc_fp_floor(mc_fp_sub(mc_fp_f32((float)best[k]+.5f),mc_fp_f32(mc_animal_width(a)/2.0f)));
+    mc_fp_next=mark;
+    mc_animal_path(a,best[0],best[1],best[2],10.0f);
+}
+/* EntityLiving.updateEntityActionState */
+__prefer_sram void mc_animal_idle(struct MCAnimal *a,int wet)
+{
+    int i,d[3],q,far,mark=mc_fp_next;
+    a->idle=a->idle+1;
+    q=D0;for(i=0;i<3;i=i+1){d[i]=mc_fp_sub(i,mc_items_load(&a->e.pos[i]));q=mc_fp_add(q,mc_fp_mul(d[i],d[i]));}
+    /* despawnEntity: animals stay, but the draw and the count are its */
+    i=a->idle>600&&mc_animal_int(800)==0;
+    if(a->e.id<MC_PIG&&mc_fp_gt(q,mc_fp_i32(i?1024:16384)))a->e.count=0;
+    if(mc_fp_lt(q,mc_fp_i32(1024)))a->idle=0;
+    a->strafe=0;a->forward=0;
+    if(mc_animal_float()<.02f)
+    {
+        if(mc_fp_lt(q,mc_fp_i32(64))){a->look=1;a->look_ticks=(short)(10+mc_animal_int(20));}
+        else a->spin=(mc_animal_float()-.5f)*20.0f;
+    }
+    far=mc_fp_gt(q,mc_fp_i32(64));mc_fp_next=mark;
+    if(a->look)
+    {
+        mc_animal_face(a,-1,10.0f,40.0f);
+        i=a->look_ticks<=0;a->look_ticks=(short)(a->look_ticks-1);
+        if(i||mc_survival.dead||far)a->look=0;
+    }
+    else
+    {
+        if(mc_animal_float()<.05f)a->spin=(mc_animal_float()-.5f)*20.0f;
+        a->e.yaw=a->e.yaw+a->spin;a->pitch=0;
+    }
+    if(wet)a->jumping=(unsigned char)(mc_animal_float()<.8f);
+}
+/* EntityCreature.updateEntityActionState */
+__prefer_sram void mc_animal_think(struct MCAnimal *a)
+{
+    int again,wet=a->e.water||a->lava,floor_y,i,mark=mc_fp_next,at[3],eye,dx,dz,next=0,side,r;float distance,turn,was,angle;signed char *w;
+    if(a->flee>0)a->flee=(short)(a->flee-1);
+    a->attacked=0;
+    if(!a->target)
+    {
+        a->target=mc_animal_find_target(a);
+        if(a->target)mc_animal_path_to(a,a->target);
+    }
+    else if(!mc_animal_alive(a->target))a->target=0;
+    else
+    {
+        mc_fp_next=mark;distance=mc_animal_distance(a,a->target);
+        i=mc_animal_sees(a,a->target);
+        if(a->e.id<MC_PIG)mc_monster_reach(a,distance,i);else if(i)mc_animal_reach(a,distance);
+    }
+    mc_fp_next=mark;
+    again=a->attacked||!a->target;
+    if(!again&&a->way_length)again=mc_animal_int(20)!=0;
+    if(again)
+    {
+        if(!a->attacked)
+        {
+            i=0;
+            if(!a->way_length)i=mc_animal_int(180)==0;
+            if(!i)i=mc_animal_int(120)==0;
+            if(!i)i=a->flee>0;
+            if(i&&a->idle<100)mc_animal_wander(a);
+        }
+    }
+    else mc_animal_path_to(a,a->target);
+    floor_y=mc_fp_floor(mc_fp_add(mc_items_load(&a->e.low[1]),D05));mc_fp_next=mark;
+    a->pitch=0;
+    if(!a->way_length||mc_animal_int(100)==0){mc_animal_idle(a,wet);a->way_length=0;return;}
+    /* followpath: on past the places nearer than twice its width */
+    turn=a->e.id==MC_SPIDER?1.0f:.5f; /* the middle of the blocks it is wide */
+    r=mc_fp_f32(mc_animal_width(a)*2.0f);r=mc_fp_mul(r,r);i=mc_fp_next;
+    while(a->way_length)
+    {
+        mc_fp_next=i;w=&a->way[a->way_at*3];
+        dx=mc_fp_sub(mc_fp_f32((float)(a->way_x+w[0])+turn),mc_items_load(&a->e.pos[0]));
+        dz=mc_fp_sub(mc_fp_f32((float)(a->way_z+w[2])+turn),mc_items_load(&a->e.pos[2]));
+        if(!mc_fp_lt(mc_fp_add(mc_fp_mul(dx,dx),mc_fp_mul(dz,dz)),r)){next=1;break;}
+        a->way_at=(short)(a->way_at+1);if(a->way_at>=a->way_length)a->way_length=0;
+    }
+    a->jumping=0;
+    if(next)
+    {
+        angle=mc_arrow_angle(dz,dx)-90.0f;turn=mc_animal_turn(a->e.yaw,angle,30.0f);
+        a->forward=a->e.id==MC_ZOMBIE?.5f:(a->e.id==MC_SPIDER?.8f:.7f);a->e.yaw=a->e.yaw+turn;
+        if(a->attacked&&a->target&&mc_animal_target(a->target,at,&eye))
+        {
+            was=a->e.yaw;
+            side=mc_fp_sub(at[2],mc_items_load(&a->e.pos[2]));
+            a->e.yaw=mc_arrow_angle(side,mc_fp_sub(at[0],mc_items_load(&a->e.pos[0])))-90.0f;
+            turn=(was-a->e.yaw+90.0f)*3.141592741f/180.0f;
+            a->strafe=0.0f-mc_math_sin(turn)*a->forward;a->forward=mc_math_cos(turn)*a->forward;
+        }
+        if(a->way_y+w[1]>floor_y)a->jumping=1;
+    }
+    mc_fp_next=mark;
+    if(a->target)mc_animal_face(a,a->target,30.0f,30.0f);
+    if(a->horizontal&&!a->way_length)a->jumping=1;
+    if(mc_animal_float()<.8f&&wet)a->jumping=1;
+}
+
+/* ---------------------------------------------------------------- one tick */
+__prefer_sram int mc_animal_eye_in_water(struct MCAnimal *a)
+{
+    int eye=mc_fp_add(mc_items_load(&a->e.pos[1]),mc_fp_f32(mc_animal_height(a)*.85f)),x,y,z;uint meta;float level;
+    x=mc_java_double_floor_i32(&a->e.pos[0]);y=mc_fp_floor(eye);z=mc_java_double_floor_i32(&a->e.pos[2]);
+    if(mc_player_material(x,y,z)!=MC_MATERIAL_WATER)return 0;
+    mc_runtime_try_get_metadata(x,y,z,&meta);if(meta>=8)meta=0;
+    level=(float)(y+1)-((float)(meta+1)/9.0f-1.0f/9.0f);
+    return mc_fp_lt(eye,mc_fp_f32(level));
+}
+__prefer_sram int mc_animal_in_wall(struct MCAnimal *a)
+{
+    int i,x[2],y[2],z[2],mark=mc_fp_next,p,q;float w=.5f*mc_animal_width(a)*.8f;
+    p=mc_items_load(&a->e.pos[0]);x[0]=mc_fp_floor(mc_fp_sub(p,mc_fp_f32(w)));x[1]=mc_fp_floor(mc_fp_add(p,mc_fp_f32(w)));
+    p=mc_items_load(&a->e.pos[2]);z[0]=mc_fp_floor(mc_fp_sub(p,mc_fp_f32(w)));z[1]=mc_fp_floor(mc_fp_add(p,mc_fp_f32(w)));
+    p=mc_fp_add(mc_items_load(&a->e.pos[1]),mc_fp_f32(mc_animal_height(a)*.85f));q=mc_fp_f32(.05f);
+    y[0]=mc_fp_floor(mc_fp_sub(p,q));y[1]=mc_fp_floor(mc_fp_add(p,q));mc_fp_next=mark;
+    for(i=0;i<8;i=i+1)
+    {
+        if(((i&1)&&x[0]==x[1])||((i&2)&&y[0]==y[1])||((i&4)&&z[0]==z[1]))continue;
+        if(mc_edit_normal_cube(x[i&1],y[(i>>1)&1],z[(i>>2)&1]))return 1;
+    }
+    return 0;
+}
+/* applyEntityCollision between two that stand too close, positions and speeds
+ * as given; other is pushed away from me and I from it */
+void mc_animal_shove(int dx,int dz,int *out)
+{
+    int most,s;
+    out[0]=-1;most=mc_fp_abs(dx);s=mc_fp_abs(dz);if(mc_fp_gt(s,most))most=s;
+    if(mc_fp_lt(most,mc_fp_f32(.01f)))return;
+    most=mc_fp_f32(mc_fp_to_f32(mc_fp_sqrt(most)));
+    dx=mc_fp_div(dx,most);dz=mc_fp_div(dz,most);s=mc_fp_div(D1,most);if(mc_fp_gt(s,D1))s=D1;
+    out[0]=mc_fp_mul(mc_fp_mul(dx,s),mc_fp_f32(.05f));out[1]=mc_fp_mul(mc_fp_mul(dz,s),mc_fp_f32(.05f));
+}
+void mc_animal_shove_from(struct MCWorldItem *o,int *d)
+{
+    mc_items_store(&o->motion[0],mc_fp_sub(mc_items_load(&o->motion[0]),d[0]));
+    mc_items_store(&o->motion[2],mc_fp_sub(mc_items_load(&o->motion[2]),d[1]));
+}
+__prefer_sram void mc_animal_crowd(struct MCAnimal *a,struct MCAABB *box,int *v)
+{
+    struct MCAABB area,other;struct MCAnimal *t;int i,d[2],r=mc_fp_f32(.2f),x,z,mark;float px,pz,q;
+    mc_box_expand(&area,box,r,D0,r);x=mc_items_load(&a->e.pos[0]);z=mc_items_load(&a->e.pos[2]);
+    if(!mc_survival.dead&&mc_animal_ride!=a->serial&&mc_box_intersects(&mc_player.box,&area))
+    {
+        mc_animal_shove(mc_fp_sub(x,0),mc_fp_sub(z,2),d);
+        if(d[0]>=0){mc_fp_store(3,mc_fp_sub(3,d[0]));mc_fp_store(5,mc_fp_sub(5,d[1]));v[0]=mc_fp_add(v[0],d[0]);v[2]=mc_fp_add(v[2],d[1]);}
+    }
+    px=mc_fp_to_f32(x);pz=mc_fp_to_f32(z);
+    for(i=0;i<mc_animal_count;i=i+1)
+    {
+        t=&mc_animals[i];if(t==a||!t->e.active)continue;
+        q=mc_fp_double_f32(&t->e.pos[0])-px;if(q>1.7f||q< -1.7f)continue;
+        q=mc_fp_double_f32(&t->e.pos[2])-pz;if(q>1.7f||q< -1.7f)continue;
+        if(t->serial==a->mount||t->serial==a->rider)continue;
+        mark=mc_fp_next;mc_animal_load_box(&t->e,&other);
+        if(!mc_box_intersects(&other,&area)){mc_fp_next=mark;continue;}
+        mc_animal_shove(mc_fp_sub(x,mc_items_load(&t->e.pos[0])),mc_fp_sub(z,mc_items_load(&t->e.pos[2])),d);
+        if(d[0]>=0){mc_animal_shove_from(&t->e,d);v[0]=mc_fp_add(v[0],d[0]);v[2]=mc_fp_add(v[2],d[1]);}
+    }
+}
+/* The player's own onLivingUpdate does the same with those around. */
+void mc_animal_player_crowd(void)
+{
+    struct MCAABB area,other;struct MCAnimal *t;int i,d[2],r,mark=mc_fp_next;float px=mc_fp_to_f32(0),pz=mc_fp_to_f32(2),q;
+    if(mc_survival.dead||!mc_animal_count)return;
+    r=mc_fp_f32(.2f);mc_box_expand(&area,&mc_player.box,r,D0,r);
+    for(i=0;i<mc_animal_count;i=i+1)
+    {
+        t=&mc_animals[i];if(!t->e.active||t->serial==mc_animal_ride)continue;
+        q=mc_fp_double_f32(&t->e.pos[0])-px;if(q>1.5f||q< -1.5f)continue;
+        q=mc_fp_double_f32(&t->e.pos[2])-pz;if(q>1.5f||q< -1.5f)continue;
+        mc_animal_load_box(&t->e,&other);
+        if(!mc_box_intersects(&other,&area))continue;
+        mc_animal_shove(mc_fp_sub(0,mc_items_load(&t->e.pos[0])),mc_fp_sub(2,mc_items_load(&t->e.pos[2])),d);
+        if(d[0]>=0){mc_animal_shove_from(&t->e,d);mc_fp_store(3,mc_fp_add(3,d[0]));mc_fp_store(5,mc_fp_add(5,d[1]));}
+    }
+    mc_fp_next=mark;
+}
+__prefer_sram void mc_animal_base_tick(struct MCAnimal *a,struct MCAABB *box,int *v)
+{
+    struct MCAABB q;struct MCWorldItem *e=&a->e;int was_wet=e->water,i;
+    mc_items_keep_prev(e);a->prev_pitch=a->pitch;a->prev_yaw=e->yaw;
+    mc_box_expand(&q,box,D0,mc_fp_f32(-.4f),D0);mc_box_expand(&q,&q,mc_fp_neg(D0001),mc_fp_neg(D0001),mc_fp_neg(D0001));
+    e->water=mc_items_liquid(&q,MC_MATERIAL_WATER,v);
+    if(e->water)
+    {
+        if(!was_wet&&e->age>0)
+        {
+            float mx=mc_fp_to_f32(v[0]),my=mc_fp_to_f32(v[1]),mz=mc_fp_to_f32(v[2]),s=narm_sqrtf(mx*mx*.2f+my*my+mz*mz*.2f)*.2f;
+#ifdef MC10_SOUND
+            mc_items_sound(e,MC_SND_RANDOM_SPLASH,s>1.0f?1.0f:s,mc_sound_spread(.4f));
+#endif
+#ifdef MC10_PARTICLES
+            mc_part_splash_item(e,mx,my,mz);
+#endif
+        }
+        a->fall=0;e->fire=0;
+    }
+    else if(e->fire>0){if(e->fire%20==0)mc_animal_attack(a,1,MC_HURT_THROUGH,0,0);e->fire=e->fire-1;}
+    mc_box_expand(&q,box,mc_fp_f32(-.1f),mc_fp_f32(-.4f),mc_fp_f32(-.1f));
+    a->lava=(unsigned char)mc_player_liquid(&q,MC_MATERIAL_LAVA,0);
+    if(a->lava){mc_animal_attack(a,4,0,0,0);mc_animal_burn(a,15);a->fall=a->fall*.5f;}
+    if(mc_fp_lt(mc_items_load(&e->pos[1]),mc_fp_i32(-64)))mc_animal_attack(a,4,MC_HURT_THROUGH,0,0);
+    e->age=1;
+    /* EntityLiving */
+    i=mc_animal_int(1000);
+    if(i<a->sound_time)
+    {
+        a->sound_time=e->id<MC_PIG?-80:-120;
+#ifdef MC10_SOUND
+        if(e->id!=MC_CREEPER)mc_animal_sound(a,e->id==MC_ZOMBIE?MC_SND_MOB_ZOMBIE:e->id==MC_SKELETON?MC_SND_MOB_SKELETON:e->id==MC_SPIDER?MC_SND_MOB_SPIDER:e->id==MC_PIG?MC_SND_MOB_PIG:(e->id==MC_SHEEP?MC_SND_MOB_SHEEP:(e->id==MC_COW?MC_SND_MOB_COW:MC_SND_MOB_CHICKEN)));
+#endif
+    }
+    else a->sound_time=(short)(a->sound_time+1);
+    if(e->health>0&&mc_animal_in_wall(a))mc_animal_attack(a,1,MC_HURT_THROUGH,0,0);
+    if(e->health>0&&mc_animal_eye_in_water(a))
+    {
+        a->air=(short)(a->air-1);
+        if(a->air==-20)
+        {
+            a->air=0;
+#ifdef MC10_PARTICLES
+            for(i=0;i<8;i=i+1)
+            {
+                float d[3];int k;for(k=0;k<3;k=k+1){d[k]=mc_part_rand();d[k]=d[k]-mc_part_rand();}
+                mc_part_from(MC_PART_BUBBLE,&e->pos[0],d[0],d[1],d[2],mc_fp_to_f32(v[0]),mc_fp_to_f32(v[1]),mc_fp_to_f32(v[2]));
+            }
+#endif
+            mc_animal_attack(a,2,MC_HURT_THROUGH,0,0);
+        }
+        e->fire=0;
+    }
+    else a->air=300;
+    if(a->attack_time>0)a->attack_time=(short)(a->attack_time-1);
+    if(a->hurt_time>0)a->hurt_time=(short)(a->hurt_time-1);
+    if(a->hearts_life>0)a->hearts_life=(short)(a->hearts_life-1);
+    if(e->health<=0)
+    {
+        a->death_time=(short)(a->death_time+1);
+        if(a->death_time==20)
+        {
+            e->count=0; /* gone at the end of this tick */
+#ifdef MC10_PARTICLES
+            for(i=0;i<20;i=i+1)
+            {
+                float w=mc_animal_width(a),x=mc_part_rand()*w*2.0f-w,y=mc_part_rand()*mc_animal_height(a);
+                mc_part_from(MC_PART_EXPLODE,&e->pos[0],x,y,mc_part_rand()*w*2.0f-w,0,0,0);
+            }
+#endif
+        }
+    }
+    if(a->recent>0)a->recent=(short)(a->recent-1);
+    a->prev_body=a->body;
+}
+float mc_animal_wrap(float now,float before)
+{while(now-before< -180.0f)before=before-360.0f;while(now-before>=180.0f)before=before+360.0f;return before;}
+/* onLivingUpdate of EntityZombie and EntitySkeleton, and of EntityMob */
+void mc_monster_light(struct MCAnimal *a)
+{
+    float light=mc_monster_brightness(a);
+    if(!(light>.5f))return;
+    if((a->e.id==MC_ZOMBIE||a->e.id==MC_SKELETON)&&mc_world_skylight<4&&
+       mc_edit_sees_sky(mc_java_double_floor_i32(&a->e.pos[0]),mc_java_double_floor_i32(&a->e.pos[1]),mc_java_double_floor_i32(&a->e.pos[2]))&&
+       mc_animal_float()*30.0f<(light-.4f)*2.0f)mc_animal_burn(a,8);
+    a->idle=a->idle+2;
+}
+__prefer_sram void mc_animal_tick_one(struct MCAnimal *a)
+{
+    struct MCAABB box;struct MCWorldItem *e=&a->e;int v[3],i,dx,dz;float moved,to,turn;
+    mc_animal_load_box(e,&box);for(i=0;i<3;i=i+1)v[i]=mc_items_load(&e->motion[i]);
+    a->old_fuse=a->fuse;
+    mc_animal_base_tick(a,&box,v);
+    if(e->id<MC_PIG)mc_monster_light(a);
+    /* EntityLiving.onLivingUpdate */
+    if(a->jump_delay>0)a->jump_delay=(short)(a->jump_delay-1);
+    if(e->health<=0){a->jumping=0;a->strafe=0;a->forward=0;a->spin=0;}
+    else{mc_animal_speed=v;mc_animal_think(a);}
+    if(a->jumping)
+    {
+        if(e->water||a->lava)v[1]=mc_fp_add(v[1],mc_fp_f32(.04f));
+        else if(e->ground&&a->jump_delay==0){v[1]=mc_fp_f32(.42f);a->jump_delay=10;}
+    }
+    else a->jump_delay=0;
+    a->strafe=a->strafe*.98f;a->forward=a->forward*.98f;a->spin=a->spin*.9f;
+    mc_animal_heading(a,&box,v);
+    dx=mc_fp_sub(mc_items_load(&e->pos[0]),mc_items_load(&e->prev[0]));dz=mc_fp_sub(mc_items_load(&e->pos[2]),mc_items_load(&e->prev[2]));
+    moved=mc_fp_to_f32(mc_arrow_length(dx,D0,dz));
+    a->old_limb=a->limb;to=moved*4.0f;if(to>1.0f)to=1.0f;a->limb=a->limb+(to-a->limb)*.4f;a->phase=a->phase+a->limb;
+    mc_animal_crowd(a,&box,v);
+    /* EntityAnimal */
+    if(a->growing<0)a->growing=a->growing+1;else if(a->growing>0)a->growing=a->growing-1;
+    if(a->love>0){a->love=a->love-1;if(a->love%10==0)mc_animal_hearts(a,1);}
+    else a->love_count=0;
+    if(e->id==MC_CHICKEN)
+    {
+        a->old_wing=a->wing;a->old_spread=a->spread;
+        i=mc_fp_next;a->spread=mc_fp_to_f32(mc_fp_add(mc_fp_f32(a->spread),e->ground?mc_fp_bits(0x33333333,0xbfd33333):mc_fp_bits(0x33333333,0x3ff33333)));mc_fp_next=i;if(a->spread<0.0f)a->spread=0;if(a->spread>1.0f)a->spread=1.0f;
+        if(!e->ground&&a->flap<1.0f)a->flap=1.0f;
+        a->flap=mc_fp_to_f32(mc_fp_mul(mc_fp_f32(a->flap),mc_fp_bits(0xcccccccd,0x3feccccc)));mc_fp_next=i;
+        if(!e->ground&&mc_fp_lt(v[1],D0))v[1]=mc_fp_mul(v[1],mc_fp_bits(0x33333333,0x3fe33333));
+        a->wing=a->wing+a->flap*2.0f;
+        if(a->growing>=0)
+        {
+            a->egg=a->egg-1;
+            if(a->egg<=0)
+            {
+#ifdef MC10_SOUND
+                mc_items_sound(e,MC_SND_MOB_CHICKENPLOP,1.0f,mc_sound_spread(.2f));
+#endif
+                mc_animal_drop(a,344,0,0);a->egg=mc_animal_int(6000)+6000;
+            }
+        }
+    }
+    for(i=0;i<3;i=i+1)mc_items_store(&e->motion[i],v[i]);
+    /* EntityLiving.onUpdate: where the body points */
+    to=a->body;
+    if(moved>.05f)to=mc_fp_to_f32(mc_tp_atan2(dz,dx))*180.0f/3.141592741f-90.0f;
+    a->body=a->body+mc_animal_turn(a->body,to,360.0f)*.3f;
+    turn=mc_animal_turn(a->body,e->yaw,75.0f);
+    a->body=e->yaw-turn;if(turn*turn>2500.0f)a->body=a->body+turn*.2f;
+    a->prev_yaw=mc_animal_wrap(e->yaw,a->prev_yaw);a->prev_body=mc_animal_wrap(a->body,a->prev_body);a->prev_pitch=mc_animal_wrap(a->pitch,a->prev_pitch);
+    if(e->id<MC_PIG&&!a->target&&a->fuse>0){a->swelling=-1;a->fuse=(short)(a->fuse-1);} /* EntityCreeper.onUpdate */
+    a->climbs=a->horizontal;
+    if(!e->count)e->active=0;
+}
+
+/* ------------------------------------------------------------ riding a pig */
+/* The player's feet at x, y, z in fp slots; the eyes 1.62 higher */
+void mc_animal_seat(int x,int y,int z)
+{
+    int i,half=mc_fp_f32(mc_player.width/2.0f),c;
+    mc_fp_store(0,x);mc_fp_store(1,mc_fp_add(y,mc_fp_f32(mc_player.y_offset)));mc_fp_store(2,z);
+    for(i=0;i<3;i=i+2){mc_player.box.low[i]=mc_fp_sub(i,half);mc_player.box.high[i]=mc_fp_add(i,half);}
+    c=mc_fp_add(mc_fp_sub(1,mc_fp_f32(mc_player.y_offset)),mc_fp_f32(mc_player.y_size));
+    mc_player.box.low[1]=c;mc_player.box.high[1]=mc_fp_add(c,mc_fp_f32(mc_player.height));
+    mc_player_commit_box();mc_player_sync_runtime();
+}
+void mc_animal_mount(struct MCAnimal *a)
+{
+    int mark=mc_fp_next;
+    mc_animal_ride_yaw=0;mc_animal_ride_pitch=0;
+    if(mc_animal_ride==a->serial)
+    {
+        mc_animal_ride=0;
+        mc_animal_seat(mc_items_load(&a->e.pos[0]),mc_fp_add(mc_items_load(&a->e.low[1]),mc_fp_f32(mc_animal_height(a))),mc_items_load(&a->e.pos[2]));
+    }
+    else mc_animal_ride=a->serial;
+    mc_fp_next=mark;
+}
+/* updateRidden: before the player's own tick, and after the pig's */
+void mc_animal_ride_still(void)
+{
+    struct MCAnimal *a;
+    if(!mc_animal_ride)return;
+    a=mc_animal_find(mc_animal_ride);
+    if(!a||mc_survival.dead||mc_survival.sleeping){mc_animal_ride=0;return;}
+    mc_fp_store(3,D0);mc_fp_store(4,D0);mc_fp_store(5,D0);
+}
+void mc_animal_ride_along(void)
+{
+    struct MCAnimal *a;int mark=mc_fp_next,y;float turn;
+    if(!mc_animal_ride)return;
+    a=mc_animal_find(mc_animal_ride);if(!a){mc_animal_ride=0;return;}
+    mc_animal_player_crowd();
+    y=mc_fp_add(mc_items_load(&a->e.pos[1]),mc_fp_mul(mc_fp_f32(mc_animal_height(a)),mc_fp_bits(0,0x3fe80000)));
+    mc_animal_seat(mc_items_load(&a->e.pos[0]),mc_fp_sub(y,D05),mc_items_load(&a->e.pos[2]));
+    mc_player.fall_distance=0;
+    mc_animal_ride_yaw=mc_animal_ride_yaw+(a->e.yaw-a->prev_yaw);
+    while(mc_animal_ride_yaw>=180.0f)mc_animal_ride_yaw=mc_animal_ride_yaw-360.0f;
+    while(mc_animal_ride_yaw< -180.0f)mc_animal_ride_yaw=mc_animal_ride_yaw+360.0f;
+    turn=mc_animal_ride_yaw*.5f;if(turn>10.0f)turn=10.0f;if(turn< -10.0f)turn=-10.0f;
+    mc_animal_ride_yaw=mc_animal_ride_yaw-turn;mc_player.yaw=mc_player.yaw+turn;
+    mc_animal_ride_pitch=mc_animal_ride_pitch+(a->pitch-a->prev_pitch);
+    turn=mc_animal_ride_pitch*.5f;if(turn>10.0f)turn=10.0f;if(turn< -10.0f)turn=-10.0f;
+    mc_animal_ride_pitch=mc_animal_ride_pitch-turn;mc_player.pitch=mc_player.pitch+turn;
+    mc_player_sync_runtime();mc_fp_next=mark;
+}
+
+/* World.updateEntityWithOptionalForce and Entity.updateRidden for the skeleton
+ * on a spider: its own tick, and then where the spider has gone. */
+void mc_monster_carry(struct MCAnimal *m)
+{
+    struct MCAnimal *r=mc_animal_find(m->rider);int i,d,t,mark=mc_fp_next;
+    if(!r||r->mount!=m->serial){m->rider=0;return;}
+    if(!m->e.active){r->mount=0;return;}
+    for(i=0;i<3;i=i+1)mc_items_store(&r->e.motion[i],D0);
+    mc_animal_tick_one(r);mc_fp_next=mark;
+    mc_items_store(&r->e.pos[0],mc_items_load(&m->e.pos[0]));mc_items_store(&r->e.pos[2],mc_items_load(&m->e.pos[2]));
+    mc_items_store(&r->e.pos[1],mc_fp_add(mc_items_load(&m->e.pos[1]),mc_fp_sub(mc_fp_mul(mc_fp_f32(mc_animal_height(m)),mc_fp_bits(0,0x3fe80000)),D05)));
+    mc_fp_next=mark;mc_animal_box(r);r->fall=0;
+    for(i=0;i<2;i=i+1)
+    {
+        d=mc_fp_add(mc_items_load(&r->ride_turn[i]),mc_fp_f32(i?m->pitch-m->prev_pitch:m->e.yaw-m->prev_yaw));
+        while(!mc_fp_lt(d,mc_fp_i32(180)))d=mc_fp_sub(d,mc_fp_i32(360));
+        while(mc_fp_lt(d,mc_fp_i32(-180)))d=mc_fp_add(d,mc_fp_i32(360));
+        t=mc_fp_mul(d,D05);if(mc_fp_gt(t,mc_fp_i32(10)))t=mc_fp_i32(10);if(mc_fp_lt(t,mc_fp_i32(-10)))t=mc_fp_i32(-10);
+        mc_items_store(&r->ride_turn[i],mc_fp_sub(d,t));
+        if(i)r->pitch=mc_fp_to_f32(mc_fp_add(mc_fp_f32(r->pitch),t));else r->e.yaw=mc_fp_to_f32(mc_fp_add(mc_fp_f32(r->e.yaw),t));
+        mc_fp_next=mark;
+    }
+    if(!mc_difficulty())r->e.active=0;
+}
+
+/* ------------------------------------------------------------ where they start */
+int mc_animal_none(int biome)
+{
+    /* BiomeGenBase.spawnableCreatureList: none in the hot, the wet, the Nether
+     * and the End; on mushroom islands only mooshrooms, not ported yet. */
+    if(biome==0||biome==2||biome==7||biome==8||biome==9||biome==10||biome==11||biome==14||biome==15||biome==16)return 1;
+    return 0;
+}
+int mc_animal_pick_kind(struct MCJavaRandom *r,int biome)
+{
+    int n;if(mc_animal_none(biome))return 0;
+    n=mc_items_randi(r,40+(biome==4?5:(biome==5?8:0)));
+    if(n<12)return MC_SHEEP;if(n<22)return MC_PIG;if(n<32)return MC_CHICKEN;if(n<40)return MC_COW;
+    return -1; /* a wolf, not ported yet */
+}
+int mc_animal_fleece(struct MCJavaRandom *r)
+{
+    int n=mc_items_randi(r,100);
+    if(n<5)return 15;if(n<10)return 7;if(n<15)return 8;if(n<18)return 12;
+    return mc_items_randi(r,500)==0?6:0;
+}
+int mc_animal_place(int x,int y,int z)
+{return mc_edit_normal_cube(x,y-1,z)&&!mc_edit_normal_cube(x,y,z)&&!mc_materials[mc_player_material(x,y,z)].liquid&&!mc_edit_normal_cube(x,y+1,z);}
+struct MCAnimal *mc_animal_put(int kind,int x,int y,int z,float yaw)
+{
+    int mark=mc_fp_next;struct MCAnimal *a;
+    a=mc_animal_new(kind,mc_fp_f32((float)x+.5f),mc_fp_i32(y),mc_fp_f32((float)z+.5f),yaw);mc_fp_next=mark;return a;
+}
+/* SpawnerAnimals.func_35957_a: the animals of a new piece of land */
+int mc_pop_top_solid(int x,int z);
+void mc_animal_populate(struct MCJavaRandom *r,int x0,int z0,int biome)
+{
+    int kind,n,x,z,sx,sz,i,k,y,done;float yaw;struct MCAnimal *a;
+    if(!mc_items_seeded)mc_items_seed();
+    if(mc_animal_none(biome))return;
+    while(mc_items_randf(r)<.1f)
+    {
+        kind=mc_animal_pick_kind(&mc_world_rand,biome);
+        n=4+mc_items_randi(r,1);x=x0+mc_items_randi(r,16);z=z0+mc_items_randi(r,16);sx=x;sz=z;
+        for(i=0;i<n;i=i+1)
+        {
+            done=0;
+            for(k=0;!done&&k<4;k=k+1)
+            {
+                y=mc_pop_top_solid(x,z);
+                if(mc_animal_place(x,y,z))
+                {
+                    yaw=mc_items_randf(r)*360.0f;done=1;a=0;
+                    if(kind>0)a=mc_animal_put(kind,x,y,z,yaw);
+                    if(a&&kind==MC_SHEEP)a->color=(unsigned char)mc_animal_fleece(&mc_world_rand);
+                }
+                x=x+mc_items_randi(r,5);x=x-mc_items_randi(r,5);
+                z=z+mc_items_randi(r,5);z=z-mc_items_randi(r,5);
+                while(x<x0||x>=x0+16||z<z0||z>=z0+16)
+                {
+                    x=sx+mc_items_randi(r,5);x=x-mc_items_randi(r,5);
+                    z=sz+mc_items_randi(r,5);z=z-mc_items_randi(r,5);
+                }
+            }
+        }
+    }
+}
+/* EntityMob.getCanSpawnHere: the dark, by its Random; in a thunderstorm the
+ * day is as dark as it gets. */
+int mc_monster_dark(int x,int y,int z)
+{
+    int light,was=mc_world_skylight;uint sky=0;
+    mc_runtime_try_get_saved_light(1,x,y,z,&sky);if((int)sky>mc_animal_int(32))return 0;
+    if(mc_world_thunder_strength*mc_world_rain_strength>.9f)mc_world_skylight=10;
+    light=mc_tick_light(x,y,z);mc_world_skylight=was;
+    if(light>mc_animal_int(8))return 0;
+    return .5f-mc_runtime_world.light_brightness[mc_tick_light(x,y,z)]>=0.0f;
+}
+/* World.getIsAnyLiquid */
+int mc_animal_wet(struct MCAABB *box)
+{
+    int i,x,y,z,from[3],to[3];
+    for(i=0;i<3;i=i+1){from[i]=mc_fp_floor(box->low[i]);to[i]=mc_fp_floor(mc_fp_add(box->high[i],D1));}
+    if(mc_fp_lt(box->low[0],D0))from[0]=from[0]-1;if(mc_fp_lt(box->low[1],D0))from[1]=from[1]-1;if(mc_fp_lt(box->low[2],D0))from[2]=from[2]-1;
+    for(x=from[0];x<to[0];x=x+1)for(y=from[1];y<to[1];y=y+1)for(z=from[2];z<to[2];z=z+1)
+        if(mc_materials[mc_player_material(x,y,z)].liquid)return 1;
+    return 0;
+}
+/* getCanSpawnHere: grass, light above 8, nothing in its way */
+int mc_animal_fits(struct MCAnimal *a)
+{
+    struct MCAABB box;int x,y,z,mark=mc_fp_next,r,i;uint sky=0,light=0;
+    x=mc_java_double_floor_i32(&a->e.pos[0]);y=mc_java_double_floor_i32(&a->e.low[1]);z=mc_java_double_floor_i32(&a->e.pos[2]);
+    if(a->e.id<MC_PIG){if(!mc_monster_dark(x,y,z))return 0;}
+    else
+    {
+        if(mc_pop_id(x,y-1,z)!=2)return 0;
+        mc_runtime_try_get_saved_light(1,x,y,z,&sky);mc_runtime_try_get_saved_light(0,x,y,z,&light);
+        if(sky<=8&&light<=8)return 0;
+    }
+    mc_animal_load_box(&a->e,&box);mc_collision_error=0;
+    if(mc_animal_wet(&box)){mc_fp_next=mark;return 0;}
+    r=mc_collision_query(&box)==0&&!mc_collision_error;mc_collision_error=0;
+    if(r&&mc_box_intersects(&mc_player.box,&box))r=0;
+    for(i=0;i<mc_animal_count&&r;i=i+1)
+    {
+        struct MCAABB other;int m=mc_fp_next;
+        if(&mc_animals[i]==a||!mc_animals[i].e.active)continue;
+        mc_animal_load_box(&mc_animals[i].e,&other);if(mc_box_intersects(&other,&box))r=0;mc_fp_next=m;
+    }
+    mc_fp_next=mark;return r;
+}
+/* BiomeGenBase.spawnableMonsterList: a spider, a zombie, a skeleton, a creeper
+ * and a slime are as likely, an enderman is rare. */
+int mc_monster_pick_kind(struct MCJavaRandom *r)
+{
+    int n=mc_items_randi(r,51);
+    return n<10?MC_SPIDER:(n<20?MC_ZOMBIE:(n<30?MC_SKELETON:(n<40?MC_CREEPER:-1))); /* the others are not ported yet */
+}
+/* None of them on a mushroom island, nor in the Nether and the End. */
+int mc_monster_biome(int biome){return biome!=8&&biome!=9&&biome!=14&&biome!=15;}
+/* SpawnerAnimals.creatureSpecificInit: one spider in a hundred has a skeleton on
+ * it. A saved one comes back without, as in 1.0. */
+void mc_monster_jockey(struct MCAnimal *a)
+{
+    struct MCAnimal *j;int mark=mc_fp_next;
+    j=mc_animal_new(MC_SKELETON,mc_items_load(&a->e.pos[0]),mc_items_load(&a->e.pos[1]),mc_items_load(&a->e.pos[2]),a->e.yaw);
+    if(j){j->mount=a->serial;a->rider=j->serial;}
+    mc_fp_next=mark;
+}
+/* SpawnerAnimals.performSpawning: the peaceful ones every 400 ticks, monsters
+ * in every one. The original counts 15 animals and 70 monsters to the 289
+ * chunks around a player; here it is the same share of the chunks that are
+ * loaded, and monsters stop at it. */
+void mc_animal_spawn(int wild)
+{
+    int slot,loaded=0,x,y,z,sx,sy,sz,pack,k,kind,made,sx0,sz0,count=0;float dx,dy,dz,yaw,px,py,pz;struct MCAnimal *a;struct MCResidentChunk *r;
+    for(slot=0;slot<MC_RUNTIME_CHUNKS;slot=slot+1)if(mc_runtime_chunks[slot].state==1)loaded=loaded+1;
+    for(k=0;k<mc_animal_count;k=k+1)if((mc_animals[k].e.id<MC_PIG)==wild)count=count+1;
+    loaded=(wild?70:15)*loaded/256;if(count>loaded)return;
+    px=mc_fp_to_f32(0);py=mc_fp_to_f32(1);pz=mc_fp_to_f32(2);
+    for(slot=0;slot<MC_RUNTIME_CHUNKS;slot=slot+1)
+    {
+        r=&mc_runtime_chunks[slot];if(r->state!=1||!r->chunk.is_terrain_populated)continue;
+        sx0=r->chunk.x_position*16;sz0=r->chunk.z_position*16;
+        x=sx0+mc_items_randi(&mc_world_rand,16);y=mc_items_randi(&mc_world_rand,MC_WORLD_HEIGHT);z=sz0+mc_items_randi(&mc_world_rand,16);
+        if(mc_edit_normal_cube(x,y,z)||mc_player_material(x,y,z)!=MC_MATERIAL_AIR)continue;
+        made=0;
+        for(pack=0;pack<3&&made<4;pack=pack+1)
+        {
+            sx=x;sy=y;sz=z;kind=0;
+            for(k=0;k<4&&made<4;k=k+1)
+            {
+                sx=sx+mc_items_randi(&mc_world_rand,6);sx=sx-mc_items_randi(&mc_world_rand,6);
+                sz=sz+mc_items_randi(&mc_world_rand,6);sz=sz-mc_items_randi(&mc_world_rand,6);
+                if(!mc_edit_chunks_exist(sx-1,sy,sz-1,sx+1,sy,sz+1)||!mc_animal_place(sx,sy,sz))continue;
+                dx=(float)sx+.5f-px;dy=(float)sy-py;dz=(float)sz+.5f-pz;
+                if(dx*dx+dy*dy+dz*dz<576.0f)continue;
+                dx=(float)(sx-mc_runtime_world.info->spawn_x)+.5f;dy=(float)(sy-mc_runtime_world.info->spawn_y);dz=(float)(sz-mc_runtime_world.info->spawn_z)+.5f;
+                if(dx*dx+dy*dy+dz*dz<576.0f)continue;
+                /* What lives here is slow to find out and is the same list of
+                 * monsters almost everywhere: they ask when all else is right. */
+                if(!kind){kind=wild?mc_monster_pick_kind(&mc_world_rand):mc_animal_pick_kind(&mc_world_rand,mc_pop_biome(sx,sz));if(!kind)break;}
+                yaw=mc_items_randf(&mc_world_rand)*360.0f;if(kind<0)continue;
+                a=mc_animal_put(kind,sx,sy,sz,yaw);if(!a)return;
+                if(!mc_animal_fits(a)||(wild&&!mc_monster_biome(mc_pop_biome(sx,sz)))){mc_animal_count=mc_animal_count-1;continue;}
+                made=made+1;count=count+1;
+                if(kind==MC_SPIDER&&mc_items_randi(&mc_world_rand,100)==0)mc_monster_jockey(a);
+                if(wild&&count>loaded)return;
+                if(kind==MC_SHEEP)a->color=(unsigned char)mc_animal_fleece(&mc_world_rand);
+            }
+        }
+    }
+}
+
+__prefer_sram void mc_animal_tick(void)
+{
+    struct MCAnimal *a,*m;int i,n=0,x,z,mark=mc_fp_next;
+#ifndef ANIMAL_TEST /* the tests put their own */
+    if(mc_difficulty()>0){mc_animal_spawn(1);mc_fp_next=mark;}
+    if(mc_runtime_world.info->world_time_lo%400u==0){mc_animal_spawn(0);mc_fp_next=mark;}
+#endif
+    /* One born in this loop has its first tick in it too, as in the source. */
+    for(i=0;i<mc_animal_count;i=i+1)
+    {
+        a=&mc_animals[i];if(!a->e.active)continue;
+        if(a->mount){m=mc_animal_find(a->mount);if(m&&m->rider==a->serial)continue;a->mount=0;}
+        x=mc_java_double_floor_i32(&a->e.pos[0]);z=mc_java_double_floor_i32(&a->e.pos[2]);
+        /* The source wants 32 blocks of land around it, which only the chunks
+         * in the middle have here; animals off the drawn land stand still. */
+        if(a->e.id>=MC_PIG&&!mc_window_contains(x>>4,z>>4)&&a->serial!=mc_animal_ride)continue;
+        if(!mc_edit_chunks_exist(x-3,0,z-3,x+3,0,z+3))continue;
+        mc_animal_tick_one(a);mc_fp_next=mark;
+        if(a->e.id<MC_PIG&&!mc_difficulty())a->e.active=0; /* EntityMob.onUpdate */
+        if(a->rider)mc_monster_carry(a);
+        if(a->serial==mc_animal_ride)mc_animal_ride_along();
+    }
+    for(i=0;i<mc_animal_count;i=i+1)
+        if(mc_animals[i].e.active){if(n!=i)memcpy(&mc_animals[n],&mc_animals[i],sizeof(struct MCAnimal));n=n+1;}
+    mc_animal_count=n;
+}
+
+/* -------------------------------------------------------- what is done to it */
+/* EntityRenderer.getMouseOver, after the block: the nearest animal in reach */
+void mc_animal_pick(void)
+{
+    struct MCAnimal *a;struct MCAABB box;int i,k,from[3],to[3],mark=mc_fp_next,m,d,near,reach,found=0;float q,r,yaw=mc_player.yaw,pitch=mc_player.pitch,c,s,cp,sp,lo[3],hi[3];struct MCJDouble keep;
+    mc_animal_aim=0;if(!mc_animal_count||mc_survival.dead)return;
+    r=mc_inventory_creative?6.0f:mc_edit_reach();
+    for(k=0;k<3;k=k+1)from[k]=k;
+    c=mc_math_cos(0.0f-yaw*.017453292f-3.1415927f);s=mc_math_sin(0.0f-yaw*.017453292f-3.1415927f);
+    cp=0.0f-mc_math_cos(0.0f-pitch*.017453292f);sp=mc_math_sin(0.0f-pitch*.017453292f);
+    near=mc_fp_f32(r);
+    if(mc_edit_hit_valid)
+    {
+        d=D0;for(k=0;k<3;k=k+1){m=mc_fp_sub(mc_items_load(&mc_edit_hit_vec[k]),from[k]);d=mc_fp_add(d,mc_fp_mul(m,m));}
+        near=mc_fp_f32(mc_fp_to_f32(mc_fp_sqrt(d)));
+    }
+    if(mc_inventory_creative)near=mc_fp_i32(6);
+    else if(mc_fp_gt(near,mc_fp_i32(3)))near=mc_fp_i32(3);
+    reach=near;
+    to[0]=mc_fp_add(from[0],mc_fp_mul(mc_fp_f32(s*cp),reach));to[1]=mc_fp_add(from[1],mc_fp_mul(mc_fp_f32(sp),reach));to[2]=mc_fp_add(from[2],mc_fp_mul(mc_fp_f32(c*cp),reach));
+    mc_items_store(&keep,mc_inventory_creative?mc_fp_i32(6):near);near=mc_items_load(&keep);m=mc_fp_next;
+    /* Where the feet of one that the line can touch are, with room to spare:
+     * the exact test divides, and most of them are nowhere near the line. */
+    for(k=0;k<3;k=k+1)
+    {
+        lo[k]=mc_fp_to_f32(from[k]);hi[k]=mc_fp_to_f32(to[k]);if(lo[k]>hi[k]){q=lo[k];lo[k]=hi[k];hi[k]=q;}
+        lo[k]=lo[k]-(k==1?2.5f:1.0f);hi[k]=hi[k]+1.0f;
+    }
+    for(i=0;i<mc_animal_count;i=i+1)
+    {
+        a=&mc_animals[i];if(!a->e.active)continue;
+        for(k=0;k<3;k=k+1){q=mc_fp_double_f32(&a->e.pos[k]);if(q<lo[k]||q>hi[k])break;}
+        if(k<3)continue;
+        mc_animal_load_box(&a->e,&box);
+        d=mc_fp_f32(.1f);mc_box_expand(&box,&box,d,d,d);
+        k=mc_fp_gt(from[0],box.low[0])&&mc_fp_lt(from[0],box.high[0])&&mc_fp_gt(from[1],box.low[1])&&mc_fp_lt(from[1],box.high[1])&&
+          mc_fp_gt(from[2],box.low[2])&&mc_fp_lt(from[2],box.high[2]);
+        if(k){found=a->serial;mc_items_store(&keep,D0);} /* inside it */
+        else
+        {
+            d=mc_arrow_clip_box(from,to,&box);
+            if(d>=0&&(mc_fp_lt(d,near)||mc_fp_zero(near))){found=a->serial;mc_items_store(&keep,d);}
+        }
+        mc_fp_next=m;mc_fp_values[near].lo=keep.lo;mc_fp_values[near].hi=keep.hi;
+    }
+    if(found){mc_animal_aim=found;mc_edit_hit_valid=0;}
+    mc_third_status=0;mc_fp_next=mark;
+}
+void mc_animal_use_item(struct MCAnimal *a,struct MCItemStack *s);
+/* ItemStack.getDamageVsEntity */
+int mc_animal_item_damage(int id)
+{
+    int m;
+    m=id==267||(id>=256&&id<=258)?2:(id>=268&&id<=271?0:(id>=272&&id<=275?1:(id>=276&&id<=279?3:(id>=283&&id<=286?0:-1))));
+    if(m<0)return 1;
+    if(id==267||id==268||id==272||id==276||id==283)return 4+m;
+    if(id==256||id==269||id==273||id==277||id==284)return 1+m;
+    if(id==257||id==270||id==274||id==278||id==285)return 2+m;
+    return 3+m;
+}
+/* EntityPlayer.attackTargetEntityWithCurrentItem */
+void mc_animal_hit(struct MCAnimal *a)
+{
+    struct MCItemStack *s=mc_inventory_current();int id=s->count>0?s->id:0,amount,more=0,knock,level,critical,m,i,mark=mc_fp_next;float yaw;
+    amount=mc_animal_item_damage(id);
+    knock=mc_items_enchant(s,19)+(mc_player.sprint?1:0);
+    level=mc_items_enchant(s,16)*3+(a->e.id==MC_ZOMBIE||a->e.id==MC_SKELETON?mc_items_enchant(s,17)*4:0)+(a->e.id==MC_SPIDER?mc_items_enchant(s,18)*4:0);if(level>0)more=1+mc_items_randi(&mc_entity_rand,level);
+    critical=mc_player.fall_distance>0.0f&&!mc_player.grounded&&!mc_player_on_ladder()&&!mc_player.water&&!mc_animal_ride;
+    if(critical)amount=amount+mc_items_randi(&mc_entity_rand,amount/2+2);
+    amount=amount+more;
+    if(mc_animal_attack(a,amount,1,mc_fp_sub(0,mc_items_load(&a->e.pos[0])),mc_fp_sub(2,mc_items_load(&a->e.pos[2]))))
+    {
+        if(knock>0)
+        {
+            yaw=mc_player.yaw*3.1415927f/180.0f;
+            m=mc_fp_f32((0.0f-mc_math_sin(yaw))*(float)knock*.5f);mc_items_store(&a->e.motion[0],mc_fp_add(mc_items_load(&a->e.motion[0]),m));
+            mc_items_store(&a->e.motion[1],mc_fp_add(mc_items_load(&a->e.motion[1]),mc_fp_bits(0x9999999a,0x3fb99999)));
+            m=mc_fp_f32(mc_math_cos(yaw)*(float)knock*.5f);mc_items_store(&a->e.motion[2],mc_fp_add(mc_items_load(&a->e.motion[2]),m));
+            m=mc_fp_bits(0x33333333,0x3fe33333);mc_fp_store(3,mc_fp_mul(3,m));mc_fp_store(5,mc_fp_mul(5,m));mc_player.sprint=0;
+        }
+#ifdef MC10_PARTICLES
+        if(critical||more)
+        {
+            float w=mc_animal_width(a)/4.0f,h=mc_animal_height(a),x,y,z;
+            for(i=0;i<48;i=i+1)
+            {
+                x=mc_part_rand()*2.0f-1.0f;y=mc_part_rand()*2.0f-1.0f;z=mc_part_rand()*2.0f-1.0f;if(x*x+y*y+z*z>1.0f)continue;
+                mc_part_from(MC_PART_CRIT,&a->e.pos[0],x*w,h*.5f+y*h*.25f,z*w,x,y+.2f,z);
+            }
+        }
+#endif
+    }
+    if(id==329&&a->e.id==MC_PIG){mc_animal_use_item(a,s);} /* ItemSaddle.hitEntity */
+    else if((id>=256&&id<=258)||(id>=267&&id<=279)||(id>=283&&id<=286))mc_mine_damage_item(s,id==267||id==268||id==272||id==276||id==283?1:2);
+    if(s->count<=0)mc_inventory_empty(s);
+    level=id?mc_items_enchant(s,20):0;if(level>0)mc_animal_burn(a,level*4);
+    mc_sv_exhaust(.3f);mc_fp_next=mark;
+}
+/* ItemStack.useItemOnEntity: dyes and the saddle */
+void mc_animal_use_item(struct MCAnimal *a,struct MCItemStack *s)
+{
+    if(s->count<=0)return;
+    if(s->id==351&&a->e.id==MC_SHEEP)
+    {
+        if(a->sheared||a->color==15-s->damage)return;
+        a->color=(unsigned char)(15-s->damage);
+    }
+    else if(s->id==329&&a->e.id==MC_PIG&&!a->saddle)a->saddle=1;
+    else return;
+    s->count=s->count-1;if(s->count<=0)mc_inventory_empty(s);
+    mc_inventory_changed=1;
+}
+/* EntityPlayer.useCurrentItemOnEntity with the animals' interact */
+void mc_animal_interact(struct MCAnimal *a)
+{
+    struct MCItemStack *s=mc_inventory_current();struct MCWorldItem *e;int id=s->count>0?s->id:0,i,n,m,mark=mc_fp_next;float x,z;
+    if(a->e.id<MC_PIG)return;
+    if(a->e.id==MC_COW&&id==325){s->id=335;s->count=1;s->damage=0;mc_inventory_changed=1;return;}
+    if(a->e.id==MC_SHEEP&&id==359&&!a->sheared)
+    {
+        a->sheared=1;n=2+mc_animal_int(3);
+        for(i=0;i<n;i=i+1)
+        {
+            e=mc_animal_drop(a,35,a->color,1.0f);
+            m=mc_fp_f32(mc_animal_float()*.05f);mc_items_store(&e->motion[1],mc_fp_add(mc_items_load(&e->motion[1]),m));
+            x=mc_animal_float();x=(x-mc_animal_float())*.1f;mc_items_store(&e->motion[0],mc_fp_add(mc_items_load(&e->motion[0]),mc_fp_f32(x)));
+            z=mc_animal_float();z=(z-mc_animal_float())*.1f;mc_items_store(&e->motion[2],mc_fp_add(mc_items_load(&e->motion[2]),mc_fp_f32(z)));
+            mc_fp_next=mark;
+        }
+        mc_mine_damage_item(s,1);if(s->count<=0)mc_inventory_empty(s);
+    }
+    if(id==296&&a->growing==0)
+    {
+        s->count=s->count-1;if(s->count<=0)mc_inventory_empty(s);
+        mc_inventory_changed=1;a->love=600;a->target=0;mc_animal_hearts(a,7);return;
+    }
+    if(a->e.id==MC_PIG&&a->saddle){mc_animal_mount(a);return;}
+    if(id)mc_animal_use_item(a,s);
+}
+/* A click with an animal under the crosshair; 0 when it has gone. */
+int mc_animal_click(int button)
+{
+    struct MCAnimal *a;
+    if(!mc_animal_aim)return 0;
+    a=mc_animal_find(mc_animal_aim);if(!a)return 0;
+    if(button==0)mc_animal_hit(a);else mc_animal_interact(a);
+    return 1;
+}
+/* World.checkIfAABBIsClear for the animals */
+int mc_animal_blocks(uint id,uint meta,int x,int y,int z)
+{
+    struct MCAABB box;struct MCAnimal *a;int i,mark=mc_fp_next,count=0;float d;
+    for(i=0;i<mc_animal_count&&!count;i=i+1)
+    {
+        a=&mc_animals[i];if(!a->e.active)continue;
+        d=mc_fp_double_f32(&a->e.pos[0])-(float)x;if(d>3.0f||d< -3.0f)continue;
+        d=mc_fp_double_f32(&a->e.pos[2])-(float)z;if(d>3.0f||d< -3.0f)continue;
+        mc_animal_load_box(&a->e,&box);mc_collision_count=0;mc_collision_error=0;
+        mc_collision_shape(&box,id,meta,x,y,z);count=mc_collision_count;
+        mc_collision_count=0;mc_fp_next=mark;
+    }
+    return count;
+}
+void mc_animal_blast(int *center,float *about)
+{
+    struct MCAnimal *a;struct MCAABB box;int i,k,pos[3],push[3],amount,mark=mc_fp_next;
+    for(i=0;i<mc_animal_count;i=i+1)
+    {
+        a=&mc_animals[i];if(!a->e.active||a->serial==mc_blast_by||!mc_blast_near(&a->e.pos[0],about))continue;
+        for(k=0;k<3;k=k+1)pos[k]=mc_items_load(&a->e.pos[k]);
+        mc_animal_load_box(&a->e,&box);
+        amount=mc_blast_hit(pos,&box,center,0,push);
+        if(amount)
+        {
+            mc_animal_attack(a,amount,0,0,0);
+            for(k=0;k<3;k=k+1)mc_items_store(&a->e.motion[k],mc_fp_add(mc_items_load(&a->e.motion[k]),push[k]));
+        }
+        mc_fp_next=mark;
+    }
+}
+/* onStruckByLightning. A pig stays a pig: there are no zombie pigmen yet. */
+void mc_animal_struck(struct MCAABB *area)
+{
+    struct MCAnimal *a;struct MCAABB box;int i,mark=mc_fp_next;
+    for(i=0;i<mc_animal_count;i=i+1)
+    {
+        a=&mc_animals[i];if(!a->e.active)continue;
+        mc_animal_load_box(&a->e,&box);
+        if(mc_box_intersects(&box,area)){mc_animal_attack(a,5,0,0,0);a->e.fire=a->e.fire+1;if(a->e.fire==0)mc_animal_burn(a,8);if(a->e.id==MC_CREEPER)a->charged=1;}
+        mc_fp_next=mark;
+    }
+}
+/* A monster near a bed: EntityPlayer.sleepInBedAt */
+int mc_monster_near(int x,int y,int z)
+{
+    struct MCAABB area,box;int i,found=0,mark=mc_fp_next,m;
+    area.low[0]=mc_fp_i32(x-8);area.low[1]=mc_fp_i32(y-5);area.low[2]=mc_fp_i32(z-8);
+    area.high[0]=mc_fp_i32(x+8);area.high[1]=mc_fp_i32(y+5);area.high[2]=mc_fp_i32(z+8);m=mc_fp_next;
+    for(i=0;i<mc_animal_count&&!found;i=i+1)
+    {
+        if(!mc_animals[i].e.active||mc_animals[i].e.id>=MC_PIG)continue;
+        mc_animal_load_box(&mc_animals[i].e,&box);found=mc_box_intersects(&box,&area);mc_fp_next=m;
+    }
+    mc_fp_next=mark;return found;
+}
+
+/* ------------------------------------------------------------ saved form */
+char *mc_animal_name(int kind)
+{
+    if(kind<MC_PIG)return kind==MC_ZOMBIE?"Zombie":(kind==MC_SKELETON?"Skeleton":(kind==MC_SPIDER?"Spider":"Creeper"));
+    return kind==MC_PIG?"Pig":(kind==MC_SHEEP?"Sheep":(kind==MC_COW?"Cow":"Chicken"));
+}
+/* The kind with that name in EntityList, or 0 */
+int mc_animal_kind(char *id)
+{
+    int k;
+    for(k=MC_CREEPER;k<=MC_CHICKEN;k=k+1)
+    {
+        if(k==53)k=MC_ZOMBIE;if(k==55)k=MC_PIG;
+        if(!mc_string_compare(id,mc_animal_name(k)))return k;
+    }
+    return 0;
+}
+float mc_animal_whole_turns(float v){return v-360.0f*(float)(int)(v/360.0f);}
+void mc_animal_emit_one(struct MCAnimal *a)
+{
+    int kind=a->e.id,mark=mc_fp_next;struct MCWorldItem *e=&a->e;struct MCJDouble y;
+    mc_items_store(&y,mc_fp_add(mc_items_load(&e->pos[1]),mc_fp_f32(a->y_size)));mc_fp_next=mark;
+    mc_save_string("id",mc_animal_name(kind));
+    mc_save_doubles("Pos",&e->pos[0],&y,&e->pos[2]);
+    mc_save_doubles("Motion",&e->motion[0],&e->motion[1],&e->motion[2]);
+    mc_save_floats2("Rotation",e->yaw,a->pitch);
+    mc_save_float("FallDistance",a->fall);mc_save_short("Fire",e->fire);mc_save_short("Air",a->air);
+    mc_save_byte("OnGround",e->ground);
+    mc_save_short("Health",e->health);mc_save_short("HurtTime",a->hurt_time);
+    mc_save_short("DeathTime",a->death_time);mc_save_short("AttackTime",a->attack_time);
+    if(kind>=MC_PIG){mc_save_int("Age",a->growing);mc_save_int("InLove",a->love);}
+    if(kind==MC_CREEPER&&a->charged)mc_save_byte("powered",1);
+    if(kind==MC_PIG)mc_save_byte("Saddle",a->saddle);
+    if(kind==MC_SHEEP){mc_save_byte("Sheared",a->sheared);mc_save_byte("Color",a->color);}
+    mc_save_end();
+}
+int mc_animal_in_chunk(int cx,int cz)
+{int i,n=0;for(i=0;i<mc_animal_count;i=i+1)if(mc_save_item_chunk(&mc_animals[i].e,cx,cz))n=n+1;return n;}
+void mc_animal_emit(int cx,int cz)
+{
+    int i;
+    for(i=0;i<mc_animal_count;i=i+1)if(mc_save_item_chunk(&mc_animals[i].e,cx,cz))mc_animal_emit_one(&mc_animals[i]);
+}
+void mc_animal_evict(int cx,int cz)
+{int i;for(i=0;i<mc_animal_count;i=i+1)if(mc_save_item_chunk(&mc_animals[i].e,cx,cz))mc_animals[i].e.active=0;}
+/* 0: not one of these, or no room; the record stays as it is. */
+int mc_animal_restore(int tag,char *id)
+{
+    struct MCAnimal *a;struct MCJDouble r[3];int v,kind=mc_animal_kind(id),ok;
+    if(!kind)return 0;
+    a=mc_animal_new(kind,D0,D0,D0,0);if(!a)return 0;
+    ok=mc_save_restore_entity(&a->e,tag,.45f,1.0f)&&mc_runtime_list_bits(tag,"Rotation",MC_NBT_FLOAT,2,&r[0],&r[1],&r[2]);
+    if(!ok){mc_animal_count=mc_animal_count-1;return 0;}
+    a->pitch=*(float *)&r[1].lo;a->e.delay=-1;a->e.rise=0;a->e.spin=0;
+    /* The turns are undone 360 degrees at a time. */
+    if(!(a->e.yaw>-100000.0f&&a->e.yaw<100000.0f))a->e.yaw=0;
+    if(!(a->pitch>-1000.0f&&a->pitch<1000.0f))a->pitch=0;
+    a->prev_yaw=a->e.yaw;a->prev_pitch=a->pitch;
+    a->e.yaw=mc_animal_whole_turns(a->e.yaw);a->pitch=mc_animal_whole_turns(a->pitch);
+    mc_animal_box(a);
+    v=0;if(mc_nbt_get_float_bits(tag,"FallDistance",&r[0].lo))a->fall=*(float *)&r[0].lo;
+    if(!(a->fall>=0.0f&&a->fall<1000.0f))a->fall=0;
+    v=300;mc_nbt_get_short(tag,"Air",&v);a->air=(short)v;
+    v=mc_animal_max_health(kind);mc_nbt_get_short(tag,"Health",&v);a->e.health=(int)(short)v;
+    v=0;mc_nbt_get_short(tag,"HurtTime",&v);a->hurt_time=(short)v;
+    v=0;mc_nbt_get_short(tag,"DeathTime",&v);a->death_time=(short)v;
+    v=0;mc_nbt_get_short(tag,"AttackTime",&v);a->attack_time=(short)v;
+    if(kind<MC_PIG){v=0;if(kind==MC_CREEPER)mc_nbt_get_byte(tag,"powered",&v);a->charged=(v&255)!=0;return 1;}
+    v=0;mc_nbt_get_int(tag,"Age",&v);a->growing=v;
+    v=0;mc_nbt_get_int(tag,"InLove",&v);a->love=v;
+    v=0;if(kind==MC_PIG)mc_nbt_get_byte(tag,"Saddle",&v);a->saddle=(v&255)!=0;
+    v=0;if(kind==MC_SHEEP)mc_nbt_get_byte(tag,"Sheared",&v);a->sheared=(v&255)!=0;
+    v=0;if(kind==MC_SHEEP)mc_nbt_get_byte(tag,"Color",&v);a->color=(unsigned char)(v&15);
+    return 1;
+}
+#endif

@@ -1,5 +1,9 @@
 #include <stdint.h>
 typedef unsigned int uint;
+#ifndef __prefer_sram
+#define __prefer_sram
+#endif
+#define narm_sqrtf __builtin_sqrtf /* one VSQRT on the board */
 #define MC10_WORLD_SYSTEMS 1
 #define NARM_STORAGE_SD 0
 int narm_file_read(char *name,void *data,int offset,int size,int storage){return -1;}

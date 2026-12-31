@@ -13,7 +13,7 @@ enum { SLOTS = 4096, LARGEST = 128 * 1024, STAGING = 256 * 1024, FAST_STAGING = 
 enum { CLEAR_INDEX = 255 };         // palette entry that is transparent in masked textures
 
 // spots: a number for the moving lights in it, on rows low to high; touched rows have new decals. Rows are of light samples.
-typedef struct { int32_t owner; uint32_t base, bytes, frame, relit; uint16_t width, height, spots; uint8_t mip, light, low, high, touched_low, touched_high; } Slot;
+typedef struct { int32_t owner; uint32_t base, bytes : 24, unlit : 8, frame, relit; uint16_t width, height, spots; uint8_t mip, light, low, high, touched_low, touched_high; } Slot;
 
 SurfStats surf_stats;
 static const HlMap *map;
@@ -22,13 +22,14 @@ static uint32_t oldest, newest;     // slots oldest..newest-1 are in use, in rin
 static uint32_t rover, frame, budget;
 static uint32_t in_use_until;       // below this address, new room may hold surfaces that the frame before shows
 static uint16_t *slot_of;           // by owner: faces, then textures, then small textures
-static uint8_t *glass;              // one bit per face
+static int unlit;
 static uint32_t owners;
 HL_FAST uint16_t surf_staging[FAST_STAGING / 2];
 static uint16_t staging[STAGING / 2];           // for what does not fit in the fast one
 static struct { uint32_t base, bytes; const uint16_t *from; int in_use; } sends[512];     // in_use: the frame before may show it
 static uint32_t send_count, staged, staged_fast;
 static uint8_t bright[256];
+HL_FAST uint16_t surf_bright5[32], surf_bright6[64];    // a color field of a light sample, as light_sample gives it, for one style at 64
 static uint8_t style_level[256], style_now[256];        // 64 is normal
 static SurfSpot spots[MAX_SPOTS];
 static int spot_count;
@@ -50,23 +51,19 @@ int surf_init(const HlMap *m) {
     map = m;
     owners = faces + 2 * m->count[SEC_TEXTURES] + SPRITE_OWNERS;
     slot_of = arena_alloc(owners * 2);
-    glass = arena_alloc(faces / 8 + 1);
-    if (!slot_of || !glass || !decals_init(m)) return 0;
-    memset(glass, 0, faces / 8 + 1);
-    for (int i = 0; i < brush_count; ++i) {
-        const HlSubmodel *b = &m->submodels[brushes[i].model];
-        if (brushes[i].flags & BRUSH_GLASS)
-            for (int f = b->first_face; f < b->first_face + b->faces; ++f) glass[f >> 3] |= 1 << (f & 7);
-    }
+    if (!slot_of || !decals_init(m)) return 0;
     // The maps' light was made for a monitor correction this screen does not have.
     for (int i = 0; i < 256; ++i) {
         float root = sqrtf((float)i / 255.0f);
         bright[i] = (uint8_t)(255.0f * root * sqrtf(sqrtf(root)) + 0.5f);       // to the power 0.625
     }
+    for (int i = 0; i < 32; ++i) { int v = bright[i * 255 / 31]; surf_bright5[i] = (uint16_t)(v + (v >> 7)); }
+    for (int i = 0; i < 64; ++i) { int v = bright[i * 255 / 63]; surf_bright6[i] = (uint16_t)(v + (v >> 7)); }
     memset(style_level, 64, sizeof style_level);
     memset(style_now, 64, sizeof style_now);
     spot_count = near_count = 0;
     surf_moved(NULL);
+    surf_unlit(0);
     frame = 1;
     forget_slots();
     return 1;
@@ -130,7 +127,8 @@ static Slot *reserve(int owner, uint32_t bytes, uint32_t limit, uint16_t **texel
     Slot *s = &slots[newest++ % SLOTS];
     s->owner = owner;
     s->base = start;
-    s->bytes = bytes;
+    s->bytes = bytes & 0xffffff;
+    s->unlit = 0;
     s->spots = 0;
     s->touched_low = 255;
     s->touched_high = 0;
@@ -166,6 +164,7 @@ void surf_set_spots(const SurfSpot *from, int count) {
     spot_count = count < MAX_SPOTS ? count : MAX_SPOTS;
     memcpy(spots, from, (size_t)spot_count * sizeof *from);
 }
+void surf_unlit(int on) { unlit = on; }
 void surf_moved(const float origin[3]) { for (int i = 0; i < 3; ++i) moved[i] = origin ? origin[i] : 0; }
 
 uint32_t surf_spots_at(const float p[3]) {
@@ -257,6 +256,11 @@ static const uint8_t *texture_mip(const HlTexture *t, int *mip) {
 static inline void light_sample(const HlFace *f, int column, int row, const uint8_t *levels, int with_near, uint16_t out[3]) {
     int w = f->light_w, h = f->light_h, sum[3] = {0, 0, 0};
     const uint16_t *p = map->light + f->light_ofs + row * w + column;
+    if (f->styles[1] == 255 && !with_near && f->styles[0] != 255 && levels[f->styles[0]] == 64) {       // most of them
+        uint32_t color = *p;
+        out[0] = surf_bright5[color >> 11]; out[1] = surf_bright6[color >> 5 & 63]; out[2] = surf_bright5[color & 31];
+        return;
+    }
     for (int style = 0; style < 4 && f->styles[style] != 255; ++style, p += w * h) {
         int level = levels[f->styles[style]];
         if (level == 64) { sum[0] += (*p >> 11) * 255 / 31; sum[1] += (*p >> 5 & 63) * 255 / 63; sum[2] += (*p & 31) * 255 / 31; }
@@ -277,6 +281,7 @@ static inline void light_sample(const HlFace *f, int column, int row, const uint
     }
 }
 static void light_row(const HlFace *f, int row, uint16_t out[][3]) {
+    if (unlit) { for (int i = 0; i < f->light_w; ++i) out[i][0] = out[i][1] = out[i][2] = 256; return; }
     if (row >= f->light_h) row = f->light_h - 1;
     for (int i = 0; i < f->light_w; ++i) light_sample(f, i, row, style_level, near_count, out[i]);
 }
@@ -303,11 +308,23 @@ HL_HOT static uint32_t light_at(const HlFace *f, float s, float t, const uint8_t
 
 uint32_t surf_light_at(int face, float s, float t) { return light_at(&map->faces[face], s, t, style_now); }
 
+HL_HOT uint32_t surf_light_near(int face, float s, float t) {
+    const HlFace *f = &map->faces[face];
+    if (f->light_ofs == NO_LIGHT) return 0xffffff;
+    int column = (int)(s * (1.0f / 16) + 0.5f) - f->light_min[0], row = (int)(t * (1.0f / 16) + 0.5f) - f->light_min[1];
+    uint16_t light[3];
+    column = column < 0 ? 0 : column >= f->light_w ? f->light_w - 1 : column;
+    row = row < 0 ? 0 : row >= f->light_h ? f->light_h - 1 : row;
+    light_sample(f, column, row, style_now, 0, light);
+    for (int c = 0; c < 3; ++c) if (light[c] > 255) light[c] = 255;
+    return light[0] | (uint32_t)light[1] << 8 | (uint32_t)light[2] << 16;
+}
+
 HL_HOT int surf_tint(int face, const ScreenVert *v, int count, uint32_t *colors) {
     const HlFace *f = &map->faces[face];
     int differs = 0;
     for (int i = 0; i < 4 && f->styles[i] != 255; ++i) differs |= style_now[f->styles[i]] != style_level[f->styles[i]];
-    if (!differs || f->light_ofs == NO_LIGHT) return 0;
+    if (!differs || unlit || f->light_ofs == NO_LIGHT) return 0;
     for (int i = 0; i < count; ++i) {
         uint32_t is = light_at(f, v[i].s, v[i].t, style_now), made = light_at(f, v[i].s, v[i].t, style_level);
         colors[i] = 0;
@@ -319,10 +336,26 @@ HL_HOT int surf_tint(int face, const ScreenVert *v, int count, uint32_t *colors)
     return 1;
 }
 
+// Texels of a row, palette colors times light, which changes by the same amount at each.
+typedef struct { uint32_t red, green, blue; int32_t reds, greens, blues; } Light;
+HL_HOT static uint16_t *lit_texels(uint16_t *out, const uint8_t *row, int count, const uint16_t *palette, Light *light) {
+    uint32_t red = light->red, green = light->green, blue = light->blue;
+    const int32_t reds = light->reds, greens = light->greens, blues = light->blues;
+    for (const uint8_t *end = row + count; row < end;) {
+        uint32_t color = palette[*row++];
+        uint32_t r = (color >> 11) * (red >> 8) + 0x8000, g = (color >> 5 & 63) * (green >> 8) + 0x8000, b = (color & 31) * (blue >> 8) + 0x8000;
+        red += (uint32_t)reds; green += (uint32_t)greens; blue += (uint32_t)blues;
+        *out++ = (uint16_t)(r >> 16 << 11 | g >> 16 << 5 | b >> 16);
+    }
+    light->red = red; light->green = green; light->blue = blue;
+    return out;
+}
+
 // Texture times light. Between light samples, 16 texels apart, the light is interpolated.
 HL_HOT static void bake(const HlFace *f, const HlTexture *t, const uint8_t *texels, int mip, int width, int height,
-                        int see_through, uint16_t *out, int pitch, int first, int last, int decals) {
+                        uint16_t *out, int pitch, int first, int last, int decals) {
     static uint16_t above[MAX_SAMPLES][3], below[MAX_SAMPLES][3], mixed[1024];
+    static int32_t rows[MAX_SAMPLES][3], down[MAX_SAMPLES][3];
     const uint16_t *palette = (const uint16_t *)(map->texture_data + t->palette_ofs);
     int tw = t->width >> mip, th = t->height >> mip, step = 16 >> mip, shift = 4 - mip, masked = f->flags & FACE_MASKED;
     int s0 = (f->light_min[0] * 16 >> mip) % tw, v = (f->light_min[1] * 16 >> mip) % th;
@@ -343,7 +376,26 @@ HL_HOT static void bake(const HlFace *f, const HlTexture *t, const uint8_t *texe
             for (int x = 0, k = s0; x < width; ++x) { mixed[x] = palette[row[k]]; if (++k == tw) k = 0; }
             decals_mix(y, mixed, width);
         }
-        for (int x = 0; x < width; x += step) {
+        // From row to row the light changes by the same amount too, at each sample: the numbers of the loop at the end, by adding.
+        int32_t *now = &rows[0][0], *change = &down[0][0];
+        const uint16_t *a = &above[0][0], *b = &below[0][0];
+        if (y == first || !part) for (int i = 0; i < f->light_w * 3; ++i) {
+            change[i] = (b[i] - a[i]) * (1 << (16 - shift));
+            now[i] = (a[i] << 16) + change[i] * part;
+        }
+        if (!marked && !masked) {
+            for (int x = 0, i = 0; x < width; x += step, ++i) {
+                const int32_t *here = rows[i], *next = i + 1 < f->light_w ? here + 3 : here;
+                Light light = {(uint32_t)here[0], (uint32_t)here[1], (uint32_t)here[2],
+                               (next[0] - here[0]) >> shift, (next[1] - here[1]) >> shift, (next[2] - here[2]) >> shift};
+                for (int left = step; left;) {          // up to where the texture starts again
+                    int run = tw - s < left ? tw - s : left;
+                    out = lit_texels(out, row + s, run, palette, &light);
+                    left -= run;
+                    if ((s += run) == tw) s = 0;
+                }
+            }
+        } else for (int x = 0; x < width; x += step) {
             int i = x >> shift, j = i + 1 < f->light_w ? i + 1 : i, light[3], change[3];
             for (int c = 0; c < 3; ++c) {               // 16 fraction bits
                 int left = (above[i][c] << 8) + (((below[i][c] - above[i][c]) * part << 8) >> shift);
@@ -358,12 +410,13 @@ HL_HOT static void bake(const HlFace *f, const HlTexture *t, const uint8_t *texe
                 uint32_t b = ((color & 31) * (uint32_t)(light[2] >> 8) + 0x8000) >> 16;
                 uint32_t lit = r << 11 | g << 5 | b;
                 if (lit == KEY_COLOR) lit = KEY_COLOR ^ 0x20;
-                if ((masked && index == CLEAR_INDEX) || (see_through && ((x + k) ^ y) & 1)) lit = KEY_COLOR;
+                if (masked && index == CLEAR_INDEX) lit = KEY_COLOR;
                 *out++ = (uint16_t)lit;
                 light[0] += change[0]; light[1] += change[1]; light[2] += change[2];
                 if (++s == tw) s = 0;
             }
         }
+        for (int i = 0; i < f->light_w * 3; ++i) now[i] += change[i];
         for (int x = width; x < pitch; ++x) *out++ = 0;
         if (++v == th) v = 0;
     }
@@ -377,27 +430,28 @@ HL_HOT int surf_get(int face, int mip, GpuTexture *out) {
     int samples_w = f->light_w > 1 ? f->light_w - 1 : 1, samples_h = f->light_h > 1 ? f->light_h - 1 : 1;
     int last = t->first_mip + t->mips - 1;
     while (mip < last && power_of_two(samples_w * 16 >> mip) * (samples_h * 16 >> mip) * 2 > LARGEST) texels = texture_mip(t, (++mip, &mip));
-    int width = samples_w * 16 >> mip, height = samples_h * 16 >> mip, see_through = glass[face >> 3] >> (face & 7) & 1;
+    int width = samples_w * 16 >> mip, height = samples_h * 16 >> mip;
     int pitch = power_of_two(width);                    // the GPU takes no pitch below the declared width
     Slot *s = slot_of[face] == NONE ? NULL : &slots[slot_of[face]];
-    uint8_t light = light_of(f);
+    uint8_t light = unlit ? 0 : light_of(f);
     int low = 0, high = 0;
-    uint16_t lights = spot_count ? find_near(f, &low, &high) : 0;
-    if (!spot_count) near_count = 0;
-    if (!s || s->mip != mip || s->light != light) {
+    uint16_t lights = spot_count && !unlit ? find_near(f, &low, &high) : 0;
+    if (!lights) near_count = 0;
+    if (!s || s->mip != mip || s->light != light || s->unlit != unlit) {
         uint16_t *to;
         Slot *made = width <= 1024 && height <= 1024 && (t->width >> mip) && (t->height >> mip)
                          ? reserve(face, (uint32_t)(pitch * height) * 2, budget, &to) : NULL;
         if (made) {
             made->mip = (uint8_t)mip;
             made->light = light;
+            made->unlit = (uint8_t)unlit;
             made->width = (uint16_t)width;
             made->height = (uint16_t)height;
             made->spots = lights;
             made->low = (uint8_t)low;
             made->high = (uint8_t)high;
             uint32_t start = plat_micros();
-            bake(f, t, texels, mip, width, height, see_through, to, pitch, 0, height, decals_begin(face, mip));
+            bake(f, t, texels, mip, width, height, to, pitch, 0, height, decals_begin(face, mip));
             surf_stats.bake_us += plat_micros() - start;
             s = made;
         } else {
@@ -426,7 +480,7 @@ HL_HOT int surf_get(int face, int mip, GpuTexture *out) {
                     uint32_t start = plat_micros();
                     uint16_t *out_at = stage(s->base + (uint32_t)(from * pitch) * 2, bytes, s->frame + 1 >= frame);
                     relit_bytes += bytes;
-                    bake(f, t, texels, mip, width, height, see_through, out_at, pitch, from, to, decals_begin(face, mip));
+                    bake(f, t, texels, mip, width, height, out_at, pitch, from, to, decals_begin(face, mip));
                     surf_stats.bake_us += plat_micros() - start;
                     ++surf_stats.relit;
                 }
@@ -442,7 +496,7 @@ HL_HOT int surf_get(int face, int mip, GpuTexture *out) {
     s->frame = frame;
     float scale = 1.0f / (float)(1 << s->mip);
     *out = (GpuTexture){.base = s->base, .width = power_of_two(s->width), .height = power_of_two(s->height),
-                        .pitch = (uint16_t)(power_of_two(s->width) * 2), .keyed = (f->flags & FACE_MASKED) || see_through,
+                        .pitch = (uint16_t)(power_of_two(s->width) * 2), .keyed = (f->flags & FACE_MASKED) != 0,
                         .s_scale = scale, .t_scale = scale, .s0 = (float)(f->light_min[0] * 16) * scale,
                         .t0 = (float)(f->light_min[1] * 16) * scale, .s_max = s->width, .t_max = s->height};
     return 1;
@@ -482,6 +536,7 @@ HL_HOT int surf_plain(int texture, int small, GpuTexture *out) {
     return 1;
 }
 
+int surf_holds(int owner) { return slot_of[owner + (int)(map->count[SEC_FACES] + 2 * map->count[SEC_TEXTURES])] != NONE; }
 int surf_sprite(int owner, int width, int height, GpuTexture *out, uint16_t **texels) {
     owner += (int)(map->count[SEC_FACES] + 2 * map->count[SEC_TEXTURES]);
     Slot *s = slot_of[owner] == NONE ? NULL : &slots[slot_of[owner]];

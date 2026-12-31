@@ -47,17 +47,17 @@ s.check(len(want) > 75, 'the compiler\'s table was read', str(len(want)))
 con = {}
 for m in re.finditer(r'^(?:void|int|unsigned) (con_\w+)\(([^)]*)\)\s*\{?', (ROOT / 'lib' / 'console.h').read_text(), re.M):
     con[m.group(1)] = 0 if not m.group(2).strip() else m.group(2).count(',') + 1
-# parts of con.h that programs have no reason to call
+# parts of console.h that programs have no reason to call
 INTERNAL = {'con_upload', 'con_render_cell', 'con_render_row', 'con_row_hash', 'con_slot_matches', 'con_row_image',
             'con_copy', 'con_draw_pointer', 'con_poll_events'}
-s.check(INTERNAL <= set(con), 'the internal con.h functions exist', str(INTERNAL - set(con)))
+s.check(INTERNAL <= set(con), 'the internal console.h functions exist', str(INTERNAL - set(con)))
 want.update({k: v for k, v in con.items() if k not in INTERNAL})
 s.equal(sorted(set(want) - set(decls)), [], 'functions missing from the help')
 s.equal(sorted(set(decls) - set(want)), [], 'functions in the help that do not exist')
 for k in want:
     if k in decls:
         s.equal(decls[k][0], want[k], 'arguments of ' + k)
-print('%d built-ins and con.h functions, %d lines' % (len(want), len(lines)))
+print('%d built-ins and console.h functions, %d lines' % (len(want), len(lines)))
 
 # on screen
 bar = ''.join(' %d%s ' % ((i + 1) % 10, n) for i, n in enumerate(sections))

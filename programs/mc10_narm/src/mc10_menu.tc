@@ -10,8 +10,7 @@
  * Menu layout uses 320x240 logical units. The Nano GPU draws at 640x480
  * using the RGB565 menu assets. Without a mouse,
  * arrow keys move the menu's hover position and Enter activates it.
- * The expensive panorama is intentionally disabled for the current milestone;
- * a black presentation placeholder is drawn behind the reproduced menu UI.
+ * The panorama behind it is in mc10_panorama.tc.
  */
 
 void mc_world_append(char *line, int capacity, char *text);
@@ -513,8 +512,15 @@ int mc_menu_init(void)
     return 1;
 }
 
+#ifdef MC10_NANO_GPU
+#include "mc10_panorama.tc"
+#endif
+uint mc_menu_ticked; /* when the last tick was due */
 void mc_menu_update_screen(void)
 {
+#ifdef MC10_NANO_GPU
+    mc_panorama_timer=mc_panorama_timer+1;
+#endif
 }
 
 void mc_menu_move_pointer(int delta_x, int delta_y)
@@ -635,6 +641,12 @@ int mc_menu_draw(void)
     int index;
     int logo_index;
     if (narm_half_clear(MC_COLOR_BLACK) < 0) return 0;
+#ifdef MC10_NANO_GPU
+    {
+        uint late=narm_millis()-mc_menu_ticked;
+        mc_panorama_draw(late<50u?(float)late*.02f:0.0f);
+    }
+#endif
     logo_index = mc_menu_update_counter < 0.0001f ? 1 : 0;
     narm_half_blit_masked(
         5, 30, 310, 44,

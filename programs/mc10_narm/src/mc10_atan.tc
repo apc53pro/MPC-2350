@@ -17,11 +17,11 @@ uint mc_atan_angles[16]={
  0x0561bb4f,0x3fddac67,0x54442d18,0x3fe921fb,0xd281f69b,0x3fef730b,0x54442d18,0x3ff921fb,
  0x222f65e2,0x3c7a2b7f,0x33145c07,0x3c81a626,0x7af0cbbd,0x3c700788,0x33145c07,0x3c91a626};
 
-int mc_atan_coefficient(int i)
+__prefer_sram int mc_atan_coefficient(int i)
 {return mc_fp_bits(mc_atan_coefficients[i*2],mc_atan_coefficients[i*2+1]);}
-int mc_atan_angle(int i)
+__prefer_sram int mc_atan_angle(int i)
 {return mc_fp_bits(mc_atan_angles[i*2],mc_atan_angles[i*2+1]);}
-int mc_fp_atan(int input)
+__prefer_sram int mc_fp_atan(int input)
 {
     uint sign=mc_fp_values[input].hi>>31,high=mc_fp_values[input].hi&0x7fffffff;
     int x=input,id=-1,z,w,even,odd,i,result;

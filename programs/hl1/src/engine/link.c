@@ -15,18 +15,23 @@ GNU General Public License for more details.
 
 Changes for the MPC-2350:
 - Instead of a tree of linked lists, a flat table in on-chip memory holds each
-  entity's box in whole units. Entity records are in slow memory.
+  entity's box in whole units, and bits say which entities reach into each strip
+  of the map. Entity records are in slow memory.
 - An entity's list is fixed when it is linked; its solidity is checked again
   when it is used, as before.
-- Left out: portals, custom solids, group masks, hit boxes, leaf numbers.
+- Left out: portals, custom solids, group masks, leaf numbers.
 */
 #include "server.h"
 #include "../platform/plat.h"
 
 typedef struct { int16_t low[3], high[3]; uint8_t kind; } Place;
 HL_FAST Place places[MAX_ENTITIES];             // not static: see HL_FAST
+// A bit for each entity: is it of this kind, and does it reach into this strip of 256 units, across the map and along it?
+enum { STRIPS = 32, KINDS = 4, WORDS = (MAX_ENTITIES + 31) / 32 };
+HL_FAST uint32_t place_kinds[KINDS][WORDS], place_strips[2][STRIPS][WORDS];
 
 static int touching;
+static struct { float at[3]; int contents; } kept_contents[512];       // of the world at some points; 0: none there
 
 typedef struct {
     vec3_t low, high;                           // around the whole move
@@ -43,6 +48,9 @@ _Static_assert(offsetof(Trace, fraction) == offsetof(trace_t, fraction) && offse
 
 void link_new_map(void) {
     memset(places, 0, sizeof places);
+    memset(place_kinds, 0, sizeof place_kinds);
+    memset(place_strips, 0, sizeof place_strips);
+    memset(kept_contents, 0, sizeof kept_contents);
     touching = 0;
 }
 
@@ -51,17 +59,74 @@ static inline void widen(const float *low, const float *high, int16_t l[3], int1
     for (int i = 0; i < 3; ++i) { l[i] = whole(low[i] - 1); h[i] = whole(high[i] + 1); }
 }
 
+static inline int strip(int at) { return at < -4096 ? 0 : at > 4095 ? STRIPS - 1 : (at + 4096) >> 8; }
+
+HL_HOT static void place_forget(int i) {
+    Place *p = &places[i];
+    uint32_t bit = 1u << (i & 31);
+    if (p->kind == PLACE_NONE) return;
+    for (int k = 0; k < 2; ++k)
+        for (int s = strip(p->low[k]), last = strip(p->high[k]); s <= last; ++s) place_strips[k][s][i >> 5] &= ~bit;
+    place_kinds[p->kind - 1][i >> 5] &= ~bit;
+    p->kind = PLACE_NONE;
+}
+HL_HOT static void place_put(int i, int kind, const float *low, const float *high) {
+    Place *p = &places[i];
+    uint32_t bit = 1u << (i & 31);
+    widen(low, high, p->low, p->high);
+    for (int k = 0; k < 2; ++k)
+        for (int s = strip(p->low[k]), last = strip(p->high[k]); s <= last; ++s) place_strips[k][s][i >> 5] |= bit;
+    place_kinds[kind - 1][i >> 5] |= bit;
+    p->kind = (uint8_t)kind;
+}
+
 HL_HOT int link_next(int after, int kind, const float *low, const float *high) {
     int16_t l[3], h[3];
     widen(low, high, l, h);
-    for (const Place *p = &places[after + 1], *end = &places[server.count]; p < end; ++p) {
-        if (p->kind != kind || p->low[0] > h[0] || p->high[0] < l[0] || p->low[1] > h[1] || p->high[1] < l[1] ||
-            p->low[2] > h[2] || p->high[2] < l[2]) continue;
-        int i = (int)(p - places);
-        const edict_t *e = edict_num(i);
-        if (!e->free && boxes_touch(low, high, e->v.absmin, e->v.absmax)) return i;
+    int x0 = strip(l[0]), x1 = strip(h[0]), y0 = strip(l[1]), y1 = strip(h[1]), i = after + 1;
+    uint32_t mask = ~0u << (i & 31);
+    for (int w = i >> 5, end = (server.count + 31) >> 5; w < end; ++w, mask = ~0u) {
+        uint32_t of_kind = mask, in_x = 0, in_y = 0;
+        if (!(of_kind &= place_kinds[kind - 1][w])) continue;
+        for (int s = x0; s <= x1; ++s) in_x |= place_strips[0][s][w];
+        if (!(of_kind &= in_x)) continue;
+        for (int s = y0; s <= y1; ++s) in_y |= place_strips[1][s][w];
+        for (of_kind &= in_y; of_kind; of_kind &= of_kind - 1) {
+            i = w * 32 + __builtin_ctz(of_kind);
+            const Place *p = &places[i];
+            if (p->low[0] > h[0] || p->high[0] < l[0] || p->low[1] > h[1] || p->high[1] < l[1] || p->low[2] > h[2] || p->high[2] < l[2]) continue;
+            const edict_t *e = edict_num(i);
+            if (!e->free && boxes_touch(low, high, e->v.absmin, e->v.absmax)) return i;
+        }
     }
     return 0;
+}
+
+// All of them that have one of these flags, whether anything collides with them or not; flags 0: all. Returns how many.
+HL_HOT int link_list(uint16_t *out, const float *low, const float *high, int flags) {
+    int16_t l[3], h[3];
+    int n = 0;
+    widen(low, high, l, h);
+    int x0 = strip(l[0]), x1 = strip(h[0]), y0 = strip(l[1]), y1 = strip(h[1]);
+    for (int w = 0, end = (server.count + 31) >> 5; w < end; ++w) {
+        uint32_t in_x = 0, in_y = 0;
+        for (int s = x0; s <= x1; ++s) in_x |= place_strips[0][s][w];
+        for (int s = y0; in_x && s <= y1; ++s) in_y |= place_strips[1][s][w];
+        for (uint32_t in = in_x & in_y; in; in &= in - 1) {
+            int i = w * 32 + __builtin_ctz(in);
+            const Place *p = &places[i];
+            if (p->low[0] > h[0] || p->high[0] < l[0] || p->low[1] > h[1] || p->high[1] < l[1] || p->low[2] > h[2] || p->high[2] < l[2]) continue;
+            const edict_t *e = edict_num(i);
+            if ((!flags || e->v.flags & flags) && !e->free && boxes_touch(low, high, e->v.absmin, e->v.absmax)) out[n++] = (uint16_t)i;
+        }
+    }
+    return n;
+}
+
+int link_box(int i, float low[3], float high[3]) {
+    const Place *p = &places[i];
+    for (int k = 0; k < 3; ++k) { low[k] = p->low[k]; high[k] = p->high[k]; }
+    return p->kind != PLACE_NONE;
 }
 
 static Model *brush_model(const edict_t *e) {
@@ -70,7 +135,7 @@ static Model *brush_model(const edict_t *e) {
 }
 
 // The brush's tree for a mover of this size, and what to subtract from the mover's position. NULL without a brush model.
-static const Hull *brush_hull(const edict_t *e, const float *mins, const float *maxs, float *offset) {
+HL_HOT static const Hull *brush_hull(const edict_t *e, const float *mins, const float *maxs, float *offset) {
     const Model *m = brush_model(e);
     if (!m) return NULL;
     float width = maxs[0] - mins[0];
@@ -99,7 +164,7 @@ static int brush_contents(const edict_t *e, const float *p, const float *mins, c
     return trace_contents(h, h->first, q);
 }
 
-void SV_UnlinkEdict(edict_t *e) { places[edict_index(e)].kind = PLACE_NONE; }
+void SV_UnlinkEdict(edict_t *e) { place_forget(edict_index(e)); }
 
 static void touch_triggers(edict_t *e) {
     // The game may move or remove either entity, or add some, at each call.
@@ -114,14 +179,20 @@ static void touch_triggers(edict_t *e) {
 
 void SV_LinkEdict(edict_t *e, int touch) {
     int i = edict_index(e);
-    Place *p = &places[i];
-    p->kind = PLACE_NONE;
+    place_forget(i);
     if (!i || e->free) return;
     server.dll.pfnSetAbsBox(e);
-    if (e->v.solid == SOLID_NOT && e->v.skin >= CONTENTS_EMPTY) return;     // touches nothing either
-    widen(e->v.absmin, e->v.absmax, p->low, p->high);
-    p->kind = e->v.solid == SOLID_TRIGGER ? PLACE_TRIGGER : e->v.solid == SOLID_NOT ? PLACE_CONTENTS : PLACE_SOLID;
-    if (touch && !touching) {
+    int solid = e->v.solid, kind = solid == SOLID_TRIGGER ? PLACE_TRIGGER : solid != SOLID_NOT ? PLACE_SOLID : e->v.skin < CONTENTS_EMPTY ? PLACE_CONTENTS : PLACE_PASSIVE;
+    if (solid != SOLID_BSP && !VectorIsNull(e->v.angles) && brush_model(e)) {
+        // The game turns the box only of what is solid. The rest is drawn turned too, so its place holds it at any angle.
+        float square = 0;
+        vec3_t low, high;
+        for (int k = 0; k < 3; ++k) { float a = fabsf(e->v.mins[k]), b = fabsf(e->v.maxs[k]), far = a > b ? a : b; square += far * far; }
+        float reach = sqrtf(square) + 1;
+        for (int k = 0; k < 3; ++k) { low[k] = e->v.origin[k] - reach; high[k] = e->v.origin[k] + reach; }
+        place_put(i, kind, low, high);
+    } else place_put(i, kind, e->v.absmin, e->v.absmax);
+    if (touch && !touching && kind != PLACE_PASSIVE) {
         touching = 1;
         touch_triggers(e);
         touching = 0;
@@ -134,9 +205,20 @@ static int rank(int contents) {                 // which of two overlapping kind
     return i == 0 ? 0 : i > 0 && i < 15 && ranks[i] ? ranks[i] : 13;
 }
 
-int SV_TruePointContents(const float *p) {
+// Things at rest ask for the same points in every frame.
+static int world_contents(const float *p) {
+    uint32_t bits[3];
+    memcpy(bits, p, sizeof bits);
+    uint32_t hash = (bits[0] * 31 + bits[1]) * 31 + bits[2];
+    typeof(&kept_contents[0]) k = &kept_contents[(hash ^ hash >> 11 ^ hash >> 20) % 512];
+    if (k->contents && !memcmp(k->at, p, sizeof k->at)) return k->contents;
     const Hull *world = trace_hull(0, HULL_POINT);
-    int contents = trace_contents(world, world->first, p);
+    memcpy(k->at, p, sizeof k->at);
+    return k->contents = trace_contents(world, world->first, p);
+}
+
+int SV_TruePointContents(const float *p) {
+    int contents = world_contents(p);
     for (int i = 0; (i = link_next(i, PLACE_CONTENTS, p, p));) {
         const edict_t *e = edict_num(i);
         if (e->v.solid == SOLID_NOT && brush_contents(e, p, vec3_origin, vec3_origin) != CONTENTS_EMPTY &&
@@ -150,7 +232,7 @@ int SV_PointContents(const float *p) {
     return contents <= CONTENTS_CURRENT_0 && contents >= CONTENTS_CURRENT_DOWN ? CONTENTS_WATER : contents;
 }
 
-void SV_ClipMoveToEntity(edict_t *e, const float *start, const float *mins, const float *maxs, const float *end, trace_t *out) {
+HL_HOT void SV_ClipMoveToEntity(edict_t *e, const float *start, const float *mins, const float *maxs, const float *end, trace_t *out) {
     vec3_t offset, a, b;
     float m[3][4];
     const Hull *h;
@@ -166,7 +248,16 @@ void SV_ClipMoveToEntity(edict_t *e, const float *start, const float *mins, cons
         }
         turned = !VectorIsNull(e->v.angles);
     } else {
-        vec3_t low, high;
+        vec3_t low, high, half;
+        VectorSubtract(maxs, mins, half);
+        VectorScale(half, 0.5f, half);
+        if (!(server.globals->trace_flags & FTRACE_SIMPLEBOX && VectorIsNull(half)) && body_trace(e, start, end, half, (Trace *)out, &out->hitgroup)) {
+            out->ent = NULL;
+            for (int i = 0; i < 3; ++i) out->endpos[i] = start[i] + out->fraction * (end[i] - start[i]);
+            out->plane.dist = DotProduct(out->endpos, out->plane.normal);
+            if (out->fraction < 1 || out->startsolid) out->ent = e;
+            return;
+        }
         VectorSubtract(e->v.mins, maxs, low);
         VectorSubtract(e->v.maxs, mins, high);
         h = trace_box(low, high);
@@ -210,7 +301,7 @@ static int may_hit(const Move *c, const edict_t *e) {
     return 1;
 }
 
-static trace_t move(const float *start, const float *mins, const float *maxs, const float *end, int type, edict_t *ignore,
+HL_HOT static trace_t move(const float *start, const float *mins, const float *maxs, const float *end, int type, edict_t *ignore,
                     int monster_clip, int only_world_brushes) {
     static const vec3_t missile_mins = {-15, -15, -15}, missile_maxs = {15, 15, 15};
     Move c;

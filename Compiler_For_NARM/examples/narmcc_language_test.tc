@@ -1,6 +1,6 @@
 #include "narm.tch"
 
-#if __NARM_API_MAJOR__ != 1 || __NARM_API_MINOR__ != 17
+#if __NARM_API_MAJOR__ != 1 || __NARM_API_MINOR__ < 26
 #error NARM compiler API version macros are stale
 #endif
 

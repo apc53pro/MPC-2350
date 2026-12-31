@@ -1,0 +1,5 @@
+Manifest-Version: 1.0
+Main-Class: small.Main
+Class-Path: more%20classes/ none.jar other.jar
+Implementation-Title: small things
+Implementation-Version: 3.1

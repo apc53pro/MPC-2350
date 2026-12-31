@@ -1420,7 +1420,7 @@ void open_prompt()
     if (open_path(name, 1)) pnFocus = 0;
 }
 
-char templateText[] = "#include \"con.h\"\n\nint main()\n{\n    con_init();\n    con_puts(\"Hello, MPC-2350!\\n\");\n    con_getkey();\n    return 0;\n}\n";
+char templateText[] = "#include \"console.h\"\n\nint main()\n{\n    con_init();\n    con_puts(\"Hello, MPC-2350!\\n\");\n    con_getkey();\n    return 0;\n}\n";
 
 void new_file()
 {

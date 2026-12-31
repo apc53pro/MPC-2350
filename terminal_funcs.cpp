@@ -5,7 +5,14 @@
 #include "terminal_funcs.h"
 #include "program_runtime.h"
 #include "SDmgr.h"
+#if defined(ARDUINO_ARCH_RP2040) && !MPC_SD_USE_SPI1
+#include <hardware/clocks.h>
+#endif
 #include <FatFS.h>
+#include <memory>
+#include <new>
+#include <stdio.h>
+#include <string.h>
 #include "audio_runtime.h"
 #include "native_runtime.h"
 #include "native_fault_capture.h"
@@ -297,6 +304,110 @@ static String selected_program;
 static bool program_selected = false;
 static bool sdprog = false;
 
+#if defined(ARDUINO_ARCH_RP2040) && !MPC_SD_USE_SPI1
+static void print_sd_clocks()
+{
+  const unsigned ticks = SD.card()->highSpeedTicks();
+  const uint32_t sysHz = clock_get_hz(clk_sys);
+  const unsigned baseDiv = sdCommandDivisor();
+  const SdSpeed speed = sdCurrentSpeed();
+  const char *mode = speed == SdSpeed::High ? "HIGH (SD_HS)" :
+                     speed == SdSpeed::Medium ? "MEDIUM (SD_MS)" :
+                     speed == SdSpeed::Low ? "LOW (SD_LS)" : "DEFAULT (FALLBACK)";
+  echo_message(String("    MODE:        ") + mode);
+  echo_message(ticks ? "    CMD6:        HIGH SPEED" : "    CMD6:        OFF");
+  const uint8_t lastError = sdSpeedError();
+  if (lastError) echo_message("    LAST SD ERR: " + String(lastError));
+  echo_message("    PIO DIV:     " + (ticks ? String(ticks * 0.25f, 2) : String(baseDiv)));
+  if (ticks) echo_message("    CMD CLOCK:   " + String(sysHz / (4u * baseDiv)) + " HZ");
+  echo_message("    READ CLOCK:  " + String(sysHz / (ticks ? ticks : 5u * baseDiv)) + " HZ");
+  echo_message("    WRITE CLOCK: " + String(sysHz / (ticks ? ticks : 4u * baseDiv)) + " HZ");
+}
+#endif
+
+// Use a temporary, sequential file. Time the file I/O and final flush,
+// excluding pattern generation, verification and directory setup/cleanup.
+static constexpr uint32_t kSdTestBytes = 1024u * 1024u;
+
+static const char *measure_sd_file(FirmwareFile &file, uint32_t &writeUs, uint32_t &readUs)
+{
+  constexpr uint32_t words = 1024;
+  constexpr uint32_t bytes = words * sizeof(uint32_t);
+  std::unique_ptr<uint32_t[]> buffer(new (std::nothrow) uint32_t[words]);
+  if (!buffer) return "NO RAM FOR SD TEST";
+  if (!file.preAllocate(kSdTestBytes)) return "CANNOT RESERVE 1 MIB FOR SD TEST";
+
+  // Distinct data at each offset catches out-of-order and repeated blocks.
+  const uint32_t seed = micros();
+  const auto pattern = [seed](uint32_t i) { return seed ^ (i * 2654435761u); };
+  for (uint32_t offset = 0; offset < kSdTestBytes; offset += bytes)
+  {
+    for (uint32_t i = 0; i < words; ++i) buffer[i] = pattern(offset / 4u + i);
+    const uint32_t start = micros();
+    if (file.write(buffer.get(), bytes) != bytes) return "SD WRITE FAILED";
+    writeUs += micros() - start;
+  }
+  const uint32_t flushStart = micros();
+  if (!file.sync() || !SD.card()->syncDevice()) return "SD WRITE SYNC FAILED";
+  writeUs += micros() - flushStart;
+  if (!file.seekSet(0)) return "SD SEEK FAILED";
+
+  for (uint32_t offset = 0; offset < kSdTestBytes; offset += bytes)
+  {
+    memset(buffer.get(), 0, bytes);
+    const uint32_t start = micros();
+    if (file.read(buffer.get(), bytes) != (int)bytes) return "SD READ FAILED";
+    readUs += micros() - start;
+    for (uint32_t i = 0; i < words; ++i)
+      if (buffer[i] != pattern(offset / 4u + i)) return "SD DATA MISMATCH";
+  }
+  const uint32_t stopStart = micros();
+  if (!SD.card()->syncDevice()) return "SD READ STOP FAILED";
+  readUs += micros() - stopStart;
+  return writeUs && readUs ? nullptr : "SD TIMER FAILED";
+}
+
+static void test_sd_speed()
+{
+  SdBusGuard guard;
+  if (sdEnsureReady() != 1)
+  {
+    echo_message("=>SD CARD NOT READY.");
+    return;
+  }
+  echo_message("=>SD TEST: 1 MIB WRITE AND READ");
+#if defined(ARDUINO_ARCH_RP2040) && !MPC_SD_USE_SPI1
+  print_sd_clocks();
+#else
+  echo_message("    BUS:         SPI1");
+#endif
+  char path[14];
+  snprintf(path, sizeof(path), "/SDT%05lu.TMP", (unsigned long)(micros() % 100000u));
+  FirmwareFile file = SD.open(path, O_RDWR | O_CREAT | O_EXCL);
+  if (!file)
+  {
+    echo_message("=>CANNOT CREATE SD TEST FILE.");
+    return;
+  }
+
+  uint32_t writeUs = 0, readUs = 0;
+  const char *failure = measure_sd_file(file, writeUs, readUs);
+  // Remove only the file we exclusively created, using its open handle.
+  // Never remount and delete by name after a card error.
+  const bool removed = !SD.cardErrorCode() && file.remove();
+  if (!removed) file.close();
+  if (failure)
+    echo_message(String("=>") + failure);
+  else
+  {
+    echo_message("    WRITE:       " + String((float)kSdTestBytes / writeUs, 2) + " MB/S");
+    echo_message("    READ:        " + String((float)kSdTestBytes / readUs, 2) + " MB/S");
+    echo_message("    DATA:        VERIFIED");
+  }
+  if (!removed) echo_message(String("=>CHECK FOR TEMP FILE ") + path);
+  if (SD.cardErrorCode()) echo_message("    SDFAT ERROR: " + String(SD.cardErrorCode()));
+}
+
 int8_t terminal_funcs(String code)
 {
   code.trim();
@@ -377,22 +488,50 @@ int8_t terminal_funcs(String code)
   }else if(tokens[0] == "GPU_RELEASE" && tokenTreeSize == 1)
   {
     gpu_display_release();
+  }else if(tokens[0] == "SD_HS" || tokens[0] == "SD_MS" ||
+           tokens[0] == "SD_LS" || tokens[0] == "SD_TEST")
+  {
+    if (tokenTreeSize != 1)
+      echo_message("=>USAGE: " + tokens[0]);
+    else if (native_running_processes() || native_launch_pending() || screenshot_busy())
+      echo_message("=>CLOSE PROGRAMS AND FINISH SCREENSHOTS FIRST.");
+    else if (tokens[0] == "SD_TEST")
+      test_sd_speed();
+    else
+    {
+#if defined(ARDUINO_ARCH_RP2040) && !MPC_SD_USE_SPI1
+      SdBusGuard guard;
+      const SdSpeed mode = tokens[0] == "SD_HS" ? SdSpeed::High :
+                           tokens[0] == "SD_MS" ? SdSpeed::Medium : SdSpeed::Low;
+      if (!sdSetSpeed(mode))
+        echo_message(sdInitialized ? "=>SD MODE UNAVAILABLE. USING FALLBACK." : "=>SD CARD NOT READY.");
+      if (sdInitialized) print_sd_clocks();
+#else
+      echo_message("=>SD SPEED MODES REQUIRE SDIO.");
+#endif
+    }
   }else if(tokens[0] == "SD_INFO" && tokenTreeSize == 1) // show SD card info
   {
     SdBusGuard sdBusGuard;
     int8_t sdReady = sdEnsureReady();
 
     echo_message("=>SD CARD INFO:");
+    echo_message(MPC_SD_USE_SPI1 ? "    BUS:         SPI1" : "    BUS:         SDIO 4-BIT");
     echo_message("    MOUNTED:     " + String(sdReady == 1));
 
     if(sdReady == 1)
     {
+#if defined(ARDUINO_ARCH_RP2040) && !MPC_SD_USE_SPI1
+      print_sd_clocks();
+#endif
       echo_message("    CARD SIZE:   " + String((float)firmwareSdCardSizeBytes() / 1000));
       echo_message("    TOTAL KBYTES: " + String((float)firmwareSdVolumeTotalBytes() / 1000));
       echo_message("    USED KBYTES:  " + String((float)firmwareSdVolumeUsedBytes() / 1000));
     }
     else
     {
+      if(!screenshot_busy() && SD.cardErrorCode())
+        echo_message("    SDFAT ERROR: " + String(SD.cardErrorCode()));
       echo_message("    CARD SIZE:   0");
       echo_message("    TOTAL KBYTES: 0");
       echo_message("    USED KBYTES:  0");

@@ -34,7 +34,7 @@ int fixture_full(void)
 /* Capture every group, as drawing would when each becomes visible. */
 void fixture_capture_all(void)
 {
-    for(int c=0;c<MC_RUNTIME_CHUNKS;++c)
+    for(int c=0;c<MC_SURFACE_SLOTS;++c)
         if(mc_surface_in_window(c))
             for(int i=mc_render_seg_start[c];i<mc_render_seg_end[c];++i)
                 if(mc_render_geometry_range[i]==MC_RENDER_GEOMETRY_UNBUILT)
@@ -74,7 +74,7 @@ void fixture_describe(void)
 {
     uint h=2166136261u,sum=0,x=0,w[3];int legacy=0;
     int groups=0,rects=0;
-    for(int c=0;c<MC_RUNTIME_CHUNKS;++c)if(mc_surface_in_window(c))
+    for(int c=0;c<MC_SURFACE_SLOTS;++c)if(mc_surface_in_window(c))
     for(int i=mc_render_seg_start[c];i<mc_render_seg_end[c];++i)
     {
         if(fixture_edge_group(mc_render_cached_keys[i]))continue;
@@ -94,7 +94,7 @@ void fixture_describe(void)
         }
     }
     /* the packed run index of every segment lists exactly its runs */
-    for(int c=0;c<MC_RUNTIME_CHUNKS;++c)if(mc_surface_built[c])
+    for(int c=0;c<MC_SURFACE_SLOTS;++c)if(mc_surface_built[c])
     {
         int first=mc_render_seg_start[c],n=mc_render_seg_end[c]-first,covered=0;
         for(int s=0;s<64;++s)
@@ -118,14 +118,25 @@ void fixture_describe(void)
 void fixture_bind(int slot,int cx,int cz)
 {
     struct MCResidentChunk *r=&mc_runtime_chunks[slot];
-    mc_nibble_array_bind(&r->data,&mc_runtime_metadata[slot*MC_CHUNK_NIBBLE_BYTES],7);
-    mc_nibble_array_bind(&r->skylight,&mc_runtime_skylight[slot*MC_CHUNK_NIBBLE_BYTES],7);
-    mc_nibble_array_bind(&r->blocklight,&mc_runtime_blocklight[slot*MC_CHUNK_NIBBLE_BYTES],7);
-    mc_chunk_bind(&r->chunk,&mc_runtime_blocks[slot*MC_CHUNK_BLOCK_COUNT],&mc_runtime_heightmap[slot*256],
+    mc_nibble_array_bind(&r->data,MC_SLOT_METADATA(slot),7);
+    mc_nibble_array_bind(&r->skylight,MC_SLOT_SKYLIGHT(slot),7);
+    mc_nibble_array_bind(&r->blocklight,MC_SLOT_BLOCKLIGHT(slot),7);
+    mc_chunk_bind(&r->chunk,MC_SLOT_BLOCKS(slot),MC_SLOT_HEIGHT(slot),
                   &r->data,&r->skylight,&r->blocklight,cx,cz);
-    r->state=1;
+    r->state=1;mc_runtime_arrived();
     /* no biome data here: the untinted blocks never ask for a color */
-    mc_block_color_chunks[slot].x=cx*16;mc_block_color_chunks[slot].z=cz*16;mc_block_color_chunks[slot].valid=1;
+    if(slot<MC_SURFACE_SLOTS){mc_block_color_chunks[slot].x=cx*16;mc_block_color_chunks[slot].z=cz*16;mc_block_color_chunks[slot].valid=1;}
+}
+/* Chunks change slots so that those in view can be drawn; without biomes
+ * here, the colors of every slot are declared ready again. */
+void fixture_colors(void)
+{
+    mc_surface_arrange();
+    for(int i=0;i<MC_SURFACE_SLOTS;++i)
+    {
+        mc_block_color_chunks[i].x=mc_runtime_chunks[i].chunk.x_position*16;
+        mc_block_color_chunks[i].z=mc_runtime_chunks[i].chunk.z_position*16;mc_block_color_chunks[i].valid=1;
+    }
 }
 /* Untinted ids the cache supports: stone, dirt, cobblestone, planks, sand,
  * gravel, glass, wool, flowers, slab, brick, torch, fence. */
@@ -184,11 +195,12 @@ int fixture_move(void)
             else if(!mc_surface_in_window(i)&&dx*dx+dz*dz>far){slot=i;far=dx*dx+dz*dz;}
         }
         if(slot<0)return 0;
-        mc_surface_collect(1);mc_runtime_chunks[slot].state=0;
-        memset(&mc_runtime_blocks[slot*MC_CHUNK_BLOCK_COUNT],0,MC_CHUNK_BLOCK_COUNT);
-        memset(&mc_runtime_metadata[slot*MC_CHUNK_NIBBLE_BYTES],0,MC_CHUNK_NIBBLE_BYTES);
+        mc_surface_collect(1);if(slot<MC_SURFACE_SLOTS)mc_surface_drop(slot);
+        mc_runtime_chunks[slot].state=0;
+        memset(MC_SLOT_BLOCKS(slot),0,MC_CHUNK_BLOCK_COUNT);
+        memset(MC_SLOT_METADATA(slot),0,MC_CHUNK_NIBBLE_BYTES);
         fixture_chunk(slot,cx,cz);
-        if(mc_surface_sync(0,1)<0)return 0;
+        fixture_colors();if(mc_surface_sync(0,1)<0)return 0;
     }
     return 1;
 }

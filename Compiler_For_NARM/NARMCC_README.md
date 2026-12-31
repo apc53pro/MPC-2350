@@ -38,7 +38,7 @@ types. Arguments are evaluated once, left to right.
 | Operation | Signature / behavior | Native selection |
 | --- | --- | --- |
 | Full unsigned product | `narm_umul32(a, b, unsigned *lo, unsigned *hi)` | `UMULL` |
-| Full signed product | `narm_smul32(int a, int b, unsigned *lo, unsigned *hi)` | `SMULL` |
+| Full signed product | `narm_smul32(int a, int b, unsigned *lo, unsigned *hi)` | `SMULL`, or `MUL` and `SMMUL` |
 | Modulo-2^64 product | `narm_mul_u64(a_lo, a_hi, b_lo, b_hi, lo_out, hi_out)` | `UMULL` and two integer `MLA` |
 | Byte reversal | `unsigned narm_bswap32(unsigned)` | `REV` |
 | Bit reversal | `unsigned narm_rbit32(unsigned)` | `RBIT` |
@@ -1552,6 +1552,32 @@ Creates a directory. Returns `1` on success, `0` on failure.
 
 Removes a directory using the underlying filesystem's normal rules (normally
 it must be empty). Returns `1` on success, `0` on failure.
+
+### Open files
+
+```c
+int narm_file_open(const char *path, unsigned flags, unsigned reserve_bytes);
+int narm_file_read_open(int handle, void *buffer, unsigned file_offset, unsigned byte_count);
+int narm_file_write_open(int handle, const void *buffer, unsigned file_offset, unsigned byte_count);
+int narm_file_sync(int handle);
+int narm_file_close(int handle);
+```
+
+The calls above open and close the file every time, about 9 ms on the SD card.
+These keep it open; use them for many small or scattered accesses. SD card
+only, at most 4 open files per program and 8 in all. Needs firmware API 1.23.
+
+- `flags`: `NARM_OPEN_READ`, `NARM_OPEN_WRITE`, `NARM_OPEN_CREATE` (make it if
+  missing), `NARM_OPEN_EMPTY` (discard the old contents).
+- `reserve_bytes`: 0, or a size to reserve in one piece, with WRITE, CREATE and
+  EMPTY. The file then has that size. -7 if the card has no such free piece.
+- `narm_file_open` returns a handle above 0, or a negative error. The others
+  return as `narm_file_read` and `narm_file_write` do, or 0 for sync and close.
+- Path calls see the new size of a file only after a sync or close.
+- While a file is open, path calls cannot delete, rename, recreate or write it,
+  and a file open for writing cannot be opened again.
+- -2 means the card was mounted again: close the handle and open the file again.
+- Files still open when the program ends are closed by the firmware.
 
 ### `int narm_dir_entry(const char *path, unsigned index, char *name_out, unsigned name_capacity, unsigned *name_length_out, unsigned *type_out, unsigned storage)`
 

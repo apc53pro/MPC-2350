@@ -1,0 +1,515 @@
+/* Lit TNT and explosions, from Minecraft 1.0: BlockTNT, EntityTNTPrimed,
+ * RenderTNTPrimed, Explosion and World.func_675_a.
+ *
+ * Platform adaptations:
+ * - Up to MC_TNT_MAX blocks of TNT burn at a time. Another one stays a block,
+ *   and the next explosion near it lights it.
+ * - Java stops an entity unless 32 blocks each way are loaded; here lit TNT
+ *   stops with less than 8, as far as its explosion can reach.
+ * - After MC_TNT_BUDGET_US of explosions in one tick, the rest wait for the
+ *   next one.
+ * - Falling sand moves only up and down here, and so does a blast move it.
+ * - The grid of blocks reaches 8 each way. Only a charged creeper's rays go
+ *   further, 10 through open air; they end there.
+ * - Redstone is not ported and does not light TNT (counted as pending).
+ * - A hit goes through lit TNT to the block behind it, and lit TNT that stands
+ *   in fire shows no flames. */
+#ifdef MC10_WORLD_EDIT
+#ifndef MC_TNT_MAX
+#define MC_TNT_MAX 256
+#endif
+#define MC_TNT_BUDGET_US 12000
+#ifndef MC_TNT_ANGLE /* the tests need the same one on both sides */
+#define MC_TNT_ANGLE(x,y,z) (mc_items_randf(&mc_entity_rand)*3.1415927f*2.0f)
+#endif
+struct MCWorldItem mc_tnt[MC_TNT_MAX]; /* age: the fuse */
+int mc_tnt_count;
+uint mc_tnt_budget=MC_TNT_BUDGET_US;
+#ifndef MC_BLAST_OUT
+#define MC_BLAST_OUT 8               /* blocks around the center a ray can reach, each way */
+#define MC_BLAST_CELLS 4913
+#define MC_BLAST_BUCKETS 4096
+#endif
+#define MC_BLAST_SIDE (2*MC_BLAST_OUT+1)
+unsigned char mc_blast_ids[MC_BLAST_CELLS],mc_blast_seen[MC_BLAST_CELLS];
+unsigned short mc_blast_order[MC_BLAST_CELLS],mc_blast_next[MC_BLAST_CELLS],mc_blast_bucket[MC_BLAST_BUCKETS];
+int mc_blast_count,mc_blast_x,mc_blast_y,mc_blast_z; /* the center's block */
+int mc_blast_reach; /* how far it hurts: twice its size */
+uint mc_blast_total,mc_blast_exact; /* explosions; rays done again in doubles */
+
+void mc_tnt_reset(void){mc_tnt_count=0;}
+/* new EntityTNTPrimed at the middle of a block */
+struct MCWorldItem *mc_tnt_prime(int x,int y,int z,int fuse)
+{
+    struct MCWorldItem *e;int i,p,mark=mc_fp_next;float angle;
+    if(!mc_items_seeded)mc_items_seed();
+    e=&mc_tnt[mc_tnt_count];mc_tnt_count=mc_tnt_count+1;
+    e->active=1;e->id=46;e->count=1;e->damage=0;e->tag_offset=0;e->tag_bytes=0;
+    for(i=0;i<3;i=i+1)
+    {
+        p=mc_fp_f32((float)(i==0?x:(i==1?y:z))+.5f);mc_items_store(&e->pos[i],p);
+        p=mc_fp_sub(p,mc_fp_f32(.49f));mc_items_store(&e->low[i],p);
+        /* The box is as wide as it is high; only y goes by its lower side. */
+        mc_items_store(&e->high[i],i==1?mc_fp_add(p,mc_fp_f32(.98f)):mc_fp_add(mc_items_load(&e->pos[i]),mc_fp_f32(.49f)));
+        mc_fp_next=mark;
+    }
+    mc_items_keep_prev(e);
+    angle=MC_TNT_ANGLE(x,y,z);
+    mc_items_store(&e->motion[0],mc_fp_f32(0.0f-mc_math_sin(angle*3.1415927f/180.0f)*.02f));
+    mc_items_store(&e->motion[1],mc_fp_f32(.2f));
+    mc_items_store(&e->motion[2],mc_fp_f32(0.0f-mc_math_cos(angle*3.1415927f/180.0f)*.02f));
+    e->ground=0;e->age=fuse;e->delay=0;e->health=5;e->fire=0;e->web=0;e->water=0;e->spin=0;e->yaw=0;e->rise=.49f;
+    mc_fp_next=mark;
+    return e;
+}
+/* BlockTNT.onBlockDestroyedByPlayer with metadata 1: struck, or burnt. */
+void mc_tnt_light(int x,int y,int z)
+{
+    if(mc_tnt_count>=MC_TNT_MAX){mc_edit_set_notify(x,y,z,46);return;}
+    mc_tnt_prime(x,y,z,80);
+#ifdef MC10_SOUND
+    mc_sound_start(MC_SND_RANDOM_FUSE,(float)x+.5f,(float)y+.01f,(float)z+.5f,1.0f,1.0f,0);
+#endif
+}
+void mc_tnt_box(struct MCWorldItem *e,struct MCAABB *box)
+{int i;for(i=0;i<3;i=i+1){box->low[i]=mc_items_load(&e->low[i]);box->high[i]=mc_items_load(&e->high[i]);}}
+/* EntityTNTPrimed has preventEntitySpawning: no block goes where one is. */
+int mc_tnt_blocks(uint id,uint meta,int x,int y,int z)
+{
+    struct MCAABB box;int i,mark=mc_fp_next,count=0;
+    for(i=0;i<mc_tnt_count&&!count;i=i+1)
+    {
+        if(!mc_tnt[i].active)continue;
+        mc_tnt_box(&mc_tnt[i],&box);mc_collision_count=0;mc_collision_error=0;
+        mc_collision_shape(&box,id,meta,x,y,z);count=mc_collision_count;
+        mc_collision_count=0;mc_fp_next=mark;
+    }
+    return count;
+}
+
+/* ------------------------------------------------------------- explosions */
+int mc_blast_cell(int dx,int dy,int dz){return ((dx+MC_BLAST_OUT)*MC_BLAST_SIDE+dy+MC_BLAST_OUT)*MC_BLAST_SIDE+dz+MC_BLAST_OUT;}
+/* destroyedBlockPositions.add */
+void mc_blast_add(int cell)
+{if(!mc_blast_seen[cell]){mc_blast_seen[cell]=1;mc_blast_order[mc_blast_count]=(unsigned short)cell;mc_blast_count=mc_blast_count+1;}}
+/* The ids around the center; what is not loaded, or above or below the world,
+ * is air. */
+void mc_blast_load(void)
+{
+    int dx,dy,dz,cell=0,y;struct MCResidentChunk *r;char *column;
+    for(dx=-MC_BLAST_OUT;dx<=MC_BLAST_OUT;dx=dx+1)for(dy=0;dy<MC_BLAST_SIDE;dy=dy+1)for(dz=0;dz<MC_BLAST_SIDE;dz=dz+1)
+    {mc_blast_ids[cell]=0;mc_blast_seen[cell]=0;cell=cell+1;}
+    for(dx=-MC_BLAST_OUT;dx<=MC_BLAST_OUT;dx=dx+1)for(dz=-MC_BLAST_OUT;dz<=MC_BLAST_OUT;dz=dz+1)
+    {
+        r=mc_runtime_find_chunk((mc_blast_x+dx)>>4,(mc_blast_z+dz)>>4);if(!r)continue;
+        column=&r->chunk.blocks[((mc_blast_x+dx)&15)<<11|((mc_blast_z+dz)&15)<<7];cell=mc_blast_cell(dx,-MC_BLAST_OUT,dz);
+        for(y=mc_blast_y-MC_BLAST_OUT;y<=mc_blast_y+MC_BLAST_OUT;y=y+1)
+        {if(y>=0&&y<MC_WORLD_HEIGHT)mc_blast_ids[cell]=(unsigned char)column[y];cell=cell+MC_BLAST_SIDE;}
+    }
+}
+/* One ray as in the source, in doubles. */
+void mc_blast_ray_exact(int i,int j,int k,float strength,int *center)
+{
+    int at[3],step[3],a,mark=mc_fp_next,inner,length;float loss;struct MCJDouble keep[3];
+    mc_blast_exact=mc_blast_exact+1;
+    step[0]=mc_fp_f32((float)i/15.0f*2.0f-1.0f);step[1]=mc_fp_f32((float)j/15.0f*2.0f-1.0f);step[2]=mc_fp_f32((float)k/15.0f*2.0f-1.0f);
+    length=mc_fp_sqrt(mc_fp_add(mc_fp_add(mc_fp_mul(step[0],step[0]),mc_fp_mul(step[1],step[1])),mc_fp_mul(step[2],step[2])));
+    for(a=0;a<3;a=a+1){step[a]=mc_fp_mul(mc_fp_div(step[a],length),mc_fp_f32(.3f));at[a]=center[a];}
+    inner=mc_fp_next;
+    while(strength>0.0f)
+    {
+        for(a=0;a<3;a=a+1){i=mc_fp_floor(at[a])-(a==0?mc_blast_x:(a==1?mc_blast_y:mc_blast_z));if(i< -MC_BLAST_OUT||i>MC_BLAST_OUT)strength=0;}
+        if(!(strength>0.0f))break;
+        a=mc_blast_cell(mc_fp_floor(at[0])-mc_blast_x,mc_fp_floor(at[1])-mc_blast_y,mc_fp_floor(at[2])-mc_blast_z);
+        if(mc_blast_ids[a]){loss=*(const float *)&mc_blast_loss[mc_blast_ids[a]];strength=strength-loss;}
+        if(strength>0.0f)mc_blast_add(a);
+        for(a=0;a<3;a=a+1){at[a]=mc_fp_add(at[a],step[a]);keep[a].lo=mc_fp_values[at[a]].lo;keep[a].hi=mc_fp_values[at[a]].hi;}
+        mc_fp_next=inner;for(a=0;a<3;a=a+1)at[a]=mc_fp_bits(keep[a].lo,keep[a].hi);
+        strength=strength-.3f*.75f;
+    }
+    mc_fp_next=mark;
+}
+/* Explosion.doExplosionA: 1,352 rays from the center, each with a strength of
+ * its own, take the blocks they get through. A ray advances in units of 1/2^26
+ * block. That is exact enough for its cells unless it passes within 1/2^20 of
+ * a block's side: such a ray is done in doubles. */
+#define MC_BLAST_ONE 67108864
+#define MC_BLAST_NEAR 64
+__prefer_sram void mc_blast_rays(float size,int *center)
+{
+    int i,j,k,n,a,x,y,z,sx,sy,sz,cell,first,start[3];float strength,power;const int *step=&mc_blast_step[0];
+    int mask=MC_BLAST_ONE-1,close;unsigned short *path,*last; /* mc_blast_next is free until the order is worked out */
+    first=mc_fp_next;
+    for(a=0;a<3;a=a+1)
+    {
+        n=mc_fp_sub(center[a],mc_fp_i32(a==0?mc_blast_x:(a==1?mc_blast_y:mc_blast_z)));
+        start[a]=mc_fp_floor(mc_fp_mul(n,mc_fp_i32(MC_BLAST_ONE)))+MC_BLAST_OUT*MC_BLAST_ONE; /* from the lowest cell */
+    }
+    mc_fp_next=first;mc_blast_count=0;
+    for(i=0;i<16;i=i+1)for(j=0;j<16;j=j+1)for(k=0;k<16;k=k+1)
+    {
+        if(i!=0&&i!=15&&j!=0&&j!=15&&k!=0&&k!=15)continue;
+        sx=step[0];sy=step[1];sz=step[2];step=step+3;
+        strength=size*(.7f+mc_java_random_next_float(&mc_world_rand)*.6f);
+        power=strength;x=start[0];y=start[1];z=start[2];path=&mc_blast_next[0];close=0;
+        while(strength>0.0f)
+        {
+            if((x|y|z)<0||x>=MC_BLAST_SIDE*MC_BLAST_ONE||y>=MC_BLAST_SIDE*MC_BLAST_ONE||z>=MC_BLAST_SIDE*MC_BLAST_ONE)break;
+            cell=(x>>26)*(MC_BLAST_SIDE*MC_BLAST_SIDE)+(y>>26)*MC_BLAST_SIDE+(z>>26);
+            a=mc_blast_ids[cell];
+            if(!a){*path=(unsigned short)cell;path=path+1;}
+            else
+            {
+                strength=strength-*(const float *)&mc_blast_loss[a];
+                if(strength>0.0f){*path=(unsigned short)cell;path=path+1;}
+            }
+            x=x+sx;y=y+sy;z=z+sz;
+            /* Below 0 when one of them is near a side. The center itself, which
+             * for a creeper is on one, is in the right block anyway. */
+            close=close|(((x+MC_BLAST_NEAR)&mask)-2*MC_BLAST_NEAR)|(((y+MC_BLAST_NEAR)&mask)-2*MC_BLAST_NEAR)|(((z+MC_BLAST_NEAR)&mask)-2*MC_BLAST_NEAR);
+            strength=strength-.3f*.75f;
+        }
+        if(close<0){mc_blast_ray_exact(i,j,k,power,center);continue;}
+        last=path;
+        for(path=&mc_blast_next[0];path!=last;path=path+1)
+        {
+            cell=*path;
+            if(!mc_blast_seen[cell]){mc_blast_seen[cell]=1;mc_blast_order[mc_blast_count]=(unsigned short)cell;mc_blast_count=mc_blast_count+1;}
+        }
+    }
+}
+/* What a ray meets in a block: 0 nothing, 1 all of it, 2 a part. */
+int mc_blast_solid(uint id)
+{
+    if(id==0||id==51||(id>=8&&id<=11))return 0;
+    if(id==46||id==18||id==20||id==79||mc_block_is_opaque(id))return 1;
+    return 2;
+}
+/* The places along x, y or z where World.func_675_a looks at a box, and what
+ * the way from there to the center is made of. */
+struct MCBlastLine { int p; int cell; int left; int sign; float d; float t; float step; };
+struct MCBlastLine mc_blast_line[24];
+/* World.rayTraceBlocks from such a point to the center: 1 when no block is in
+ * the way. The blocks are followed in floats; where two sides are crossed at
+ * almost the same place and it matters which comes first, or a block fills only
+ * part of its space, the source's own way decides. */
+__prefer_sram int mc_blast_clear(struct MCBlastLine *lx,struct MCBlastLine *ly,struct MCBlastLine *lz,int *center)
+{
+    float t[3],step[3],when;int left[3],sign[3],stride[3],i,a,b,at,kind,ends,near;
+    struct MCBlastLine *l;
+    at=lx->cell*(MC_BLAST_SIDE*MC_BLAST_SIDE)+ly->cell*MC_BLAST_SIDE+lz->cell;ends=lx->left+ly->left+lz->left;
+    if(lx->cell<0||ly->cell<0||lz->cell<0)kind=2; /* out of the blocks at hand */
+    else kind=mc_blast_solid(mc_blast_ids[at]);
+    if(kind==1)return ends==0; /* within one block the source sees nothing */
+    near=kind==2;
+    if(!near)
+    {
+        for(i=0;i<3;i=i+1)
+        {
+            l=i==0?lx:(i==1?ly:lz);t[i]=l->t;step[i]=l->step;left[i]=l->left;sign[i]=l->sign;
+        }
+        stride[0]=sign[0]*(MC_BLAST_SIDE*MC_BLAST_SIDE);stride[1]=sign[1]*MC_BLAST_SIDE;stride[2]=sign[2];
+        while(ends>0&&!near)
+        {
+            a=t[0]<t[1]?(t[0]<t[2]?0:2):(t[1]<t[2]?1:2);when=t[a];
+            for(i=0;i<3;i=i+1)
+            {
+                if(i==a||!left[i]||t[i]-when>.0001f)continue;
+                /* The other side is as near: both ways round must be free. Toward
+                 * lower x, y or z twice, the source may turn on the edge until it
+                 * gives up and finds nothing at all. */
+                b=at+stride[i];
+                if((sign[a]<0&&sign[i]<0)||mc_blast_ids[b]||mc_blast_ids[at+stride[a]]||mc_blast_ids[b+stride[a]])near=1;
+            }
+            if(near)break;
+            at=at+stride[a];left[a]=left[a]-1;t[a]=left[a]?when+step[a]:4.0f;ends=ends-1;
+            if(!mc_blast_ids[at])continue;
+            kind=mc_blast_solid(mc_blast_ids[at]);
+            if(kind==2)near=1;
+            if(kind==1)
+            {
+                /* No side is hit where the ray is about to end anyway. */
+                l=a==0?lx:(a==1?ly:lz);when=(1.0f-when)*l->d;if(when*when>=.000001f)return 0;
+                near=1;
+            }
+        }
+        if(!near)return 1;
+    }
+    {
+        int from[3],hit[3];from[0]=lx->p;from[1]=ly->p;from[2]=lz->p;
+        return !mc_tp_ray(from,center,hit);
+    }
+}
+/* World.func_675_a: the part of a box the center can see. enough: with that
+ * much seen the answer is no longer needed (2: it is). */
+float mc_blast_density(struct MCAABB *box,int *center,float enough)
+{
+    float v,s,want,seen=0;int count[3],i,a,b,c,all,mark=mc_fp_next,inner,size,cell,to;struct MCBlastLine *l;
+    for(i=0;i<3;i=i+1)
+    {
+        size=mc_fp_sub(box->high[i],box->low[i]);
+        a=mc_fp_div(D1,mc_fp_add(mc_fp_mul(size,mc_fp_i32(2)),D1));
+        count[i]=0;v=0;to=i==0?mc_blast_x:(i==1?mc_blast_y:mc_blast_z);l=&mc_blast_line[i*8];
+        while(v<=1.0f&&count[i]<8)
+        {
+            l->p=mc_fp_add(box->low[i],mc_fp_mul(size,mc_fp_f32(v)));
+            cell=mc_fp_floor(l->p);l->cell=cell-to+MC_BLAST_OUT;
+            if(l->cell>=MC_BLAST_SIDE)l->cell=-1;
+            l->left=to>cell?to-cell:cell-to;l->sign=to>cell?1:-1;
+            s=mc_fp_to_f32(mc_fp_sub(l->p,mc_fp_i32(cell)));
+            l->d=mc_fp_to_f32(mc_fp_sub(center[i],l->p));l->t=4.0f;l->step=0;
+            if(l->left){l->step=1.0f/(l->d<0.0f?0.0f-l->d:l->d);l->t=(to>cell?1.0f-s:s)*l->step;}
+            count[i]=count[i]+1;l=l+1;
+            v=mc_fp_to_f32(mc_fp_add(mc_fp_f32(v),a));
+        }
+    }
+    all=count[0]*count[1]*count[2];want=enough*(float)all;inner=mc_fp_next;
+    for(a=0;a<count[0]&&seen<want;a=a+1)for(b=0;b<count[1]&&seen<want;b=b+1)for(c=0;c<count[2]&&seen<want;c=c+1)
+    {
+        mc_fp_next=inner;
+        if(mc_blast_clear(&mc_blast_line[a],&mc_blast_line[8+b],&mc_blast_line[16+c],center))seen=seen+1.0f;
+    }
+    mc_fp_next=mark;mc_third_status=0;
+    return seen/(float)all;
+}
+/* The second half of doExplosionA for one entity. Returns the damage, 0 when it
+ * is out of reach, and what its motion gains. health: of something that just
+ * vanishes when it has none left (its motion is then not worked out), else 0. */
+int mc_blast_hit(int *pos,struct MCAABB *box,int *center,int health,int *push)
+{
+    int d[3],i,far,v,sum=D0,one=D1,reach=mc_fp_i32(mc_blast_reach),amount;float need=2.0f,f;
+    for(i=0;i<3;i=i+1){d[i]=mc_fp_sub(pos[i],center[i]);sum=mc_fp_add(sum,mc_fp_mul(d[i],d[i]));}
+    if(mc_fp_zero(sum))return 0; /* the source divides by it */
+    far=mc_fp_f32(mc_fp_to_f32(mc_fp_sqrt(sum)));v=mc_fp_div(far,reach);
+    if(mc_fp_gt(v,one))return 0;
+    if(health>0)
+    {
+        /* (v*v+v)/2*8*reach+1 >= health+1 surely kills. */
+        f=(narm_sqrtf(1.0f+(float)health/(float)mc_blast_reach)-1.0f)*.5f;
+        if(1.0f-mc_fp_to_f32(v)>.001f)need=f/(1.0f-mc_fp_to_f32(v));
+    }
+    f=mc_blast_density(box,center,need);
+    if(health>0&&f>=need)return health;
+    v=mc_fp_mul(mc_fp_sub(one,v),mc_fp_f32(f));
+    amount=mc_fp_trunc(mc_fp_add(mc_fp_mul(mc_fp_mul(mc_fp_mul(mc_fp_add(mc_fp_mul(v,v),v),D05),mc_fp_i32(8)),reach),one));
+    for(i=0;i<3;i=i+1)push[i]=mc_fp_mul(mc_fp_div(d[i],far),v);
+    return amount;
+}
+int mc_blast_near(struct MCJDouble *pos,float *center)
+{
+    float x=mc_fp_double_f32(&pos[0])-center[0],y=mc_fp_double_f32(&pos[1])-center[1],z=mc_fp_double_f32(&pos[2])-center[2];
+    return x*x+y*y+z*z<(float)(mc_blast_reach*mc_blast_reach+1);
+}
+void mc_blast_items(struct MCWorldItem *list,int count,int dies,int *center,float *about)
+{
+    struct MCWorldItem *e;struct MCAABB box;int i,a,pos[3],push[3],amount,mark=mc_fp_next;
+    for(i=0;i<count;i=i+1)
+    {
+        e=&list[i];mc_fp_next=mark;
+        if(!e->active||!mc_blast_near(&e->pos[0],about))continue;
+        for(a=0;a<3;a=a+1){pos[a]=mc_items_load(&e->pos[a]);box.low[a]=mc_items_load(&e->low[a]);box.high[a]=mc_items_load(&e->high[a]);}
+        amount=mc_blast_hit(pos,&box,center,dies?e->health:0,push);
+        if(!amount)continue;
+        if(dies){e->health=e->health-amount;if(e->health<=0){e->active=0;continue;}}
+        for(a=0;a<3;a=a+1)mc_items_store(&e->motion[a],mc_fp_add(mc_items_load(&e->motion[a]),push[a]));
+    }
+    mc_fp_next=mark;
+}
+void mc_arrow_blast(int *center,float *about);
+void mc_animal_blast(int *center,float *about);
+void mc_blast_entities(int *center)
+{
+    struct MCAABB box;struct MCFallingBlock *f;int i,pos[3],push[3],amount,mark=mc_fp_next;float about[3];
+    for(i=0;i<3;i=i+1)about[i]=mc_fp_to_f32(center[i]);
+    mc_blast_items(&mc_items[0],MC_ITEM_MAX,1,center,about);
+    mc_blast_items(&mc_tnt[0],mc_tnt_count,0,center,about);
+    mc_arrow_blast(center,about);
+    mc_animal_blast(center,about);
+    for(i=0;i<mc_falling_count;i=i+1)
+    {
+        f=&mc_falling[i];mc_fp_next=mark;
+        pos[0]=mc_fp_f32((float)f->x+.5f);pos[1]=mc_items_load(&f->pos);pos[2]=mc_fp_f32((float)f->z+.5f);
+        mc_falling_box(f,&box);
+        if(mc_blast_hit(pos,&box,center,0,push))mc_items_store(&f->motion,mc_fp_add(mc_items_load(&f->motion),push[1]));
+    }
+    mc_fp_next=mark;
+    if(!mc_survival.dead)
+    {
+        for(i=0;i<3;i=i+1)pos[i]=i;
+        amount=mc_blast_hit(pos,&mc_player.box,center,0,push);
+        if(amount)
+        {
+            mc_sv_attack(MC_DMG_EXPLOSION,amount);
+            for(i=0;i<3;i=i+1)mc_fp_store(3+i,mc_fp_add(3+i,push[i]));
+        }
+    }
+    mc_fp_next=mark;
+}
+/* The order in which the source's HashSet of positions gives them back, last
+ * one first: a block that goes can take its neighbors with it. */
+void mc_blast_sort(void)
+{
+    int i,n=0,cell,size=16,h,b;
+    while(mc_blast_count>size/4*3)size=size*2;
+    if(size>MC_BLAST_BUCKETS)size=MC_BLAST_BUCKETS;
+    for(i=0;i<size;i=i+1)mc_blast_bucket[i]=0;
+    for(i=0;i<mc_blast_count;i=i+1)
+    {
+        cell=mc_blast_order[i];
+        h=(mc_blast_x-MC_BLAST_OUT+cell/(MC_BLAST_SIDE*MC_BLAST_SIDE))*8976890+(mc_blast_y-MC_BLAST_OUT+cell/MC_BLAST_SIDE%MC_BLAST_SIDE)*981131+
+          mc_blast_z-MC_BLAST_OUT+cell%MC_BLAST_SIDE;
+        b=(h^(int)((uint)h>>16))&(size-1);
+        mc_blast_next[cell]=mc_blast_bucket[b];mc_blast_bucket[b]=(unsigned short)(cell+1);
+    }
+    for(i=size-1;i>=0;i=i-1)for(b=mc_blast_bucket[i];b;b=mc_blast_next[b-1]){mc_blast_order[n]=(unsigned short)(b-1);n=n+1;}
+}
+/* Explosion.doExplosionB */
+void mc_blast_blocks(int *center)
+{
+    int i,k,cell,x,y,z,fuse;uint id;float pitch;
+    pitch=mc_items_randf(&mc_world_rand);pitch=(1.0f+(pitch-mc_items_randf(&mc_world_rand))*.2f)*.7f;
+#ifdef MC10_SOUND
+    mc_sound_start(MC_SND_RANDOM_EXPLODE,mc_fp_to_f32(center[0]),mc_fp_to_f32(center[1]),mc_fp_to_f32(center[2]),4.0f,pitch,0);
+#endif
+#ifdef MC10_PARTICLES
+    mc_part_blast(center);
+#endif
+    mc_blast_sort();
+    for(i=0;i<mc_blast_count;i=i+1)
+    {
+        cell=mc_blast_order[i];
+        x=mc_blast_x-MC_BLAST_OUT+cell/(MC_BLAST_SIDE*MC_BLAST_SIDE);y=mc_blast_y-MC_BLAST_OUT+cell/MC_BLAST_SIDE%MC_BLAST_SIDE;z=mc_blast_z-MC_BLAST_OUT+cell%MC_BLAST_SIDE;
+#ifdef MC10_PARTICLES
+        mc_part_blast_block(center,x,y,z); /* five draws */
+#else
+        for(k=0;k<5;k=k+1)mc_items_randf(&mc_world_rand); /* the puffs */
+#endif
+        id=mc_pop_id(x,y,z);
+        if(!id||(id==46&&mc_tnt_count>=MC_TNT_MAX))continue;
+        mc_drops_chance=.3f;mc_drops_block(id,mc_edit_meta(x,y,z),x,y,z,0);mc_drops_chance=1.0f;
+        mc_edit_set_notify(x,y,z,0);
+        /* BlockTNT.onBlockDestroyedByExplosion */
+        if(id==46){fuse=mc_items_randi(&mc_world_rand,20)+10;mc_tnt_prime(x,y,z,fuse);}
+    }
+}
+/* World.createExplosion */
+void mc_blast(int *center,float size)
+{
+    int mark=mc_fp_next;
+    if(!mc_items_seeded)mc_items_seed();
+    mc_blast_total=mc_blast_total+1;mc_blast_reach=(int)(size*2.0f);
+    mc_blast_x=mc_fp_floor(center[0]);mc_blast_y=mc_fp_floor(center[1]);mc_blast_z=mc_fp_floor(center[2]);
+    mc_blast_load();mc_blast_rays(size,center);
+    mc_blast_entities(center);mc_blast_blocks(center);
+    mc_fp_next=mark;
+}
+
+/* EntityTNTPrimed.onUpdate. It is not one of the things water carries. */
+void mc_tnt_tick_one(struct MCWorldItem *e)
+{
+    struct MCAABB box;int pos[3],motion[3],i;
+    for(i=0;i<3;i=i+1){pos[i]=mc_items_load(&e->pos[i]);motion[i]=mc_items_load(&e->motion[i]);}
+    mc_tnt_box(e,&box);mc_items_keep_prev(e);
+    motion[1]=mc_fp_sub(motion[1],mc_fp_f32(.04f));
+    if(mc_items_move(e,&box,motion,pos))
+    {
+        for(i=0;i<3;i=i+1)motion[i]=mc_fp_mul(motion[i],mc_fp_f32(.98f));
+        if(e->ground)
+        {
+            motion[0]=mc_fp_mul(motion[0],mc_fp_f32(.7f));motion[2]=mc_fp_mul(motion[2],mc_fp_f32(.7f));
+            motion[1]=mc_fp_mul(motion[1],mc_fp_bits(0,0xbfe00000));
+        }
+        for(i=0;i<3;i=i+1)
+        {
+            mc_items_store(&e->pos[i],pos[i]);mc_items_store(&e->motion[i],motion[i]);
+            mc_items_store(&e->low[i],box.low[i]);mc_items_store(&e->high[i],box.high[i]);
+        }
+    }
+    e->age=e->age-1;
+    if(e->age<0){e->active=0;mc_blast(pos,4.0f);}
+#ifdef MC10_PARTICLES
+    else mc_part_from(MC_PART_SMOKE,&e->pos[0],0,.5f,0,0,0,0);
+#endif
+}
+/* World.updateEntities: what an explosion lights joins the list and has its
+ * first tick in this one. */
+void mc_tnt_tick(void)
+{
+    struct MCWorldItem *e;int i,n=0,x,z,mark=mc_fp_next,was=mc_edit_by_tick;uint started=narm_micros(),total=mc_blast_total;
+    if(!mc_tnt_count)return;
+    mc_edit_by_tick=1;
+    for(i=0;i<mc_tnt_count;i=i+1)
+    {
+        e=&mc_tnt[i];if(!e->active)continue;
+        x=mc_java_double_floor_i32(&e->pos[0]);z=mc_java_double_floor_i32(&e->pos[2]);
+        if(!mc_edit_chunks_exist(x-8,0,z-8,x+8,0,z+8))continue;
+        if(e->age<=0&&mc_blast_total!=total&&(uint)(narm_micros()-started)>=mc_tnt_budget)continue;
+        mc_tnt_tick_one(e);mc_fp_next=mark;
+    }
+    for(i=0;i<mc_tnt_count;i=i+1)
+        if(mc_tnt[i].active){if(n!=i)memcpy(&mc_tnt[n],&mc_tnt[i],sizeof(struct MCWorldItem));n=n+1;}
+    mc_tnt_count=n;mc_edit_by_tick=was;
+}
+
+/* ---------------------------------------------------------------- saving */
+int mc_tnt_in_chunk(int cx,int cz)
+{int i,n=0;for(i=0;i<mc_tnt_count;i=i+1)if(mc_save_item_chunk(&mc_tnt[i],cx,cz))n=n+1;return n;}
+void mc_tnt_emit(int cx,int cz)
+{
+    int i;
+    for(i=0;i<mc_tnt_count;i=i+1)
+        if(mc_save_item_chunk(&mc_tnt[i],cx,cz)){mc_save_entity(&mc_tnt[i],"PrimedTnt");mc_save_byte("Fuse",mc_tnt[i].age);mc_save_end();}
+}
+void mc_tnt_evict(int cx,int cz)
+{int i;for(i=0;i<mc_tnt_count;i=i+1)if(mc_save_item_chunk(&mc_tnt[i],cx,cz))mc_tnt[i].active=0;}
+/* 0: there is no room for it, and its record stays as it is. */
+int mc_tnt_restore(int tag)
+{
+    struct MCWorldItem *e;int fuse=0;
+    if(mc_tnt_count>=MC_TNT_MAX)return 0;
+    e=&mc_tnt[mc_tnt_count];
+    if(!mc_save_restore_entity(e,tag,.49f,.98f))return 0;
+    mc_nbt_get_byte(tag,"Fuse",&fuse);
+    e->age=(int)(signed char)fuse;e->id=46;e->count=1;e->damage=0;e->tag_offset=0;e->tag_bytes=0;e->health=5;
+    mc_tnt_count=mc_tnt_count+1;
+    return 1;
+}
+
+/* --------------------------------------------------------------- drawing */
+/* RenderTNTPrimed, called by mc_items_draw with its matrix. The white of its
+ * blinking is added to the picture, as the source's blending does. */
+void mc_tnt_draw(float *base,float partial)
+{
+    struct MCWorldItem *e;int i,j,mark=mc_fp_next;float at[3],p,left,s,d;
+    for(i=0;i<mc_tnt_count;i=i+1)
+    {
+        e=&mc_tnt[i];if(!e->active)continue;
+        for(j=0;j<3;j=j+1){p=mc_fp_double_f32(&e->prev[j]);at[j]=p+(mc_fp_double_f32(&e->pos[j])-p)*partial;}
+        at[0]=at[0]-(float)mc_render_origin_x;at[2]=at[2]-(float)mc_render_origin_z;
+        d=mc_render_camera[8]*at[0]+mc_render_camera[9]*at[1]+mc_render_camera[10]*at[2]+mc_render_camera[11];
+        if(d<-1.0f||d>62.72f||!mc_vm_load_block(46,0))continue; /* behind, or .98 * 64 away */
+        mc_items_world_light(mc_java_double_floor_i32(&e->pos[0]),mc_fp_floor(mc_fp_add(mc_items_load(&e->low[1]),mc_fp_f32(.98f*.66f))),
+                             mc_java_double_floor_i32(&e->pos[2]));
+        mc_fp_next=mark;
+#ifdef MC10_NANO_GPU
+        mc_fx_shadow(at[0],at[1],at[2],.5f,1.0f,0);
+#endif
+        for(j=0;j<16;j=j+1)mc_vm_matrix[j]=base[j];
+        mc_vm_translate(at[0],at[1],at[2]);
+        left=(float)e->age-partial+1.0f;
+        if(left<10.0f)
+        {
+            s=1.0f-left/10.0f;if(s<0.0f)s=0.0f;if(s>1.0f)s=1.0f;
+            s=s*s;s=1.0f+s*s*.3f;mc_vm_scale(s,s,s);
+        }
+#ifdef MC10_NANO_GPU
+        if(e->age>=0&&e->age/5%2==0)
+        {j=(int)((1.0f-left/100.0f)*.8f*255.0f);if(j<0)j=0;if(j>255)j=255;mc_gpu_lighten((uint)j);}
+#endif
+        mc_vm_block(46,0,0);
+#ifdef MC10_NANO_GPU
+        mc_gpu_blend_end();
+#endif
+    }
+}
+#endif

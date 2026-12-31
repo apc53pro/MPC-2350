@@ -31,10 +31,10 @@ enum { WHITE = 0xffffff };
 enum { CLINK_NONE, CLINK_SHELL, CLINK_SHOTGUN, CLINK_GLASS, CLINK_METAL, CLINK_FLESH, CLINK_WOOD, CLINK_CONCRETE };
 
 typedef struct {
-    float origin[3], velocity[3], angles[3], spin[3], frame, rate, scale, die, lit;     // lit: when its light was looked up
+    float origin[3], velocity[3], angles[3], spin[3], frame, rate, scale, die, fade, lit;     // fade: how much of it goes in a second after `die`; lit: when its light was looked up
     int16_t sprite, figure;                     // one of them is -1
     int16_t body;
-    uint8_t amount, bounce;
+    uint8_t mix, amount, bounce;
     uint16_t flags;
     uint32_t rgb, light;
 } Temp;
@@ -54,8 +54,10 @@ static Beam beams[BEAMS];
 static Trail trails[TRAILS];
 static Glow glows[GLOWS];
 static int temp_count, dot_count, next_beam, next_glow;
-static float last_time;
+static float last_time, eye_at[3], eye_way[3];
 static const uint8_t *palette;
+// Entities that a renderfx fades in or out: from which strength, and since when.
+static struct { float start; int16_t serial; uint8_t fx, amount; } changes[MAX_ENTITIES];
 
 static float some(float low, float high) { return low + (high - low) * (float)random_long(0, 0xffff) * (1.0f / 65535); }
 static uint32_t palette_color(int i) {
@@ -64,17 +66,18 @@ static uint32_t palette_color(int i) {
 }
 
 void effects_new_map(void) {
-    temp_count = dot_count = next_beam = next_glow = 0;
+    temp_count = dot_count = next_beam = next_glow = effects_lit_count = 0;
     memset(beams, 0, sizeof beams);
     memset(trails, 0, sizeof trails);
     memset(glows, 0, sizeof glows);
     last_time = server.time;
+    memset(changes, 0, sizeof changes);
     palette = asset_find("palette.lmp", NULL);
 }
 
 // ---- Making them.
 
-static Temp *temp_new(const float p[3], int sprite, int figure, float life) {
+static Temp *temp_new(const float p[3], int sprite, int figure, float life, int mix, int amount) {
     int i = temp_count;
     if (sprite < 0 && figure < 0) return NULL;
     if (i == TEMPS) i = (int)random_long(0, TEMPS - 1); else ++temp_count;
@@ -84,7 +87,9 @@ static Temp *temp_new(const float p[3], int sprite, int figure, float life) {
     t->sprite = (int16_t)sprite;
     t->figure = (int16_t)figure;
     t->scale = 1;
-    t->amount = 255;
+    t->mix = (uint8_t)mix;
+    t->amount = (uint8_t)amount;
+    t->fade = 0.5f;
     t->rgb = WHITE;
     t->die = server.time + life;
     return t;
@@ -122,19 +127,23 @@ static Beam *beam_new(void) {
 static int sprite_of(int model) { Model *m = model_get(model); return m ? model_sprite(m) : -1; }
 
 // A sprite that plays through once.
-static Temp *play_sprite(const float p[3], int sprite, float scale, int amount, float rate) {
-    Temp *t = temp_new(p, sprite, -1, (float)sprite_frames(sprite) / (rate > 0 ? rate : 10) + 0.05f);
+static Temp *play_sprite(const float p[3], int sprite, float scale, int mix, int amount, float rate) {
+    Temp *t = temp_new(p, sprite, -1, (float)sprite_frames(sprite) / (rate > 0 ? rate : 10) + 0.05f, mix, amount);
     if (!t) return NULL;
     t->scale = scale;
-    t->amount = (uint8_t)amount;
     t->rate = rate > 0 ? rate : 10;
     t->flags = PLAYS_ONCE;
     return t;
 }
 
+static Temp *spark_flash(const float p[3], float scale) {
+    Temp *t = temp_new(p, sprite_find("sprites/richo1.spr"), -1, 0.1f, MIX_ADD, 200);
+    if (t) { t->scale = scale; t->flags = FADES; t->fade = 8; }
+    return t;
+}
+
 static void sparks(const float p[3]) {
-    Temp *t = temp_new(p, sprite_find("sprites/richo1.spr"), -1, 0.1f);
-    if (t) t->scale = some(0.5f, 1);
+    spark_flash(p, some(0.5f, 1));
     for (int i = 0; i < 8; ++i) {
         const float v[3] = {some(-200, 200), some(-200, 200), some(-200, 200)};
         dot_new(p, v, 0x60d0ff, 800, some(0.1f, 0.5f))->length = 0.05f;
@@ -163,7 +172,7 @@ void effects_flash(const float p[3], int type, int held) {
     char name[] = "sprites/muzzleflash1.spr";
     int kind = type % 10 % 3;
     name[19] = (char)('1' + kind);
-    Temp *t = temp_new(p, sprite_find(name), -1, 0.05f);
+    Temp *t = temp_new(p, sprite_find(name), -1, 0.05f, MIX_ADD, 255);
     if (!t) return;
     t->scale = (float)(type / 10) * 0.1f;
     if (t->scale == 0) t->scale = 0.5f;
@@ -173,7 +182,7 @@ void effects_flash(const float p[3], int type, int held) {
 }
 
 void effects_shell(const float p[3], const float velocity[3], float yaw, const char *model, int shotgun) {
-    Temp *t = temp_new(p, -1, figure_find(model), 2.5f);
+    Temp *t = temp_new(p, -1, figure_find(model), 2.5f, MIX_SOLID, 255);
     if (!t) return;
     VectorCopy(velocity, t->velocity);
     t->angles[1] = yaw;
@@ -185,7 +194,7 @@ void effects_shell(const float p[3], const float velocity[3], float yaw, const c
 static void explosion(const float p[3], int sprite, float scale, float rate, int flags) {
     enum { OPAQUE = 1, NO_LIGHT_HERE = 2, SILENT = 4, NO_DOTS = 8 };
     float at[3] = {p[0], p[1], p[2] + 10};
-    Temp *t = scale > 0 ? play_sprite(at, sprite, scale, flags & OPAQUE ? 255 : 180, rate) : NULL;
+    Temp *t = scale > 0 ? play_sprite(at, sprite, scale, flags & OPAQUE ? MIX_SOLID : MIX_ADD, flags & OPAQUE ? 255 : 180, rate) : NULL;
     if (t) t->velocity[2] = 8;
     if (!(flags & NO_LIGHT_HERE)) {
         glow_new(p, 200, (const uint8_t[3]){250, 250, 150}, 0.05f, 800, 0, 0);
@@ -259,8 +268,8 @@ void effects_gauss(const float from[3], const float direction[3], int primary, f
         if (t.fraction >= 1 || !valid_edict(t.ent) || t.ent->v.solid != SOLID_BSP) return;
         effects_hit(a, &t);
         float turn = -DotProduct(t.plane.normal, way);
-        Temp *g = temp_new(t.endpos, glow, -1, turn < 0.5f ? 0.2f : 1);
-        if (g) { g->scale = turn < 0.5f ? 0.2f : primary ? 0.4f : 1; g->amount = (uint8_t)(damage < 60 ? 60 : damage > 255 ? 255 : damage); g->flags = FADES; }
+        Temp *g = temp_new(t.endpos, glow, -1, turn < 0.5f ? 0.2f : 1, MIX_ADD, damage < 60 ? 60 : damage > 255 ? 255 : (int)damage);
+        if (g) { g->scale = turn < 0.5f ? 0.2f : primary ? 0.4f : 1; g->flags = FADES; }
         if (turn >= 0.5f) return;
         VectorMA(way, 2 * turn, t.plane.normal, way);       // a flat angle throws it back
         VectorMA(t.endpos, 8, way, a);
@@ -294,12 +303,11 @@ static void get_beam(Beam *b) {
 static void rise(const float low[3], const float high[3], float height, int sprite, int count, float speed) {
     for (int i = 0; i < count && i < 24; ++i) {
         float p[3] = {some(low[0], high[0]), some(low[1], high[1]), some(low[2], high[2])}, up = some(speed, 2 * speed) + 40;
-        Temp *t = temp_new(p, sprite, -1, fminf((low[2] + height - p[2]) / up, 6));
+        Temp *t = temp_new(p, sprite, -1, fminf((low[2] + height - p[2]) / up, 6), MIX_OVER, 255);
         if (!t) return;
         t->velocity[0] = some(-8, 8); t->velocity[1] = some(-8, 8); t->velocity[2] = up;
         t->frame = (float)random_long(0, 63);
         t->scale = some(0.4f, 1);
-        t->amount = 192;
     }
 }
 
@@ -317,11 +325,11 @@ static void breaks(void) {
     if (sprite < 0 && figure < 0) return;
     if (!count) count = (int)((size[0] * size[1] + size[1] * size[2] + size[2] * size[0]) / (3 * 12 * 12));
     if (count > 40) count = 40;
-    int kinds = sprite >= 0 ? sprite_frames(sprite) : figure_variants(figure);
+    int clear = kind & (GLASS | TRANSPARENT_PARTS), kinds = sprite >= 0 ? sprite_frames(sprite) : figure_variants(figure);
     for (int i = 0; i < count; ++i) {
         float at[3];
         for (int k = 0; k < 3; ++k) at[k] = p[k] + some(-0.5f, 0.5f) * size[k];
-        Temp *t = temp_new(at, sprite, figure, life + some(0, 1));
+        Temp *t = temp_new(at, sprite, figure, life + some(0, 1), clear ? MIX_OVER : MIX_SOLID, clear ? 128 : 255);
         if (!t) return;
         t->body = (int16_t)random_long(0, kinds - 1);
         t->frame = t->body;
@@ -330,7 +338,6 @@ static void breaks(void) {
         t->velocity[2] = way[2] + some(0, wild);
         t->flags = FALLS_SLOWLY | BOUNCES | FADES;
         if (random_long(0, 255) < 200) for (int k = 0; k < 3; ++k) t->spin[k] = some(-256, 255);
-        if (sprite >= 0 && kind & (GLASS | TRANSPARENT_PARTS)) t->amount = 128;
         t->bounce = kind & GLASS ? CLINK_GLASS : kind & METAL ? CLINK_METAL : kind & FLESH ? CLINK_FLESH : kind & WOOD ? CLINK_WOOD : kind & CONCRETE ? CLINK_CONCRETE : 0;
     }
 }
@@ -340,11 +347,11 @@ static void blood_sprites(void) {
     get_place(p);
     int spray = sprite_of(get_short()), drop = sprite_of(get_short()), color = get_byte();
     float size = (float)get_byte();
-    Temp *t = play_sprite(p, spray, some(size / 25, size / 35), 255, 0);
+    Temp *t = play_sprite(p, spray, some(size / 25, size / 35), MIX_OVER, 250, 0);
     if (t) { t->rgb = palette_color(color + (int)random_long(1, 3)); t->rate = (float)sprite_frames(spray) * 4; t->die = server.time + 0.25f; }
     int drops = (int)random_long(1, 8) + (int)size;
     for (int i = 0; i < drops && i < 14; ++i) {
-        if (!(t = temp_new(p, drop, -1, some(1, 2)))) return;
+        if (!(t = temp_new(p, drop, -1, some(1, 2), MIX_OVER, 250))) return;
         t->scale = some(size / 25, size / 15);
         t->rgb = palette_color(color + (int)random_long(0, 2));
         t->velocity[0] = some(-96, 95); t->velocity[1] = some(-96, 95); t->velocity[2] = some(-32, 95);
@@ -423,7 +430,7 @@ void effects_message(const uint8_t *data, int bytes) {
         int sprite = sprite_of(get_short()), gray = (int)random_long(20, 35);
         float scale = (float)get_byte() * 0.1f;
         p[2] += 20;
-        if ((t = play_sprite(p, sprite, scale, 255, (float)get_byte()))) { t->velocity[2] = 30; t->rgb = (uint32_t)gray * 0x10101; }
+        if ((t = play_sprite(p, sprite, scale, MIX_OVER, 255, (float)get_byte()))) { t->velocity[2] = 30; t->rgb = (uint32_t)gray * 0x10101; }
         break;
     }
     case TRACER: get_place(p); get_place(q); effects_tracer(p, q); break;
@@ -453,13 +460,13 @@ void effects_message(const uint8_t *data, int bytes) {
         get_place(p);
         int sprite = sprite_of(get_short());
         float scale = (float)get_byte() * 0.1f;
-        play_sprite(p, sprite, scale, get_byte(), 0);
+        play_sprite(p, sprite, scale, MIX_ADD, get_byte(), 0);
         break;
     }
     case GLOWSPRITE: {
         get_place(p);
         int sprite = sprite_of(get_short());
-        if ((t = temp_new(p, sprite, -1, (float)get_byte() * 0.1f))) { t->scale = (float)get_byte() * 0.1f; t->amount = (uint8_t)get_byte(); t->flags = FADES; }
+        if ((t = temp_new(p, sprite, -1, (float)get_byte() * 0.1f, MIX_ADD, 255))) { t->scale = (float)get_byte() * 0.1f; t->amount = (uint8_t)get_byte(); t->flags = FADES; }
         break;
     }
     case SPRITETRAIL: case IMPLOSION: break;                    // the game does not send them
@@ -504,9 +511,8 @@ void effects_message(const uint8_t *data, int bytes) {
             for (int k = 0; k < 3; ++k) v[k] = back ? at[k] - p[k] : p[k] - at[k];
             float far = sqrtf(DotProduct(v, v)), speed = fmaxf(64, far / 1.6f), life = far / speed;
             VectorScale(v, speed / fmaxf(far, 1), v);
-            if (!(t = temp_new(back ? p : at, sprite, -1, life))) break;
+            if (!(t = temp_new(back ? p : at, sprite, -1, life, MIX_ADD, 200))) break;
             VectorCopy(v, t->velocity);
-            t->amount = 200;
         }
         break;
     }
@@ -557,7 +563,7 @@ void effects_message(const uint8_t *data, int bytes) {
         float yaw = (float)get_byte() * (360.0f / 256);
         Model *m = model_get(get_short());
         int bounce = get_byte();
-        if (!m || !(t = temp_new(p, -1, model_figure(m), (float)get_byte() * 0.1f))) break;
+        if (!m || !(t = temp_new(p, -1, model_figure(m), (float)get_byte() * 0.1f, MIX_SOLID, 255))) break;
         VectorCopy(q, t->velocity);
         t->angles[1] = yaw;
         t->spin[0] = some(-512, 511); t->spin[1] = some(-256, 255); t->spin[2] = some(-256, 255);
@@ -572,10 +578,11 @@ void effects_message(const uint8_t *data, int bytes) {
         int sprite = sprite_of(get_short()), count = get_byte();
         float speed = (float)get_byte(), noise = (float)get_byte() * 0.01f;
         for (int i = 0; i < count && i < 24; ++i) {
-            if (!(t = temp_new(p, sprite, -1, 0.35f))) break;
+            if (!(t = temp_new(p, sprite, -1, 0.35f, MIX_OVER, 255))) break;
             float fast = speed * some(0.8f, 1.2f);
             for (int k = 0; k < 3; ++k) t->velocity[k] = (q[k] + some(-noise, noise)) * fast;
             t->flags = FALLS_SLOWLY | FADES;
+            t->fade = 2;
             t->scale = 0.5f;
             t->frame = (float)random_long(0, 63);
         }
@@ -583,7 +590,7 @@ void effects_message(const uint8_t *data, int bytes) {
     }
     case ARMOR_RICOCHET:
         get_place(p);
-        if ((t = temp_new(p, sprite_find("sprites/richo1.spr"), -1, 0.1f))) { t->scale = (float)get_byte() * 0.1f; t->angles[2] = some(0, 359); }
+        if ((t = spark_flash(p, (float)get_byte() * 0.1f))) t->angles[2] = some(0, 359);
         ricochet(p);
         break;
     case BLOODSPRITE: blood_sprites(); break;
@@ -604,7 +611,7 @@ static void bounce_sound(const Temp *t, float much) {
 static int move_temp(Temp *t, float seconds) {
     float next[3], left = t->die - server.time;
     if (t->flags & SHOWS_ONCE && t->lit) return 0;
-    if (left < 0 && !(t->flags & FADES && t->sprite >= 0 && left > -2)) return 0;
+    if (left < 0 && !(t->flags & FADES && left * t->fade > -1)) return 0;
     t->frame += t->rate * seconds;
     if (t->flags & PLAYS_ONCE && t->frame >= (float)sprite_frames(t->sprite)) return 0;
     if (t->flags & (FALLS | FALLS_SLOWLY)) t->velocity[2] -= (t->flags & FALLS ? 800.0f : 400.0f) * seconds;
@@ -650,6 +657,8 @@ static void move_trail(Trail *r) {
 }
 
 // The lights on walls, those that matter most first.
+uint16_t effects_lit[MAX_LIT];
+int effects_lit_count;
 static void set_lights(const float eye[3]) {
     SurfSpot spots[MAX_SPOTS];
     int count = 0;
@@ -675,8 +684,8 @@ static void set_lights(const float eye[3]) {
         spots[count].radius = g->radius;
         memcpy(spots[count++].rgb, g->rgb, 3);
     }
-    for (int i = PLAYER + 1; i < server.count && count < MAX_SPOTS; ++i) {
-        const edict_t *e = edict_num(i);
+    for (int i = 0; i < effects_lit_count && count < MAX_SPOTS; ++i) {
+        const edict_t *e = edict_num(effects_lit[i]);
         if (e->free || !(e->v.effects & (EF_BRIGHTLIGHT | EF_DIMLIGHT | EF_LIGHT)) || e->v.effects & EF_NODRAW) continue;
         SurfSpot *s = &spots[count++];
         VectorCopy(e->v.origin, s->origin);
@@ -686,7 +695,10 @@ static void set_lights(const float eye[3]) {
     surf_set_spots(spots, count);
 }
 
-void effects_update(const float eye[3]) {
+void effects_update(const float eye[3], const float angles[3]) {
+    float right[3], up[3];
+    VectorCopy(eye, eye_at);
+    world_axes(angles, eye_way, right, up);
     float seconds = server.time - last_time;
     last_time = server.time;
     if (seconds < 0 || seconds > 0.25f) seconds = 0;
@@ -720,9 +732,9 @@ uint32_t effects_light(const float p[3], uint32_t light) {
 
 // ---- Handing them to the renderer.
 
-static void show_streak(const float a[3], const float b[3], float width, int sprite, int frame, float ta, float tb, int amount, uint32_t rgb) {
+static void show_streak(const float a[3], const float b[3], float width, int sprite, int frame, float ta, float tb, int mix, int amount_a, int amount_b, uint32_t rgb) {
     if (streak_count >= MAX_STREAKS) return;
-    streaks[streak_count++] = (Streak){{a[0], a[1], a[2]}, {b[0], b[1], b[2]}, width, ta, tb, sprite, frame, (uint8_t)amount, 0, rgb};
+    streaks[streak_count++] = (Streak){{a[0], a[1], a[2]}, {b[0], b[1], b[2]}, width, ta, tb, sprite, frame, (uint8_t)mix, {(uint8_t)amount_a, (uint8_t)amount_b}, rgb};
 }
 
 // A number that looks random, the same each time for the same two. -1 to 1.
@@ -733,17 +745,31 @@ static float scatter(uint32_t seed, int i) {
     return (float)(int32_t)(x ^ x >> 16) * (1.0f / 2147483648.0f);
 }
 
+// flags: of a beam entity.
+enum { WAVES = 0x10, HIDES = 0x20, SHADES_IN = 0x40, SHADES_OUT = 0x80 };
+static int shaded(int amount, int flags, float part) {
+    if (flags & SHADES_IN && flags & SHADES_OUT) part = part < 0.5f ? part : 1 - part;
+    else if (flags & SHADES_OUT) part = 1 - part;
+    else if (!(flags & SHADES_IN)) return amount;
+    return (int)((float)amount * part);
+}
+
 static void show_line(const float a[3], const float b[3], float width, float noise, int sprite, int frame, float scroll, int amount, uint32_t rgb,
-                      uint32_t seed, int wave) {
+                      uint32_t seed, int flags) {
     float d[3], side[3], over[3], before[3];
     VectorSubtract(b, a, d);
     float far = sqrtf(DotProduct(d, d)), shift = -server.time * scroll;
     if (far < 1) return;
+    // As a whole, before its parts: lightning has 20 of them.
+    float low[3], high[3], most = far * 0.08f > 100 ? 100 : far * 0.08f, reach = width + 1.5f * most * noise;
+    for (int k = 0; k < 3; ++k) { low[k] = (a[k] < b[k] ? a[k] : b[k]) - reach; high[k] = (a[k] < b[k] ? b[k] : a[k]) + reach; }
+    if (!world_box_ahead(low, high) || !world_box_seen(low, high)) return;
     VectorScale(d, 1 / far, d);
     shift -= floorf(shift);
     if (!sprite_frames(sprite)) return;
     int parts = noise > 0 ? 3 + (int)(far * 0.05f) : 1 + (int)(far * (1.0f / 700));
     if (parts > 20) parts = 20;
+    if (parts == 1 && flags & SHADES_IN && flags & SHADES_OUT) parts = 2;
     side[0] = fabsf(d[2]) > 0.8f ? 1 : -d[1]; side[1] = fabsf(d[2]) > 0.8f ? 0 : d[0]; side[2] = 0;
     CrossProduct(d, side, over);
     VectorNormalize(over);
@@ -753,9 +779,10 @@ static void show_line(const float a[3], const float b[3], float width, float noi
     for (int i = 1; i <= parts; ++i) {
         float part = (float)i / (float)parts, at[3], swing = i == parts ? 0 : noise * far * 0.08f;
         if (swing > noise * 100) swing = noise * 100;
-        float x = wave ? sinf(part * 18.8f + server.time * 8) : scatter(seed, i * 2), y = wave ? 0 : scatter(seed, i * 2 + 1);
+        float x = flags & WAVES ? sinf(part * 18.8f + server.time * 8) : scatter(seed, i * 2), y = flags & WAVES ? 0 : scatter(seed, i * 2 + 1);
         for (int k = 0; k < 3; ++k) at[k] = a[k] + d[k] * far * part + (side[k] * x + over[k] * y) * swing;
-        show_streak(before, at, width, sprite, frame, shift + far * (part - 1 / (float)parts) * 0.01f, shift + far * part * 0.01f, amount, rgb);
+        show_streak(before, at, width, sprite, frame, shift + far * (part - 1 / (float)parts) * 0.01f, shift + far * part * 0.01f,
+                    flags & HIDES ? MIX_SOLID : MIX_ADD, shaded(amount, flags, part - 1 / (float)parts), shaded(amount, flags, part), rgb);
         VectorCopy(at, before);
     }
 }
@@ -775,18 +802,41 @@ static void show_beam(Beam *b) {
         at[0] = middle[0] + cosf(turn) * radius;
         at[1] = middle[1] + sinf(turn) * radius;
         at[2] = middle[2] + scatter(b->seed, i % SIDES) * b->noise * 16;
-        if (i) show_streak(before, at, b->width, b->sprite, frame, (float)i, (float)(i + 1), b->amount, b->rgb);
+        if (i) show_streak(before, at, b->width, b->sprite, frame, (float)i, (float)(i + 1), MIX_ADD, b->amount, b->amount, b->rgb);
         VectorCopy(at, before);
     }
 }
 
-int effect_strength(const edict_t *e) {
-    float t = server.time, own = (float)edict_index(e) * 363, r = e->v.rendermode == kRenderNormal ? 255 : e->v.renderamt, w;
+// amount: its renderamt.
+static int strength_of(const edict_t *e, float amount) {
+    float t = server.time, own = (float)edict_index(e) * 363, r = amount, w;
     switch (e->v.renderfx) {
     case kRenderFxPulseSlow: r += 16 * sinf(t * 2 + own); break;
     case kRenderFxPulseFast: r += 16 * sinf(t * 8 + own); break;
     case kRenderFxPulseSlowWide: r += 64 * sinf(t * 2 + own); break;
     case kRenderFxPulseFastWide: r += 64 * sinf(t * 8 + own); break;
+    case kRenderFxFadeSlow: case kRenderFxFadeFast: case kRenderFxSolidSlow: case kRenderFxSolidFast: {
+        int i = edict_index(e), fx = e->v.renderfx;
+        if (changes[i].serial != (int16_t)e->serialnumber || changes[i].fx != fx || changes[i].amount != (uint8_t)r || changes[i].start > t) {
+            changes[i].start = t;
+            changes[i].serial = (int16_t)e->serialnumber;
+            changes[i].fx = (uint8_t)fx;
+            changes[i].amount = (uint8_t)r;
+        }
+        // The original changes it by 1 or 4 in each frame; 60 of those are a second here.
+        w = (t - changes[i].start) * (fx == kRenderFxFadeSlow || fx == kRenderFxSolidSlow ? 60 : 240);
+        r += fx == kRenderFxFadeSlow || fx == kRenderFxFadeFast ? -w : w;
+        break;
+    }
+    case kRenderFxHologram: case kRenderFxDistort: {
+        float d[3];
+        VectorSubtract(e->v.origin, eye_at, d);
+        w = e->v.renderfx == kRenderFxDistort ? 1 : DotProduct(d, eye_way);
+        if (w <= 0) return 0;
+        r = 180 * (w <= 100 ? 1 : 1 - (w - 100) * (1.0f / 400));
+        r = r <= 0 ? 0 : r + (float)random_long(-32, 31);
+        break;
+    }
     case kRenderFxStrobeSlow: if (sinf(t * 4 + own) < 0) r = 0; break;
     case kRenderFxStrobeFast: if (sinf(t * 16 + own) < 0) r = 0; break;
     case kRenderFxStrobeFaster: if (sinf(t * 36 + own) < 0) r = 0; break;
@@ -795,36 +845,48 @@ int effect_strength(const edict_t *e) {
     }
     return r < 0 ? 0 : r > 255 ? 255 : (int)r;
 }
+int effect_strength(const edict_t *e) { return e->v.rendermode == kRenderNormal ? 255 : strength_of(e, e->v.renderamt); }
 uint32_t effect_color(const edict_t *e) {
     if (VectorIsNull(e->v.rendercolor)) return WHITE;
     return (uint32_t)e->v.rendercolor[0] & 255 | ((uint32_t)e->v.rendercolor[1] & 255) << 8 | ((uint32_t)e->v.rendercolor[2] & 255) << 16;
 }
 
 void effects_beam(const edict_t *e) {
-    enum { POINTS, POINT_AND_ENTITY, ENTITIES, HOSE, WAVES = 0x10, FADES_IN = 0x40, FADES_OUT = 0x80 };
+    enum { POINTS, POINT_AND_ENTITY, ENTITIES, HOSE };
     float a[3] = Vec3(e->v.origin), b[3] = Vec3(e->v.angles);
     Model *m = model_get(e->v.modelindex);
-    int kind = e->v.rendermode & 15, amount = (int)e->v.renderamt;
+    int kind = e->v.rendermode & 15, amount = strength_of(e, e->v.renderamt);
     if (!m || amount <= 0 || e->v.effects & EF_NODRAW) return;
     if (kind == POINT_AND_ENTITY || kind == ENTITIES) entity_place(e->v.skin, b);
     if (kind == ENTITIES) entity_place(e->v.sequence, a);
-    show_line(a, b, e->v.scale * 0.1f, (float)e->v.body * 0.01f, model_sprite(m), (int)e->v.frame, e->v.animtime * 0.1f, amount > 255 ? 255 : amount, effect_color(e),
-              (uint32_t)edict_index(e) * 7919, e->v.rendermode & WAVES);
+    show_line(a, b, e->v.scale * 0.1f, (float)e->v.body * 0.01f, model_sprite(m), (int)e->v.frame, e->v.animtime * 0.1f, amount, effect_color(e),
+              (uint32_t)edict_index(e) * 7919, e->v.rendermode & 0xf0);
+}
+
+// Is any of the space around a point in the view and in a visible part of the map?
+static int around_seen(const float p[3], float reach) {
+    const float low[3] = {p[0] - reach, p[1] - reach, p[2] - reach}, high[3] = {p[0] + reach, p[1] + reach, p[2] + reach};
+    return world_box_ahead(low, high) && world_box_seen(low, high);
 }
 
 void effects_show(void) {
     for (int i = 0; i < temp_count; ++i) {
         Temp *t = &temps[i];
+        float left = t->die - server.time, amount = (float)t->amount;
+        int mix = t->mix;
+        if (left < 0 && t->flags & FADES) {
+            amount *= 1 + left * t->fade;
+            if (mix == MIX_SOLID) mix = MIX_OVER;
+        }
         if (t->sprite >= 0) {
-            if (sprite_count >= MAX_SPRITES_SHOWN) continue;
-            float left = t->die - server.time, amount = (float)t->amount;
-            if (left < 0 && t->flags & FADES) amount *= 1 + left * 0.5f;
+            int shown = t->flags & HELD || around_seen(t->origin, 64 * t->scale);
+            if (t->flags & SHOWS_ONCE && !shown) t->lit = 1;
+            if (!shown || sprite_count >= MAX_SPRITES_SHOWN) continue;
             sprites_shown[sprite_count++] = (Sprite){t->sprite, (int)t->frame, {t->origin[0], t->origin[1], t->origin[2]},
-                {t->angles[0], t->angles[1], t->angles[2]}, t->scale, (uint8_t)amount, (t->flags & HELD) != 0, t->rgb};
+                {t->angles[0], t->angles[1], t->angles[2]}, t->scale, (uint8_t)mix, (uint8_t)amount, (t->flags & HELD) != 0, t->rgb};
             if (t->flags & SHOWS_ONCE) t->lit = 1;
         } else if (figure_count < MAX_FIGURES - FIGURES_KEPT) {
-            const float low[3] = {t->origin[0] - 8, t->origin[1] - 8, t->origin[2] - 8}, high[3] = {t->origin[0] + 8, t->origin[1] + 8, t->origin[2] + 8};
-            if (!world_box_seen(low, high)) continue;
+            if (!around_seen(t->origin, 16)) continue;
             if (!t->light || server.time - t->lit > 0.5f) {
                 float s, u, from[3] = {t->origin[0], t->origin[1], t->origin[2] + 2};
                 int face = world_below(from, &s, &u);
@@ -835,6 +897,8 @@ void effects_show(void) {
             memset(f, 0, sizeof *f);
             f->file = t->figure;
             f->body = t->body;
+            f->mix = (uint8_t)mix;
+            f->amount = (uint8_t)amount;
             VectorCopy(t->origin, f->origin);
             VectorCopy(t->angles, f->angles);
             memset(f->control, 0x7f, 4);
@@ -843,9 +907,11 @@ void effects_show(void) {
     }
     for (int i = 0; i < dot_count; ++i) {
         const Dot *d = &dots[i];
-        float b[3];
-        if (d->length > 0) { VectorMA(d->origin, -d->length, d->velocity, b); show_streak(d->origin, b, 0.8f, -1, 0, 0, 0, 255, d->rgb); }
-        else { VectorCopy(d->origin, b); b[2] += 1.2f; show_streak(d->origin, b, 1.2f, -1, 0, 0, 0, 255, d->rgb); }
+        // Sparks lose their light in the last half second, tracers keep it; dots go in the last instant.
+        float b[3], left = (d->die - server.time) * (d->length <= 0 ? 16 : d->fall > 0 ? 2 : 1000);
+        int amount = left >= 1 ? 255 : left <= 0 ? 0 : (int)(255 * left);
+        if (d->length > 0) { VectorMA(d->origin, -d->length, d->velocity, b); show_streak(d->origin, b, 0.8f, -1, 0, 0, 0, MIX_ADD, amount, amount, d->rgb); }
+        else { VectorCopy(d->origin, b); b[2] += 1.2f; show_streak(d->origin, b, 1.2f, -1, 0, 0, 0, MIX_OVER, amount, amount, d->rgb); }
     }
     for (int i = 0; i < BEAMS; ++i) {
         if (!beams[i].on) continue;
@@ -855,12 +921,14 @@ void effects_show(void) {
     for (int i = 0; i < TRAILS; ++i) {
         const Trail *r = &trails[i];
         if (!r->on || !r->count) continue;
-        float head[3];
+        const edict_t *e = edict_num(r->entity);
+        float head[3], bright = (float)(!e->free && e->v.rendermode != kRenderNormal ? effect_strength(e) : r->amount), before = bright;
         VectorCopy(r->point[0].at, head);
         for (int k = 1; k < r->count; ++k) {
-            float left = 1 - (server.time - r->point[k].time) / r->life;
-            if (left > 0) show_streak(r->point[k - 1].at, r->point[k].at, r->width, r->sprite, 0, (float)k * 0.25f, (float)k * 0.25f + 0.25f, (int)((float)r->amount * left), r->rgb);
+            float left = 1 - (server.time - r->point[k].time) / r->life, now = bright * (left > 0 ? left : 0);
+            if (before > 0) show_streak(r->point[k - 1].at, r->point[k].at, r->width, r->sprite, 0, (float)k * 0.25f, (float)k * 0.25f + 0.25f, MIX_ADD, (int)before, (int)now, r->rgb);
+            before = now;
         }
-        if (!edict_num(r->entity)->free) show_streak(edict_num(r->entity)->v.origin, head, r->width, r->sprite, 0, 0, 0.25f, r->amount, r->rgb);
+        if (!e->free) show_streak(e->v.origin, head, r->width, r->sprite, 0, 0, 0.25f, MIX_ADD, (int)bright, (int)bright, r->rgb);
     }
 }

@@ -1,0 +1,46 @@
+# Ordinary library features, one small program each: `name: the body of main`. Milestone 3's test list (task 8 turns it into tests).
+# Work folder: data.txt ("first line\nsecond\n"), words.properties (hello=hi), dir/a, dir/b, p.png (4 x 3), lib.jar (compressed: InJar.class, text.txt, manifest with Main-Class: InJar).
+# data.txt and words.properties also lie next to the class. The class also has `@Deprecated public static void old() {}`.
+# Trial of 2026-12-27: + worked, - failed.
+
++ Annot: System.out.println(Probe.class.getMethod("old").isAnnotationPresent(Deprecated.class)); System.out.println(Probe.class.getMethod("old").getAnnotation(Deprecated.class));
+- Bundle: System.out.println(java.util.ResourceBundle.getBundle("words").getString("hello"));
+- Channel: java.nio.channels.FileChannel c = new java.io.RandomAccessFile("data.txt", "r").getChannel(); java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(5); System.out.println(c.read(b)); System.out.println(c.size());
++ Curr: System.out.println(java.util.Currency.getInstance("EUR").getSymbol(java.util.Locale.US));
++ Dates: java.text.SimpleDateFormat f = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss"); f.setTimeZone(java.util.TimeZone.getTimeZone("GMT")); System.out.println(f.format(new java.util.Date(0)));
++ Decimal: System.out.println(new java.text.DecimalFormat("#,##0.00").format(1234567.891)); System.out.println(java.text.NumberFormat.getInstance().parse("12.5"));
++ Digest: System.out.println(java.util.Arrays.toString(java.security.MessageDigest.getInstance("SHA-1").digest(new byte[3])).length()); System.out.println(java.util.UUID.nameUUIDFromBytes(new byte[2]));
+- Exec: try { Runtime.getRuntime().exec("nothing"); } catch (java.io.IOException e) { System.out.println("IOException"); }
+- Files: java.io.File f = new java.io.File("w.tmp"); java.io.FileWriter w = new java.io.FileWriter(f); w.write("abc"); w.close(); System.out.println(f.length()); System.out.println(f.renameTo(new java.io.File("w2.tmp"))); System.out.println(new java.io.File("w2.tmp").delete()); java.io.File d = new java.io.File("nd"); System.out.println(d.mkdir()); System.out.println(d.delete()); java.io.File t = java.io.File.createTempFile("abc", null, new java.io.File(".")); System.out.println(t.exists()); t.delete();
++ Fork: System.out.println(new java.util.concurrent.ForkJoinPool(2).invoke(new java.util.concurrent.RecursiveTask<Integer>() { protected Integer compute() { return 5; } }));
++ Format: System.out.println(String.format("%5d|%-5s|%.3f|%x|%,d", 42, "ab", 3.14159, 255, 1234567));
+- Gzip: java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream(); java.util.zip.GZIPOutputStream g = new java.util.zip.GZIPOutputStream(o); g.write(new byte[1000]); g.close(); System.out.println(new java.util.zip.GZIPInputStream(new java.io.ByteArrayInputStream(o.toByteArray())).read());
++ Hook: Runtime.getRuntime().addShutdownHook(new Thread() { public void run() { System.out.println("bye"); } });
+- JarF: java.util.jar.JarFile z = new java.util.jar.JarFile("lib.jar"); System.out.println(z.getManifest().getMainAttributes().getValue("Main-Class"));
+- Lambda: Runnable r = () -> System.out.println("l"); r.run(); System.out.println(java.util.stream.IntStream.range(0, 5).sum());
+- Loader: System.out.println(Probe.class.getClassLoader() != null); System.out.println(Thread.currentThread().getContextClassLoader() != null);
++ Logging: java.util.logging.Logger.getLogger("x").fine("hidden"); System.out.println(java.util.logging.Logger.getLogger("x").getName());
+- Math: System.out.println(Math.sin(1)); System.out.println(Math.pow(2.5, 3.1)); System.out.println(Math.atan2(1, 2)); System.out.println(Math.exp(1.5)); System.out.println(StrictMath.cbrt(9)); System.out.println(Math.log10(5));
++ Message: System.out.println(java.text.MessageFormat.format("{0} is {1}", "a", 5));
+- Mgmt: System.out.println(java.lang.management.ManagementFactory.getRuntimeMXBean().getVmName().length() > 0);
+- NioRead: System.out.println(java.nio.file.Files.readAllLines(java.nio.file.Paths.get("data.txt")));
+- NioWalk: java.nio.file.DirectoryStream<java.nio.file.Path> d = java.nio.file.Files.newDirectoryStream(java.nio.file.Paths.get("dir")); int n = 0; for (java.nio.file.Path p : d) ++n; System.out.println(n);
+- Pack: System.out.println(java.util.ArrayList.class.getPackage().getName()); System.out.println(Class.forName("java.util.ArrayList$Itr").isMemberClass());
+- PngRead: java.io.File f = new java.io.File("p.png"); System.out.println(javax.imageio.ImageIO.read(f).getWidth());
++ Pool: java.util.concurrent.ExecutorService e = java.util.concurrent.Executors.newFixedThreadPool(3); java.util.List<java.util.concurrent.Future<Integer>> l = new java.util.ArrayList<>(); for (int i = 0; i < 9; ++i) { final int k = i; l.add(e.submit(new java.util.concurrent.Callable<Integer>() { public Integer call() { return k * k; } })); } int s = 0; for (java.util.concurrent.Future<Integer> f : l) s += f.get(); e.shutdown(); System.out.println(s);
+- Props: java.util.Properties p = new java.util.Properties(); p.load(new java.io.FileReader("words.properties")); System.out.println(p); System.out.println(System.getProperty("java.class.path").length() > 0);
++ Proxies: Runnable r = (Runnable) java.lang.reflect.Proxy.newProxyInstance(Probe.class.getClassLoader(), new Class<?>[] {Runnable.class}, new java.lang.reflect.InvocationHandler() { public Object invoke(Object p, java.lang.reflect.Method m, Object[] a) { System.out.println(m.getName()); return null; } }); r.run();
+- Regex: System.out.println("a1b22".replaceAll("[0-9]+", "#")); System.out.println(java.text.Normalizer.normalize("\u00e9", java.text.Normalizer.Form.NFD).length());
+- Resource: System.out.println(Probe.class.getResource("data.txt") != null); System.out.println(new java.util.Scanner(Probe.class.getResourceAsStream("data.txt")).nextLine());
++ Scan: System.out.println(new java.util.Scanner("12 4.5 x").nextInt());
++ Sched: java.util.concurrent.ScheduledExecutorService s = java.util.concurrent.Executors.newScheduledThreadPool(1); System.out.println(s.schedule(new java.util.concurrent.Callable<String>() { public String call() { return "late"; } }, 10, java.util.concurrent.TimeUnit.MILLISECONDS).get()); s.shutdownNow();
+- SecRand: System.out.println(new java.security.SecureRandom().nextInt() != 0 | true); System.out.println(java.util.UUID.randomUUID().toString().length());
+- Serial: java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream(); java.io.ObjectOutputStream w = new java.io.ObjectOutputStream(o); w.writeObject(new java.util.ArrayList<String>(java.util.Arrays.asList("a", "b"))); w.close(); System.out.println(new java.io.ObjectInputStream(new java.io.ByteArrayInputStream(o.toByteArray())).readObject());
+- Services: for (java.nio.file.spi.FileSystemProvider p : java.nio.file.spi.FileSystemProvider.installedProviders()) System.out.println(p.getScheme());
+- Socket: try { new java.net.Socket("127.0.0.1", 9); } catch (java.io.IOException e) { System.out.println("IOException"); }
+- Stacks: System.out.println(Thread.currentThread().getStackTrace()[1].getMethodName()); System.out.println(Thread.getAllStackTraces().size() > 0);
+- TimeApi: System.out.println(java.time.LocalDate.of(2026, 12, 27).plusDays(10)); System.out.println(java.time.ZonedDateTime.ofInstant(java.time.Instant.EPOCH, java.time.ZoneId.of("Europe/Berlin")));
++ Timers: final java.util.concurrent.CountDownLatch l = new java.util.concurrent.CountDownLatch(3); java.util.Timer t = new java.util.Timer(); t.schedule(new java.util.TimerTask() { public void run() { l.countDown(); } }, 5, 5); l.await(); t.cancel(); System.out.println("ok");
+- UrlLoader: java.net.URLClassLoader l = new java.net.URLClassLoader(new java.net.URL[] {new java.io.File("lib.jar").toURI().toURL()}); System.out.println(l.loadClass("InJar").newInstance());
++ Xml: System.out.println(javax.xml.parsers.DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(new java.io.ByteArrayInputStream("<a><b/></a>".getBytes())).getDocumentElement().getTagName());
+- Zip: java.util.zip.ZipFile z = new java.util.zip.ZipFile("lib.jar"); System.out.println(z.size()); System.out.println(new java.util.Scanner(z.getInputStream(z.getEntry("text.txt"))).nextLine());

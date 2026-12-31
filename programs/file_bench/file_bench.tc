@@ -1,0 +1,164 @@
+// FILE BENCH: SD file calls by path against calls on an open file.
+//
+// Makes /FILEBENCH.BIN (128 MB, reserved in one piece), then times 4 KB and
+// 32 KB reads and writes at its start and at 100 MB, through a handle and
+// through a path, and checks every byte read back. The results are also saved
+// in /FILEBENCH.TXT. The big file is deleted at the end.
+//
+// On an exFAT card the first write at 100 MB makes SdFat fill everything
+// before it with zeros, which takes minutes. FAT32 cards have no such wait.
+
+#include "narm.tch"
+#include "console.h"
+
+#define FB_FILE "/FILEBENCH.BIN"
+#define FB_LOG "/FILEBENCH.TXT"
+#define FB_BYTES (128u << 20)
+#define FB_FAR (100u << 20)
+#define FB_NEW (NARM_OPEN_READ | NARM_OPEN_WRITE | NARM_OPEN_CREATE | NARM_OPEN_EMPTY)
+
+unsigned fbBuf[8192];
+char fbLog[4096];
+int fbLogLen;
+int fbErrors;
+
+void fb_puts(char *s) {
+    con_puts(s);
+    while (*s && fbLogLen < 4095) fbLog[fbLogLen++] = *s++;
+}
+
+void fb_uint(unsigned v, int width) {
+    char t[12];
+    int n = 11;
+    t[11] = 0;
+    do { t[--n] = (char)('0' + v % 10u); v /= 10u; } while (v);
+    while (11 - n < width) t[--n] = ' ';
+    fb_puts(t + n);
+}
+
+// Microseconds as milliseconds with two decimals.
+void fb_ms(unsigned us) {
+    unsigned h = (us + 5u) / 10u;
+    char t[4];
+    fb_uint(h / 100u, 5);
+    t[0] = '.';
+    t[1] = (char)('0' + h / 10u % 10u);
+    t[2] = (char)('0' + h % 10u);
+    t[3] = 0;
+    fb_puts(t);
+}
+
+void fb_expect(char *what, int got, int want) {
+    if (got == want) return;
+    fbErrors++;
+    fb_puts("  ERROR ");
+    fb_puts(what);
+    fb_puts(": ");
+    if (got < 0) { fb_puts("-"); fb_uint(0u - (unsigned)got, 1); }
+    else fb_uint((unsigned)got, 1);
+    fb_puts("\n");
+}
+
+unsigned fb_word(unsigned offset, unsigned seed) {
+    return (offset ^ seed) * 2654435761u;
+}
+
+// `handle` 0 uses the path. Writes data made from `seed`, or reads and checks it.
+void fb_run(char *name, int handle, int write, unsigned at, unsigned bytes, unsigned seed) {
+    unsigned total = 0u, worst = 0u, i, w, start, us, off;
+    unsigned times = bytes == 4096u ? 32u : 16u;
+    int r, bad = 0;
+    for (i = 0u; i < times; ++i) {
+        off = at + i * bytes;
+        for (w = 0u; w < bytes / 4u; ++w) fbBuf[w] = write ? fb_word(off + w * 4u, seed) : 0u;
+        start = narm_micros();
+        if (handle && write) r = narm_file_write_open(handle, fbBuf, off, bytes);
+        else if (handle) r = narm_file_read_open(handle, fbBuf, off, bytes);
+        else if (write) r = narm_file_write(FB_FILE, fbBuf, off, bytes, NARM_STORAGE_SD);
+        else r = narm_file_read(FB_FILE, fbBuf, off, bytes, NARM_STORAGE_SD);
+        us = narm_micros() - start;
+        total += us;
+        if (us > worst) worst = us;
+        if (r != (int)bytes) { fb_expect(name, r, (int)bytes); return; }
+        if (!write)
+            for (w = 0u; w < bytes / 4u; ++w) if (fbBuf[w] != fb_word(off + w * 4u, seed)) bad++;
+    }
+    fb_puts(name);
+    fb_ms(total / times);
+    fb_puts(" ms   worst");
+    fb_ms(worst);
+    fb_puts(" ms\n");
+    fb_expect("wrong words", bad, 0);
+    con_present();
+}
+
+void fb_place(int handle, unsigned at, unsigned seed) {
+    fb_run("    write  4 KB ", handle, 1, at, 4096u, seed);
+    fb_run("    read   4 KB ", handle, 0, at, 4096u, seed);
+    fb_run("    write 32 KB ", handle, 1, at, 32768u, seed);
+    fb_run("    read  32 KB ", handle, 0, at, 32768u, seed);
+}
+
+unsigned fbStart;
+
+void fb_timed(char *what) {
+    unsigned us = narm_micros() - fbStart;
+    fb_puts(what);
+    fb_ms(us);
+    fb_puts(" ms\n");
+    con_present();
+}
+
+int main(void) {
+    int h, r;
+    con_init();
+    fb_puts("FILE BENCH: open files against path calls\n\n");
+    con_present();
+
+    fbStart = narm_micros();
+    h = narm_file_open(FB_FILE, FB_NEW, FB_BYTES);
+    if (h <= 0) {
+        fb_expect("open (-2 no card, -7 no free 128 MB piece)", h, 1);
+        fb_puts("Press a key.\n");
+        con_getkey();
+        return 1;
+    }
+    fb_timed("Reserve 128 MB  ");
+    fb_puts("Open file, at the start\n");
+    fb_place(h, 0u, 1u);
+    fb_puts("Open file, at 100 MB\n");
+    con_present();
+    fb_place(h, FB_FAR, 2u);
+
+    // The rules the firmware must keep while the file is open.
+    fb_expect("delete while open", narm_file_delete(FB_FILE, NARM_STORAGE_SD), 0);
+    fb_expect("path write while open", narm_file_write(FB_FILE, fbBuf, 0u, 4u, NARM_STORAGE_SD), -4);
+    fb_expect("second open", narm_file_open(FB_FILE, NARM_OPEN_READ, 0u), -4);
+    fbStart = narm_micros();
+    r = narm_file_close(h);
+    fb_timed("Close           ");
+    fb_expect("close", r, 0);
+    fb_expect("closed handle", narm_file_read_open(h, fbBuf, 0u, 4u), -1);
+
+    fb_puts("By path, at the start\n");
+    fb_place(0, 0u, 3u);
+    fb_puts("By path, at 100 MB\n");
+    fb_place(0, FB_FAR, 4u);
+
+    fbStart = narm_micros();
+    h = narm_file_open(FB_FILE, NARM_OPEN_READ, 0u);
+    fb_timed("Open again      ");
+    fb_run("    read   4 KB ", h, 0, FB_FAR, 4096u, 4u);
+    fb_expect("close", narm_file_close(h), 0);
+    fb_expect("delete", narm_file_delete(FB_FILE, NARM_STORAGE_SD), 1);
+
+    // Left open on purpose: the firmware closes it when the program ends. If
+    // it did not, the next run could not empty this file.
+    h = narm_file_open(FB_LOG, FB_NEW, 0u);
+    if (h <= 0) fb_expect("open log", h, 1);
+    fb_puts(fbErrors ? "FAIL\n" : "PASS\n");
+    if (h > 0) fb_expect("log", narm_file_write_open(h, fbLog, 0u, (unsigned)fbLogLen), fbLogLen);
+    con_puts("Saved in /FILEBENCH.TXT. Press a key.");
+    con_getkey();
+    return fbErrors ? 1 : 0;
+}

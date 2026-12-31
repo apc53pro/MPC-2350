@@ -1,0 +1,280 @@
+/* Falling sand and gravel, from Minecraft 1.0: BlockSand, EntityFallingSand
+ * and RenderFallingSand; the lily pad item and the sponge's removal.
+ *
+ * Platform adaptations:
+ * - Java drops the block at once, without showing the fall, unless 32 blocks
+ *   each way are loaded. This window is seldom that wide, so here the block
+ *   falls visibly wherever its scheduled update runs (8 blocks each way).
+ * - Up to MC_FALLING_MAX blocks are in the air. Another one drops at once.
+ * - Java saves a falling block, but its entity dies when it is loaded again
+ *   and the block is lost. Here it lands before its chunk leaves memory.
+ * - The world generator's sand and gravel gets its first update when its
+ *   chunk is complete, and only where it can fall: a chunk can have more of
+ *   it than the queue has places. The outcome is the same. */
+#ifdef MC10_WORLD_EDIT
+#define MC_FALLING_MAX 64
+#define MC_SAND_MADE 2048
+/* In the order they joined the world. The x and z of the center stay .5. */
+struct MCFallingBlock
+{
+    int x;int z;int id;int time;int web;
+    struct MCJDouble pos;struct MCJDouble prev;struct MCJDouble motion; /* along y */
+    struct MCJDouble low;struct MCJDouble high;
+};
+struct MCFallingBlock mc_falling[MC_FALLING_MAX];
+int mc_falling_count;
+uint mc_sand_made[MC_SAND_MADE]; /* x+16 | z+16 << 6 | y << 12 | gravel << 19 */
+int mc_sand_made_count;
+
+void mc_falling_reset(void){mc_falling_count=0;mc_sand_made_count=0;}
+/* BlockSand.canFallBelow */
+int mc_sand_falls(int x,int y,int z)
+{uint id=mc_pop_id(x,y,z);return id==0||id==51||(id>=8&&id<=11);}
+/* BlockSand.tryToFall with fallInstantly, as tasks (mc10_fluids.tc). */
+void mc_sand_drop(uint id,int x,int y,int z)
+{
+    if(mc_pop_id(x,y,z)!=id||!mc_sand_falls(x,y-1,z))return;
+    mc_fluid_push(MC_FT_LAND,x,y,z,0,id);
+    mc_fluid_set(x,y,z,0,0,0,1);
+}
+void mc_sand_land(uint id,int x,int y,int z)
+{
+    while(y>0&&mc_sand_falls(x,y-1,z))y=y-1;
+    if(y>0)mc_fluid_set(x,y,z,id,0,0,1);
+}
+/* World.scheduleBlockUpdate for onBlockAdded and onNeighborBlockChange. The
+ * tasks of a spring that is being made join the running ones. */
+void mc_sand_schedule(uint id,int x,int y,int z)
+{
+    int near=mc_edit_chunks_exist(x-8,0,z-8,x+8,0,z+8),base=mc_fluid_sp,own=mc_fluid_own,dx,dz;
+    if(near&&mc_fluid_immediate)
+    {
+        mc_fluid_own=0;mc_fluid_push(MC_FT_SAND,x,y,z,0,id);
+        if(!own)mc_fluid_run(base);
+        return;
+    }
+    if(!near&&!mc_sched_wait)return;
+    if(mc_edit_generating&&mc_pop_active&&mc_sand_made_count<MC_SAND_MADE)
+    {
+        dx=x-mc_pop_bx+16;dz=z-mc_pop_bz+16;
+        if(dx>=0&&dx<64&&dz>=0&&dz<64)
+        {
+            mc_sand_made[mc_sand_made_count]=(uint)dx|((uint)dz<<6)|((uint)y<<12)|(id==13?(uint)1<<19:0);
+            mc_sand_made_count=mc_sand_made_count+1;return;
+        }
+    }
+    mc_sched_insert(x,y,z,id,3);
+}
+/* The chunk at mc_pop_bx, mc_pop_bz is populated. */
+void mc_sand_generated(void)
+{
+    int i,x,y,z;uint v,id;
+    for(i=0;i<mc_sand_made_count;i=i+1)
+    {
+        v=mc_sand_made[i];x=mc_pop_bx-16+(int)(v&63);z=mc_pop_bz-16+(int)((v>>6)&63);y=(int)((v>>12)&127);id=12+(v>>19);
+        if(mc_pop_id(x,y,z)==id&&mc_sand_falls(x,y-1,z))mc_sched_insert(x,y,z,id,3);
+    }
+    mc_sand_made_count=0;
+}
+/* BlockSand.updateTick */
+void mc_sand_tick(uint id,int x,int y,int z)
+{
+    struct MCFallingBlock *e;int mark=mc_fp_next,p,base=mc_fluid_sp;
+    if(!mc_sand_falls(x,y-1,z))return;
+    if(mc_falling_count>=MC_FALLING_MAX){mc_sand_drop(id,x,y,z);mc_fluid_run(base);return;}
+    e=&mc_falling[mc_falling_count];mc_falling_count=mc_falling_count+1;
+    e->x=x;e->z=z;e->id=(int)id;e->time=0;e->web=0;
+    /* setSize(0.98F, 0.98F), yOffset = height / 2 */
+    p=mc_fp_f32((float)y+.5f);mc_items_store(&e->pos,p);mc_items_store(&e->prev,p);
+    p=mc_fp_sub(p,mc_fp_f32(.49f));mc_items_store(&e->low,p);
+    mc_items_store(&e->high,mc_fp_add(p,mc_fp_f32(.98f)));
+    mc_items_store(&e->motion,D0);
+    mc_fp_next=mark;
+}
+void mc_falling_box(struct MCFallingBlock *e,struct MCAABB *box)
+{
+    int half=mc_fp_f32(.49f),x=mc_fp_f32((float)e->x+.5f),z=mc_fp_f32((float)e->z+.5f);
+    box->low[0]=mc_fp_sub(x,half);box->high[0]=mc_fp_add(x,half);
+    box->low[1]=mc_items_load(&e->low);box->high[1]=mc_items_load(&e->high);
+    box->low[2]=mc_fp_sub(z,half);box->high[2]=mc_fp_add(z,half);
+}
+/* EntityFallingSand has preventEntitySpawning: no block goes where one is. */
+int mc_falling_blocks(uint id,uint meta,int x,int y,int z)
+{
+    struct MCAABB box;int i,mark=mc_fp_next,count=0;
+    for(i=0;i<mc_falling_count&&!count;i=i+1)
+    {
+        if(mc_falling[i].x!=x||mc_falling[i].z!=z)continue;
+        mc_falling_box(&mc_falling[i],&box);mc_collision_count=0;mc_collision_error=0;
+        mc_collision_shape(&box,id,meta,x,y,z);count=mc_collision_count;
+        mc_collision_count=0;mc_fp_next=mark;
+    }
+    return count;
+}
+void mc_falling_item(struct MCFallingBlock *e)
+{
+    int mark=mc_fp_next;struct MCWorldItem *item;
+    item=mc_items_spawn(mc_fp_f32((float)e->x+.5f),mc_items_load(&e->pos),mc_fp_f32((float)e->z+.5f),e->id,1,0,0,0);
+    item->delay=10;mc_fp_next=mark;
+}
+/* The end of a fall: the block, or its item where no block can be. */
+void mc_falling_place(struct MCFallingBlock *e,int y)
+{
+    uint here=mc_pop_id(e->x,y,e->z);
+    if(here==8||here==9||here==10||here==11||here==51||here==78||here==106)here=0;
+    if(here||y<0||!mc_edit_can_place_at(e->id,e->x,y,e->z,1)||mc_sand_falls(e->x,y-1,e->z)||!mc_edit_set_notify(e->x,y,e->z,(uint)e->id))
+        mc_falling_item(e);
+}
+/* EntityFallingSand.onUpdate with Entity.moveEntity. Returns 0 when dead. */
+int mc_falling_tick_one(struct MCFallingBlock *e)
+{
+    struct MCAABB box,query;int motion,dy,want,pos,y,i,ground,alive=1;
+    if(!mc_runtime_chunk_exists(e->x>>4,e->z>>4))return 1;
+    mc_falling_box(e,&box);
+    motion=mc_fp_sub(mc_items_load(&e->motion),mc_fp_f32(.04f));dy=motion;
+    if(e->web){dy=mc_fp_mul(dy,mc_fp_f32(.05f));motion=D0;}
+    want=dy;mc_collision_error=0;
+    mc_box_sweep(&query,&box,D0,dy,D0);mc_collision_query(&query);
+    if(mc_collision_error){mc_collision_error=0;return 1;}
+    dy=mc_collision_resolve(&box,dy,1);mc_box_offset(&box,D0,dy,D0);
+    ground=!mc_fp_eq(want,dy)&&mc_fp_lt(want,D0);
+    if(!mc_fp_eq(want,dy))motion=D0;
+    e->web=0;
+    i=mc_fp_floor(mc_fp_sub(box.high[1],D0001));
+    for(y=mc_fp_floor(mc_fp_add(box.low[1],D0001));y<=i;y=y+1)
+        if(mc_pop_id(e->x,y,e->z)==30)e->web=1;
+    motion=mc_fp_mul(motion,mc_fp_f32(.98f));
+    pos=mc_fp_add(box.low[1],mc_fp_f32(.49f));y=mc_fp_floor(pos);
+    e->prev.lo=e->pos.lo;e->prev.hi=e->pos.hi;
+    mc_items_store(&e->pos,pos);mc_items_store(&e->motion,motion);
+    mc_items_store(&e->low,box.low[1]);mc_items_store(&e->high,box.high[1]);
+    e->time=e->time+1;
+    if(e->time==1)
+    {
+        if(mc_pop_id(e->x,y,e->z)==(uint)e->id)mc_edit_set_notify(e->x,y,e->z,0);
+        else alive=0;
+    }
+    if(ground)
+    {
+        if(mc_pop_id(e->x,y,e->z)==36)return alive; /* a moving piston */
+        mc_falling_place(e,y);return 0;
+    }
+    if(e->time>100){mc_falling_item(e);return 0;}
+    return alive;
+}
+/* World.updateEntities */
+void mc_falling_tick(void)
+{
+    int i,n=0,mark=mc_fp_next,was=mc_edit_by_tick;
+    if(!mc_falling_count)return;
+    mc_edit_by_tick=1;
+    for(i=0;i<mc_falling_count;i=i+1)
+    {
+        if(mc_falling_tick_one(&mc_falling[i])){if(n!=i)memcpy(&mc_falling[n],&mc_falling[i],sizeof(struct MCFallingBlock));n=n+1;}
+        mc_fp_next=mark;
+    }
+    mc_falling_count=n;mc_edit_by_tick=was;
+}
+/* Chunk (cx,cz) leaves memory, or all do: its blocks end their fall now. */
+void mc_falling_settle(int all,int cx,int cz)
+{
+    struct MCFallingBlock e;int i=0,k,y,mark=mc_fp_next,was=mc_edit_by_tick;
+    mc_edit_by_tick=1;
+    while(i<mc_falling_count)
+    {
+        if(!all&&((mc_falling[i].x>>4)!=cx||(mc_falling[i].z>>4)!=cz)){i=i+1;continue;}
+        memcpy(&e,&mc_falling[i],sizeof(struct MCFallingBlock));
+        mc_falling_count=mc_falling_count-1;
+        for(k=i;k<mc_falling_count;k=k+1)memcpy(&mc_falling[k],&mc_falling[k+1],sizeof(struct MCFallingBlock));
+        y=mc_java_double_floor_i32(&e.pos);
+        if(e.time==0)
+        {
+            if(mc_pop_id(e.x,y,e.z)!=(uint)e.id)continue;
+            mc_edit_set_notify(e.x,y,e.z,0);
+        }
+        while(y>0&&mc_sand_falls(e.x,y-1,e.z))y=y-1;
+        if(y>0)mc_falling_place(&e,y); /* or it falls out of the world */
+        mc_fp_next=mark;
+    }
+    mc_edit_by_tick=was;
+}
+
+/* --------------------------------------------------------------- drawing */
+/* RenderFallingSand: the block with the light of the cell it is in, and the
+ * shade every terrain face has. */
+void mc_falling_draw(float partial)
+{
+    struct MCFallingBlock *e;int i,y,level,mark=mc_fp_next,variant=mc_render_atlas_variant;uint sky,block;
+    float x0,y0,z0,x1,y1,z1,u0,v0,u1,v1;const uint *light;
+    for(i=0;i<mc_falling_count;i=i+1)
+    {
+        e=&mc_falling[i];if(!e->time)continue; /* its block is still there */
+        y0=mc_fp_to_f32(mc_items_load(&e->prev));y1=mc_fp_to_f32(mc_items_load(&e->pos));mc_fp_next=mark;
+        y0=y0+(y1-y0)*partial-.5f;y1=y0+1.0f;
+        x0=(float)(e->x-mc_render_origin_x);x1=x0+1.0f;z0=(float)(e->z-mc_render_origin_z);z1=z0+1.0f;
+        y=mc_java_double_floor_i32(&e->pos);sky=15;block=0;
+        mc_runtime_try_get_saved_light(1,e->x,y,e->z,&sky);mc_runtime_try_get_saved_light(0,e->x,y,e->z,&block);
+        level=(int)sky-mc_render_sky_subtracted;if(level<(int)block)level=(int)block;if(level<0)level=0;if(level>15)level=15;
+        light=&mc_render_light_lookup[level<<3];
+        u0=e->id==12?32.0f:48.0f;v0=16.0f;u1=u0+15.99f;v1=v0+15.99f;
+        if(mc_render_view_y<y0)
+        {
+            mc_render_atlas_variant=(int)light[0];
+            fillQuad3DTexZ(x0,y0,z0,u0,v1,x1,y0,z0,u1,v1,x1,y0,z1,u1,v0,x0,y0,z1,u0,v0,MC_RENDER_ATLAS,256,256,MC_RENDER_LIGHT,mc_render_camera);
+        }
+        if(mc_render_view_y>y1)
+        {
+            mc_render_atlas_variant=(int)light[1];
+            fillQuad3DTexZ(x0,y1,z1,u0,v1,x1,y1,z1,u1,v1,x1,y1,z0,u1,v0,x0,y1,z0,u0,v0,MC_RENDER_ATLAS,256,256,MC_RENDER_LIGHT,mc_render_camera);
+        }
+        if(mc_render_view_z<z0)
+        {
+            mc_render_atlas_variant=(int)light[2];
+            fillQuad3DTexZ(x1,y1,z0,u0,v0,x1,y0,z0,u0,v1,x0,y0,z0,u1,v1,x0,y1,z0,u1,v0,MC_RENDER_ATLAS,256,256,MC_RENDER_LIGHT,mc_render_camera);
+        }
+        if(mc_render_view_z>z1)
+        {
+            mc_render_atlas_variant=(int)light[3];
+            fillQuad3DTexZ(x0,y1,z1,u0,v0,x0,y0,z1,u0,v1,x1,y0,z1,u1,v1,x1,y1,z1,u1,v0,MC_RENDER_ATLAS,256,256,MC_RENDER_LIGHT,mc_render_camera);
+        }
+        if(mc_render_view_x<x0)
+        {
+            mc_render_atlas_variant=(int)light[4];
+            fillQuad3DTexZ(x0,y1,z0,u0,v0,x0,y0,z0,u0,v1,x0,y0,z1,u1,v1,x0,y1,z1,u1,v0,MC_RENDER_ATLAS,256,256,MC_RENDER_LIGHT,mc_render_camera);
+        }
+        if(mc_render_view_x>x1)
+        {
+            mc_render_atlas_variant=(int)light[5];
+            fillQuad3DTexZ(x1,y1,z1,u0,v0,x1,y0,z1,u0,v1,x1,y0,z0,u1,v1,x1,y1,z0,u1,v0,MC_RENDER_ATLAS,256,256,MC_RENDER_LIGHT,mc_render_camera);
+        }
+    }
+    mc_render_atlas_variant=variant;
+}
+
+/* ------------------------------------------------- lily pads and sponges */
+/* ItemLilyPad.onItemRightClick: onto still water, with air above. */
+void mc_lily_use(struct MCItemStack *s)
+{
+    int x,y,z;
+    if(!mc_fluid_look(0))return;
+    x=mc_tp_ray_block[0];y=mc_tp_ray_block[1];z=mc_tp_ray_block[2];
+    if(mc_fluid_material(mc_pop_id(x,y,z))!=1||mc_edit_meta(x,y,z)!=0||y+1>=MC_WORLD_HEIGHT||mc_pop_id(x,y+1,z))return;
+    mc_edit_set_notify(x,y+1,z,111);
+    if(mc_inventory_creative)return;
+    s->count=s->count-1;if(s->count<=0)mc_inventory_empty(s);
+    mc_inventory_changed=1;mc_vm_equipped=0; /* ItemRenderer.func_9450_d */
+}
+/* BlockSponge.onBlockRemoval: 5x5x5 cells tell their neighbors of themselves,
+ * so the water around starts to flow. */
+void mc_sponge_removed(int x,int y,int z)
+{
+    int i,cx,cy,cz;uint id;
+    for(i=0;i<125;i=i+1)
+    {
+        cx=x+i/25-2;cy=y+i/5%5-2;cz=z+i%5-2;id=mc_pop_id(cx,cy,cz);
+        mc_edit_neighbor_changed(cx-1,cy,cz,id);mc_edit_neighbor_changed(cx+1,cy,cz,id);
+        mc_edit_neighbor_changed(cx,cy-1,cz,id);mc_edit_neighbor_changed(cx,cy+1,cz,id);
+        mc_edit_neighbor_changed(cx,cy,cz-1,id);mc_edit_neighbor_changed(cx,cy,cz+1,id);
+    }
+}
+#endif

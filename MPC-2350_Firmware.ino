@@ -82,7 +82,7 @@ static constexpr uint8_t PS2_DATA = 27;
 // Use RP2350B GPIO numbers (0..47), not header/connector pin numbers.
 // Rules, checked at compile time below:
 //  - not GPIO47: it is the PSRAM chip select (psramcs=GPIO47 in the build);
-//  - not a pin already used: GPIO0 indicator, 2..5 SD, 6..8 audio,
+//  - not a pin already used: GPIO0 indicator, 6..8 audio, 10..15 SD (SDmgr.h),
 //    16..25 GPU bus, 27/28 keyboard, 35..40 GPU control;
 //  - keyboard and mouse share PIO1, so all four PS/2 pins must lie in
 //    GPIO0..31, or all in GPIO16..47.
@@ -91,7 +91,7 @@ static constexpr uint8_t PS2_MOUSE_DATA = 45;
 
 static constexpr bool ps2_mouse_pin_free(uint8_t pin)
 {
-  return pin < 47u && pin != 0u && !(pin >= 2u && pin <= 8u) &&
+  return pin < 47u && pin != 0u && !(pin >= 6u && pin <= 8u) && !SdPins::reserved(pin) &&
          !(pin >= 16u && pin <= 25u) && pin != 27u && pin != 28u &&
          !(pin >= 35u && pin <= 40u);
 }

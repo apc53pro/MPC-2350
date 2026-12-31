@@ -18,7 +18,7 @@ from mc10_play import Game
 FW = Path(__file__).resolve().parents[2]
 ENTER = 0x28; KEY_Q = 0x14
 CHUNK_BYTES = 116; STATE_OFFSET = 92
-ITEM_BYTES = 180   # sizeof(struct MCWorldItem)
+ITEM_BYTES = 184   # sizeof(struct MCWorldItem)
 
 p = argparse.ArgumentParser()
 p.add_argument('image'); p.add_argument('map'); p.add_argument('--root', required=True)
@@ -45,7 +45,7 @@ failures = []; wall = time.time()
 
 def chunk_base(i): return g.gaddr('mc_runtime_chunks') + i*CHUNK_BYTES
 def slot_of(x, z):
-    for i in range(12):  # MC_RUNTIME_CHUNKS
+    for i in range(26):  # MC_RUNTIME_CHUNKS
         b = chunk_base(i)
         state = struct.unpack('<i', bytes(g.uc.mem_read(b+STATE_OFFSET, 4)))[0]
         px, pz = struct.unpack('<ii', bytes(g.uc.mem_read(b+20, 8)))
@@ -172,8 +172,10 @@ def on_frame(g_):
         if slot < 0: check(False, 'no dirt to drop'); st['step'] = 30; return
         select(slot); st['drop_slot'] = slot; st['drop_count'] = stack(slot)[1]
         st['before_items'] = len(items()); set_look(0.0, 0.0)
-        g.keys.extend([(KEY_Q, 1), (KEY_Q, 2)]); st['step'] = 21; st['wait'] = 2
+        g.keys.extend([(KEY_Q, 1), (KEY_Q, 2)]); st['step'] = 21; st['wait'] = 2; st['t1'] = now()
     elif step == 21:
+        # The key acts at the next tick, which can be some frames away.
+        if stack(st['drop_slot'])[1] == st['drop_count'] and now() - st['t1'] < 0.5: return
         thrown = [e for e in items() if e['delay'] > 30]
         check(stack(st['drop_slot'])[1] == st['drop_count'] - 1, f"drop key used one item: {st['drop_count']} -> {stack(st['drop_slot'])[1]}")
         check(len(thrown) == 1 and thrown[0]['id'] == 3, f'thrown item entity {thrown}')

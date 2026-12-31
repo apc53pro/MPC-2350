@@ -55,7 +55,15 @@ static cvar_t own_cvars[] = {
     {"sv_newunit", "0", 0, 0, NULL}, {"sv_cheats", "0", 0, 0, NULL}, {"suitvolume", "0.25", 0, 0.25f, NULL}, {"sv_alltalk", "0", 0, 0, NULL}, {"voice_serverdebug", "0", 0, 0, NULL}};
 
 static cvar_t *cvar_find(const char *name) {
-    for (cvar_t *c = cvars; c; c = c->next) if (!strcmp(c->name, name)) return c;
+    static struct { const char *name; cvar_t *is; } last[4];     // asked for again in each frame, by the same constant
+    static unsigned next;
+    for (int i = 0; i < 4; ++i) if (last[i].name == name && last[i].is && !strcmp(last[i].is->name, name)) return last[i].is;
+    for (cvar_t *c = cvars; c; c = c->next) if (!strcmp(c->name, name)) {
+        last[next].name = name;
+        last[next++ & 3].is = c;
+        next &= 3;
+        return c;
+    }
     return NULL;
 }
 static void cvar_register(cvar_t *c) {
@@ -393,13 +401,19 @@ static void alert(ALERT_TYPE type, char *format, ...) {
 static void light_style(int style, char *pattern) {     // one letter per tenth of a second, 'a' is dark, 'm' normal
     if (style >= 0 && style < 64) strncpy(light_pattern[style], pattern, LIGHT_PATTERN - 1);
 }
+// Walls are made for the brightest level of a style and drawn darker below it. Some lights are switched on and off all the
+// time, so that level stays for a while: a wall made again at each switch costs far more.
+enum { LIGHT_STAYS = 10 };
+static float light_top[64], light_until[64];
 void light_levels(float now[64], float most[64]) {
     for (int i = 0; i < 64; ++i) {
         const char *p = light_pattern[i];
         int n = (int)strlen(p), top = 0;
         for (int k = 0; k < n; ++k) if (p[k] - 'a' > top) top = p[k] - 'a';
         now[i] = n ? (float)(p[(unsigned)(int)(server.time * 10) % (unsigned)n] - 'a') * (1.0f / 12) : 1;
-        most[i] = n ? (float)top * (1.0f / 12) : 1;
+        float level = n ? (float)top * (1.0f / 12) : 1;
+        if (level >= light_top[i] || server.time > light_until[i]) { light_top[i] = level; light_until[i] = server.time + LIGHT_STAYS; }
+        most[i] = light_top[i];
     }
 }
 
@@ -419,6 +433,8 @@ static void attachment(const edict_t *e, int i, float *p, float *a) {
     if (!valid_edict(e) || !scene_attachment(edict_index(e), i, p)) VectorCopy(e->v.origin, p);
     if (a) VectorCopy(e->v.angles, a);
 }
+static int game_track(const char *number) { int track = atoi(number); return track == 1 ? 0 : track; }     // 1 is not a map's
+
 static void client_text(edict_t *e, const char *format, ...) {      // the only ones sent are for the music
     char text[64];
     va_list args;
@@ -427,8 +443,8 @@ static void client_text(edict_t *e, const char *format, ...) {      // the only 
     vsnprintf(text, sizeof text, format, args);
     va_end(args);
     if (strncmp(text, "cd ", 3)) return;
-    if (!strncmp(text + 3, "play", 4)) music_play(atoi(text + 7), 0);
-    else if (!strncmp(text + 3, "loop", 4)) music_play(atoi(text + 7), 1);
+    if (!strncmp(text + 3, "play", 4)) music_play(game_track(text + 7), 0);
+    else if (!strncmp(text + 3, "loop", 4)) music_play(game_track(text + 7), 1);
     else if (!strncmp(text + 3, "stop", 4)) music_play(0, 0);
 }
 
@@ -552,6 +568,7 @@ void callbacks_new_map(void) {
     log_length = 0;
     game_log[0] = 0;
     memset(light_pattern, 0, sizeof light_pattern);
+    memset(light_top, 0, sizeof light_top);
     messages_clear();
 }
 

@@ -75,7 +75,7 @@ int main(void) {
         mc_gpu_clear(0);
         mc_occ_reset();
         if (!mc_gpu_sky_begin(0)) return 15;
-        if (!mc_gpu_sky_resident(0)) mc_gpu_sky_texture(0,256,1,sky,0);
+        if (!mc_gpu_sky_resident(0)) mc_gpu_sky_texture(0,256,1,sky);
         mc_gpu_world_quad(wall,(const uint *)0,0,256,1,MC_GPU_SKY_QUAD|MC_GPU_NO_DEPTH,camera,0xffffffu);
         if (mc_gpu_present()) return 16;
     }
@@ -98,7 +98,7 @@ def rgb565(color):
 
 
 class Capture:
-    def __init__(self, asset_base=0x790000, features=255, atlas_base=0x390000):
+    def __init__(self, asset_base=0x790000, features=0x3ff, atlas_base=0x390000):
         self.memory = bytearray(0x800000)
         self.back = 1
         self.passes = []
@@ -213,7 +213,9 @@ class Capture:
                 self.pending = False
                 self.drawing = None
             elif command == 7:
-                assert not self.pending and args[0] == self.back
+                assert args[0] == self.back
+                self.pending = False  # its reply follows the pass and the swap
+                self.drawing = None
                 self.frames.append((self.colors.copy(),self.depths.copy(),self.atlas_bytes,self.asset_bytes))
                 self.back ^= 1
             else:
@@ -235,19 +237,16 @@ def main():
                         "-O3","--legacy-float-literals","--stack-bytes","32768","-o",str(image)],check=True)
         gpu = Capture()
         assert execute(image,gpu.install) == 0
-        current_gpu = Capture(features=511)
-        assert execute(image,current_gpu.install) == 0
         source.write_text(RGB565_FRAME, encoding="utf-8")
         subprocess.run([str(options.compiler.resolve()),str(source),"-I",str(PROJECT),
                         "-O3","--legacy-float-literals","-DMC10_RGB565_ASSETS=1","-o",str(image)],check=True)
-        native = Capture(asset_base=0x568000,features=511,atlas_base=0x528000)
+        native = Capture(asset_base=0x568000,atlas_base=0x528000)
         assert execute(image,native.install) == 0
     # The hand's depth clear is a D24 partition, not a second pass.
     assert [flags for flags,_ in gpu.passes] == [3,3,3,0], gpu.passes
     assert gpu.strips
-    assert current_gpu.passes == gpu.passes
-    assert current_gpu.frames == gpu.frames
-    assert all(case.fences == len(case.passes) for case in (gpu,current_gpu,native))
+    # The PRESENT waits for a frame's last pass; the ones before it are fenced.
+    assert all(case.fences == len(case.passes)-len(case.frames) for case in (gpu,native))
     first, depth, uploaded, ui_bytes = gpu.frames[0]
     assert [first[p] for p in gpu.samples[:5]] == list(map(rgb565,[28,224,255,28,224])), first
     # World depth stays in [1/256,1]: no separate clear pass for the hand.

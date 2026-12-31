@@ -8,9 +8,10 @@
  *
  * The source ticks every chunk within 7 of the player; here the resident
  * populated chunks are. A chunk that still waits for its decoration is left
- * alone, so that terrain stays a function of the seed. Cave sounds and
- * lightning are not ported. Fluids, fire, falling sand and other scheduled
- * ticks are not either (mc_edit_pending counts them).
+ * alone, so that terrain stays a function of the seed. Lightning is in
+ * mc10_weather.tc. The scheduled ticks of redstone are not ported
+ * (mc_edit_pending counts them).
+ * Fluids, falling sand, fire: mc10_fluids.tc, mc10_falling.tc, mc10_fire.tc.
  */
 #ifdef MC10_WORLD_EDIT
 uint mc_tick_lcg;                      /* World.updateLCG */
@@ -19,7 +20,7 @@ struct MCJavaRandom mc_tick_item_rand; /* Item.itemRand */
 struct MCJavaRandom mc_tick_kept_rand;
 uint mc_tick_count;                    /* updateTick calls, for the tests */
 /* Block.tickOnLoad for the ids below that do something. */
-const unsigned char mc_tick_ids[27]={2,6,18,31,32,37,38,39,40,50,59,60,74,78,79,80,81,83,104,105,106,110,115,0,0,0,0};
+const unsigned char mc_tick_ids[29]={2,6,8,10,11,18,31,32,37,38,39,40,50,51,59,60,74,78,79,80,81,83,104,105,106,110,111,115,0};
 uint mc_tick_on_load[8];
 /* Direction.field_35871_a / field_35870_b / field_35869_d */
 const int mc_tick_dx[4]={0,-1,0,1};
@@ -66,6 +67,8 @@ int mc_tick_rained_on(int x,int y,int z)
     biome=mc_pop_biome(x,z);
     return !(biome==2||biome==8||biome==9); /* setDisableRain; no 1.0 biome sets enableSnow */
 }
+void mc_fire_tick(int x,int y,int z);
+int mc_fire_strike(struct MCItemStack *stack,int x,int y,int z,int side);
 /* BlockVine.canBePlacedOn */
 int mc_tick_vine_holds(uint id)
 {return id&&id<256&&mc_blocks[id].present&&mc_blocks[id].normal_block&&mc_materials[mc_blocks[id].material].blocks_movement;}
@@ -309,8 +312,10 @@ void mc_tick_block(uint id,int x,int y,int z)
 {
     mc_tick_count=mc_tick_count+1;
     if(id==2||id==110)mc_tick_grass(id,x,y,z);
+    else if(id>=8&&id<=11)mc_fluid_tick(id,x,y,z);
     else if(id==18)mc_tick_leaves(x,y,z);
-    else if(id==31||id==32||id==37||id==38||id==115)mc_tick_flower(id,x,y,z); /* nether wart grows only in the Nether */
+    else if(id==51)mc_fire_tick(x,y,z);
+    else if(id==31||id==32||id==37||id==38||id==111||id==115)mc_tick_flower(id,x,y,z); /* nether wart grows only in the Nether */
     else if(id==6)mc_tick_sapling(x,y,z);
     else if(id==59)mc_tick_crops(x,y,z);
     else if(id==104||id==105)mc_tick_stem(id,x,y,z);
@@ -343,6 +348,9 @@ uint mc_tick_next(void){mc_tick_lcg=mc_tick_lcg*3u+1013904223u;return (uint)((in
 void mc_tick_chunk(struct MCResidentChunk *r)
 {
     int bx=r->chunk.x_position*16,bz=r->chunk.z_position*16,x,y,z,i;uint at,id;
+#ifdef MC10_WEATHER
+    mc_bolt_try(bx,bz);
+#endif
     at=mc_tick_next();x=bx+(int)(at&15);z=bz+(int)((at>>8)&15);
     mc_tick_cold(x,z);
     x=mc_tick_int(16);y=mc_tick_int(MC_WORLD_HEIGHT);z=mc_tick_int(16);
@@ -362,12 +370,21 @@ void mc_tick_world(void)
     for(slot=0;slot<MC_RUNTIME_CHUNKS;slot=slot+1)
     {
         r=&mc_runtime_chunks[slot];
-        if(r->state==1&&r->chunk.is_terrain_populated)mc_tick_chunk(r);
+        /* Only what can be seen: the chunks around the view are there to finish it. */
+        if(r->state==1&&r->chunk.is_terrain_populated&&
+           r->chunk.x_position>=mc_runtime_center_x-1&&r->chunk.x_position<=mc_runtime_center_x+1&&
+           r->chunk.z_position>=mc_runtime_center_z-1&&r->chunk.z_position<=mc_runtime_center_z+1)mc_tick_chunk(r);
     }
+#ifdef MC10_WEATHER
+    mc_bolt_far();
+#endif
     mc_edit_by_tick=0;
 }
 
 /* ------------------------------------------------- doors, gates and cake */
+/* Block.canProvidePower */
+int mc_tick_power(uint id)
+{return id==28||id==55||id==69||id==70||id==72||id==75||id==76||id==77||id==93||id==94;}
 /* Redstone is not ported: near a component that can power a door, the door
  * keeps its state; without one it is unpowered, as in the source. */
 int mc_tick_redstone_near(int x,int y,int z,int high)
@@ -376,7 +393,7 @@ int mc_tick_redstone_near(int x,int y,int z,int high)
     for(dy=-2;dy<=high;dy=dy+1)for(dx=-2;dx<=2;dx=dx+1)for(dz=-2;dz<=2;dz=dz+1)
     {
         id=mc_pop_id(x+dx,y+dy,z+dz);
-        if(id==28||id==55||id==69||id==70||id==72||id==75||id==76||id==77||id==93||id==94)
+        if(mc_tick_power(id))
         {mc_edit_pending=mc_edit_pending+1;return 1;}
     }
     return 0;
@@ -394,6 +411,9 @@ void mc_tick_door_toggle(uint id,int x,int y,int z,uint meta)
 {
     if(mc_pop_id(x,y+1,z)==id)mc_edit_set_metadata_notify(x,y+1,z,(meta^4)+8);
     mc_edit_set_metadata_notify(x,y,z,meta^4);
+#ifdef MC10_SOUND
+    mc_sound_door(x,y,z);
+#endif
 }
 void mc_tick_door_neighbor(uint id,int x,int y,int z,uint changed)
 {
@@ -424,6 +444,7 @@ int mc_tick_neighbor(uint id,int x,int y,int z,uint changed)
         if(meta&&mc_materials[mc_blocks[meta].material].solid)mc_edit_set_notify(x,y,z,3);
         return 1;
     }
+    if(id==26){mc_bed_neighbor(x,y,z);return 1;}
     if(id==115){mc_tick_flower(id,x,y,z);return 1;}
     if(id==106){if(!mc_tick_vine_stays(x,y,z))mc_drops_pop(x,y,z,id);return 1;}
     if(id==92){if(!mc_pop_solid(x,y-1,z))mc_drops_pop(x,y,z,id);return 1;}
@@ -434,7 +455,7 @@ int mc_tick_neighbor(uint id,int x,int y,int z,uint changed)
         if(!mc_tick_trapdoor_support((int)(meta&3),x,y,z))
         {mc_edit_set_notify(x,y,z,0);mc_drops_block(id,meta,x,y,z,0);}
         /* Only a redstone component beside it would move it. */
-        else if(changed==55||changed==69||changed==70||changed==72||changed==75||changed==76||changed==77||changed==93||changed==94||changed==28)
+        else if(mc_tick_power(changed))
             mc_edit_pending=mc_edit_pending+1;
         return 1;
     }
@@ -460,9 +481,19 @@ int mc_tick_activate(uint id,int x,int y,int z)
         mc_tick_door_toggle(id,x,y,z,meta);
         return 1;
     }
-    if(id==96){mc_edit_set_metadata_notify(x,y,z,meta^4);return 1;}
+    if(id==96)
+    {
+        mc_edit_set_metadata_notify(x,y,z,meta^4);
+#ifdef MC10_SOUND
+        mc_sound_door(x,y,z);
+#endif
+        return 1;
+    }
     if(id==107)
     {
+#ifdef MC10_SOUND
+        mc_sound_door(x,y,z);
+#endif
         if(meta&4){mc_edit_set_metadata_notify(x,y,z,meta&11);return 1;}
         face=(uint)mc_edit_facing(.5f);
         if((meta&3)==((face+2)&3))meta=face;
@@ -470,29 +501,65 @@ int mc_tick_activate(uint id,int x,int y,int z)
         return 1;
     }
     if(id==92){mc_tick_eat_cake(x,y,z);return 1;}
+    if(id==26)return mc_bed_activate(x,y,z);
+    if(id==118)
+    {
+        /* BlockCauldron: every click is taken, a water bucket fills it and a bottle takes a third. */
+        struct MCItemStack *s=mc_inventory_current();
+        if(s->count>0&&s->id==374&&meta>0)
+        {
+            struct MCItemStack full;int mark=mc_fp_next;
+            full.id=373;full.count=1;full.damage=0;full.tag_offset=0;full.tag_bytes=0;
+            if(!mc_items_add_to_inventory(&full))
+                mc_items_spawn(mc_fp_add(mc_fp_i32(x),D05),mc_fp_add(mc_fp_i32(y),mc_fp_f32(1.5f)),mc_fp_add(mc_fp_i32(z),D05),373,1,0,0,0);
+            mc_fp_next=mark;
+            s->count=s->count-1;if(s->count<=0)mc_inventory_empty(s);
+            mc_inventory_changed=1;mc_edit_set_metadata_notify(x,y,z,meta-1);return 1;
+        }
+        if(s->count<=0||s->id!=326||meta>=3)return 1;
+        if(!mc_inventory_creative)
+        {
+            s->id=325;s->count=1;s->damage=0;s->tag_offset=0;s->tag_bytes=0;mc_inventory_changed=1;
+            mc_items_need_icon(325,0);
+        }
+        mc_edit_set_metadata_notify(x,y,z,3);
+        return 1;
+    }
     return 0;
 }
 /* onBlockClicked: the first hit of a block. */
 void mc_tick_clicked(uint id,int x,int y,int z)
 {
     if(id==64||id==96||id==92)mc_tick_activate(id,x,y,z);
+    else if(id==25)mc_note_play(x,y,z);
     else if(id==73)mc_edit_set_notify(x,y,z,74); /* redstone ore glows */
+    else if(id==46)
+    {
+        /* Struck with flint and steel, it is lit as it breaks. */
+        struct MCItemStack *held=mc_inventory_current();
+        if(held->count>0&&held->id==259)mc_edit_set_metadata(x,y,z,1);
+    }
 }
 /* onEntityWalking, once per step the player takes. */
 float mc_tick_walked;int mc_tick_next_step;
 void mc_tick_walk(float distance)
 {
     int x,y,z,mark=mc_fp_next;uint id;
+    if(mc_animal_ride)return;
     mc_tick_walked=mc_tick_walked+distance*.6f;
     if(mc_tick_walked<=(float)mc_tick_next_step)return;
     x=mc_fp_floor(0);z=mc_fp_floor(2);
     y=mc_fp_floor(mc_fp_sub(1,mc_fp_f32(.2f+mc_player.y_offset)));
     mc_fp_next=mark;
     id=mc_pop_id(x,y,z);
+    if(!id&&mc_pop_id(x,y-1,z)==85)id=85;
     if(!id)return;
     mc_tick_next_step=(int)mc_tick_walked+1;
     if(mc_tick_next_step>4096){mc_tick_walked=mc_tick_walked-4096.0f;mc_tick_next_step=mc_tick_next_step-4096;}
     if(!mc_items_seeded)mc_items_seed();
+#ifdef MC10_SOUND
+    mc_sound_step(id,x,y,z);
+#endif
     if(id==60){if(mc_tick_int(4)==0)mc_edit_set_notify(x,y,z,3);}
     else if(id==73)mc_edit_set_notify(x,y,z,74);
 }
@@ -553,8 +620,8 @@ int mc_tick_bone_meal(struct MCItemStack *stack,int x,int y,int z)
 /* Items whose use the port still lacks. */
 int mc_tick_item_pending(int id)
 {
-    return id==259||id==261||id==321||id==323||(id>=325&&id<=328)||id==331||id==332||id==333||id==342||id==343||id==344||
-           id==346||id==355||id==356||id==358||id==368||id==374||(id>=379&&id<=381)||id==383||id>=2256;
+    return id==321||id==323||id==328||id==331||id==332||id==333||id==342||id==343||id==344||
+           id==346||id==356||id==358||id==368||id==379||id==381;
 }
 /* Item.onItemUse: -1 when this is none of the items above. */
 int mc_tick_item_use(struct MCItemStack *stack,int x,int y,int z,int side)
@@ -565,6 +632,9 @@ int mc_tick_item_use(struct MCItemStack *stack,int x,int y,int z,int side)
     {
         if((side==0||mc_pop_id(x,y+1,z)!=0||here!=2)&&here!=3)return 0;
         mc_edit_set_notify(x,y,z,60);
+#ifdef MC10_SOUND
+        mc_sound_of_block(60,x,y,z,1.0f,.8f);
+#endif
         mc_mine_damage_item(stack,1);
         return 1;
     }
@@ -588,11 +658,14 @@ int mc_tick_item_use(struct MCItemStack *stack,int x,int y,int z,int side)
         mc_tick_place_door(block,x,y,z,(uint)side);stack->count=stack->count-1;
         return 1;
     }
+    if(id==259)return mc_fire_strike(stack,x,y,z,side);
+    if(id==355)return mc_bed_place(stack,x,y,z,side);
     if(id==351&&stack->damage==15)return mc_tick_bone_meal(stack,x,y,z);
-    if(id==338||id==354)
+    if(id>=2256)return mc_jukebox_insert(stack,x,y,z);
+    if(id==338||id==354||id==380)
     {
         /* ItemReed */
-        block=id==338?83:92;
+        block=id==338?83:(id==354?92:118);
         if(here==78)side=0;
         else if(here!=106)
         {
@@ -600,7 +673,13 @@ int mc_tick_item_use(struct MCItemStack *stack,int x,int y,int z,int side)
             if(side==3)z=z+1;if(side==4)x=x-1;if(side==5)x=x+1;
         }
         if(stack->count==0)return 0;
-        if(mc_edit_can_be_placed((int)block,0,x,y,z,side)&&mc_edit_set_notify(x,y,z,block))stack->count=stack->count-1;
+        if(mc_edit_can_be_placed((int)block,0,x,y,z,side)&&mc_edit_set_notify(x,y,z,block))
+        {
+#ifdef MC10_SOUND
+            mc_sound_of_block(block,x,y,z,1.0f,.8f);
+#endif
+            stack->count=stack->count-1;
+        }
         return 1;
     }
     return -1;

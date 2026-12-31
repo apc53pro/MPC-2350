@@ -17,6 +17,11 @@ int narm_spawn_program(const char *path, unsigned storage);
 // caller keeps the screen and keyboard, and the child runs unfocused. Returns
 // child PID or a negative load/service error. Requires firmware API 1.21+.
 int narm_spawn_background(const char *path, unsigned storage);
+// Copy from writable data or stack to this process's SRAM/PSRAM code.
+// Both addresses and the byte count must be 4-byte aligned. API 1.26+.
+// Returns zero on success or a negative service error.
+#define NARM_CODE_WRITE_MAX_BYTES 2048
+int narm_code_write(void *destination, const void *source, unsigned bytes);
 // Copies this program's absolute launch path and reports its storage
 // (0 flash, 1 SD). Capacity includes the trailing NUL. Returns path bytes
 // excluding NUL, or a negative error without truncation. API 1.14+.
@@ -150,6 +155,21 @@ int narm_file_read(const char *path, void *buffer, unsigned file_offset,
                    unsigned byte_count, unsigned storage);
 int narm_file_write(const char *path, const void *buffer, unsigned file_offset,
                     unsigned byte_count, unsigned storage);
+// Files that stay open, on the SD card only. The calls above open and close the
+// file each time (about 9 ms); these do it once. At most 4 per program.
+#define NARM_OPEN_READ 1
+#define NARM_OPEN_WRITE 2
+#define NARM_OPEN_CREATE 4   // make the file if it is missing
+#define NARM_OPEN_EMPTY 8    // discard the old contents
+// Returns a handle above 0, or a negative error. reserve_bytes is 0, or the
+// size to reserve in one piece (needs WRITE, CREATE and EMPTY).
+int narm_file_open(const char *path, unsigned flags, unsigned reserve_bytes);
+int narm_file_read_open(int handle, void *buffer, unsigned file_offset,
+                        unsigned byte_count);
+int narm_file_write_open(int handle, const void *buffer, unsigned file_offset,
+                         unsigned byte_count);
+int narm_file_sync(int handle);   // the card has everything written so far
+int narm_file_close(int handle);
 int narm_dir_make(const char *path, unsigned storage);
 int narm_dir_delete(const char *path, unsigned storage);
 int narm_dir_entry(const char *path, unsigned index, char *name_out,

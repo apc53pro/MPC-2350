@@ -1,0 +1,85 @@
+/* Minecraft 1.0 TileEntityMobSpawner and TileEntityMobSpawnerRenderer: the cage
+ * in a dungeon. mc10_tiles.tc keeps and saves them. */
+#ifdef MC10_WORLD_EDIT
+/* Random.nextDouble in a fp slot */
+int mc_spawner_double(struct MCJavaRandom *r)
+{
+    int hi=mc_java_random_next_bits(r,26),lo=mc_java_random_next_bits(r,27);
+    return mc_fp_add(mc_fp_mul(mc_fp_i32(hi),mc_fp_bits(0,0x3e500000)),mc_fp_mul(mc_fp_i32(lo),mc_fp_bits(0,0x3ca00000)));
+}
+void mc_spawner_wait(struct MCSpawner *s){s->delay=200+mc_items_randi(&mc_world_rand,600);}
+/* updateEntity */
+void mc_spawner_tick_one(struct MCSpawner *s)
+{
+    struct MCAnimal *a;struct MCAABB area,box;int i,k,n,tries,x,y,z,m,mark=mc_fp_next;float dx,dy,dz,yaw;
+    s->old_turn=s->turn;
+    dx=mc_fp_to_f32(mc_fp_sub(0,mc_fp_f32((float)s->x+.5f)));dy=mc_fp_to_f32(mc_fp_sub(1,mc_fp_f32((float)s->y+.5f)));
+    dz=mc_fp_to_f32(mc_fp_sub(2,mc_fp_f32((float)s->z+.5f)));mc_fp_next=mark;
+    if(!(dx*dx+dy*dy+dz*dz<256.0f))return;
+    dx=mc_items_randf(&mc_world_rand);dy=mc_items_randf(&mc_world_rand);dz=mc_items_randf(&mc_world_rand);
+#ifdef MC10_PARTICLES
+    mc_part_at(MC_PART_SMOKE,s->x,s->y,s->z,dx,dy,dz,0,0,0);mc_part_at(MC_PART_FLAME,s->x,s->y,s->z,dx,dy,dz,0,0,0);
+#endif
+    s->turn=s->turn+1000.0f/((float)s->delay+200.0f);
+    while(s->turn>360.0f){s->turn=s->turn-360.0f;s->old_turn=s->old_turn-360.0f;}
+    if(s->delay==-1)mc_spawner_wait(s);
+    if(s->delay>0){s->delay=s->delay-1;return;}
+    area.low[0]=mc_fp_i32(s->x-8);area.low[1]=mc_fp_i32(s->y-4);area.low[2]=mc_fp_i32(s->z-8);
+    area.high[0]=mc_fp_i32(s->x+9);area.high[1]=mc_fp_i32(s->y+5);area.high[2]=mc_fp_i32(s->z+9);m=mc_fp_next;
+    for(tries=0;tries<4;tries=tries+1)
+    {
+        n=0;
+        for(i=0;i<mc_animal_count;i=i+1)
+        {
+            if(!mc_animals[i].e.active||mc_animals[i].e.id!=s->kind)continue;
+            mc_animal_load_box(&mc_animals[i].e,&box);if(mc_box_intersects(&box,&area))n=n+1;mc_fp_next=m;
+        }
+        if(n>=6){mc_spawner_wait(s);break;}
+        x=mc_spawner_double(&mc_world_rand);x=mc_fp_add(mc_fp_i32(s->x),mc_fp_mul(mc_fp_sub(x,mc_spawner_double(&mc_world_rand)),mc_fp_i32(4)));
+        y=mc_fp_i32(s->y+mc_items_randi(&mc_world_rand,3)-1);
+        z=mc_spawner_double(&mc_world_rand);z=mc_fp_add(mc_fp_i32(s->z),mc_fp_mul(mc_fp_sub(z,mc_spawner_double(&mc_world_rand)),mc_fp_i32(4)));
+        yaw=mc_items_randf(&mc_world_rand)*360.0f;
+        a=mc_animal_new(s->kind,x,y,z,yaw);mc_fp_next=m;
+        if(!a)break;
+        if(!mc_animal_fits(a)){mc_animal_count=mc_animal_count-1;mc_fp_next=m;continue;}
+#ifdef MC10_PARTICLES
+        /* playAuxSFX 2004 and spawnExplosionParticle */
+        for(k=0;k<20;k=k+1)
+        {
+            dx=mc_part_rand()*2.0f-.5f;dy=mc_part_rand()*2.0f-.5f;dz=mc_part_rand()*2.0f-.5f;
+            mc_part_at(MC_PART_SMOKE,s->x,s->y,s->z,dx,dy,dz,0,0,0);mc_part_at(MC_PART_FLAME,s->x,s->y,s->z,dx,dy,dz,0,0,0);
+            dx=(mc_part_rand()*2.0f-1.0f)*mc_animal_width(a);dy=mc_part_rand()*mc_animal_height(a);
+            mc_part_from(MC_PART_EXPLODE,&a->e.pos[0],dx,dy,(mc_part_rand()*2.0f-1.0f)*mc_animal_width(a),0,0,0);
+        }
+#endif
+        mc_spawner_wait(s);mc_fp_next=m;
+    }
+    mc_fp_next=mark;
+}
+void mc_spawners_tick(void)
+{int i;for(i=0;i<MC_SPAWNER_MAX;i=i+1)if(mc_spawners[i].kind)mc_spawner_tick_one(&mc_spawners[i]);}
+/* The one it makes turns in the cage, 7/16 as large. */
+struct MCAnimal mc_spawner_show;
+void mc_spawner_draw(float *base,float partial)
+{
+    struct MCSpawner *s;int i,j;float at[3],dx,dy,dz;struct MCAnimalPose *q=&mc_animal_pose;
+    for(i=0;i<MC_SPAWNER_MAX;i=i+1)
+    {
+        s=&mc_spawners[i];if(!s->kind||!mc_window_contains(s->x>>4,s->z>>4))continue;
+        at[0]=(float)(s->x-mc_render_origin_x)+.5f;at[1]=(float)s->y;at[2]=(float)(s->z-mc_render_origin_z)+.5f;
+        dx=at[0]-mc_render_view_x;dy=at[1]-mc_render_view_y;dz=at[2]-mc_render_view_z;
+        if(dx*dx+dy*dy+dz*dz>=4096.0f||mc_animal_outside(at,.5f)||mc_animal_behind(at,.5f,1.0f))continue;
+        mc_items_world_light(s->x,s->y,s->z);
+        mc_spawner_show.e.id=s->kind;mc_spawner_show.sheared=1;
+        q->swing=0;q->amount=0;q->head=0;q->pitch=0;q->wing=0;q->age=partial;q->sits=0;
+        for(j=0;j<16;j=j+1)mc_vm_matrix[j]=base[j];
+        mc_vm_translate(at[0],at[1]+.4f,at[2]);mc_vm_rotate(1,(s->old_turn+(s->turn-s->old_turn)*partial)*10.0f);mc_vm_rotate(0,-30.0f);
+        mc_vm_translate(0,-.4f,0);mc_vm_scale(7.0f/16.0f,7.0f/16.0f,7.0f/16.0f);
+        mc_vm_rotate(1,180.0f);mc_vm_scale(-1.0f/16.0f,-1.0f/16.0f,1.0f/16.0f);mc_vm_translate(0,-24.125f,0);
+        for(j=0;j<12;j=j+1)mc_animal_base[j]=mc_vm_matrix[j];
+        mc_animal_bare=1;
+        if(mc_animal_sheet(&mc_spawner_show,0))mc_animal_model(&mc_spawner_show,0);
+        mc_monster_extras(&mc_spawner_show,dx*dx+dy*dy+dz*dz);
+    }
+}
+#endif

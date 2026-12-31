@@ -7,6 +7,7 @@
 #include "../platform/plat.h"
 #include <math.h>
 #include <stddef.h>
+#include <string.h>
 
 #define GAP (1.0f / 32.0f)
 enum { MAX_MODELS = 512 };
@@ -20,9 +21,16 @@ static const uint8_t tree[4] = {1, 3, 0, 2};
 HL_FAST HlPlane box_planes[6];                  // not static: see HL_FAST
 HL_FAST HlClipNode box_nodes[6];
 HL_FAST Hull box;
+// Copies of tree nodes with their planes, by the low bits of their number. Things ask for the same places again and again,
+// and each step down a tree would else wait for slow memory three times.
+enum { KEPT = 512 };
+typedef struct { HlPlane plane; int16_t child[2]; int32_t name; } KeptSplit;     // name: node, | POINT_TREE; plus 1
+enum { POINT_TREE = 1 << 16 };
+HL_FAST KeptSplit trace_kept[KEPT];
 
 void trace_init(const HlMap *m) {
     map = m;
+    memset(trace_kept, 0, sizeof trace_kept);
     for (int i = 0; i < 6; ++i) {
         box_planes[i] = (HlPlane){{i >> 1 == 0, i >> 1 == 1, i >> 1 == 2}, 0};
         box_nodes[i].plane = (uint32_t)i;
@@ -74,20 +82,31 @@ static inline float distance(const HlPlane *p, const float v[3]) {
     return v[0] * p->normal[0] + v[1] * p->normal[1] + v[2] * p->normal[2] - p->dist;
 }
 
+// Valid until the next call.
 static inline const HlPlane *split(const Hull *h, int node, const int16_t **child) {
-    if (h->clip) {
-        *child = h->clip[node].child;
-        return h->planes + h->clip[node].plane;
+    if (h == &box) {
+        *child = box_nodes[node].child;
+        return &box_planes[node];
     }
-    *child = map->nodes[node].child;
-    return h->planes + map->nodes[node].plane;
+    int name = (h->clip ? node : node | POINT_TREE) + 1;
+    KeptSplit *k = &trace_kept[name & (KEPT - 1)];
+    if (k->name != name) {
+        uint32_t plane = h->clip ? h->clip[node].plane : map->nodes[node].plane;
+        const int16_t *from = h->clip ? h->clip[node].child : map->nodes[node].child;
+        k->name = name;
+        k->child[0] = from[0];
+        k->child[1] = from[1];
+        k->plane = map->planes[plane];
+    }
+    *child = k->child;
+    return &k->plane;
 }
 
 static inline int leaf_contents(const Hull *h, int node) {
     return h->clip ? node : map->leafs[~node].contents;
 }
 
-int trace_contents(const Hull *h, int node, const float p[3]) {
+HL_HOT int trace_contents(const Hull *h, int node, const float p[3]) {
     const int16_t *child;
     while (node >= 0) {
         const HlPlane *plane = split(h, node, &child);
@@ -98,7 +117,12 @@ int trace_contents(const Hull *h, int node, const float p[3]) {
 
 int trace_leaf(const float p[3]) {
     int node = map->submodels[0].head[0];
-    while (node >= 0) node = map->nodes[node].child[distance(map->planes + map->nodes[node].plane, p) < 0];
+    const Hull *h = trace_hull(0, HULL_POINT);
+    while (node >= 0) {
+        const int16_t *child;
+        const HlPlane *plane = split(h, node, &child);
+        node = child[distance(plane, p) < 0];
+    }
     return ~node;
 }
 
@@ -107,7 +131,7 @@ static inline void between(const float a[3], const float b[3], float t, float ou
 }
 
 // Returns 0 once something was hit.
-static int walk(const Hull *h, int node, float f1, float f2, const float p1[3], const float p2[3], Trace *t) {
+HL_HOT static int walk(const Hull *h, int node, float f1, float f2, const float p1[3], const float p2[3], Trace *t) {
     const int16_t *child;
     const HlPlane *plane;
     float d1, d2;
@@ -127,15 +151,17 @@ static int walk(const Hull *h, int node, float f1, float f2, const float p1[3], 
         else break;
     }
     int side = d1 < 0;
+    int near = child[side], far = child[side ^ 1];
     float mid[3], f = (side ? d1 + GAP : d1 - GAP) / (d1 - d2);
     if (!(f >= 0)) f = 0;           // also catches NaN
     if (f > 1) f = 1;
     float fm = f1 + (f2 - f1) * f;
     between(p1, p2, f, mid);
-    if (!walk(h, child[side], f1, fm, p1, mid, t)) return 0;
-    if (trace_contents(h, child[side ^ 1], mid) != CONTENTS_SOLID)
-        return walk(h, child[side ^ 1], fm, f2, mid, p2, t);
+    if (!walk(h, near, f1, fm, p1, mid, t)) return 0;
+    if (trace_contents(h, far, mid) != CONTENTS_SOLID)
+        return walk(h, far, fm, f2, mid, p2, t);
     if (t->all_solid) return 0;
+    plane = split(h, node, &child);
     for (int i = 0; i < 3; ++i) t->normal[i] = side ? -plane->normal[i] : plane->normal[i];
     t->dist = side ? -plane->dist : plane->dist;
     while (trace_contents(h, h->first, mid) == CONTENTS_SOLID) {

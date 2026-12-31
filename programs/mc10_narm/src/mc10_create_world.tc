@@ -284,7 +284,12 @@ int mc_create_click(int *done)
     int i;
     for(i=0;i<6;i=i+1)
         if(mc_create_buttons[i].draw_button&&mc_create_buttons[i].enabled&&mc_menu_button_hovered(&mc_create_buttons[i]))
-        {mc_create_action(mc_create_buttons[i].id,done);return 1;}
+        {
+#ifdef MC10_SOUND
+            mc_sound_click();
+#endif
+            mc_create_action(mc_create_buttons[i].id,done);return 1;
+        }
     if(!mc_create_more)mc_create_name.focused=mc_create_field_hit(&mc_create_name);
     else mc_create_seed.focused=mc_create_field_hit(&mc_create_seed);
     return 1;
@@ -345,5 +350,135 @@ void mc_create_world_run(void)
 #ifdef MC10_MOUSE
     mc_mouse_ui_reset();
 #endif
+}
+
+/* ------------------------------------------------------- renaming a world */
+/* SaveFormatOld.renameWorld: level.dat again with another Data.LevelName.
+ * Every other byte of it is kept. The file is replaced in the steps of a
+ * save, so the card always holds a whole one. */
+int mc_rename_world(char *folder,char *name)
+{
+    unsigned char *d=mc_nbt_io;int root,at,data=-1,from=-1,to=0,end,type,n,pass,k;
+    if(!mc_world_save_path(folder,"level.dat"))return 0;
+    if(mc_world_load_path(folder,"level.dat",&root)<0||d[0]!=10)return 0;
+    /* The tags of the root, then those of Data. */
+    at=3+(((int)d[1]<<8)|d[2]);end=mc_items_nbt_skip(d,at,MC_NBT_IO_BYTES,10);
+    if(end<0)return 0;
+    while(d[at])
+    {
+        type=d[at];n=((int)d[at+1]<<8)|d[at+2];
+        if(data<0&&type==10&&n==4&&d[at+3]=='D'&&d[at+4]=='a'&&d[at+5]=='t'&&d[at+6]=='a'){data=at+7;at=data;continue;}
+        if(data>=0&&type==8&&n==9&&d[at+3]=='L'&&d[at+4]=='e'&&d[at+5]=='v'&&d[at+6]=='e'&&d[at+7]=='l'&&
+           d[at+8]=='N'&&d[at+9]=='a'&&d[at+10]=='m'&&d[at+11]=='e')
+        {from=at;to=mc_items_nbt_skip(d,at+12,end,8);break;}
+        at=mc_items_nbt_skip(d,at+3+n,end,type);
+        if(at<0||at>=end)return 0;
+    }
+    if(data<0)return 0;
+    if(from<0){from=data;to=data;} /* it had no name */
+    mc_save_level_finish();mc_save_headers_reset();
+    if(!mc_save_crc_ready)mc_save_crc_init();
+    if(!mc_world_save_path(folder,"level.dat_new"))return 0;
+    for(k=0;mc_world_path[k];k=k+1)mc_save_path[k]=mc_world_path[k];mc_save_path[k]=0;
+    if(!mc_world_save_path(folder,"level.dat_old"))return 0;
+    for(k=0;mc_world_path[k];k=k+1)mc_save_path2[k]=mc_world_path[k];mc_save_path2[k]=0;
+    if(!mc_world_save_path(folder,"level.dat"))return 0;
+    for(k=0;mc_world_path[k];k=k+1)mc_save_path3[k]=mc_world_path[k];mc_save_path3[k]=0;
+    if(narm_file_exists(mc_save_path,mc_game_storage))narm_file_delete(mc_save_path,mc_game_storage);
+    for(pass=0;pass<2;pass=pass+1)
+    {
+        mc_save_begin(pass*2,mc_save_path,0);
+        if(pass){mc_save_out(0x1f);mc_save_out(0x8b);mc_save_out(8);for(k=0;k<6;k=k+1)mc_save_out(0);mc_save_out(255);}
+        mc_save_bytes(d,from);mc_save_string("LevelName",name);mc_save_bytes(&d[to],end-to);
+    }
+    mc_save_crc=mc_save_crc^0xffffffff;
+    for(k=0;k<32;k=k+8)mc_save_out((mc_save_crc>>k)&255);
+    for(k=0;k<32;k=k+8)mc_save_out((mc_save_total>>k)&255);
+    mc_save_flush();
+    if(mc_save_error<0)return 0;
+    mc_save_level_part=1;k=mc_save_level_finish();
+    mc_save_headers_reset();
+    return k>0;
+}
+/* String.trim */
+void mc_rename_trim(char *out,char *text)
+{
+    int start=0,end=mc_create_len(text),i;
+    while(start<end&&(unsigned char)text[start]<=' ')start=start+1;
+    while(end>start&&(unsigned char)text[end-1]<=' ')end=end-1;
+    for(i=start;i<end;i=i+1)out[i-start]=text[i];out[end-start]=0;
+}
+/* GuiRenameWorld */
+void mc_rename_run(void)
+{
+    unsigned key,action,mods,character;int event,dirty=1,done=0,press,i,count;uint now;
+    char name[40];struct MCMenuButton *b=&mc_create_buttons[0];struct MCWorldInfo *w=&mc_world_list[mc_world_selected];
+#ifdef MC10_MOUSE
+    int mouse_event;
+    mc_mouse_ui_reset();
+#endif
+    mc_create_field(&mc_create_name,w->level_name);mc_create_name.focused=1;
+    mc_create_cursor=0;mc_create_cursor_ms=narm_millis();
+    mc_create_button(0,0,60,168,"Rename",1,1);mc_create_button(1,1,60,192,"Cancel",1,1);
+    b[0].width=200;b[1].width=200;
+    while(!done)
+    {
+        now=narm_millis();press=0;
+        if(mc_menu_update_pointer_held(now))dirty=1;
+        while((uint)(now-mc_create_cursor_ms)>=50){mc_create_cursor_ms=mc_create_cursor_ms+50;mc_create_cursor=mc_create_cursor+1;if(mc_create_cursor%6==0)dirty=1;}
+#ifdef MC10_MOUSE
+        for(count=0;count<32&&!press;count=count+1)
+        {
+            mouse_event=mc_mouse_ui_event();
+            if(!mouse_event)break;
+            dirty=1;if(mouse_event==1)press=1;
+        }
+#endif
+        while(!press&&narm_next_key_event(&key,&action,&mods,&character)>0)
+        {
+            if(action!=NARM_KEY_ACTION_PRESS&&action!=NARM_KEY_ACTION_REPEAT)continue;
+            dirty=1;mc_create_type(&mc_create_name,key,character);
+            if(key==NARM_KEY_ENTER&&action==NARM_KEY_ACTION_PRESS)
+            {
+                /* Enter renames; over a button or the field it clicks, as on
+                 * the Create New World screen. */
+                press=2;
+                if(mc_menu_button_hovered(&b[0])||mc_menu_button_hovered(&b[1])||mc_create_field_hit(&mc_create_name))press=1;
+            }
+        }
+        mc_rename_trim(name,mc_create_name.text);b[0].enabled=name[0]!=0;
+        if(press==1)
+        {
+            for(i=0;i<2;i=i+1)if(b[i].enabled&&mc_menu_button_hovered(&b[i]))
+            {
+#ifdef MC10_SOUND
+                mc_sound_click();
+#endif
+                done=i+1;
+            }
+            if(!done)mc_create_name.focused=mc_create_field_hit(&mc_create_name);
+        }
+        if(press==2&&b[0].enabled)done=1;
+        event=narm_poll_system_event();
+        if(event==NARM_EVENT_CLOSE_REQUESTED)return;
+#ifdef MC10_MOUSE
+        if(event==NARM_EVENT_FOCUS_LOST)mc_mouse_ui_reset();
+        if(event==NARM_EVENT_FOCUS_GAINED){mc_mouse_ui_reset();dirty=1;}
+#endif
+        if(!done&&dirty)
+        {
+            mc_world_draw_tiled_background();
+            mc_menu_draw_centered_string("Rename World",160,20,0xffffff);
+            mc_menu_draw_string("World Name",60,47,0xa0a0a0);
+            mc_create_draw_field(&mc_create_name);
+            for(i=0;i<2;i=i+1)mc_menu_draw_button(&b[i]);
+            narm_half_present();dirty=0;
+        }
+        narm_sleep_ms(2);
+    }
+    if(done==2)return;
+    if(!mc_rename_world(w->folder,name))mc_world_placeholder("COULD NOT RENAME THE WORLD");
+    mc_world_scan();
+    mc_world_init_buttons();
 }
 #endif

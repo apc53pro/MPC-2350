@@ -12,7 +12,7 @@ void sound_init(void);
 void sound_quiet(void);                 // ends everything, for a new map
 void sound_pause(void);                 // silent until the next sound_update; then each sound starts again
 extern float sound_volume;              // of all but the music, 1 is normal
-// Track 2 to 28, as on the game's CD: /hl/music/<track>.adp. Others end the music. It goes on where it was after sound_pause.
+// Track 2 to 28, as on the game's CD, and 1, the sound of Valve's film: /hl/music/<track>.adp. Others end the music. It goes on where it was after sound_pause.
 void music_play(int track, int again);  // again: from the start at its end
 extern float music_volume;
 // name: "doors/doormove1.wav", or "!NAME" or "!12" for a sentence. place: NULL if it moves with the entity.

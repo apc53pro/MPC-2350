@@ -1,7 +1,7 @@
 """Sprites (explosions, flashes, beams) and decals (bullet marks, blood, signs) in 16 levels, read in place by the board.
 
-The GPU cannot blend. So each color of a sprite has a cover, 0 to 255: how many of its pixels are drawn. For pictures that
-the original adds to the screen this is the brightness, and the color is stored at full brightness.
+Each color of a sprite has a cover, 0 to 255: how much of it there is. For pictures that the original adds to the screen
+this is the brightness, and the color is stored at full brightness. src/render/sprite.c makes textures of them.
 """
 import re
 import struct
@@ -84,7 +84,7 @@ def four_bits(index):
 
 
 def convert_sprite(data):
-    """"HLSP", orientation, 1 if it adds light, frames, frames stored for each `step`,
+    """"HLSP", orientation, form (0 whole or with holes, 1 light to add, 2 one color with a cover at each point), frames, frames stored for each `step`,
     width, height, left, top (int16; left and top from its middle), then 16 of color and cover (uint16), then the frames."""
     kind, form, palette, frames = read_sprite(data)
     left, top = min(f[0] for f in frames), max(f[1] for f in frames)
@@ -101,7 +101,8 @@ def convert_sprite(data):
         sheets.append(sheet)
     uses = np.bincount(np.concatenate([s[s >= 0] for s in sheets]), minlength=256)
     colors, covers, place = sixteen(color, cover, uses)
-    head = struct.pack("<4s8h", b"HLSP", kind, form == ADDED or (form == NORMAL and adds(palette, frames)), len(frames), step, width, height, left, top)
+    stored = 2 if form == ALPHA else int(form == ADDED or (form == NORMAL and adds(palette, frames)))
+    head = struct.pack("<4s8h", b"HLSP", kind, stored, len(frames), step, width, height, left, top)
     table = b"".join(struct.pack("<2H", rgb565(tuple(int(v) for v in c)), int(k)) for c, k in zip(colors, covers))
     return head + table + b"".join(four_bits(np.where(s < 0, 0, place[np.maximum(s, 0)])) for s in sheets)
 

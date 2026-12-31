@@ -32,7 +32,7 @@ st = {'s': 0, 'at': 0, 'frames': 0, 'wait': 0}; failures = []; wall = time.time(
 
 
 def slot_of(x, z):
-    for i in range(12):
+    for i in range(26):  # MC_RUNTIME_CHUNKS
         b = g.gaddr('mc_runtime_chunks') + i * CHUNK_BYTES
         if u32(b + STATE_OFFSET) == 1 and struct.unpack('<ii', bytes(g.uc.mem_read(b + 20, 8))) == (x >> 4, z >> 4): return i, b
     raise SystemExit(f'no chunk at {x},{z}')
@@ -136,7 +136,7 @@ def on_frame(g_):
 
 
 symbols = {l.split()[2]: int(l.split()[3]) for l in Path(a.map).read_text().splitlines() if len(l.split()) >= 4 and l.split()[0] in ('data', 'fdata')}
-WORK = symbols['mc_surface_work'] // 12
+WORK = symbols['mc_surface_work'] // 16  # MC_SURFACE_SLOTS
 g.run(on_frame, on_tick)
 errors = {k: g.rd(k) for k in ('mc_gpu_error', 'mc_block_mesh_error', 'mc_tint_error', 'mc_render_list_error', 'mc_third_status', 'mc_viewmodel_status')}
 print('errors', errors, f'wall {time.time() - wall:.0f}s')

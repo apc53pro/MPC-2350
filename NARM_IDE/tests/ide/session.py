@@ -104,8 +104,8 @@ class Session:
         ide = Path(ide) if ide else ROOT / 'build' / 'ide.narm'
         shutil.copy(ide, self.R / 'ide' / 'ide.narm')
         shutil.copy(ROOT / 'build' / 'ncc.narm', self.R / 'ide' / 'ncc.narm')
-        for source, h in (('console.h', 'con.h'), ('con_font.h', 'con_font.h')):
-            shutil.copy(ROOT / 'lib' / source, self.R / 'ide' / 'include' / h)
+        for h in ('console.h', 'con_font.h'):
+            shutil.copy(ROOT / 'lib' / h, self.R / 'ide' / 'include' / h)
         self.screens = {}
         self.bad = 0
         self.out = ''

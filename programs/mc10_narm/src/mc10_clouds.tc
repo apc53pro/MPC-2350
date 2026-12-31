@@ -1,0 +1,102 @@
+/* RenderGlobal.renderClouds and renderCloudsFancy. Fancy: boxes of 12x4x12
+ * blocks; Fast: a flat layer in cells of 8 blocks. The original draws the
+ * whole 256x256 picture as a surface and drops its empty pixels; here only
+ * the cells that are cloud become triangles, so the empty sky costs nothing.
+ * As there, clouds are for Render Distance Far and Normal and fade over that
+ * distance (256 and 128 blocks) into the fog, or into the sky without fog.
+ *
+ * All terrain is below y 128, where the clouds are. So from below they are
+ * drawn right after the sky, and from above after everything: no depth. */
+#ifdef MC10_WORLD_SYSTEMS
+#ifdef MC10_NANO_GPU
+const unsigned char mc_cloud_map[] = {
+#embed "../MC10/clouds.mc10"
+};
+#define MC_CLOUD_CELL(i,j) (mc_cloud_map[(((j)&255)<<5)|(((i)&255)>>3)]>>((i)&7)&1)
+int mc_cloud_ticks; /* cloudOffsetX */
+uint mc_cloud_end;  /* the color they fade into */
+float mc_cloud_start,mc_cloud_scale,mc_cloud_quad[16];
+void mc_cloud_tick(void)
+{
+    mc_cloud_ticks=mc_cloud_ticks+1;if(mc_cloud_ticks==204800)mc_cloud_ticks=0; /* both pictures repeat */
+}
+void mc_cloud_corner(int i,float x,float y,float z)
+{
+    float *v=&mc_cloud_quad[i*4],f=(narm_sqrtf(x*x+y*y+z*z)-mc_cloud_start)*mc_cloud_scale;
+    if(f<0)f=0;if(f>1.0f)f=1.0f;
+    v[0]=x;v[1]=y;v[2]=z;v[3]=f;
+}
+void mc_cloud_level(float x0,float x1,float y,float z0,float z1,uint color)
+{
+    mc_cloud_corner(0,x0,y,z0);mc_cloud_corner(1,x1,y,z0);mc_cloud_corner(2,x1,y,z1);mc_cloud_corner(3,x0,y,z1);
+    mc_gpu_sky_fade(mc_cloud_quad,color,mc_cloud_end,mc_sky_matrix);
+}
+void mc_cloud_wall(float x0,float z0,float x1,float z1,float y,uint color)
+{
+    mc_cloud_corner(0,x0,y,z0);mc_cloud_corner(1,x1,y,z1);mc_cloud_corner(2,x1,y+4.0f,z1);mc_cloud_corner(3,x0,y+4.0f,z0);
+    mc_gpu_sky_fade(mc_cloud_quad,color,mc_cloud_end,mc_sky_matrix);
+}
+/* below: called with the sky (1) or over the finished world (0). */
+void mc_clouds_draw(float partial,int below)
+{
+    float kx,ky,cy,px,py,pw;const float *m=mc_sky_matrix;
+    float cell,end,h,r,g,b,v,w,x,z,fx,fz,x0,x1,z0,z1,nz,half;int fancy=mc_options.fancy_graphics,ci,cj,i,j,n,last;uint lower,top,sidex,sidez;
+    if(!mc_options.clouds||mc_options.render_distance>1)return;
+    h=128.33f-mc_render_view_y;
+    if((h>0)!=(below!=0))return;
+    if(mc_fog_on&&mc_gpu_fog==2)return; /* under water and in lava nothing is seen this far */
+    end=mc_options.render_distance?128.0f:256.0f;
+    if(mc_fog_on&&end>mc_fog_void)end=mc_fog_void;
+    v=h;if(fancy&&!below){v=0-h-4.0f;if(v<0)v=0;}if(v<0)v=0-v;
+    if(v>=end)return;
+    mc_cloud_start=end*.25f;mc_cloud_scale=1.0f/(end*.75f);mc_cloud_end=mc_fog_on?mc_fog_rgb:mc_sky_base;
+    /* World.drawClouds, with a white cloudColour */
+    v=mc_math_cos(mc_sky_angle*3.141592741f*2.0f)*2.0f+.5f;if(v<0)v=0;if(v>1.0f)v=1.0f;
+    w=mc_world_rain_strength;r=1.0f;
+    if(w>0){w=1.0f-w*.95f;r=w+.6f*(1.0f-w);}
+    g=r*(v*.9f+.1f);b=r*(v*.85f+.15f);r=g;
+    w=mc_world_weighted_thunder();
+    if(w>0){v=(r*.3f+g*.59f+b*.11f)*.2f;w=1.0f-w*.95f;r=r*w+v*(1.0f-w);g=g*w+v*(1.0f-w);b=b*w+v*(1.0f-w);}
+    if(mc_options.anaglyph){v=(r*30+g*59+b*11)/100;w=(r*30+g*70)/100;b=(r*30+b*70)/100;r=v;g=w;}
+    top=mc_sky_rgb(r,g,b);lower=fancy?mc_sky_rgb(r*.7f,g*.7f,b*.7f):top;
+    sidex=mc_sky_rgb(r*.9f,g*.9f,b*.9f);sidez=mc_sky_rgb(r*.8f,g*.8f,b*.8f);
+    /* The eye in the picture: 6144 blocks hold both kinds a whole number of times. */
+    cell=fancy?12.0f:8.0f;
+    x=((float)(mc_render_origin_x%6144)+mc_render_view_x+((float)mc_cloud_ticks+partial)*.03f)/cell;
+    z=((float)(mc_render_origin_z%6144)+mc_render_view_z)/cell;if(fancy)z=z+.33f;
+    ci=mc_fx_floor(x);cj=mc_fx_floor(z);fx=x-(float)ci;fz=z-(float)cj;
+    mc_gpu_sky_over=!below;
+    mc_gpu_blend(NARM_GPU_EFFECTS(0u,13u,NARM_GPU_BLEND_OPACITY),0); /* 0.8 */
+    n=(int)(end/cell)+1;
+    /* A cell is in view when its middle is less than its radius outside. */
+    w=cell*.72f+2.0f;kx=w*narm_sqrtf(m[12]*m[12]+m[14]*m[14]);ky=w*narm_sqrtf(m[13]*m[13]+m[15]*m[15]);cy=fancy?h+2.0f:h;
+    for(j=0-n;j<=n;j=j+1)
+    {
+        z0=((float)j-fz)*cell;z1=((float)(j+1)-fz)*cell;nz=z0>0?z0:z1<0?z1:0.0f;
+        half=end*end-nz*nz-h*h;if(half<=0)continue;half=narm_sqrtf(half)/cell;
+        last=mc_fx_floor(fx+half);
+        for(i=mc_fx_floor(fx-half);i<=last;i=i+1)
+        {
+            if(!((ci+i)&7)&&!mc_cloud_map[((cj+j)&255)<<5|((ci+i)&255)>>3]){i=i+7;continue;}
+            if(!MC_CLOUD_CELL(ci+i,cj+j))continue;
+            px=((float)i+.5f-fx)*cell;pw=((float)j+.5f-fz)*cell;
+            v=px*m[8]+cy*m[9]+pw*m[10];if(v<0-w)continue;
+            py=(px*m[4]+cy*m[5]+pw*m[6])*m[13];if(py<0)py=0-py;if(py>v*m[15]+ky)continue;
+            px=(px*m[0]+cy*m[1]+pw*m[2])*m[12];if(px<0)px=0-px;if(px>v*m[14]+kx)continue;
+            /* One quad a cell: edges are shared whole, so no pixel is missed or drawn twice. */
+            x0=((float)i-fx)*cell;x1=((float)(i+1)-fx)*cell;
+            if(below)mc_cloud_level(x0,x1,h,z0,z1,lower);
+            else if(!fancy)mc_cloud_level(x0,x1,h,z0,z1,top);
+            else if(h<-4.0f)mc_cloud_level(x0,x1,h+4.0f,z0,z1,top);
+            if(!fancy)continue;
+            /* The sides that face the eye, where the next cell is empty. */
+            if(x0>0&&!MC_CLOUD_CELL(ci+i-1,cj+j))mc_cloud_wall(x0,z0,x0,z1,h,sidex);
+            if(x1<0&&!MC_CLOUD_CELL(ci+i+1,cj+j))mc_cloud_wall(x1,z0,x1,z1,h,sidex);
+            if(z0>0&&!MC_CLOUD_CELL(ci+i,cj+j-1))mc_cloud_wall(x0,z0,x1,z0,h,sidez);
+            if(z1<0&&!MC_CLOUD_CELL(ci+i,cj+j+1))mc_cloud_wall(x0,z1,x1,z1,h,sidez);
+        }
+    }
+    mc_gpu_blend_end();mc_gpu_sky_over=0;
+}
+#endif
+#endif

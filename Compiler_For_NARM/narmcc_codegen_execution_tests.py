@@ -338,7 +338,7 @@ def run(compiler, selected=None):
             'user_definitions': 'void *memset(void *p,int v,unsigned n){return (void*)17;}\n'
                                 'float sqrtf(float x){return x+1;}\n'
                                 'int main(void){return memset((void*)0,0,0)!=(void*)17 || sqrtf(8)!=9;}\n'}
-    required={'wide':{'umull','smull','mla'},'memory':{'ldr','str'},'bits':{'rev','rbit','clz','ubfx'},'sqrt':{'vsqrt'}}
+    required={'wide':{'umull','mla'},'memory':{'ldr','str'},'bits':{'rev','rbit','clz','ubfx'},'sqrt':{'vsqrt'}}
     if selected:
         probes={name:probes[name] for name in selected}
     counts={}
@@ -357,6 +357,8 @@ def run(compiler, selected=None):
                 mnemonics={op.mnemonic.split('.')[0] for op in ops}
                 if level:
                     assert required.get(name,set())<=mnemonics,(name,mnemonics)
+                    # A signed product is SMULL, or MUL with SMMUL for its high word.
+                    if name=='wide':assert {'smull','smmul'}&mnemonics,(name,mnemonics)
                     assert not {'vfma','vfms','vmla','vmls'}&mnemonics,'unrequested FP contraction'
                 counts[name,level]=execute(output,force_polls=(name=='memory'))
                 if name=='memory':assert counts[name,level][1]>50,'scheduler polls were lost'

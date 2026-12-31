@@ -9,9 +9,9 @@
  *   TileEntityChest.updateEntity's lid with its World.rand sound draws;
  *   Container.canInteractWith (isUseableByPlayer).
  * The live tiles of a chunk replace its raw TileEntities NBT while the chunk
- * is resident and are written back when it saves. Other tile entities stay
- * raw NBT. A full pool (MC_TILE_MAX) keeps the raw NBT, and such a chest or
- * furnace says so when used. Sounds and particles are not ported; the
+ * is resident and are written back when it saves, and so do its note blocks,
+ * jukeboxes and monster spawners. Other tile entities stay raw NBT. A full pool (MC_TILE_MAX) keeps the raw NBT, and such a chest or
+ * furnace says so when used. The
  * blocks' own Random objects are unseeded in 1.0, and their nextGaussian
  * drop scatter is approximated here. */
 #ifdef MC10_WORLD_EDIT
@@ -19,10 +19,21 @@ struct MCJavaRandom mc_tile_chest_rand,mc_tile_furnace_rand[2];
 float mc_tile_gauss_next[3];int mc_tile_gauss_have[3];
 int mc_tile_keep_furnace; /* BlockFurnace.keepFurnaceInventory */
 int mc_tile_seeded;
+#define MC_NOTE_MAX 256
+struct MCNote {int block;int slot;int x;int y;int z;int value;};
+struct MCNote mc_notes[MC_NOTE_MAX]; /* note blocks and jukeboxes */
+#define MC_SPAWNER_MAX 32
+struct MCSpawner {int kind;int slot;int x;int y;int z;int delay;float turn;float old_turn;};
+struct MCSpawner mc_spawners[MC_SPAWNER_MAX]; /* mc10_spawner.tc */
+int mc_animal_kind(char *id);
+char *mc_animal_name(int kind);
+void mc_spawners_tick(void);
 
 void mc_tiles_reset(void)
 {
     int i;for(i=0;i<MC_TILE_MAX;i=i+1)mc_tiles[i].kind=0;
+    for(i=0;i<MC_NOTE_MAX;i=i+1)mc_notes[i].block=0;
+    for(i=0;i<MC_SPAWNER_MAX;i=i+1)mc_spawners[i].kind=0;
     mc_container_tile_a=-1;mc_container_tile_b=-1;mc_tile_keep_furnace=0;
     if(!mc_tile_seeded)
     {
@@ -39,6 +50,150 @@ int mc_tile_find(int x,int y,int z)
     for(i=0;i<MC_TILE_MAX;i=i+1)if(mc_tiles[i].kind&&mc_tiles[i].x==x&&mc_tiles[i].y==y&&mc_tiles[i].z==z)return i;
     return -1;
 }
+/* ------------------------------------------------- note blocks, jukeboxes */
+/* TileEntityNote and TileEntityRecordPlayer: a number each, so they have a
+ * pool of their own. A full one leaves the rest as raw NBT. */
+int mc_note_find(int x,int y,int z)
+{
+    int i;
+    for(i=0;i<MC_NOTE_MAX;i=i+1)if(mc_notes[i].block&&mc_notes[i].x==x&&mc_notes[i].y==y&&mc_notes[i].z==z)return i;
+    return -1;
+}
+int mc_note_new(int block,int x,int y,int z,int value)
+{
+    int i=mc_note_find(x,y,z),slot=mc_edit_slot(x,z);
+    if(slot<0)return -1;
+    if(i<0)for(i=0;i<MC_NOTE_MAX&&mc_notes[i].block;i=i+1){}
+    if(i>=MC_NOTE_MAX)return -1;
+    mc_notes[i].block=block;mc_notes[i].slot=slot;mc_notes[i].x=x;mc_notes[i].y=y;mc_notes[i].z=z;mc_notes[i].value=value;
+    return i;
+}
+/* The block's number, made at 0 when it has none yet. */
+int mc_note_get(int x,int y,int z)
+{
+    int i=mc_note_find(x,y,z);uint id=mc_edit_id(x,y,z);
+    if(i>=0&&mc_notes[i].block==(int)id)return i;
+    return mc_note_new((int)id,x,y,z,0);
+}
+void mc_note_changed(int i){if(mc_notes[i].slot>=0)mc_edit_modified[mc_notes[i].slot]=1;}
+int mc_note_saved(int i,int slot)
+{return mc_notes[i].block&&mc_notes[i].slot==slot&&(int)mc_edit_id(mc_notes[i].x,mc_notes[i].y,mc_notes[i].z)==mc_notes[i].block;}
+int mc_note_capture(int slot,int element,char *id)
+{
+    int block=0,x=0,y=0,z=0,value=0;
+    if(!mc_string_compare(id,"Music"))block=25;
+    else if(!mc_string_compare(id,"RecordPlayer"))block=84;
+    if(!block||mc_nbt_get_int(element,"x",&x)<0||mc_nbt_get_int(element,"y",&y)<0||mc_nbt_get_int(element,"z",&z)<0)return 0;
+    if(mc_edit_slot(x,z)!=slot||y<0||y>=MC_WORLD_HEIGHT)return 0;
+    if(block==84)mc_nbt_get_int(element,"Record",&value);
+    else
+    {
+        mc_nbt_get_byte(element,"note",&value);value=value&255;
+        if(value>127)value=0;if(value>24)value=24;
+    }
+    block=mc_note_new(block,x,y,z,value);if(block<0)return 0;
+    mc_notes[block].slot=slot;return 1;
+}
+/* TileEntityMobSpawner, likewise. Those of monsters that are not ported stay
+ * raw NBT and do nothing. */
+int mc_spawner_find(int x,int y,int z)
+{
+    int i;
+    for(i=0;i<MC_SPAWNER_MAX;i=i+1)if(mc_spawners[i].kind&&mc_spawners[i].x==x&&mc_spawners[i].y==y&&mc_spawners[i].z==z)return i;
+    return -1;
+}
+int mc_spawner_new(int kind,int x,int y,int z,int delay)
+{
+    int i=mc_spawner_find(x,y,z),slot=mc_edit_slot(x,z);struct MCSpawner *s;
+    if(slot<0)return -1;
+    if(i<0)for(i=0;i<MC_SPAWNER_MAX&&mc_spawners[i].kind;i=i+1){}
+    if(i>=MC_SPAWNER_MAX)return -1;
+    s=&mc_spawners[i];s->kind=kind;s->slot=slot;s->x=x;s->y=y;s->z=z;s->delay=delay;s->turn=0;s->old_turn=0;
+    return i;
+}
+int mc_spawner_saved(int i,int slot)
+{return mc_spawners[i].kind&&mc_spawners[i].slot==slot&&mc_edit_id(mc_spawners[i].x,mc_spawners[i].y,mc_spawners[i].z)==52;}
+int mc_spawner_capture(int slot,int element)
+{
+    char name[16];int kind,x=0,y=0,z=0,delay=0,i;
+    name[0]=0;mc_nbt_get_string_ascii(element,"EntityId",name,16);kind=mc_animal_kind(name);
+    if(!kind||mc_nbt_get_int(element,"x",&x)<0||mc_nbt_get_int(element,"y",&y)<0||mc_nbt_get_int(element,"z",&z)<0)return 0;
+    if(mc_edit_slot(x,z)!=slot||y<0||y>=MC_WORLD_HEIGHT)return 0;
+    mc_nbt_get_short(element,"Delay",&delay);
+    i=mc_spawner_new(kind,x,y,z,(int)(short)delay);if(i<0)return 0;
+    mc_spawners[i].slot=slot;return 1;
+}
+/* TileEntityNote.triggerNote, BlockNote.powerBlock */
+void mc_note_play(int x,int y,int z)
+{
+    int i=mc_note_get(x,y,z),material,pool,n;float pitch=.5f;
+    if(i<0){mc_edit_say("Too many note blocks nearby");return;}
+    if(mc_edit_id(x,y+1,z)!=0||y+1>=MC_WORLD_HEIGHT)return;
+    material=y>0?mc_blocks[mc_edit_id(x,y-1,z)&255].material:0;
+#ifdef MC10_PARTICLES
+    mc_part_note(x,y,z,mc_notes[i].value);
+#endif
+#ifdef MC10_SOUND
+    pool=MC_SND_NOTE_HARP;
+    if(material==MC_MATERIAL_ROCK)pool=MC_SND_NOTE_BD;
+    if(material==MC_MATERIAL_SAND)pool=MC_SND_NOTE_SNARE;
+    if(material==MC_MATERIAL_GLASS)pool=MC_SND_NOTE_HAT;
+    if(material==MC_MATERIAL_WOOD)pool=MC_SND_NOTE_BASSATTACK;
+    for(n=0;n<mc_notes[i].value;n=n+1)pitch=pitch*1.0594631f; /* 2^((note-12)/12) */
+    mc_sound_at_block(pool,x,y,z,3.0f,pitch);
+#endif
+}
+/* BlockNote.blockActivated: changePitch, then the note. */
+void mc_note_tune(int x,int y,int z)
+{
+    int i=mc_note_get(x,y,z);
+    if(i>=0){mc_notes[i].value=(mc_notes[i].value+1)%25;mc_note_changed(i);}
+    mc_note_play(x,y,z);
+}
+/* BlockJukeBox.func_28038_b_: the record comes out and stops. */
+void mc_jukebox_eject(int x,int y,int z)
+{
+    int i=mc_note_find(x,y,z),item,mark=mc_fp_next;float fx,fy,fz;struct MCWorldItem *e;
+    if(i<0||mc_notes[i].block!=84||!mc_notes[i].value)return;
+    item=mc_notes[i].value;
+#ifdef MC10_SOUND
+    mc_sound_record(0,x,y,z);
+#endif
+    mc_notes[i].value=0;mc_note_changed(i);
+    mc_edit_set_metadata_notify(x,y,z,0);
+    if(!mc_items_seeded)mc_items_seed();
+    fx=mc_items_randf(&mc_world_rand)*.7f+.15f;fy=mc_items_randf(&mc_world_rand)*.7f+.06f+.6f;fz=mc_items_randf(&mc_world_rand)*.7f+.15f;
+    e=mc_items_spawn(mc_fp_add(mc_fp_i32(x),mc_fp_f32(fx)),mc_fp_add(mc_fp_i32(y),mc_fp_f32(fy)),mc_fp_add(mc_fp_i32(z),mc_fp_f32(fz)),item,1,0,0,0);
+    e->delay=10;mc_fp_next=mark;
+}
+/* first, the n-th word of list, last. */
+void mc_name_at(char *out,char *first,char *list,int n,char *last)
+{
+    int i,at=0;
+    for(i=0;first[i];i=i+1){out[at]=first[i];at=at+1;}
+    for(i=0;n>0&&list[i];i=i+1)if(list[i]==' ')n=n-1;
+    for(;list[i]&&list[i]!=' ';i=i+1){out[at]=list[i];at=at+1;}
+    for(i=0;last[i];i=i+1){out[at]=last[i];at=at+1;}
+    out[at]=0;
+}
+/* ItemRecord.onItemUse, BlockJukeBox.ejectRecord */
+int mc_jukebox_insert(struct MCItemStack *stack,int x,int y,int z)
+{
+    char title[40];int i;
+    if(stack->id<2256||stack->id>2266||mc_edit_id(x,y,z)!=84||mc_edit_meta(x,y,z)!=0)return 0;
+    i=mc_note_get(x,y,z);
+    if(i<0){mc_edit_say("Too many note blocks nearby");return 1;}
+    mc_notes[i].value=stack->id;mc_note_changed(i);
+    mc_edit_set_metadata_notify(x,y,z,1);
+    mc_name_at(title,"Now playing: C418 - ","13 cat blocks chirp far mall mellohi stal strad ward 11",stack->id-2256,"");
+    mc_edit_say(title);
+#ifdef MC10_SOUND
+    mc_sound_record(stack->id,x,y,z);
+#endif
+    stack->count=stack->count-1;
+    return 1;
+}
+
 /* A new, empty TileEntityChest/TileEntityFurnace; -1 when the pool is full. */
 int mc_tile_new(int kind,int x,int y,int z)
 {
@@ -64,6 +219,13 @@ int mc_tile_get(int x,int y,int z,int create)
     if(!create||!kind)return -1;
     return mc_tile_new(kind,x,y,z);
 }
+void mc_tiles_swap(int a,int b)
+{
+    int i;
+    for(i=0;i<MC_TILE_MAX;i=i+1){if(mc_tiles[i].slot==a)mc_tiles[i].slot=b;else if(mc_tiles[i].slot==b)mc_tiles[i].slot=a;}
+    for(i=0;i<MC_NOTE_MAX;i=i+1){if(mc_notes[i].slot==a)mc_notes[i].slot=b;else if(mc_notes[i].slot==b)mc_notes[i].slot=a;}
+    for(i=0;i<MC_SPAWNER_MAX;i=i+1){if(mc_spawners[i].slot==a)mc_spawners[i].slot=b;else if(mc_spawners[i].slot==b)mc_spawners[i].slot=a;}
+}
 /* The chunk left the resident window (it was saved first). */
 void mc_tiles_evict(int slot)
 {
@@ -73,6 +235,8 @@ void mc_tiles_evict(int slot)
         if(i==mc_container_tile_a||i==mc_container_tile_b){mc_container_tile_a=-1;mc_container_tile_b=-1;}
         mc_tiles[i].kind=0;
     }
+    for(i=0;i<MC_NOTE_MAX;i=i+1)if(mc_notes[i].block&&mc_notes[i].slot==slot)mc_notes[i].block=0;
+    for(i=0;i<MC_SPAWNER_MAX;i=i+1)if(mc_spawners[i].slot==slot)mc_spawners[i].kind=0;
 }
 /* TileEntityChest/TileEntityFurnace.readFromNBT. 1 when the compound became
  * a live tile; 0 keeps it as raw NBT. */
@@ -82,7 +246,8 @@ int mc_tile_capture(int slot,int element)
     id[0]=0;mc_nbt_get_string_ascii(element,"id",id,16);
     if(!mc_string_compare(id,"Chest"))kind=MC_TILE_CHEST;
     else if(!mc_string_compare(id,"Furnace"))kind=MC_TILE_FURNACE;
-    else return 0;
+    else if(!mc_string_compare(id,"MobSpawner"))return mc_spawner_capture(slot,element);
+    else return mc_note_capture(slot,element,id);
     if(mc_nbt_get_int(element,"x",&x)<0||mc_nbt_get_int(element,"y",&y)<0||mc_nbt_get_int(element,"z",&z)<0)return 0;
     if(mc_edit_slot(x,z)!=slot||y<0||y>=MC_WORLD_HEIGHT)return 0;
     list=mc_nbt_get_list(element,"Items");n=list>=0?mc_nbt_list_tag_count(list):0;
@@ -118,7 +283,14 @@ int mc_tile_saved(int i,int slot)
     struct MCTile *t=&mc_tiles[i];
     return t->kind&&t->slot==slot&&mc_tile_kind_of(mc_edit_id(t->x,t->y,t->z))==t->kind;
 }
-int mc_tiles_count(int slot){int i,n=0;for(i=0;i<MC_TILE_MAX;i=i+1)if(mc_tile_saved(i,slot))n=n+1;return n;}
+int mc_tiles_count(int slot)
+{
+    int i,n=0;
+    for(i=0;i<MC_TILE_MAX;i=i+1)if(mc_tile_saved(i,slot))n=n+1;
+    for(i=0;i<MC_NOTE_MAX;i=i+1)if(mc_note_saved(i,slot))n=n+1;
+    for(i=0;i<MC_SPAWNER_MAX;i=i+1)if(mc_spawner_saved(i,slot))n=n+1;
+    return n;
+}
 /* TileEntity.writeToNBT, then the chest's or furnace's own fields. */
 void mc_tiles_emit(int slot)
 {
@@ -137,6 +309,23 @@ void mc_tiles_emit(int slot)
             s=&t->items[k];if(s->count<=0)continue;
             mc_save_byte("Slot",k);mc_save_stack(s->id,s->count,s->damage,s->tag_offset,s->tag_bytes);mc_save_end();
         }
+        mc_save_end();
+    }
+    for(i=0;i<MC_NOTE_MAX;i=i+1)
+    {
+        if(!mc_note_saved(i,slot))continue;
+        mc_save_string("id",mc_notes[i].block==25?"Music":"RecordPlayer");
+        mc_save_int("x",mc_notes[i].x);mc_save_int("y",mc_notes[i].y);mc_save_int("z",mc_notes[i].z);
+        if(mc_notes[i].block==25)mc_save_byte("note",mc_notes[i].value);
+        else if(mc_notes[i].value>0)mc_save_int("Record",mc_notes[i].value);
+        mc_save_end();
+    }
+    for(i=0;i<MC_SPAWNER_MAX;i=i+1)
+    {
+        if(!mc_spawner_saved(i,slot))continue;
+        mc_save_string("id","MobSpawner");
+        mc_save_int("x",mc_spawners[i].x);mc_save_int("y",mc_spawners[i].y);mc_save_int("z",mc_spawners[i].z);
+        mc_save_string("EntityId",mc_animal_name(mc_spawners[i].kind));mc_save_short("Delay",mc_spawners[i].delay);
         mc_save_end();
     }
 }
@@ -187,6 +376,13 @@ void mc_tile_drop_contents(struct MCTile *t,struct MCJavaRandom *r,int which)
 void mc_tile_removed(uint id,int x,int y,int z)
 {
     int i=mc_tile_find(x,y,z),furnace=id==61||id==62;
+    if(id==52){i=mc_spawner_find(x,y,z);if(i>=0)mc_spawners[i].kind=0;return;}
+    if(id==25||id==84)
+    {
+        if(id==84)mc_jukebox_eject(x,y,z);
+        i=mc_note_find(x,y,z);if(i>=0)mc_notes[i].block=0;
+        return;
+    }
     if(furnace&&mc_tile_keep_furnace)return; /* updateFurnaceBlockState keeps it */
     if(i<0)return;
     if(furnace)mc_tile_drop_contents(&mc_tiles[i],&mc_tile_furnace_rand[id==62],1+(id==62));
@@ -260,6 +456,16 @@ int mc_tile_screen_valid(void)
 }
 
 /* ------------------------------------------------------------- ticking */
+/* In the middle of a large chest. */
+void mc_tile_chest_sound(struct MCTile *t,int open)
+{
+    float pitch=mc_items_randf(&mc_world_rand)*.1f+.9f,x=(float)t->x+.5f,z=(float)t->z+.5f;
+    if(mc_edit_id(t->x,t->y,t->z+1)==54)z=z+.5f;
+    if(mc_edit_id(t->x+1,t->y,t->z)==54)x=x+.5f;
+#ifdef MC10_SOUND
+    mc_sound_start(open?MC_SND_RANDOM_CHESTOPEN:MC_SND_RANDOM_CHESTCLOSED,x,(float)t->y+.5f,z,.5f,pitch,0);
+#endif
+}
 /* TileEntityChest.updateEntity: the lid follows numUsingPlayers; the
  * open/close sounds take a World.rand pitch on the chest with no chest to
  * its north or west. */
@@ -268,13 +474,13 @@ void mc_tile_chest_tick(struct MCTile *t)
     int lead=mc_edit_id(t->x,t->y,t->z-1)!=54&&mc_edit_id(t->x-1,t->y,t->z)!=54;float old;
     t->ticks=t->ticks+1;t->prev_lid=t->lid;
     if(!mc_items_seeded)mc_items_seed();
-    if(t->users>0&&t->lid==0.0f&&lead)mc_items_randf(&mc_world_rand);
+    if(t->users>0&&t->lid==0.0f&&lead)mc_tile_chest_sound(t,1);
     if((t->users==0&&t->lid>0.0f)||(t->users>0&&t->lid<1.0f))
     {
         old=t->lid;
         if(t->users>0)t->lid=t->lid+.1f;else t->lid=t->lid-.1f;
         if(t->lid>1.0f)t->lid=1.0f;
-        if(t->lid<.5f&&old>=.5f&&lead)mc_items_randf(&mc_world_rand);
+        if(t->lid<.5f&&old>=.5f&&lead)mc_tile_chest_sound(t,0);
         if(t->lid<0.0f)t->lid=0.0f;
     }
 }
@@ -293,6 +499,7 @@ void mc_tiles_tick(void)
             if(result)mc_tile_dirty(t);
         }
     }
+    mc_spawners_tick();
 }
 /* TileEntityChestRenderer: the lid of the chest drawn at this block. */
 float mc_tile_lid(int x,int y,int z,float partial)

@@ -6,7 +6,7 @@
 
 enum { PICTURES = 160, SHELVES = 24, LETTERS = 512, MOST_LETTERS = 400, FIRST = 32, GLYPHS = 95, LARGE_HIGH = 512 };
 
-typedef struct { char name[20]; int16_t x, y, width, height, left, top, color, zero; } Picture;
+typedef struct { char name[20]; int16_t x, y, width, height, left, top; } Picture;
 typedef struct { int16_t x, y, width, height, left, top, advance, zero; } Glyph;
 typedef struct { int16_t line, zero; Glyph glyph[GLYPHS]; } Font;
 
@@ -14,10 +14,11 @@ static const Picture *pictures;
 static const Font *fonts;
 static const uint8_t *picture_bits, *letter_bits;       // 4 bits a pixel
 static int picture_count, picture_row, letter_row;      // bytes of a row
-static struct { int16_t x, y; uint8_t placed, sent, red; } at[PICTURES];
+static struct { int16_t x, y; uint8_t placed, sent; } at[PICTURES];
 static struct { int16_t x, y, high; } shelf[SHELVES];   // rows of pictures of about the same height
 static struct { uint16_t key, sent; uint32_t address, color, behind; } letters[LETTERS];    // by font, letter and ink. key 0: free
-static struct { uint32_t color, behind; } inks[INKS];
+enum { INK_LIGHT = INKS, INK_REST, ALL_INKS };           // how much a letter covers, and how much it leaves
+static struct { uint32_t color, behind; } inks[ALL_INKS] = {[INK_LIGHT] = {0xffffff, 0}, [INK_REST] = {0, 0xffffff}};
 static uint32_t base = VRAM_IMAGES, letter_end;
 static int high = IMAGES_HIGH, shelves, full, letter_count, news;
 
@@ -60,7 +61,7 @@ static void shades(uint16_t *to, uint32_t color, uint32_t behind) {
     for (uint32_t k = 1; k < 16; ++k) {
         uint32_t c = 0;
         for (int i = 0; i < 24; i += 8) c |= ((color >> i & 255) * k + (behind >> i & 255) * (15 - k)) / 15 << i;
-        to[k] = pack(c);
+        to[k] = pack(c) ? pack(c) : 1 << 5;                // black is not drawn, so the darkest green for it
     }
 }
 
@@ -101,27 +102,57 @@ static int place(int i) {
     return 1;
 }
 
-static int picture(const char *name, int x, int y, float part, int red) {
+// Where it is in the sheet: its number, or -1.
+static int picture(const char *name) {
     int i = find(name);
-    if (i < 0 || !place(i)) return 0;
-    const Picture *p = &pictures[i];
-    int skip = (int)((1 - part) * (float)p->height);
-    if (at[i].red != red) { at[i].red = (uint8_t)red; at[i].sent = 0; }
+    if (i < 0 || !place(i)) return -1;
     if (!at[i].sent) news = 1;
-    rec_image(x + p->left, y + p->top + skip, p->width, p->height - skip, at[i].x, at[i].y + skip);
+    return i;
+}
+static int part(const char *name, int x, int y, uint32_t rgb, int left, int top) {
+    int i = picture(name);
+    if (i < 0) return 0;
+    const Picture *p = &pictures[i];
+    left = left > p->left ? left - p->left : 0;         // the empty edges are not kept
+    top = top > p->top ? top - p->top : 0;
+    rec_image(x + p->left + left, y + p->top + top, p->width - left, p->height - top, at[i].x + left, at[i].y + top, rgb);
     return p->left + p->width;
 }
-int picture_draw(const char *name, int x, int y) { return picture(name, x, y, 1, 0); }
-int picture_part(const char *name, int x, int y, float part) { return picture(name, x, y, part, 0); }
-int picture_red(const char *name, int x, int y) { return picture(name, x, y, 1, 1); }
+int picture_solid(const char *name, int x, int y, uint32_t rgb) { return part(name, x, y, rgb, 0, 0); }
+int picture_cut(const char *name, int x, int y, uint32_t rgb, int left, int top) {
+    rec_blend(BLEND_ADD);
+    int width = part(name, x, y, rgb, left, top);
+    rec_blend(0);
+    return width;
+}
+int picture_draw(const char *name, int x, int y, uint32_t rgb) { return picture_cut(name, x, y, rgb, 0, 0); }
+
+int picture_turned(const char *name, int x, int y, uint32_t rgb) {
+    int i = picture(name);
+    if (i < 0) return 0;
+    const Picture *p = &pictures[i];
+    float left = (float)(x + p->top), top = (float)(y + p->left), right = left + p->height, bottom = top + p->width, s = p->width, t = p->height;
+    GpuTexture sheet = {.base = base, .width = IMAGES_WIDE, .height = 512, .pitch = IMAGES_WIDE * 2, .s_scale = 1, .t_scale = 1,
+                        .s0 = -(float)at[i].x, .t0 = -(float)at[i].y, .s_max = (float)at[i].x + s, .t_max = (float)at[i].y + t};
+    ScreenVert corner[4] = {{left, top, 0, 1, 0, 0}, {right, top, 0, 1, 0, t}, {right, bottom, 0, 1, s, t}, {left, bottom, 0, 1, s, 0}};
+    rec_all_visible();
+    rec_blend(BLEND_ADD);
+    rec_polygon(corner, 4, &sheet, rgb, NULL);
+    rec_blend(0);
+    return p->top + p->height;
+}
+void light_box(int x, int y, int width, int height, uint32_t rgb) {
+    rec_blend(BLEND_ADD);
+    rec_box(x, y, width, height, rgb);
+    rec_blend(0);
+}
 
 static int send_pictures(void) {
-    static const uint32_t color[] = {RGB(255, 160, 0), RGB(255, 24, 0), RGB(255, 255, 255), RGB(255, 178, 67), RGB(44, 44, 44)};
     uint16_t row[IMAGES_WIDE], shade[16];
+    shades(shade, 0xffffff, 0);
     for (int i = 0; i < picture_count; ++i) {
         const Picture *p = &pictures[i];
         if (!at[i].placed || at[i].sent) continue;
-        shades(shade, color[at[i].red ? 1 : (unsigned)p->color < sizeof color / sizeof *color ? p->color : 0], 0);
         row[p->width] = 0;
         for (int y = 0; y < p->height; ++y) {
             unpack_row(row, picture_bits + (p->y + y) * picture_row, p->x, p->width, shade);
@@ -142,7 +173,7 @@ void ink_set(int ink, uint32_t color, uint32_t behind) {
 }
 
 static int letter(int font, int c, int ink) {
-    unsigned key = (unsigned)((font * GLYPHS + c) * INKS + ink) + 1, i = key * 40503u >> 4 & (LETTERS - 1);
+    unsigned key = (unsigned)((font * GLYPHS + c) * ALL_INKS + ink) + 1, i = key * 40503u >> 4 & (LETTERS - 1);
     while (letters[i].key && letters[i].key != key) i = (i + 1) & (LETTERS - 1);
     if (letters[i].key) return (int)i;
     const Glyph *g = &fonts[font].glyph[c];
@@ -161,7 +192,7 @@ static int send_letters(void) {
     uint16_t pixels[32 * 32], shade[16];
     for (int i = 0; i < LETTERS; ++i) {
         if (!letters[i].key) continue;
-        int ink = (letters[i].key - 1) % INKS, which = (letters[i].key - 1) / INKS;
+        int ink = (letters[i].key - 1) % ALL_INKS, which = (letters[i].key - 1) / ALL_INKS;
         if (letters[i].sent && letters[i].color == inks[ink].color && letters[i].behind == inks[ink].behind) continue;
         const Glyph *g = &fonts[which / GLYPHS].glyph[which % GLYPHS];
         int side = rec_letter_side(g->width);
@@ -178,15 +209,27 @@ static int send_letters(void) {
 
 static int glyph_of(char c) { return c >= FIRST && c < FIRST + GLYPHS ? c - FIRST : '?' - FIRST; }
 
-int type_draw(int font, int ink, int x, int y, const char *text) {
+static int line(int font, int ink, int x, int y, const char *text, uint32_t rgb) {
     if (!ready()) return x;
     for (; *text && *text != '\n'; ++text) {
         int c = glyph_of(*text), i;
         const Glyph *g = &fonts[font].glyph[c];
-        if (*text != ' ' && (i = letter(font, c, ink)) >= 0) rec_letter(x + g->left, y + g->top, g->width, g->height, letters[i].address);
+        if (*text != ' ' && (i = letter(font, c, ink)) >= 0) rec_letter(x + g->left, y + g->top, g->width, g->height, letters[i].address, rgb);
         x += g->advance;
     }
     return x;
+}
+int type_draw(int font, int ink, int x, int y, const char *text) { return line(font, ink, x, y, text, 0xffffff); }
+int type_light(int font, int x, int y, const char *text, uint32_t rgb) {
+    rec_blend(BLEND_ADD);
+    x = line(font, INK_LIGHT, x, y, text, rgb);
+    rec_blend(0);
+    return x;
+}
+int type_over(int font, int x, int y, const char *text, uint32_t rgb) {
+    rec_blend(BLEND_DARKEN);
+    line(font, INK_REST, x, y, text, 0xffffff);
+    return type_light(font, x, y, text, rgb);
 }
 int type_width(int font, const char *text) {
     int width = 0;
@@ -200,6 +243,24 @@ int sheet_flush(void) {
     if (send_pictures() || send_letters()) return -1;
     news = 0;
     return 0;
+}
+
+// ---- All of the screen.
+
+static void layer(uint32_t how, uint32_t rgb) {
+    static const ScreenVert corner[4] = {{0, 0, 0, 1, 0, 0}, {SCREEN_W, 0, 0, 1, 0, 0}, {SCREEN_W, SCREEN_H, 0, 1, 0, 0}, {0, SCREEN_H, 0, 1, 0, 0}};
+    rec_all_visible();
+    rec_blend(how);
+    rec_polygon(corner, 4, NULL, rgb, NULL);
+    rec_blend(0);
+}
+void shade_screen(uint32_t rgb, int amount) {
+    if (amount > 0) layer(BLEND_DARKEN, 0xffffff - dimmed(0xffffff - (rgb & 0xffffff), amount));
+}
+void cover_screen(uint32_t rgb, int amount) {
+    if (amount >= 255) layer(0, rgb);
+    else if (!rgb) shade_screen(0, amount);             // the same in 256 steps, not 16
+    else if (amount > 7) layer(blend_over(amount), rgb);
 }
 
 // ---- The picture shown while a map loads.

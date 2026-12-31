@@ -7,6 +7,14 @@ time, the preceding upload time and, for the last N passes, raster and state
 shares. The GPU repository is used read-only; the build goes to a directory
 you choose.
 
+`rtl-replay.exe trace.bin stream CPU_MS early|late frame.raw` sends the frames
+overlapped, each spread over CPU_MS, and prints when each reached the screen.
+`early` presents right after the frame's pass (since Build 76), `late` just
+ahead of the next one's. A slow run: keep to about ten frames.
+
+For the 67.5 MHz GPU with blending, build with `--root <Nano-20K-GPU>
+--core-hz 67500000 --refresh 1046`.
+
 From MSYS2 UCRT64 (Verilator needs its Perl):
 
     python build.py <build_dir>

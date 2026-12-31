@@ -1,6 +1,7 @@
 #include "file_io_runtime.h"
 
 #include "SDmgr.h"
+#include "file_io_handles.h"
 #include "globals.h"
 #include "usb_storage_mode.h"
 
@@ -10,8 +11,6 @@
 
 namespace
 {
-static constexpr size_t FILE_IO_PATH_BYTES = 256u;
-
 bool valid_storage(uint32_t storage)
 {
   return storage == FILE_IO_FLASH || storage == FILE_IO_SD;
@@ -20,19 +19,6 @@ bool valid_storage(uint32_t storage)
 bool valid_path(const char *path)
 {
   return path && path[0] != 0 && strnlen(path, FILE_IO_PATH_BYTES) < FILE_IO_PATH_BYTES;
-}
-
-const char *normalized_path(uint32_t storage, const char *path,
-                            char (&scratch)[FILE_IO_PATH_BYTES])
-{
-  if (!valid_path(path)) return nullptr;
-  if (path[0] == '/') return path;
-  if (storage == FILE_IO_SD && path[0] == '.' && path[1] == '/') return path + 2;
-  scratch[0] = '/';
-  const size_t length = strlen(path);
-  if (length + 2u > sizeof(scratch)) return nullptr;
-  memcpy(scratch + 1, path, length + 1u);
-  return scratch;
 }
 
 bool storage_ready(uint32_t storage)
@@ -70,6 +56,19 @@ int32_t copy_entry_name(const char *name, bool directory,
 }
 }
 
+const char *file_io_normalized_path(uint32_t storage, const char *path,
+                                    char (&scratch)[FILE_IO_PATH_BYTES])
+{
+  if (!valid_path(path)) return nullptr;
+  if (path[0] == '/') return path;
+  if (storage == FILE_IO_SD && path[0] == '.' && path[1] == '/') return path + 2;
+  scratch[0] = '/';
+  const size_t length = strlen(path);
+  if (length + 2u > sizeof(scratch)) return nullptr;
+  memcpy(scratch + 1, path, length + 1u);
+  return scratch;
+}
+
 bool file_io_mount(uint32_t storage)
 {
   return storage_ready(storage);
@@ -78,7 +77,7 @@ bool file_io_mount(uint32_t storage)
 bool file_io_exists(uint32_t storage, const char *path)
 {
   char scratch[FILE_IO_PATH_BYTES];
-  const char *normalized = normalized_path(storage, path, scratch);
+  const char *normalized = file_io_normalized_path(storage, path, scratch);
   if (!normalized || !storage_ready(storage)) return false;
   if (storage == FILE_IO_FLASH) return FatFS.exists(normalized);
   SdBusGuard guard;
@@ -88,7 +87,7 @@ bool file_io_exists(uint32_t storage, const char *path)
 bool file_io_create(uint32_t storage, const char *path)
 {
   char scratch[FILE_IO_PATH_BYTES];
-  const char *normalized = normalized_path(storage, path, scratch);
+  const char *normalized = file_io_normalized_path(storage, path, scratch);
   if (!normalized || !storage_ready(storage)) return false;
   if (storage == FILE_IO_FLASH)
   {
@@ -98,6 +97,7 @@ bool file_io_create(uint32_t storage, const char *path)
     return result;
   }
   SdBusGuard guard;
+  if (file_io_sd_path_open(normalized)) return false;
   FirmwareFile file = SD.open(normalized, O_RDWR | O_CREAT | O_TRUNC);
   const bool result = (bool)file;
   file.close();
@@ -107,10 +107,11 @@ bool file_io_create(uint32_t storage, const char *path)
 bool file_io_remove(uint32_t storage, const char *path)
 {
   char scratch[FILE_IO_PATH_BYTES];
-  const char *normalized = normalized_path(storage, path, scratch);
+  const char *normalized = file_io_normalized_path(storage, path, scratch);
   if (!normalized || !storage_ready(storage)) return false;
   if (storage == FILE_IO_FLASH) return FatFS.remove(normalized);
   SdBusGuard guard;
+  if (file_io_sd_path_open(normalized)) return false;
   return SD.remove(normalized);
 }
 
@@ -118,11 +119,12 @@ bool file_io_rename(uint32_t storage, const char *from, const char *to)
 {
   char from_scratch[FILE_IO_PATH_BYTES];
   char to_scratch[FILE_IO_PATH_BYTES];
-  const char *normalized_from = normalized_path(storage, from, from_scratch);
-  const char *normalized_to = normalized_path(storage, to, to_scratch);
+  const char *normalized_from = file_io_normalized_path(storage, from, from_scratch);
+  const char *normalized_to = file_io_normalized_path(storage, to, to_scratch);
   if (!normalized_from || !normalized_to || !storage_ready(storage)) return false;
   if (storage == FILE_IO_FLASH) return FatFS.rename(normalized_from, normalized_to);
   SdBusGuard guard;
+  if (file_io_sd_path_open(normalized_from)) return false;
   return SD.rename(normalized_from, normalized_to);
 }
 
@@ -130,7 +132,7 @@ int32_t file_io_size(uint32_t storage, const char *path, uint32_t &size_out)
 {
   size_out = 0u;
   char scratch[FILE_IO_PATH_BYTES];
-  const char *normalized = normalized_path(storage, path, scratch);
+  const char *normalized = file_io_normalized_path(storage, path, scratch);
   if (!normalized || !valid_storage(storage)) return FILE_IO_ERR_ARGUMENTS;
   if (!storage_ready(storage)) return FILE_IO_ERR_STORAGE;
   if (storage == FILE_IO_FLASH)
@@ -161,7 +163,7 @@ int32_t file_io_read_at(uint32_t storage, const char *path,
     return FILE_IO_ERR_ARGUMENTS;
   if (byte_count == 0u) return 0;
   char scratch[FILE_IO_PATH_BYTES];
-  const char *normalized = normalized_path(storage, path, scratch);
+  const char *normalized = file_io_normalized_path(storage, path, scratch);
   if (!normalized || !valid_storage(storage)) return FILE_IO_ERR_ARGUMENTS;
   if (!storage_ready(storage)) return FILE_IO_ERR_STORAGE;
   if (storage == FILE_IO_FLASH)
@@ -190,7 +192,7 @@ int32_t file_io_write_at(uint32_t storage, const char *path,
     return FILE_IO_ERR_ARGUMENTS;
   if (byte_count == 0u) return 0;
   char scratch[FILE_IO_PATH_BYTES];
-  const char *normalized = normalized_path(storage, path, scratch);
+  const char *normalized = file_io_normalized_path(storage, path, scratch);
   if (!normalized || !valid_storage(storage)) return FILE_IO_ERR_ARGUMENTS;
   if (!storage_ready(storage)) return FILE_IO_ERR_STORAGE;
   if (storage == FILE_IO_FLASH)
@@ -204,6 +206,7 @@ int32_t file_io_write_at(uint32_t storage, const char *path,
     return bytes > INT32_MAX ? FILE_IO_ERR_IO : (int32_t)bytes;
   }
   SdBusGuard guard;
+  if (file_io_sd_path_open(normalized)) return FILE_IO_ERR_OPEN;
   FirmwareFile file = SD.open(normalized, O_RDWR | O_CREAT);
   if (!file) return FILE_IO_ERR_OPEN;
   if (!file.seekSet(file_offset)) { file.close(); return FILE_IO_ERR_SEEK; }
@@ -215,7 +218,7 @@ int32_t file_io_write_at(uint32_t storage, const char *path,
 bool file_io_mkdir(uint32_t storage, const char *path)
 {
   char scratch[FILE_IO_PATH_BYTES];
-  const char *normalized = normalized_path(storage, path, scratch);
+  const char *normalized = file_io_normalized_path(storage, path, scratch);
   if (!normalized || !storage_ready(storage)) return false;
   if (storage == FILE_IO_FLASH) return FatFS.mkdir(normalized);
   SdBusGuard guard;
@@ -225,7 +228,7 @@ bool file_io_mkdir(uint32_t storage, const char *path)
 bool file_io_rmdir(uint32_t storage, const char *path)
 {
   char scratch[FILE_IO_PATH_BYTES];
-  const char *normalized = normalized_path(storage, path, scratch);
+  const char *normalized = file_io_normalized_path(storage, path, scratch);
   if (!normalized || !storage_ready(storage)) return false;
   if (storage == FILE_IO_FLASH) return FatFS.rmdir(normalized);
   SdBusGuard guard;
@@ -241,7 +244,7 @@ int32_t file_io_dir_entry(uint32_t storage, const char *path,
   type_out = 0u;
   if (name_capacity != 0u && !name_out) return FILE_IO_ERR_ARGUMENTS;
   char scratch[FILE_IO_PATH_BYTES];
-  const char *normalized = normalized_path(storage, path, scratch);
+  const char *normalized = file_io_normalized_path(storage, path, scratch);
   if (!normalized || !valid_storage(storage)) return FILE_IO_ERR_ARGUMENTS;
   if (!storage_ready(storage)) return FILE_IO_ERR_STORAGE;
   if (storage == FILE_IO_FLASH)

@@ -1,0 +1,122 @@
+/* EntityRenderer.setupFog and updateFogColor: linear fog from a quarter of
+ * the view distance to its end, thicker deep underground, and the
+ * exponential fog under water and in lava. The view distance is the one this
+ * port draws (mc_render_setup_camera), so the edge of the drawn world is
+ * always hidden. The GPU mixes the fog in as an added color with an amount
+ * per corner (mc_gpu_world_quad). Video Settings, Distance Fog, turns it off. */
+#ifdef MC10_WORLD_SYSTEMS
+#ifdef MC10_NANO_GPU
+float mc_fog_bright=-1.0f,mc_fog_bright_last; /* fogColor1 and 2; -1: not known yet */
+uint mc_fog_rgb;
+int mc_fog_on;                 /* in the frame being drawn */
+float mc_fog_void;             /* how far one sees deep underground */
+float mc_fog_far;              /* where the fog of the sky is complete */
+/* The original's Render Distance (2 Short: 64 blocks, 3 Tiny: 32) that shows
+ * as much as this port draws. Its rules for 128 blocks and more would color
+ * the whole sky at sunrise here. */
+int mc_fog_distance(void){return mc_render_camera[17]<48.0f?3:2;}
+/* EntityRenderer.updateRenderer: the fog darkens with the light around. */
+void mc_fog_tick(void)
+{
+    int x,y,z,light;uint sky=15,block=0;float value,share;
+    mc_fp_reset();x=mc_fp_floor(0);y=mc_fp_floor(1);z=mc_fp_floor(2);
+    mc_runtime_try_get_saved_light(1,x,y,z,&sky);mc_runtime_try_get_saved_light(0,x,y,z,&block);
+    light=(int)sky-mc_render_sky_subtracted;if((int)block>light)light=(int)block;
+    if(light<0)light=0;if(light>15)light=15;
+    share=(float)(3-mc_fog_distance())/3.0f;
+    value=mc_runtime_world.light_brightness[light]*(1.0f-share)+share;
+    if(mc_fog_bright<0){mc_fog_bright=value;mc_fog_bright_last=value;return;}
+    mc_fog_bright_last=mc_fog_bright;mc_fog_bright=mc_fog_bright+(value-mc_fog_bright)*.1f;
+}
+/* ActiveRenderInfo.func_41066_a: the material around the camera. */
+int mc_fog_material(void)
+{
+    int x=mc_fx_floor(mc_render_view_x)+mc_render_origin_x,y=mc_fx_floor(mc_render_view_y),z=mc_fx_floor(mc_render_view_z)+mc_render_origin_z;
+    uint id,metadata=0;int material;
+    if(!mc_runtime_try_get_block(x,y,z,&id)||!id||id>255)return 0;
+    material=mc_blocks[id].material;
+    if(material!=MC_MATERIAL_WATER&&material!=MC_MATERIAL_LAVA)return 0;
+    mc_runtime_try_get_metadata(x,y,z,&metadata);if(metadata>=8)metadata=0;
+    if(mc_render_view_y>=(float)(y+1)-((float)(metadata+1)/9.0f-1.0f/9.0f))
+    {
+        if(!mc_runtime_try_get_block(x,y+1,z,&id)||!id||id>255)return 0;
+        material=mc_blocks[id].material;
+        if(material!=MC_MATERIAL_WATER&&material!=MC_MATERIAL_LAVA)return 0;
+    }
+    return material;
+}
+/* The amount of fog in the sky at this distance. */
+float mc_fog_sky(float d)
+{
+    if(mc_gpu_fog==2){d=d*mc_gpu_fog_scale;return 1.0f-1.0f/(1.0f+d*(1.0f+d*(.5f+d*(.16666667f+d*.041666667f))));}
+    d=d/mc_fog_far;return d>1.0f?1.0f:d;
+}
+/* Before the sky: after mc_sky_colors and the camera of the frame. */
+void mc_fog_frame(float partial)
+{
+    float r,g,b,v,w,far=mc_render_camera[17],eye;int material,x,y,z;uint sky=15;
+    mc_gpu_fog=0;mc_gpu_fog_matrix=0;mc_fog_on=0;mc_fog_void=1000.0f;
+    if(!mc_options.distance_fog)return;
+    mc_fog_on=1;
+    /* WorldProvider.getFogColor */
+    v=mc_math_cos(mc_sky_angle*3.141592741f*2.0f)*2.0f+.5f;if(v<0)v=0;if(v>1)v=1;
+    r=.7529412f*(v*.94f+.06f);g=.84705883f*(v*.94f+.06f);b=v*.91f+.09f;
+    /* 1 - (1/(4-renderDistance))^0.25: the share of the sky's color */
+    w=mc_fog_distance()==2?.15910358f:0.0f;
+    r=r+(mc_sky_red-r)*w;g=g+(mc_sky_green-g)*w;b=b+(mc_sky_blue-b)*w;
+    v=mc_world_rain_strength;
+    if(v>0){r=r*(1.0f-v*.5f);g=g*(1.0f-v*.5f);b=b*(1.0f-v*.4f);}
+    v=mc_world_weighted_thunder();
+    if(v>0){v=1.0f-v*.5f;r=r*v;g=g*v;b=b*v;}
+    material=mc_fog_material();
+    if(material==MC_MATERIAL_WATER){r=.02f;g=.02f;b=.2f;}
+    else if(material==MC_MATERIAL_LAVA){r=.6f;g=.1f;b=0;}
+    if(mc_fog_bright>=0){v=mc_fog_bright_last+(mc_fog_bright-mc_fog_bright_last)*partial;r=r*v;g=g*v;b=b*v;}
+    mc_fp_reset();eye=mc_fp_to_f32(mc_third_interpolated_eye_y(partial));
+    v=eye/32.0f;if(v<0)v=0;if(v<1){v=v*v;r=r*v;g=g*v;b=b*v;}
+    if(mc_options.anaglyph){v=(r*30+g*59+b*11)/100;w=(r*30+g*70)/100;b=(r*30+b*70)/100;r=v;g=w;}
+    mc_fog_rgb=mc_gpu_rgb(MC_GPU_COLOR565|mc_gpu_sky_color(mc_sky_rgb(r,g,b))); /* as the clear color */
+    mc_gpu_fog_color=mc_fog_rgb;
+    if(material)
+    {
+        mc_gpu_fog=2;mc_gpu_fog_scale=material==MC_MATERIAL_WATER?.1f:2.0f;
+        mc_gpu_fog_start=0;mc_gpu_fog_end=5.6f/mc_gpu_fog_scale;mc_fog_far=mc_gpu_fog_end; /* 1/255 is left */
+    }
+    else
+    {
+        /* Deep down with little light from the sky it closes in, to 5 blocks. */
+        x=mc_runtime_player.block_x;z=mc_runtime_player.block_z;y=mc_fx_floor(eye);
+        mc_runtime_try_get_saved_light(1,x,y,z,&sky);
+        v=(float)sky/16.0f+(eye+4.0f)/32.0f;
+        if(v<1.0f){if(v<0)v=0;v=v*v*100.0f;if(v<5.0f)v=5.0f;mc_fog_void=v;if(far>v)far=v;}
+        mc_gpu_fog=1;mc_gpu_fog_start=far*.25f;mc_gpu_fog_end=far;mc_gpu_fog_scale=1.0f/(far*.75f);
+        mc_fog_far=far*.8f;
+    }
+    mc_gpu_fog_matrix=mc_render_camera;
+}
+/* A level plane this far above the eye (below: negative) in one color, which
+ * turns into the fog with distance. The clear color is the fog, so nothing is
+ * drawn where it is complete: rings of 12 parts around the eye. */
+void mc_fog_plane(float h,uint color,const float *matrix)
+{
+    float a=h<0?0-h:h,end=mc_fog_far,r0=0,r1,f0,f1,d,v[16],sine[13],cosine[13];int i,k;
+    if(a>=end)return;
+    if(a<.05f)a=.05f;
+    f0=mc_fog_sky(a);
+    for(i=0;i<13;i=i+1){d=(float)i*.52359878f;sine[i]=narm_sin(d);cosine[i]=narm_cos(d);}
+    for(k=1;k<=4;k=k+1)
+    {
+        d=a+(end-a)*(float)k*.25f;f1=k==4?1.0f:mc_fog_sky(d);r1=narm_sqrtf(d*d-a*a);
+        for(i=0;i<12;i=i+1)
+        {
+            v[0]=sine[i]*r0;v[1]=h;v[2]=cosine[i]*r0;v[3]=f0;
+            v[4]=sine[i+1]*r0;v[5]=h;v[6]=cosine[i+1]*r0;v[7]=f0;
+            v[8]=sine[i+1]*r1;v[9]=h;v[10]=cosine[i+1]*r1;v[11]=f1;
+            v[12]=sine[i]*r1;v[13]=h;v[14]=cosine[i]*r1;v[15]=f1;
+            mc_gpu_sky_fade(v,color,mc_fog_rgb,matrix);
+        }
+        r0=r1;f0=f1;
+    }
+}
+#endif
+#endif

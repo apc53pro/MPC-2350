@@ -29,6 +29,8 @@ typedef struct {
     int submodel, frames;
     vec3_t mins, maxs;
     int figure, sprite;                         // for figure.h and sprite.h: its number + 1, -1 if there is none, 0 if not asked yet
+    const void *tables;                         // for model_tables, once `looked` is set
+    int looked, size;                           // size: the largest side of its smallest pose
 } Model;
 
 typedef struct {
@@ -84,7 +86,7 @@ void setting_put(const char *name, float value);
 float setting(const char *name);
 enum { LIGHT_PATTERN = 64 };
 extern char light_pattern[64][LIGHT_PATTERN];   // of each light style: a letter for each tenth of a second, 'a' dark, 'm' normal
-void light_levels(float now[64], float most[64]);       // brightness, 1 is normal; most: the brightest in its pattern
+void light_levels(float now[64], float most[64]);       // brightness, 1 is normal; most: the brightest it was in the last seconds
 
 // models.c
 void models_new_map(void);
@@ -94,6 +96,13 @@ void *model_tables(int index);                  // a studiohdr_t, or NULL
 Model *model_get(int index);                    // NULL if there is none
 int  model_figure(Model *m);                    // its number for figure.h, or -1
 int  model_sprite(Model *m);                    // for sprite.h, or -1
+
+// body.c
+void body_new_map(void);
+int  body_blocks(const edict_t *e);             // do its hit boxes stop everything, not only shots?
+struct Trace;
+// The move of a box, from its middle to `half`, against the entity's hit boxes. 0: use its bounds instead.
+int  body_trace(const edict_t *e, const float *start, const float *end, const float *half, struct Trace *out, int *group);
 
 // link.c
 void link_new_map(void);
@@ -106,9 +115,12 @@ int  SV_PointContents(const float *p);          // moving water counts as water
 int  SV_TruePointContents(const float *p);
 void trace_to_globals(const trace_t *t);
 void set_size(edict_t *e, const float *mins, const float *maxs, int relink);
-// Calls `each` for linked entities whose box touches the given one. Solid ones, or water and ladders.
-enum { PLACE_NONE, PLACE_SOLID, PLACE_TRIGGER, PLACE_CONTENTS };
+// Linked entities whose box touches the given one, in the order of their numbers. PLACE_CONTENTS: water and ladders;
+// PLACE_PASSIVE: what nothing collides with.
+enum { PLACE_NONE, PLACE_SOLID, PLACE_TRIGGER, PLACE_CONTENTS, PLACE_PASSIVE };
 int  link_next(int after, int kind, const float *low, const float *high);       // an entity number, or 0
+int  link_list(uint16_t *out, const float *low, const float *high, int flags);      // all kinds, with one of these flags or any if 0
+int  link_box(int i, float low[3], float high[3]);      // around where it was linked, from fast memory. 0: it is not
 
 // client.c
 #include "../core/move.h"
@@ -130,12 +142,16 @@ void scene_update(void);                        // hands what the player can see
 
 int  scene_attachment(int entity, int number, float place[3]);      // of its model: the end of a gun, for example. 0: the entity's middle
 
+int  scene_pose(const edict_t *e);              // fills figure_bone. 0 if its model is not known
 int  scene_bone(const edict_t *e, int number, float place[3]);     // 0 if it is not known
 
 // effects.c: what lasts a moment: explosions, sparks, smoke, beams, splinters and light.
 void effects_new_map(void);
+enum { MAX_LIT = 64, EF_LIGHTS = EF_BRIGHTLIGHT | EF_DIMLIGHT | EF_LIGHT };
+extern uint16_t effects_lit[MAX_LIT];           // entities that give light, as scene_update found them in the last frame
+extern int effects_lit_count;
 void effects_message(const uint8_t *data, int bytes);   // a temporary entity
-void effects_update(const float eye[3]);        // moves them on. Sets the lights of this frame
+void effects_update(const float eye[3], const float angles[3]);     // moves them on. Sets the lights of this frame
 void effects_show(void);                        // hands them to the renderer
 void effects_flash(const float p[3], int type, int held);       // at the end of a gun
 void effects_particles(const float p[3], const float direction[3], int color, int count);
@@ -193,10 +209,10 @@ int  message_number(const char *name);
 void messages_clear(void);
 int  title_text(const char *name, char *to, int size);      // the first line of a text in titles.txt; 0 if there is none
 enum { MESSAGE_CHANNELS = 5 };
-typedef struct { char text[512]; float x, y, start, fade_in, hold, fade_out; uint8_t color[3], start_color[3]; float letter, bright; } GameText;     // letter: seconds from one to the next, each bright in start_color at first
+typedef struct { char text[512]; float x, y, start, fade_in, hold, fade_out; uint8_t color[3], start_color[3]; float letter, bright; uint8_t flicker; } GameText;     // letter: seconds from one to the next, each bright in start_color at first
 void message_title(const char *name);           // shows a text of titles.txt
 const GameText *message_shown(int channel, float *strength);        // NULL if it shows nothing now
-int  message_fade(uint8_t color[3]);            // how much the screen is covered, 0 to 255
+int  message_fade(uint8_t color[3], int *times);        // how much the screen is covered, 0 to 255, or multiplied
 
 // physics.c, monster_move.c
 void physics_frame(float seconds);

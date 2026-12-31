@@ -27,6 +27,28 @@ static int narm_file_write(const char *p, const void *b, unsigned off, unsigned 
     fclose(f);
     return (int)n;
 }
+/* One open file is enough for the tests. */
+static FILE *tlOpen;
+static int narm_file_open(const char *p, unsigned flags, unsigned reserve)
+{
+    (void)reserve;
+    tlOpen = fopen(p + 1, flags & 8 ? "w+b" : flags & 2 ? "r+b" : "rb");
+    return tlOpen ? 8 : -3;
+}
+static int narm_file_read_open(int h, void *b, unsigned off, unsigned n)
+{
+    (void)h;
+    fseek(tlOpen, (long)off, SEEK_SET);
+    return (int)fread(b, 1, n, tlOpen);
+}
+static int narm_file_write_open(int h, const void *b, unsigned off, unsigned n)
+{
+    (void)h;
+    fseek(tlOpen, (long)off, SEEK_SET);
+    return (int)fwrite(b, 1, n, tlOpen);
+}
+static int narm_file_sync(int h) { (void)h; return fflush(tlOpen); }
+static int narm_file_close(int h) { (void)h; return fclose(tlOpen); }
 #endif
 
 char tlBuf[65536];

@@ -75,7 +75,7 @@ int mc_java_double_bits_equal(struct MCJDouble *value, uint hi, uint lo)
 }
 
 /* MathHelper.floor_double, evaluated directly from the stored IEEE-754 bits. */
-int mc_java_double_floor_i32(struct MCJDouble *value)
+__prefer_sram int mc_java_double_floor_i32(struct MCJDouble *value)
 {
     uint sign = value->hi >> 31;
     uint biased = (value->hi >> 20) & 0x7ff;

@@ -1,13 +1,14 @@
 /* World/WorldProvider/RenderGlobal overworld sky. Owned textures and the exact
  * deterministic RenderGlobal star mesh are host converted into sky10.dat, which is part of the program.
- * Platform adapter: the GPU draws the sky as geometry. It cannot blend, so the
- * blends are composed on the CPU into three small resident textures: the
- * sunrise glow is a 256-texel ramp from the sky color to the glow color,
- * sampled with perspective-correct alpha; the sun and the moon are 32x32
- * images already added to the sky behind them. Stars are 1 to 3 pixel
- * rectangles. Host builds without the GPU blend on a CPU canvas instead. No
+ * Platform adapter: the GPU draws the sky as geometry. The sun, the moon and
+ * the stars are added to what is behind them, as glBlendFunc(SRC_ALPHA, ONE)
+ * does; stars are 1 to 3 pixel rectangles. The sunrise glow has another alpha
+ * at every pixel, which the GPU's one opacity per draw cannot give, but only
+ * the plain sky color is ever behind it: its texture is a 256-texel ramp from
+ * the sky color to the glow color, sampled with perspective-correct alpha.
+ * Host builds without the GPU blend on a CPU canvas instead. No
  * runtime PNG and no terrain depth writes.
- * Clouds, lightning and weather simulation remain separate explicit ports. */
+ * Weather and lightning are in mc10_weather.tc. */
 #ifdef MC10_WORLD_SYSTEMS
 /* Sun (32x32), moon phases (128x64) and the star quads: const data. */
 #ifdef __NARM__
@@ -87,9 +88,17 @@ void mc_sky_colors(float partial)
     rain=mc_world_rain_strength;thunder=mc_world_weighted_thunder();
     if(rain>0){gray=(r*.3f+g*.59f+b*.11f)*.6f;weight=1.0f-rain*(12.0f/16.0f);r=r*weight+gray*(1-weight);g=g*weight+gray*(1-weight);b=b*weight+gray*(1-weight);}
     if(thunder>0){gray=(r*.3f+g*.59f+b*.11f)*.2f;weight=1.0f-thunder*(12.0f/16.0f);r=r*weight+gray*(1-weight);g=g*weight+gray*(1-weight);b=b*weight+gray*(1-weight);}
+#ifdef MC10_WEATHER
+    if(mc_weather_flash>0)
+    {
+        value=(float)mc_weather_flash-partial;if(value>1.0f)value=1.0f;value=value*.45f;
+        r=r*(1.0f-value)+.8f*value;g=g*(1.0f-value)+.8f*value;b=b*(1.0f-value)+value;
+    }
+#endif
     if(mc_options.anaglyph){value=(r*30+g*59+b*11)/100;weight=(r*30+g*70)/100;b=(r*30+b*70)/100;r=value;g=weight;}
     mc_sky_red=r;mc_sky_green=g;mc_sky_blue=b;
 }
+#include "mc10_fog.tc"
 void mc_sky_vertex(int index,float x,float y,float z,float u,float v,float a,int rotation)
 {
     float tx,ty,tz,sign;
@@ -183,6 +192,9 @@ void mc_sky_plane(float y,uint color)
     mc_sky_vertex(0,-384,y,-384,0,0,1,0);mc_sky_vertex(1,448,y,-384,0,0,1,0);
     mc_sky_vertex(2,448,y,448,0,0,1,0);mc_sky_vertex(3,-384,y,448,0,0,1,0);mc_sky_polygon(4,-1,color,0);
 }
+#ifdef MC10_NANO_GPU
+float mc_sky_quad[20],mc_sky_matrix[18];
+#endif
 /* Source lower display list is y=-16, translated using the player's
  * interpolated binary64 getPosition(partial). Keep the cast AFTER subtraction.
  * The underground black plane/box precede the always-present tinted plane. */
@@ -194,6 +206,10 @@ void mc_sky_lower(float partial)
     if(mc_fp_lt(delta,D0))
     {
         bottom=0-mc_fp_to_f32(mc_fp_add(delta,mc_fp_i32(65)));
+#ifdef MC10_NANO_GPU
+        if(mc_fog_on)mc_fog_plane(-4,0,mc_sky_matrix);
+        else
+#endif
         mc_sky_plane(-4,0);
         mc_sky_vertex(0,-1,bottom,1,0,0,1,0);mc_sky_vertex(1,1,bottom,1,0,0,1,0);
         mc_sky_vertex(2,1,-1,1,0,0,1,0);mc_sky_vertex(3,-1,-1,1,0,0,1,0);mc_sky_polygon(4,-1,0,0);
@@ -207,16 +223,19 @@ void mc_sky_lower(float partial)
         mc_sky_vertex(2,1,-1,1,0,0,1,0);mc_sky_vertex(3,1,-1,-1,0,0,1,0);mc_sky_polygon(4,-1,0,0);
     }
     color=mc_sky_rgb(mc_sky_red*.2f+.04f,mc_sky_green*.2f+.04f,mc_sky_blue*.6f+.1f);
+#ifdef MC10_NANO_GPU
+    if(mc_fog_on){mc_fog_plane(-16.0f+translation,color,mc_sky_matrix);return;}
+#endif
     mc_sky_plane(-16.0f+translation,color);
 }
+#include "mc10_clouds.tc"
 #ifdef MC10_NANO_GPU
-float mc_sky_quad[20],mc_sky_matrix[18];
 /* The sunrise glow is a fan from an apex 100 units toward the sun to a rim
  * of radius 120 around the viewer that tilts with its opacity. */
 int mc_sky_glow;                 /* the glow is up */
 float mc_sky_glow_alpha,mc_sky_glow_sign;
 uint mc_sky_glow_color,mc_sky_base;
-uint mc_sky_key[3][6];           /* what each resident texture was composed from */
+uint mc_sky_key[4][6];           /* what each resident texture was composed from */
 uint mc_sky_texels[1024];
 void mc_sky_corner(int index,float x,float y,float z,float u,float v,int rotation)
 {
@@ -225,33 +244,11 @@ void mc_sky_corner(int index,float x,float y,float z,float u,float v,int rotatio
     else {q[0]=-mc_sky_glow_sign*y;q[1]=-z;q[2]=mc_sky_glow_sign*x;}
     q[3]=u;q[4]=v;
 }
-/* Opacity of the glow in world direction (x,y,z): where the ray meets the
- * cone the fan approximates, 1 at the apex and 0 at the rim. */
-float mc_sky_glow_at(float x,float y,float z)
-{
-    float dx,dy,dz,k,t,c;
-    if(!mc_sky_glow)return 0;
-    dx=mc_sky_glow_sign*z;dy=-mc_sky_glow_sign*x;dz=-y;
-    c=dz/(40.0f*mc_sky_glow_alpha);
-    k=narm_sqrtf(dx*dx/14400.0f+c*c);
-    if(k<.000001f)return dy>0?mc_sky_glow_alpha:0;
-    t=dy-k*(-120.0f*c/k-100.0f);
-    if(t<=0)return 0;
-    k=k*100.0f/t;
-    return k>=1.0f?0:mc_sky_glow_alpha*(1.0f-k);
-}
 uint mc_sky_mix(uint below,uint over,float alpha)
 {
     float r=(float)(below&255),g=(float)((below>>8)&255),b=(float)((below>>16)&255);
     r=r+((float)(over&255)-r)*alpha;g=g+((float)((over>>8)&255)-g)*alpha;b=b+((float)((over>>16)&255)-b)*alpha;
     return (uint)(int)(r+.5f)|((uint)(int)(g+.5f)<<8)|((uint)(int)(b+.5f)<<16);
-}
-uint mc_sky_add(uint below,uint over,float alpha)
-{
-    float r=(float)(below&255)+(float)(over&255)*alpha+.5f,g=(float)((below>>8)&255)+(float)((over>>8)&255)*alpha+.5f;
-    float b=(float)((below>>16)&255)+(float)((over>>16)&255)*alpha+.5f;
-    if(r>255)r=255;if(g>255)g=255;if(b>255)b=255;
-    return (uint)(int)r|((uint)(int)g<<8)|((uint)(int)b<<16);
 }
 /* 1 when resident texture `which` still matches these inputs. */
 int mc_sky_same(int which,uint a,uint b,uint c,uint d,uint e)
@@ -260,27 +257,26 @@ int mc_sky_same(int which,uint a,uint b,uint c,uint d,uint e)
     if(mc_gpu_sky_resident(which)&&k[0]==a&&k[1]==b&&k[2]==c&&k[3]==d&&k[4]==e)return 1;
     k[0]=a;k[1]=b;k[2]=c;k[3]=d;k[4]=e;return 0;
 }
-/* The sun (0) or moon (1) added to the sky behind each texel. Texels that do
- * not change the sky are left out, so the glow's own pixels show there. */
-void mc_sky_compose_body(int moon,uint *source,int stride,float opacity)
+/* The sunrise glow over a sky that fog changes: the sky times 1-alpha, then
+ * the glow's color times alpha. */
+void mc_sky_glow_textures(void)
 {
-    int u,v;float x,y,z,tx,ty,tz;uint src,below,color;
-    for(v=0;v<32;v=v+1)for(u=0;u<32;u=u+1)
+    int i;float a;uint color;
+    if(mc_sky_same(0,1,mc_sky_glow_color,(uint)(int)(mc_sky_glow_alpha*1024.0f),1,1)&&mc_gpu_sky_resident(3))return;
+    for(i=0;i<256;i=i+1)
     {
-        src=source[v*stride+u];below=mc_sky_base;
-        if(mc_sky_glow)
-        {
-            if(moon){x=20.0f-((float)u+.5f)*1.25f;y=-100;z=-20.0f+((float)v+.5f)*1.25f;}
-            else {x=-30.0f+((float)u+.5f)*1.875f;y=100;z=-30.0f+((float)v+.5f)*1.875f;}
-            tx=-(y*mc_sky_sin+z*mc_sky_cos);ty=y*mc_sky_cos-z*mc_sky_sin;tz=x;
-            below=mc_sky_mix(below,mc_sky_glow_color,mc_sky_glow_at(tx,ty,tz));
-        }
-        color=mc_gpu_sky_color(mc_sky_add(below,src,opacity*(float)(src>>24)/255.0f));
-        if(color==mc_gpu_sky_color(below))color=MC_GPU_SKY_KEY;
-        else if(color==MC_GPU_SKY_KEY)color=color^1u;
-        mc_sky_texels[v*32+u]=color;
+        a=mc_sky_glow_alpha*(float)i/255.0f;color=(uint)(int)((1.0f-a)*255.0f+.5f);
+        mc_sky_texels[i]=mc_gpu_sky_color(mc_sky_mix(0,mc_sky_glow_color,a));
+        mc_sky_texels[256+i]=mc_gpu_sky_color(color*0x010101u);
     }
-    mc_gpu_sky_texture(1+moon,32,32,mc_sky_texels,1);
+    mc_gpu_sky_texture(0,256,1,mc_sky_texels);mc_gpu_sky_texture(3,256,1,&mc_sky_texels[256]);
+}
+/* The sun (0) or the moon in this phase (1): uploaded when it changes. */
+void mc_sky_load_body(int moon,uint *source,int stride)
+{
+    int u,v;
+    for(v=0;v<32;v=v+1)for(u=0;u<32;u=u+1)mc_sky_texels[v*32+u]=mc_gpu_sky_color(source[v*stride+u]);
+    mc_gpu_sky_texture(1+moon,32,32,mc_sky_texels);
 }
 void mc_sky_body(int moon,float size,float y,float u0,float u1)
 {
@@ -291,13 +287,15 @@ void mc_sky_body(int moon,float size,float y,float u0,float u1)
 __prefer_sram void mc_sky_draw_stars(float value)
 {
     float *m=mc_render_camera,*p=mc_sky_stars,x,y,z,w,sx,sy,m0,m1,m2,m4,m5,m6,m8,m9,m10,fx,fy;
-    int i,side,left,top;uint star=mc_sky_rgb(value,value,value),color=mc_gpu_sky_color(mc_sky_add(mc_sky_base,star,1.0f)),shown,below;
+    int i,side,left,top;uint color;
+    /* glColor4f(value,value,value,value) with SRC_ALPHA, ONE adds value^2. */
+    value=value*value;color=mc_gpu_sky_color(mc_sky_rgb(value,value,value));if(!color)return;
     float s=mc_sky_sin,c=mc_sky_cos;
     /* World x=-(y*s+z*c), y=y*c-z*s, z=x, then the camera's rotation. */
     m0=m[2];m1=m[1]*c-m[0]*s;m2=0-m[0]*c-m[1]*s;
     m4=m[6];m5=m[5]*c-m[4]*s;m6=0-m[4]*c-m[5]*s;
     m8=m[10];m9=m[9]*c-m[8]*s;m10=0-m[8]*c-m[9]*s;
-    fx=2.0f*m[12];
+    fx=2.0f*m[12];mc_gpu_blend(MC_GPU_ADD,0);
     for(i=mc_sky_count;i;i=i-1)
     {
         x=p[0];y=p[1];z=p[2];
@@ -313,28 +311,25 @@ __prefer_sram void mc_sky_draw_stars(float value)
             {
                 side=(int)(p[3]*fx*w+.5f);if(side<1)side=1;if(side>3)side=3;
                 left=(int)(sx-(float)side*.5f+.5f);top=(int)(sy-(float)side*.5f+.5f);
-                shown=color;below=mc_sky_base;
-                if(mc_sky_glow)
-                {
-                    below=mc_sky_mix(below,mc_sky_glow_color,mc_sky_glow_at(-(y*s+z*c),y*c-z*s,x));
-                    shown=mc_gpu_sky_color(mc_sky_add(below,star,1.0f));
-                }
-                if(shown!=mc_gpu_sky_color(below))mc_gpu_sky_rect(left,top,left+side,top+side,shown);
+                mc_gpu_sky_rect(left,top,left+side,top+side,color);
             }
         }
         p=p+4;
     }
+    mc_gpu_blend_end();
 }
 void mc_sky_draw(float partial)
 {
-    int i,phase;float value,opacity,r,g,b,s,c,old_s,old_c;uint tick;
+    int i,phase,layer;float value,opacity,r,g,b,s,c,old_s,old_c;uint shine;
     if(!mc_sky_ready)return;
     mc_sky_angle=mc_world_celestial_angle(partial);value=mc_sky_angle*6.283185482f;mc_sky_sin=narm_sin(value);mc_sky_cos=narm_cos(value);
     mc_sky_colors(partial);mc_sky_base=mc_sky_rgb(mc_sky_red,mc_sky_green,mc_sky_blue);
-    if(!mc_gpu_sky_begin(mc_sky_base))return;
+    mc_fog_frame(partial);
+    if(!mc_gpu_sky_begin(mc_fog_on?mc_fog_rgb:mc_sky_base))return;
     for(i=0;i<18;i=i+1)mc_sky_matrix[i]=mc_render_camera[i];
     mc_sky_matrix[3]=0;mc_sky_matrix[7]=0;mc_sky_matrix[11]=0; /* the sky moves with the viewer */
     mc_sky_matrix[16]=.05f;mc_sky_matrix[17]=1000.0f;
+    if(mc_fog_on)mc_fog_plane(16,mc_sky_base,mc_sky_matrix); /* RenderGlobal's glSkyList */
     opacity=1.0f-mc_world_rain_strength;
     /* Source sunrise triangle fan, same 16 rim vertices and alpha falloff. */
     value=mc_math_cos(mc_sky_angle*3.141592741f*2.0f);
@@ -351,12 +346,16 @@ void mc_sky_draw(float partial)
         if(mc_options.anaglyph){s=(r*30+g*59+b*11)/100;c=(r*30+g*70)/100;b=(r*30+b*70)/100;r=s;g=c;}
         mc_sky_glow_color=mc_sky_rgb(r,g,b);
         mc_sky_glow_sign=mc_math_sin(mc_sky_angle*3.141592741f*2.0f)<0?-1.0f:1.0f;
-        if(!mc_sky_same(0,mc_sky_base,mc_sky_glow_color,(uint)(int)(mc_sky_glow_alpha*1024.0f),0,0))
+        if(mc_fog_on)mc_sky_glow_textures();
+        else if(!mc_sky_same(0,mc_sky_base,mc_sky_glow_color,(uint)(int)(mc_sky_glow_alpha*1024.0f),0,0))
         {
             for(i=0;i<256;i=i+1)
                 mc_sky_texels[i]=mc_gpu_sky_color(mc_sky_mix(mc_sky_base,mc_sky_glow_color,mc_sky_glow_alpha*(float)i/255.0f));
-            mc_gpu_sky_texture(0,256,1,mc_sky_texels,0);
+            mc_gpu_sky_texture(0,256,1,mc_sky_texels);
         }
+        for(layer=mc_fog_on;layer>=0;layer=layer-1)
+        {
+        if(mc_fog_on)mc_gpu_blend(layer?MC_GPU_DARKEN:MC_GPU_ADD,0);
         old_s=0;old_c=1;
         for(i=1;i<=16;i=i+1)
         {
@@ -365,26 +364,29 @@ void mc_sky_draw(float partial)
             mc_sky_corner(1,old_s*120,old_c*120,-old_c*40*mc_sky_glow_alpha,.5f,.5f,2);
             mc_sky_corner(2,s*120,c*120,-c*40*mc_sky_glow_alpha,.5f,.5f,2);
             mc_sky_corner(3,s*120,c*120,-c*40*mc_sky_glow_alpha,.5f,.5f,2);
-            mc_gpu_sky_quad(mc_sky_quad,0,mc_sky_matrix);
+            mc_gpu_sky_quad(mc_sky_quad,layer?3:0,mc_sky_matrix);
             old_s=s;old_c=c;
         }
+        }
+        mc_gpu_blend_end();
     }
     if(opacity>0)
     {
-        /* The glow behind the bodies moves by less than a color step within
-         * a tick, so their images are composed at most once per tick. */
-        tick=mc_sky_glow?mc_runtime_world.info->world_time_lo+1u:0u;
-        if(!mc_sky_same(1,mc_sky_base,mc_sky_glow?mc_sky_glow_color:0u,(uint)(int)(opacity*1024.0f),tick,0))
-            mc_sky_compose_body(0,mc_sky_texture,32,opacity);
-        mc_sky_body(0,30,100,0,32);
+        /* glColor4f(1,1,1,opacity) with SRC_ALPHA, ONE */
+        shine=NARM_GPU_EFFECTS(0u,(uint)(int)(opacity*16.0f+.5f),NARM_GPU_BLEND_ADDITIVE);
+        if(!mc_sky_same(1,0,0,0,0,0))mc_sky_load_body(0,mc_sky_texture,32);
         phase=mc_world_moon_phase();
-        if(!mc_sky_same(2,mc_sky_base,mc_sky_glow?mc_sky_glow_color:0u,(uint)(int)(opacity*1024.0f),tick,(uint)phase))
-            mc_sky_compose_body(1,&mc_sky_texture[1024+((phase/4)%2)*4096+(phase%4)*32],128,opacity);
+        if(!mc_sky_same(2,(uint)phase,0,0,0,0))
+            mc_sky_load_body(1,&mc_sky_texture[1024+((phase/4)%2)*4096+(phase%4)*32],128);
+        mc_gpu_blend(shine,0);
+        mc_sky_body(0,30,100,0,32);
         mc_sky_body(1,20,-100,32,0);
+        mc_gpu_blend_end();
         value=mc_world_star_brightness(partial)*opacity;
         if(value>0)mc_sky_draw_stars(value);
     }
     mc_sky_lower(partial);
+    mc_clouds_draw(partial,1);
 }
 #else
 void mc_sky_draw(float partial)

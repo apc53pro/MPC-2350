@@ -17,9 +17,13 @@ def _quadric(normal, point, weight):
     return np.outer(p, p) * weight
 
 
-def simplify(points, bones, faces, target):
-    """faces: ((v, s, t), (v, s, t), (v, s, t), material). Returns the faces left, about `target` of them."""
+def simplify(points, bones, faces, target, keep=0.0):
+    """faces: ((v, s, t), (v, s, t), (v, s, t), material). Returns the faces left: about `target` of them, or more
+    where fewer would lose more of the surface than the part to keep."""
     points = np.asarray(points, float)
+
+    def surface(some):
+        return sum(_plane(*(points[c[0]] for c in f[:3]))[1] for f in some)
     faces = {i: list(f) for i, f in enumerate(faces) if len({c[0] for c in f[:3]}) == 3}
     around = {}
     for i, f in faces.items():
@@ -47,6 +51,8 @@ def simplify(points, bones, faces, target):
                 q[u] += wall
                 q[v] += wall
     version = dict.fromkeys(around, 0)
+    left = surface(faces.values())
+    floor, full = left * keep, False
 
     def moves(u, v, loose):
         """The faces around u with u merged into v, or None if that would damage the mesh."""
@@ -96,7 +102,7 @@ def simplify(points, bones, faces, target):
             if m:
                 heapq.heappush(heap, (cost(u, v, m[2]), u, v, version[u], version[v]))
         pairs = {(a[0], b[0]) for f in faces.values() for a in f[:3] for b in f[:3] if a[0] != b[0]}
-        if len(faces) <= target:
+        if len(faces) <= target or full:
             break
         for u, v in sorted(pairs):
             offer(u, v)
@@ -108,6 +114,10 @@ def simplify(points, bones, faces, target):
             if not m:
                 continue
             gone, changed, _ = m
+            left += surface(changed.values()) - surface(faces[i] for i in {*gone, *changed})
+            if left < floor:
+                full = True
+                break
             for i in gone:
                 for c in faces.pop(i)[:3]:
                     around[c[0]].discard(i)

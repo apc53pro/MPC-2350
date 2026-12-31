@@ -2,6 +2,7 @@
 #ifndef HL_FIGURE_H
 #define HL_FIGURE_H
 #include <stdint.h>
+#include "../core/mix.h"
 
 // models/<name>.hlm, written by tools/hlconv/drawmodel.py: this head with its tables, then one block of packed
 // animation per sequence. It is part of the program and read in place, in flash. Places are from its start.
@@ -31,6 +32,8 @@ typedef struct {
     int sequence, body, skin;
     float frame, ahead;             // 0 to 256 as the game counts, and seconds of play since then
     uint8_t control[4], blend, held, mouth;     // mouth: how far open, 0 to 64; held: in the player's hand, before everything else
+    uint8_t mix, amount;            // amount: 0 to 255, of one that is not solid
+    uint8_t size;                   // in 16 units, if larger than a person
     uint32_t light;                 // 0xBBGGRR
 } Figure;
 extern Figure figures[MAX_FIGURES];         // filled each frame

@@ -1,0 +1,55 @@
+/* Animated textures and fluid faces: the whole game's code, driven by
+ * tests/test_texture_fx.py. */
+#define main mc10_unused_entry
+#include "mc10_narm.tc"
+#undef main
+
+int main(void)
+{
+    int *in=(int *)0x5000000,*out=(int *)0x5100000;unsigned char *cube=(unsigned char *)0x5010000;
+    int ticks=in[0],cases=in[2],slot=0,mark;
+    for(int kind=0;kind<6;++kind)
+    {
+        mc_tfx_random_state=(uint)in[1];
+        for(int t=1;t<=ticks;++t)
+        {
+            mc_tfx_step(kind);
+            if(t%25==0||t<4){mc_tfx_picture(kind,(uint *)out);out=out+128;}
+        }
+    }
+    mc_options_defaults();mc_blocks_init();mc_blocks_set_graphics_level(1);mc_fp_reset();
+    mc_runtime_center_x=0;mc_runtime_center_z=0;
+    for(int x=-1;x<=1;++x)for(int z=-1;z<=1;++z)
+    {
+        struct MCResidentChunk *r=&mc_runtime_chunks[slot];
+        mc_nibble_array_bind(&r->data,&mc_runtime_metadata[slot*16384],7);
+        mc_nibble_array_bind(&r->skylight,&mc_runtime_skylight[slot*16384],7);
+        mc_nibble_array_bind(&r->blocklight,&mc_runtime_blocklight[slot*16384],7);
+        mc_chunk_bind(&r->chunk,&mc_runtime_blocks[slot*32768],&mc_runtime_heightmap[slot*256],&r->data,&r->skylight,&r->blocklight,x,z);
+        r->chunk.is_terrain_populated=1;r->state=1;++slot;
+    }
+    mc_render_origin_x=0;mc_render_origin_z=0;mc_render_capture=1;mc_render_texture_override=-1;mc_render_geometry_limit=64;
+    mark=mc_fp_next;
+    for(int n=0;n<cases;++n)
+    {
+        for(int i=0;i<27;++i)
+        {
+            /* slot 4 is chunk 0,0 */
+            int at=(7+i/9)<<11|(7+i/3%3)<<7|(63+i%3),shift=(at&1)*4;
+            mc_runtime_blocks[4*32768+at]=cube[i*2];
+            mc_runtime_metadata[4*16384+(at>>1)]=(unsigned char)((mc_runtime_metadata[4*16384+(at>>1)]&(240>>shift))|(cube[i*2+1]<<shift));
+        }
+        mc_fp_next=mark;mc_render_geometry_count=0;
+        mc_render_fluid(cube[26],cube[27],8,64,8);
+        *out=mc_render_geometry_count;++out;
+        for(int i=0;i<mc_render_geometry_count;++i)
+        {
+            uint *v=(uint *)&mc_render_geometry[i];
+            for(int k=0;k<21;++k)out[k]=(int)v[k];
+            out=out+21;
+        }
+        cube=cube+54;
+    }
+    ((int *)0x5000000)[8]=(int)out;
+    return 0;
+}

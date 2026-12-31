@@ -23,6 +23,8 @@ static constexpr uint32_t kMachineArmv8mMainThumb2 = 0x00080001;
 static constexpr uint32_t kRequiredFlags = (1u << 0) | (1u << 2) | (1u << 3) | (1u << 4);
 static constexpr uint32_t kBackgroundDefaultFlag = 1u << 5;
 static constexpr uint32_t kCrcOffset = 0x48;
+static constexpr uint16_t kCodeWriteApiMinor = 26;
+static constexpr uint32_t kMaxCodeBytes = 4u * 1024u * 1024u;
 
 enum class BaseType { Void, I8, U8, I16, U16, I32, U32, I64, U64, F32, F64, Struct, Union };
 static bool legacyFloatLiterals = false;
@@ -204,13 +206,19 @@ struct Parameter {
 };
 
 // Where a function or variable lives, as its modifier asks.
-enum class Placement : uint8_t { Default, Flash, Psram, Sram, PreferSram };
+enum class Placement : uint8_t { Default, Flash, Psram, Sram, PreferSram, SramRx, PsramRx };
+
+static bool isRxPlacement(Placement placement) {
+    return placement == Placement::SramRx || placement == Placement::PsramRx;
+}
 
 static Placement placementKeyword(const std::string& text) {
     if (text == "__flash") return Placement::Flash;
     if (text == "__psram") return Placement::Psram;
     if (text == "__sram") return Placement::Sram;
     if (text == "__prefer_sram") return Placement::PreferSram;
+    if (text == "__sram_rx") return Placement::SramRx;
+    if (text == "__psram_rx") return Placement::PsramRx;
     return Placement::Default;
 }
 
@@ -231,7 +239,7 @@ struct Function {
     uint32_t scratchSlots = 0;
 };
 
-enum class GlobalInitKind { Zero, Integer, Aggregate, DataAddress, FunctionAddress };
+enum class GlobalInitKind { Zero, Integer, Aggregate, DataAddress, ArrayAddress, FunctionAddress };
 
 struct Global {
     NType type;
@@ -243,6 +251,7 @@ struct Global {
     std::vector<std::string> initSymbols;
     std::string initSymbol;
     uint32_t arenaOffset = 0;
+    uint32_t rxSlot = 0;       // DATA word holding the loader-resolved address of an RX array
     bool inBss = true;
     Placement placement = Placement::Default;
     bool isConst = false;      // the object itself is const
@@ -333,7 +342,7 @@ private:
 
     bool isTypeStart(const Token& token) const {
         return typedefs_.count(token.text) != 0 || token.text == "void" || token.text == "int" || token.text == "uint" ||
-               token.text == "int8" || token.text == "uint8" || token.text == "int16" ||
+               token.text == "int8" || token.text == "uint8" || token.text == "uint8_t" || token.text == "int16" ||
                token.text == "uint16" || token.text == "char" || token.text == "bool" ||
                token.text == "_Bool" || token.text == "float" || token.text == "double" || token.text == "unsigned" ||
                token.text == "signed" || token.text == "short" || token.text == "const" ||
@@ -357,7 +366,7 @@ private:
         else if (match("char")) type.base = BaseType::U8;
         else if (match("bool") || match("_Bool")) type.base = BaseType::U8;
         else if (match("int8")) type.base = BaseType::I8;
-        else if (match("uint8")) type.base = BaseType::U8;
+        else if (match("uint8") || match("uint8_t")) type.base = BaseType::U8;
         else if (match("int16")) type.base = BaseType::I16;
         else if (match("uint16")) type.base = BaseType::U16;
         else if (match("uint")) type.base = BaseType::U32;
@@ -431,7 +440,7 @@ private:
             const Placement found = placementKeyword(token.text);
             if (found != Placement::Default) {
                 if (placement != Placement::Default)
-                    failAt(token, "use only one of __flash, __psram, __sram and __prefer_sram");
+                    failAt(token, "use only one placement modifier per declaration");
                 placement = found;
                 tokens_.erase(tokens_.begin() + static_cast<std::ptrdiff_t>(pos_ + k));
                 continue;
@@ -443,9 +452,15 @@ private:
         return placement;
     }
 
-    static void checkGlobalPlacement(const Global& global) {
+    void checkGlobalPlacement(const Global& global) {
         if (global.placement == Placement::Flash && !global.isConst)
             failAt(global.where, "__flash needs const: flash cannot be written while the program runs");
+        if (isRxPlacement(global.placement)) {
+            if (!global.type.isArray() || !global.type.objectBytes())
+                failAt(global.where, "__sram_rx and __psram_rx require a fixed-size nonempty array");
+            if (is("="))
+                failAt(global.where, "RX arrays cannot have an initializer, use narm_code_write");
+        }
     }
 
     void parseFunctionSignatureParameters(FunctionSignature& signature) {
@@ -692,6 +707,8 @@ private:
             name = expectIdentifier("declaration name");
         }
         if (!functionPointer && match("(")) {
+            if (isRxPlacement(placement))
+                failAt(name, "__sram_rx and __psram_rx reserve arrays and cannot qualify a function");
             Function fn;
             fn.returnType = type;
             fn.name = name.text;
@@ -924,9 +941,26 @@ private:
             Token symbol = expectIdentifier("symbol after '&'");
             global.initKind = GlobalInitKind::DataAddress;
             global.initSymbol = symbol.text;
+            if (global.type.isPointer() && match("[")) {
+                global.initKind = GlobalInitKind::ArrayAddress;
+                global.initValue = evaluateIntegerConstant(parseExpression().get());
+                expect("]");
+            }
             return;
         }
         ExprPtr constant = parseExpression();
+        // Array decay and array + constant. Resolve the element size and
+        // section offset after the array and all RAM functions are laid out.
+        if (global.type.isPointer()) {
+            const bool plus = constant->kind == ExprKind::Binary && constant->text == "+";
+            const Expr* base = plus ? constant->lhs.get() : constant.get();
+            if (base->kind == ExprKind::Variable) {
+                global.initKind = GlobalInitKind::ArrayAddress;
+                global.initSymbol = base->text;
+                global.initValue = plus ? evaluateIntegerConstant(constant->rhs.get()) : 0u;
+                return;
+            }
+        }
         global.initKind = GlobalInitKind::Integer;
         global.initValue = evaluateInitializer(constant.get(),global.type);
         if (global.initValue == 0u) {
@@ -1210,7 +1244,8 @@ private:
         auto stmt = makeStmt(StmtKind::For, current());
         expect("(");
         if (!is(";")) {
-            if (isTypeStart(current())) stmt->other = parseDeclaration(false);
+            if (isTypeStart(current()) || placementKeyword(current().text) != Placement::Default)
+                stmt->other = parseDeclaration(false);
             else stmt->expr = parseExpression();
         }
         expect(";");
@@ -2619,6 +2654,7 @@ struct NativeImport {
 struct NativeOutput {
     // Indexed by code section: flash, PSRAM, SRAM, preferred SRAM.
     std::array<std::vector<uint8_t>, kCodeSections> code;
+    std::array<uint32_t, kCodeSections> codeZeroBytes{};
     std::vector<uint8_t> roData;
     std::vector<uint8_t> data;
     std::vector<uint8_t> fastData;
@@ -2637,7 +2673,8 @@ struct VariableLocation {
     bool global = false;
     uint32_t offset = 0;
     uint8_t base = 9;        // globals: r8 read-only, r9 data, r11 fast data
-    bool readOnly = false;   // a const global
+    bool readOnly = false;
+    bool rx = false;         // offset identifies an address slot in DATA
 };
 
 class NativeCodegen {
@@ -2659,6 +2696,7 @@ public:
             emitTextSection();
             result.code[section] = std::move(out_.code);
         }
+        finishGlobals(result);
         for (const FunctionRelocation& pending : functionRelocations_) {
             auto found = functionOffsets_.find(pending.functionName);
             if (found == functionOffsets_.end())
@@ -2745,10 +2783,18 @@ private:
         return space == Space::Fast ? kSectionFastData : space == Space::Ro ? kSectionRodata : kSectionData;
     }
 
+    static uint8_t globalSection(const Global& global) {
+        if (global.placement == Placement::SramRx) return kSectionCodeSram;
+        if (global.placement == Placement::PsramRx) return kSectionCodePsram;
+        return spaceSection(global.space);
+    }
+
     static VariableLocation globalLocation(const Global& global) {
         VariableLocation location{global.type, true, global.arenaOffset};
         location.base = spaceRegister(global.space);
-        location.readOnly = global.isConst;
+        location.rx = isRxPlacement(global.placement);
+        if (location.rx) location.offset = global.rxSlot;
+        location.readOnly = global.isConst || location.rx;
         return location;
     }
 
@@ -2756,27 +2802,42 @@ private:
         return space == Space::Fast ? fastData_ : space == Space::Ro ? roData_ : data_;
     }
 
-    // Stores into const objects are compile errors. Follows the lvalue to
-    // the variable it is part of: through '.', and through indexing of an
-    // array (not of a pointer, whose target is another object).
+    // Follow direct array decay, address-of, casts and pointer arithmetic.
+    // A pointer read from a variable may refer to a different object.
+    void rejectReadOnlyDestination(Expr* address) {
+        if (address->kind == ExprKind::Cast)
+            return rejectReadOnlyDestination(address->lhs.get());
+        if (address->kind == ExprKind::Unary && address->text == "&")
+            return rejectReadOnlyStore(address->lhs.get());
+        if (address->kind == ExprKind::Binary && (address->text == "+" || address->text == "-")) {
+            if (inferExpressionType(address->lhs.get()).decayed().isPointer())
+                return rejectReadOnlyDestination(address->lhs.get());
+            if (address->text == "+") return rejectReadOnlyDestination(address->rhs.get());
+            return;
+        }
+        if (inferExpressionType(address).isArray()) rejectReadOnlyStore(address);
+    }
+
     void rejectReadOnlyStore(const Expr* target) {
         const Expr* expression = target;
         while (expression) {
             if (expression->kind == ExprKind::Variable) {
                 VariableLocation location;
-                if (tryLookupVariable(expression->text, location) && location.readOnly)
+                if (tryLookupVariable(expression->text, location) && location.readOnly) {
+                    if (location.rx)
+                        failAt(target->where, "cannot write directly to RX array '" + expression->text +
+                                              "', use narm_code_write");
                     failAt(target->where, "cannot write to const '" + expression->text + "'");
+                }
                 return;
             }
             if (expression->kind == ExprKind::Member && !expression->postfix) {
                 expression = expression->lhs.get();
                 continue;
             }
-            if (expression->kind == ExprKind::Index &&
-                inferExpressionType(expression->lhs.get()).isArray()) {
-                expression = expression->lhs.get();
-                continue;
-            }
+            if (expression->kind == ExprKind::Index || expression->kind == ExprKind::Member ||
+                (expression->kind == ExprKind::Unary && expression->text == "*"))
+                rejectReadOnlyDestination(expression->lhs.get());
             return;
         }
     }
@@ -2906,6 +2967,7 @@ private:
                 for (const std::string& symbol : global.initSymbols)
                     if (!symbol.empty() && !flashFunction(symbol)) return false;
                 return true;
+            case GlobalInitKind::ArrayAddress:
             case GlobalInitKind::DataAddress:
                 if (const Global* target = findGlobal(global.initSymbol)) return target->space == Space::Ro;
                 return flashFunction(global.initSymbol);
@@ -2917,6 +2979,12 @@ private:
     void assignGlobalSpaces() {
         for (Global& global : program_.globals) {
             switch (global.placement) {
+                // RX storage lives in code. Only its address slot lives in DATA.
+                case Placement::SramRx:
+                case Placement::PsramRx:
+                    global.space = Space::Data;
+                    apiMinor_ = std::max(apiMinor_, kCodeWriteApiMinor);
+                    break;
                 case Placement::Psram: global.space = Space::Data; break;
                 case Placement::Sram:
                     global.space = Space::Fast;
@@ -2995,6 +3063,11 @@ private:
         const uint32_t fastBssStart = alignUp(initialized[spaceIndex(Space::Fast)], 8);
         uint32_t dataBssEnd = dataBssStart, fastBssEnd = fastBssStart;
         for (Global& global : program_.globals) {
+            if (isRxPlacement(global.placement)) {
+                global.rxSlot = alignUp(dataBssEnd, 4u);
+                dataBssEnd = global.rxSlot + 4u;
+                continue;
+            }
             if (global.inBss && global.space != Space::Ro) {
                 uint32_t& nextBss = global.space == Space::Fast ? fastBssEnd : dataBssEnd;
                 nextBss = alignUp(nextBss, globalAlignment(global));
@@ -3004,16 +3077,6 @@ private:
         }
         bssBytes_ = dataBssEnd - dataBssStart;
         fastBssBytes_ = fastBssEnd - fastBssStart;
-        if (const char* map = std::getenv("NARMCC_MAP")) {
-            if (FILE* f = std::fopen(map, "a")) {
-                static const char* const spaceNames[] = {"data", "fdata", "rodata"};
-                for (const Global& global : program_.globals)
-                    std::fprintf(f, "%s %08x %s %u %s\n", spaceNames[spaceIndex(global.space)],
-                                 unsigned(global.arenaOffset), global.name.c_str(),
-                                 unsigned(global.type.objectBytes()), global.inBss ? "bss" : "init");
-                std::fclose(f);
-            }
-        }
         data_.assign(dataBssStart, 0);
         fastData_.assign(fastBssStart, 0);
         roData_.assign(alignUp(roBytes, 4u), 0);
@@ -3021,7 +3084,40 @@ private:
             const std::string& literal = program_.stringLiterals[i];
             std::copy(literal.begin(), literal.end(), roData_.begin() + stringOffsets_[i]);
         }
+    }
 
+    // Code lengths are final only after both functions and compiler helpers
+    // have been emitted. Keep the aligned reservations entirely off disk.
+    void finishGlobals(NativeOutput& output) {
+        for (Global& global : program_.globals) {
+            if (!isRxPlacement(global.placement)) continue;
+            const uint8_t section = globalSection(global);
+            const unsigned index = section - kSectionCodeFlash;
+            const size_t fileBytes = output.code[index].size();
+            uint32_t& zeroBytes = output.codeZeroBytes[index];
+            if (fileBytes > kMaxCodeBytes - zeroBytes)
+                failAt(global.where, "NARM code exceeds 4 MiB");
+            global.arenaOffset = alignUp(static_cast<uint32_t>(fileBytes) + zeroBytes, globalAlignment(global));
+            const uint32_t bytes = global.type.objectBytes();
+            if (bytes > kMaxCodeBytes - global.arenaOffset)
+                failAt(global.where, "NARM code including RX reservations exceeds 4 MiB");
+            zeroBytes = alignUp(global.arenaOffset + bytes, 4u) - static_cast<uint32_t>(fileBytes);
+            relocations_.push_back({global.rxSlot, global.arenaOffset, kSectionData, section, kRelocAddress});
+        }
+        if (const char* map = std::getenv("NARMCC_MAP")) {
+            if (FILE* f = std::fopen(map, "a")) {
+                static const char* const spaceNames[] = {"data", "fdata", "rodata"};
+                for (const Global& global : program_.globals) {
+                    const char* section = isRxPlacement(global.placement)
+                        ? codeSectionName(globalSection(global) - kSectionCodeFlash)
+                        : spaceNames[static_cast<size_t>(global.space)];
+                    std::fprintf(f, "%s %08x %s %u %s\n", section, unsigned(global.arenaOffset),
+                                 global.name.c_str(), unsigned(global.type.objectBytes()),
+                                 global.inBss ? "bss" : "init");
+                }
+                std::fclose(f);
+            }
+        }
         for (const auto& entry : functionPointerOffsets_) {
             addFunctionRelocation(entry.second, *findFunction(entry.first), kSectionData);
         }
@@ -3061,10 +3157,21 @@ private:
                 addFunctionRelocation(global.arenaOffset, *target, patchSection);
                 continue;
             }
+            if (global.initKind == GlobalInitKind::ArrayAddress) {
+                const Global* target = findGlobal(global.initSymbol);
+                if (!target || !target->type.isArray())
+                    failAt(global.where, "pointer initializer requires an array '" + global.initSymbol + "'");
+                if (global.initValue > target->type.arrays.front())
+                    failAt(global.where, "pointer initializer exceeds array '" + global.initSymbol + "'");
+                const uint32_t offset = static_cast<uint32_t>(global.initValue) * target->type.elementType().objectBytes();
+                relocations_.push_back({global.arenaOffset, target->arenaOffset + offset, patchSection,
+                                        globalSection(*target), kRelocAddress});
+                continue;
+            }
             if (global.initKind == GlobalInitKind::DataAddress) {
                 if (Global* target = findGlobal(global.initSymbol)) {
                     relocations_.push_back({global.arenaOffset, target->arenaOffset, patchSection,
-                                            spaceSection(target->space), kRelocAddress});
+                                            globalSection(*target), kRelocAddress});
                 } else if (const Function* targetFunction = findFunction(global.initSymbol)) {
                     if (!targetFunction->defined)
                         failAt(global.where, "pointer initializer refers to undefined function '" + global.initSymbol + "'");
@@ -3464,7 +3571,8 @@ private:
 
     void addressVariable(const VariableLocation& location, unsigned dst = 0) {
         if(registerHome(location))throw CompileError("internal error: address of a register-allocated object");
-        if (location.global) addressGlobal(dst, location.offset, location.base);
+        if (location.rx) loadGlobal(dst, location.offset);
+        else if (location.global) addressGlobal(dst, location.offset, location.base);
         else addressFrame(dst, location.offset);
     }
 
@@ -4905,7 +5013,7 @@ private:
             "narm_get_pid", "narm_has_focus", "narm_get_run_mode",
             "narm_get_effective_run_mode", "narm_poll_system_event",
             "narm_run_program", "narm_spawn_program", "narm_spawn_background",
-            "narm_get_program_path", "narm_sin", "narm_cos",
+            "narm_get_program_path", "narm_code_write", "narm_sin", "narm_cos",
             "narm_usb_storage_enable", "narm_usb_storage_disable",
             "narm_usb_storage_status",
             "narm_audio_status", "narm_audio_ready", "narm_audio_voices",
@@ -4914,6 +5022,8 @@ private:
             "narm_file_delete", "narm_file_rename", "narm_file_size",
             "narm_file_read", "narm_file_write", "narm_dir_make",
             "narm_dir_delete", "narm_dir_entry",
+            "narm_file_open", "narm_file_read_open", "narm_file_write_open",
+            "narm_file_sync", "narm_file_close",
             "narm_gpu_submit",
             "narm_key_down", "narm_ps2_key_down", "narm_next_key_event", "vmByteAddress",
             "narm_mouse_get_state", "narm_mouse_poll_event", "narm_mouse_read_motion",
@@ -5107,6 +5217,8 @@ private:
         if (name == "narm_umul32" || name == "narm_smul32" || name == "narm_mul_u64") {
             size_t count = name == "narm_mul_u64" ? 6u : 4u;
             requireArity(expression, count);
+            rejectReadOnlyDestination(expression->args[count - 2u].get());
+            rejectReadOnlyDestination(expression->args[count - 1u].get());
             uint32_t base = spillOffset(depth);
             for (size_t i = 0; i < count; ++i) {
                 NType actual = emitExpression(expression->args[i].get(), depth + 8u + static_cast<unsigned>(i));
@@ -5140,6 +5252,7 @@ private:
         }
         if (name == "memcpy" || name == "memmove" || name == "memset") {
             requireArity(expression, 3);
+            rejectReadOnlyDestination(expression->args[0].get());
             uint32_t base = spillOffset(depth);
             for (unsigned i = 0; i < 3u; ++i) {
                 NType actual = emitExpression(expression->args[i].get(), depth + 8u + i);
@@ -5206,6 +5319,20 @@ private:
             capabilitiesLow_ |= kFileCapability;
             apiMinor_ = std::max<uint16_t>(apiMinor_, 21);
             return emitService(expression, depth, 0x0013, BaseType::I32);
+        }
+        if (name == "narm_code_write") {
+            requireArity(expression, 3);
+            for (unsigned i = 0; i < 3u; ++i) {
+                Expr* arg = expression->args[i].get();
+                const NType type = inferExpressionType(arg).decayed();
+                const bool nullPointer = arg->kind == ExprKind::Constant && !arg->value && !type.isFloat();
+                if (i < 2u ? (!type.isPointer() && !nullPointer) :
+                    (type.isPointer() || type.isFloat() || type.isVoid() ||
+                     type.base == BaseType::Struct || type.base == BaseType::Union))
+                    failAt(arg->where, "narm_code_write expects two pointers and an integer byte count");
+            }
+            apiMinor_ = std::max(apiMinor_, kCodeWriteApiMinor);
+            return emitService(expression, depth, 0x0014, BaseType::I32);
         }
         if (name == "narm_get_program_path") {
             requireArity(expression, 3);
@@ -5306,6 +5433,22 @@ private:
                                    BuiltinArgKind::Pointer, BuiltinArgKind::U32,
                                    BuiltinArgKind::Pointer, BuiltinArgKind::Pointer,
                                    BuiltinArgKind::U32});
+        if (name == "narm_file_open")
+            return emitOpenFileSubmit(expression, depth, 0x000bu,
+                                      {BuiltinArgKind::Pointer, BuiltinArgKind::U32,
+                                       BuiltinArgKind::U32});
+        if (name == "narm_file_read_open")
+            return emitOpenFileSubmit(expression, depth, 0x000cu,
+                                      {BuiltinArgKind::U32, BuiltinArgKind::Pointer,
+                                       BuiltinArgKind::U32, BuiltinArgKind::U32});
+        if (name == "narm_file_write_open")
+            return emitOpenFileSubmit(expression, depth, 0x000du,
+                                      {BuiltinArgKind::U32, BuiltinArgKind::Pointer,
+                                       BuiltinArgKind::U32, BuiltinArgKind::U32});
+        if (name == "narm_file_sync")
+            return emitOpenFileSubmit(expression, depth, 0x000eu, {BuiltinArgKind::U32});
+        if (name == "narm_file_close")
+            return emitOpenFileSubmit(expression, depth, 0x000fu, {BuiltinArgKind::U32});
         if (name == "narm_gpu_submit") return emitGpuSubmit(expression, depth);
         if (const auto* builtin = gpuBuiltin(name)) return emitGpuSubmit(expression, depth, builtin);
         if (name == "narm_key_down") { requireArity(expression, 1); return emitKeyboardKeyDown(expression, depth); }
@@ -5508,6 +5651,12 @@ private:
         return {BaseType::I32, 0};
     }
 
+    NType emitOpenFileSubmit(Expr* expression, unsigned depth, uint32_t command,
+                             const std::vector<BuiltinArgKind>& kinds) {
+        apiMinor_ = std::max<uint16_t>(apiMinor_, 23);
+        return emitFileSubmit(expression, depth, command, kinds);
+    }
+
     static NType builtinArgumentType(BuiltinArgKind kind) {
         switch (kind) {
             case BuiltinArgKind::U32: return {BaseType::U32, 0};
@@ -5702,6 +5851,15 @@ static std::array<uint8_t, 16> makeBuildId(const NativeOutput& output, const std
     material.insert(material.end(), output.roData.begin(), output.roData.end());
     material.insert(material.end(), output.data.begin(), output.data.end());
     material.insert(material.end(), output.fastData.begin(), output.fastData.end());
+    // Changing a reservation can leave all the file-backed bytes identical.
+    if (output.codeZeroBytes[1] || output.codeZeroBytes[2]) {
+        const auto relocs = encodeRelocations(output.relocations);
+        material.insert(material.end(), relocs.begin(), relocs.end());
+        for (uint32_t bytes : output.codeZeroBytes) {
+            material.resize(material.size() + 4u);
+            put32(material, material.size() - 4u, bytes);
+        }
+    }
     material.insert(material.end(), name.begin(), name.end());
     std::array<uint8_t, 16> id{};
     uint32_t hashes[4] = {
@@ -5724,11 +5882,12 @@ static std::vector<uint8_t> buildImage(const NativeOutput& output, const ImageOp
     const std::vector<uint8_t>& entryCode = output.code[0];
     if (entryCode.empty()) throw CompileError("NARM flash code must be nonempty");
     uint64_t codeBytes = 0;
-    for (const auto& code : output.code) {
-        if (code.size() & 1u) throw CompileError("NARM code must be halfword aligned");
-        codeBytes += code.size();
+    for (unsigned i = 0; i < kCodeSections; ++i) {
+        if ((output.code[i].size() | output.codeZeroBytes[i]) & 1u)
+            throw CompileError("NARM code must be halfword aligned");
+        codeBytes += static_cast<uint64_t>(output.code[i].size()) + output.codeZeroBytes[i];
     }
-    if (codeBytes > 4u * 1024u * 1024u) throw CompileError("NARM code exceeds 4 MiB");
+    if (codeBytes > kMaxCodeBytes) throw CompileError("NARM code including RX reservations exceeds 4 MiB");
     if (options.stackBytes < 256u || (options.stackBytes & 7u) || options.stackBytes > 512u * 1024u)
         throw CompileError("--stack-bytes must be an 8-byte multiple from 256 through 524288");
     if (options.heapBytes > 2u * 1024u * 1024u || (options.heapBytes & 7u))
@@ -5744,8 +5903,9 @@ static std::vector<uint8_t> buildImage(const NativeOutput& output, const ImageOp
     std::vector<Section> sections;
     sections.push_back({kSectionCodeFlash, 0, &output.code[0], 0});
     for (unsigned i = 1; i < kCodeSections; ++i)
-        if (!output.code[i].empty())
-            sections.push_back({static_cast<uint8_t>(kSectionCodeFlash + i), 0, &output.code[i], 0});
+        if (!output.code[i].empty() || output.codeZeroBytes[i])
+            sections.push_back({static_cast<uint8_t>(kSectionCodeFlash + i), 0, &output.code[i],
+                                output.codeZeroBytes[i]});
     if (!output.roData.empty()) sections.push_back({kSectionRodata, 0, &output.roData, 0});
     if (dataBytes) sections.push_back({kSectionData, 0, &output.data, output.bssBytes});
     if (fastBytes)
@@ -5889,7 +6049,7 @@ int main(int argc, char** argv) {
         if (options.name.empty()) options.name = baseNameNoExt(input);
         defines["__NARM__"] = "1";
         defines["__NARM_API_MAJOR__"] = "1";
-        defines["__NARM_API_MINOR__"] = "18";
+        defines["__NARM_API_MINOR__"] = std::to_string(kCodeWriteApiMinor);
 
         std::string source = preprocessSourceFile(input, defines, includePaths);
         Lexer lexer(source, input);
@@ -5907,14 +6067,19 @@ int main(int argc, char** argv) {
                   << " (" << image.size() << " bytes, imports " << native.imports.size()
                   << ", O" << optimizationLevel << ")\n"
                   << "  flash: code " << native.code[0].size() << ", const " << native.roData.size()
-                  << "\n  psram: code " << native.code[1].size() << ", data " << native.data.size()
+                  << "\n  psram: code " << native.code[1].size();
+        if (native.codeZeroBytes[1]) std::cout << " + " << native.codeZeroBytes[1] << " RX reserved";
+        std::cout << ", data " << native.data.size()
                   << ", bss " << native.bssBytes << ", heap " << options.heapBytes << "\n";
-        if (!native.code[2].empty() || !native.code[3].empty() || !native.fastData.empty() ||
-            native.fastBssBytes)
-            std::cout << "  sram:  code " << native.code[2].size() << " (+" << native.code[3].size()
+        if (!native.code[2].empty() || native.codeZeroBytes[2] || !native.code[3].empty() ||
+            !native.fastData.empty() || native.fastBssBytes) {
+            std::cout << "  sram:  code " << native.code[2].size();
+            if (native.codeZeroBytes[2]) std::cout << " + " << native.codeZeroBytes[2] << " RX reserved";
+            std::cout << " (+" << native.code[3].size()
                       << " preferred), data " << native.fastData.size() << ", bss "
                       << native.fastBssBytes
                       << (native.fastDataPrefer ? " (preferred)" : " (required)") << "\n";
+        }
         return 0;
     } catch (const CompileError& error) {
         std::cerr << "narmcc error: " << error.what() << '\n';

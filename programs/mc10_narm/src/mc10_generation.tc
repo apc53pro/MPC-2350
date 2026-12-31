@@ -51,13 +51,13 @@ int mc_gen_work,mc_gen_slice=100;
 int mc_cave_active,mc_ravine_active; /* a row is part done */
 int mc_gen_ravines(struct MCU64 *world_seed,int cx,int cz,char *blocks);
 
+float mc_gen_biome_low[16]={-1.0f,0.1f,0.1f,0.2f,0.1f,0.1f,-0.2f,-0.5f,
+                   0.1f,0.1f,-1.0f,-0.5f,0.1f,0.2f,0.2f,-1.0f};
+float mc_gen_biome_high[16]={0.4f,0.3f,0.2f,1.8f,0.3f,0.4f,0.1f,0.0f,
+                    0.3f,0.3f,0.5f,0.0f,0.3f,1.8f,1.0f,0.1f};
 float mc_gen_biome_height(int biome,int maximum)
 {
-    float low[16]={-1.0f,0.1f,0.1f,0.2f,0.1f,0.1f,-0.2f,-0.5f,
-                   0.1f,0.1f,-1.0f,-0.5f,0.1f,0.2f,0.2f,-1.0f};
-    float high[16]={0.4f,0.3f,0.2f,1.8f,0.3f,0.4f,0.1f,0.0f,
-                    0.3f,0.3f,0.5f,0.0f,0.3f,1.8f,1.0f,0.1f};
-    return maximum?high[biome&15]:low[biome&15];
+    return maximum?mc_gen_biome_high[biome&15]:mc_gen_biome_low[biome&15];
 }
 void mc_gen_initialize(struct MCU64 *seed)
 {
@@ -71,7 +71,11 @@ void mc_gen_initialize(struct MCU64 *seed)
         mc_fp_reset();mc_gen_biome_weights[i+2+(j+2)*5]=
             10.0f/mc_fp_to_f32(mc_fp_sqrt(mc_fp_f32((float)(i*i+j*j)+0.2f)));
     }
-    mc_biome_seed(seed);mc_gen_initialized=1;mc_gen_phase=0;
+    mc_biome_seed(seed);
+#ifndef MC10_REFERENCE_GENERATION
+    mc_gf_forget();
+#endif
+    mc_gen_initialized=1;mc_gen_phase=0;
     mc_gen_seed.lo=seed->lo;mc_gen_seed.hi=seed->hi;
 }
 void mc_gen_scale(struct MCJDouble *scales,int x,int y,int z)
@@ -259,6 +263,7 @@ int mc_gen_base_carved(struct MCU64 *seed,int cx,int cz,char *blocks)
 }
 int mc_gen_caves_row(struct MCU64 *world_seed,int cx,int cz,char *blocks,int x);
 int mc_gen_ravines_row(struct MCU64 *world_seed,int cx,int cz,char *blocks,int x);
+void mc_gf_forget(void);
 int mc_gf_density_begin(int cx,int cz);
 void mc_gf_density_noise(int part);
 int mc_gf_density_columns(void);

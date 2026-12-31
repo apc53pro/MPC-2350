@@ -1,0 +1,276 @@
+/* The blended overlays of Minecraft 1.0 that are not terrain, sky or menus:
+ * entity shadows, the enchantment glint, the red flash of a hurt player, water
+ * and fire in front of the eyes, the vignette and the pumpkin's view. Each
+ * names the source method whose blend function it reproduces with the GPU's
+ * opacity, additive and darken modes (see mc_gpu_blend). */
+#if defined(MC10_NANO_GPU) && defined(MC10_WORLD_EDIT)
+
+/* ItemStack.func_40713_r: draws the glint. Enchanted (its tag has "ench"),
+ * or a golden apple (ItemAppleGold.func_40403_e). */
+int mc_fx_has_glint(struct MCItemStack *stack)
+{
+    const unsigned char *d;int i;
+    if(stack->count<=0)return 0;
+    if(stack->id==322||(stack->id==373&&mc_potion_works(stack->damage)))return 1;
+    d=&mc_inventory_tags[stack->tag_offset];
+    for(i=0;i+7<=stack->tag_bytes;i=i+1)
+        if(d[i]==9&&d[i+1]==0&&d[i+2]==4&&d[i+3]=='e'&&d[i+4]=='n'&&d[i+5]=='c'&&d[i+6]=='h')return 1;
+    return 0;
+}
+
+/* ------------------------------------------------------------------ glint */
+/* misc/glint.png is added to what the item shows: glBlendFunc(SRC_COLOR, ONE)
+ * adds the square of texture * color. mc10/glint holds the squared picture,
+ * smoothed to 128x128 (the source loads it with %blur%), and the factors here
+ * are the squared colors. The source limits it to the item's pixels with
+ * GL_EQUAL depth; here only the opaque texels of the item's own mask are
+ * drawn, as rectangles a hair nearer than the item. */
+uint *mc_fx_glint_pixels;
+float mc_fx_glint_map[6]; /* glint texel u,v = map * (item texel u,v,1) */
+uint mc_fx_glint_tint;    /* 0xRRGGBB */
+
+int mc_fx_glint_load(void)
+{
+    uint *mask;
+    return mc_fx_glint_pixels||mc_asset_image("mc10/glint",128,128,&mc_fx_glint_pixels,&mask);
+}
+float mc_fx_wrap(float x)
+{int n=(int)(x/128.0f);if((float)n*128.0f>x)n=n-1;return x-(float)n*128.0f;}
+void mc_fx_glint_begin(uint tint)
+{
+    mc_fx_glint_tint=tint;mc_fx_glint_on=1;
+    mc_gpu_blend(MC_GPU_ADD,0);
+    mc_gpu_repeat=NARM_GPU_TEXTURE_U_REPEAT|NARM_GPU_TEXTURE_V_REPEAT;
+    mc_gpu_nearer=mc_tp_gui_active?1.0f+.25f/262144.0f:1.002f;
+}
+void mc_fx_glint_end(void){mc_fx_glint_on=0;mc_gpu_blend_end();}
+/* ItemRenderer.renderItem: the texture matrix is scale 1/8, a slide in U and
+ * a rotation of -50 or +10 degrees, on item coordinates 0..1. */
+int mc_fx_glint_item(int layer)
+{
+    float angle=(layer?10.0f:-50.0f)*(3.141592741f/180.0f),s=narm_sin(angle),c=narm_cos(angle),slide;
+    uint period=layer?4873u:3000u,now=narm_millis()%period;
+    if(!mc_fx_glint_load())return 0;
+    slide=(float)now/(float)period*8.0f;if(layer)slide=0-slide;
+    /* The icon is mirrored: U = 1 - u/16. */
+    mc_fx_glint_map[0]=0-c;mc_fx_glint_map[1]=0-s;mc_fx_glint_map[2]=mc_fx_wrap(16.0f*(c+slide));
+    mc_fx_glint_map[3]=0-s;mc_fx_glint_map[4]=c;mc_fx_glint_map[5]=mc_fx_wrap(16.0f*s);
+    mc_fx_glint_begin(0x25095e); /* (.38,.19,.608) squared */
+    return 1;
+}
+/* RenderLiving.doRenderLiving, render pass 15: scale 1/3, a rotation of 30 or
+ * -30 degrees and a slide in V with the player's age. */
+int mc_fx_glint_armor(int layer,float age)
+{
+    float angle=(layer?-30.0f:30.0f)*(3.141592741f/180.0f),s=narm_sin(angle),c=narm_cos(angle),slide,k=128.0f/3.0f;
+    if(!mc_fx_glint_load())return 0;
+    slide=age*(.001f+(float)layer*.003f)*20.0f;
+    mc_fx_glint_map[0]=k*c/64.0f;mc_fx_glint_map[1]=0-k*s/32.0f;mc_fx_glint_map[2]=mc_fx_wrap(0-k*s*slide);
+    mc_fx_glint_map[3]=k*s/64.0f;mc_fx_glint_map[4]=k*c/32.0f;mc_fx_glint_map[5]=mc_fx_wrap(k*c*slide);
+    mc_fx_glint_begin(0x25095e);
+    return 1;
+}
+/* One face of the item or armor (as mc_vm_submit gets it): its opaque texels,
+ * joined into rectangles, with the glint. A face that shows one texel row or
+ * column (the sides of a flat item) is one texel wide here too. */
+void mc_fx_glint_quad(float *v,uint *mask,int width)
+{
+    uint rows[32],run;int ns,nt,a,b,a1,b1,i,k,x,y,bit;
+    float du1=v[8]-v[3],dv1=v[9]-v[4],du2=v[18]-v[3],dv2=v[19]-v[4],f,s,t,u,w,q[20];
+    f=du1+dv1;if(f<0)f=0-f;ns=(int)(f+.5f);if(ns<1)ns=1;if(ns>32)ns=32;
+    f=du2+dv2;if(f<0)f=0-f;nt=(int)(f+.5f);if(nt<1)nt=1;if(nt>32)nt=32;
+    for(b=0;b<nt;b=b+1)
+    {
+        rows[b]=0;t=((float)b+.5f)/(float)nt;
+        for(a=0;a<ns;a=a+1)
+        {
+            s=((float)a+.5f)/(float)ns;
+            x=(int)(v[3]+du1*s+du2*t);y=(int)(v[4]+dv1*s+dv2*t);bit=y*width+x;
+            if(!mask||(mask[bit>>5]&((uint)1<<(31-(bit&31)))))rows[b]=rows[b]|((uint)1<<a);
+        }
+    }
+#ifdef MC10_WORLD_SYSTEMS
+    if(!mc_tp_gui_active)
+#endif
+    mc_vm_native_transform();
+    for(b=0;b<nt;b=b+1)while(rows[b])
+    {
+        a=0;while(!((rows[b]>>a)&1u))a=a+1;
+        a1=a;run=0;while(a1<ns&&((rows[b]>>a1)&1u)){run=run|((uint)1<<a1);a1=a1+1;}
+        b1=b;while(b1<nt&&(rows[b1]&run)==run){rows[b1]=rows[b1]&~run;b1=b1+1;}
+        for(i=0;i<4;i=i+1)
+        {
+            s=(float)((i==1||i==2)?a1:a)/(float)ns;t=(float)(i>=2?b1:b)/(float)nt;
+            for(k=0;k<3;k=k+1)q[i*5+k]=v[k]+(v[5+k]-v[k])*s+(v[15+k]-v[k])*t;
+            u=v[3]+du1*s+du2*t;w=v[4]+dv1*s+dv2*t;
+            q[i*5+3]=mc_fx_glint_map[0]*u+mc_fx_glint_map[1]*w+mc_fx_glint_map[2];
+            q[i*5+4]=mc_fx_glint_map[3]*u+mc_fx_glint_map[4]*w+mc_fx_glint_map[5];
+        }
+#ifdef MC10_WORLD_SYSTEMS
+        if(mc_tp_gui_active)mc_tp_gui_gpu_quad(q,mc_fx_glint_pixels,0,128,128,1,mc_fx_glint_tint);
+        else
+#endif
+        mc_gpu_world_quad(q,mc_fx_glint_pixels,0,128,128,0x100,mc_vm_transform,
+                          ((mc_fx_glint_tint>>16)&255u)|(mc_fx_glint_tint&0xff00u)|((mc_fx_glint_tint&255u)<<16));
+    }
+}
+/* RenderItem.renderItemIntoGUI: two sliding sheets over a 20x20 area around
+ * the icon at x,y, on the icon's pixels only. */
+void mc_fx_icon_glint(uint *mask,int x,int y)
+{
+    struct MCGpuTexture tex;uint rows[16],run;int layer,a,b,a1,b1;float slide,slope,left,top;
+    if(!mc_fx_glint_load()||!mc_gpu_static_texture(&tex,mc_fx_glint_pixels,0,128,128))return;
+    mc_gpu_blend(MC_GPU_ADD,0);
+    for(layer=0;layer<2;layer=layer+1)
+    {
+        uint period=layer?4873u:3000u,now=narm_millis()%period;
+        slide=(float)now/(float)period*256.0f;slope=layer?-1.0f:4.0f;
+        for(b=0;b<16;b=b+1)
+        {
+            run=(b&1)?(mask[b>>1]&0xffffu):(mask[b>>1]>>16);rows[b]=0;
+            for(a=0;a<16;a=a+1)if(run&(0x8000u>>a))rows[b]=rows[b]|((uint)1<<a);
+        }
+        for(b=0;b<16;b=b+1)while(rows[b])
+        {
+            a=0;while(!((rows[b]>>a)&1u))a=a+1;
+            a1=a;run=0;while(a1<16&&((rows[b]>>a1)&1u)){run=run|((uint)1<<a1);a1=a1+1;}
+            b1=b;while(b1<16&&(rows[b1]&run)==run){rows[b1]=rows[b1]&~run;b1=b1+1;}
+            left=(float)(a+2);top=(float)(b+2);
+            if(x+a<0||y+b<0||x+a1>320||y+b1>240)continue; /* a stack carried over the edge */
+            /* 128 texels span 256 units; two pixels are one unit. */
+            mc_gpu_mapped_rect((x+a)*2,(y+b)*2,(x+a1)*2,(y+b1)*2,&tex,0xa31040u, /* (.5,.25,.8) squared */
+                               (slide+left+top*slope)*.5f,top*.5f,.25f,slope*.25f,0,.25f);
+        }
+    }
+    mc_gpu_blend_end();
+}
+
+/* ----------------------------------------------------------------- shadows */
+/* Render.renderShadow, fancy graphics only: on every ordinary block just
+ * below the entity a black disc of radius `size`, weaker with height, with
+ * distance from the camera and in the dark. x and z are relative to the render
+ * origin; half is Entity.getShadowSize. mc10/shadow holds 1 - alpha of the
+ * disc, so the ground is multiplied by 1 - strength * alpha. */
+__prefer_sram void mc_fx_shadow(float x,float y,float z,float size,float opaque,float half)
+{
+    uint *pixels,*mask,id;float dx,dy,dz,strength,a,v[20],x0,z0,x1,z1,ground;int bx,by,bz,x_from,x_to,y_from,y_to,z_from,z_to,level,shade,i;
+    struct MCBlock *block;uint sky,light;
+    if(!mc_options.fancy_graphics)return;
+    dx=x-mc_render_view_x;dy=y-mc_render_view_y;dz=z-mc_render_view_z;
+    strength=(1.0f-(dx*dx+dy*dy+dz*dz)/256.0f)*opaque;if(strength<=0)return;
+    if(!mc_asset_image("mc10/shadow",64,64,&pixels,&mask))return;
+    y=y+half;
+    x_from=mc_fx_floor(x-size);x_to=mc_fx_floor(x+size);y_from=mc_fx_floor(y-size);y_to=mc_fx_floor(y);z_from=mc_fx_floor(z-size);z_to=mc_fx_floor(z+size);
+    for(bx=x_from;bx<=x_to;bx=bx+1)for(by=y_from;by<=y_to;by=by+1)for(bz=z_from;bz<=z_to;bz=bz+1)
+    {
+        id=0;if(by<1||by>127||!mc_runtime_try_get_block(bx+mc_render_origin_x,by-1,bz+mc_render_origin_z,&id)||!id||id>255)continue;
+        block=&mc_blocks[id];
+        if(!block->present||!block->normal_block)continue; /* Block.renderAsNormalBlock */
+        sky=15;light=0;
+        mc_runtime_try_get_saved_light(1,bx+mc_render_origin_x,by,bz+mc_render_origin_z,&sky);
+        mc_runtime_try_get_saved_light(0,bx+mc_render_origin_x,by,bz+mc_render_origin_z,&light);
+        level=(int)sky-mc_render_sky_subtracted;if((int)light>level)level=(int)light;
+        if(level<=3)continue;if(level>15)level=15;
+        a=(strength-(y-(float)by)*.5f)*.5f*mc_runtime_world.light_brightness[level];
+        if(a>1.0f)a=1.0f;shade=(int)(a*255.0f+.5f);if(shade<=0)continue;
+        /* The disc's square, cut at the block's edges. */
+        x0=(float)bx+block->min_x;x1=(float)bx+block->max_x;z0=(float)bz+block->min_z;z1=(float)bz+block->max_z;
+        if(x0<x-size)x0=x-size;if(x1>x+size)x1=x+size;if(z0<z-size)z0=z-size;if(z1>z+size)z1=z+size;
+        if(x0>=x1||z0>=z1)continue;
+        ground=(float)by+block->min_y+1.0f/64.0f;
+        for(i=0;i<4;i=i+1)
+        {
+            v[i*5]=i<2?x0:x1;v[i*5+1]=ground;v[i*5+2]=(i==0||i==3)?z0:z1;
+            v[i*5+3]=(x-v[i*5])/size*32.0f+32.0f;v[i*5+4]=(z-v[i*5+2])/size*32.0f+32.0f;
+        }
+        mc_gpu_blend(MC_GPU_DARKEN,0);mc_gpu_tint((uint)shade*0x010101u,(uint)(255-shade),0xffffffu);
+        mc_gpu_world_quad(v,pixels,0,64,64,0,mc_render_camera,0xffffffu);
+        mc_gpu_blend_end();
+    }
+}
+
+/* ------------------------------------------------------------- first person */
+/* ItemRenderer.renderOverlays, after the hand and only in the first-person
+ * view: burning, then under water. */
+void mc_fx_first_person(void)
+{
+    float v[20],s,c,x,y,u0,v0;int i,k,slot;uint gray;
+    if(mc_survival.fire<=0&&!mc_hud_underwater)return;
+    if(!mc_gpu_hand_depth)mc_gpu_clear_depth();
+    mc_vm_identity();mc_vm_native_transform();
+    if(mc_survival.fire>0)
+    {
+        /* renderFireInFirstPerson: the two flame pictures at
+         * alpha 0.9, turned 10 degrees to either side. */
+        mc_gpu_blend(MC_GPU_OPACITY(14),1);
+        for(i=0;i<2;i=i+1)
+        {
+            s=narm_sin((float)(i*2-1)*10.0f*(3.141592741f/180.0f));c=narm_cos(10.0f*(3.141592741f/180.0f));
+            slot=mc_tfx_tile(MC_TFX_SLOT+MC_TFX_FLAME+(uint)i);if(slot<0)continue;
+            for(k=0;k<4;k=k+1)
+            {
+                x=(k==1||k==2)?.5f:-.5f;y=k>=2?.5f:-.5f;
+                v[k*5]=x*c-.5f*s-(float)(i*2-1)*.24f;v[k*5+1]=y-.3f;v[k*5+2]=0-x*s-.5f*c;
+                v[k*5+3]=(k==1||k==2)?0:15.99f;v[k*5+4]=k>=2?0:15.99f;
+            }
+            mc_gpu_world_quad(v,(const uint *)slot,0,16,16,MC_GPU_RESIDENT,mc_vm_transform,0xffffffu);
+        }
+    }
+    if(mc_hud_underwater)
+    {
+        /* renderWarpedTextureOverlay: misc/water.png, the same picture as
+         * terrain tile 205, four times across the view. Its alpha of 135 or
+         * 146 times 0.5 is 4/16. It slides with the view direction. */
+        u0=0-mc_player.yaw/64.0f;v0=mc_player.pitch/64.0f;
+        i=(int)u0;if((float)i>u0)i=i-1;u0=u0-(float)i;i=(int)v0;if((float)i>v0)i=i-1;v0=v0-(float)i;
+        for(k=0;k<4;k=k+1)
+        {
+            v[k*5]=(k==1||k==2)?1.0f:-1.0f;v[k*5+1]=k>=2?1.0f:-1.0f;v[k*5+2]=-.5f;
+            v[k*5+3]=(((k==1||k==2)?0:4.0f)+u0)*16.0f;v[k*5+4]=((k>=2?0:4.0f)+v0)*16.0f;
+        }
+        gray=(uint)(int)(mc_fx_brightness*255.0f+.5f);
+        mc_gpu_blend(MC_GPU_OPACITY(4),1);
+        mc_gpu_world_quad(v,(const uint *)205,0,16,16,MC_GPU_REPEAT_TILE,mc_vm_transform,gray*0x010101u);
+    }
+    mc_gpu_blend_end();
+}
+
+/* --------------------------------------------------------------- the screen */
+/* GuiIngame.renderVignette, fancy graphics only: the picture times
+ * 1 - vignette.png * v, where v follows the darkness around the player.
+ * mc10/vignette samples the picture on a 9x7 grid; it is smooth, and the GPU
+ * fills the 80-pixel squares between. Squares that stay as they are, most of
+ * them in good light, are left out. */
+void mc_fx_vignette(void)
+{
+    uint *pixels,*mask,c[4],t;int x,y,i;const unsigned short *p;float k;
+    if(!mc_options.fancy_graphics||mc_fx_vignette_value<=.004f||!mc_asset_image("mc10/vignette",9,7,&pixels,&mask))return;
+    k=mc_fx_vignette_value*255.0f/63.0f;
+    mc_gpu_blend(MC_GPU_DARKEN,0);
+    for(y=0;y<6;y=y+1)for(x=0;x<8;x=x+1)
+    {
+        t=255u;
+        for(i=0;i<4;i=i+1)
+        {
+            p=(const unsigned short *)pixels+(y+(i>>1))*12+x+(i&1);
+            c[i]=(uint)(255-(int)((float)((*p>>5)&63u)*k+.5f));t=t&c[i];
+            if(c[i]<252u)t=0;
+        }
+        if(t)continue;
+        mc_gpu_corner_rect(x*80,y*80,x*80+80,y*80+80,c[0]*0x010101u,c[1]*0x010101u,c[2]*0x010101u,c[3]*0x010101u);
+    }
+    mc_gpu_blend_end();
+}
+/* GuiIngame.renderPumpkinBlur: a black picture with alpha, so the view times
+ * 1 - alpha, which mc10/pumpkinblur holds in 128x128. */
+void mc_fx_pumpkin(void)
+{
+    uint *pixels,*mask;struct MCGpuTexture tex;
+    if(mc_inventory_slots[39].count<=0||mc_inventory_slots[39].id!=86||
+       !mc_asset_image("mc10/pumpkinblur",128,128,&pixels,&mask)||
+       !mc_gpu_static_texture(&tex,pixels,0,128,128))return;
+    mc_gpu_blend(MC_GPU_DARKEN,0);
+    mc_gpu_mapped_rect(0,0,640,480,&tex,0xffffffu,0,0,.2f,0,0,128.0f/480.0f);
+    mc_gpu_blend_end();
+}
+#endif

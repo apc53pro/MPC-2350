@@ -4,11 +4,12 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "narm_numeric_ops.h"
+#include "native_code_write.h"
 
 static const uint16_t NARM_ABI_MAJOR = 1;
 static const uint16_t NARM_ABI_MINOR = 0;
 static const uint16_t NARM_API_MAJOR = 1;
-static const uint16_t NARM_API_MINOR = 22;
+static const uint16_t NARM_API_MINOR = 26;
 // Audio interface 2.0 (API 1.20): program-owned voice tables. Interface 1.x
 // (firmware voices, SD streaming) was removed; images importing it no longer load.
 static const uint16_t NARM_AUDIO_INTERFACE_MAJOR = 2;
@@ -89,7 +90,11 @@ enum NativeServiceId : uint32_t
   // API 1.21. args: path, storage (0 flash, 1 SD). Like SPAWN_PROGRAM, but
   // the child starts in background run mode and focus stays where it is.
   // Returns the child's PID or a negative error.
-  NARM_SERVICE_SPAWN_BACKGROUND = 0x0013
+  NARM_SERVICE_SPAWN_BACKGROUND = 0x0013,
+  // API 1.26. [destination in the caller's private SRAM or PSRAM code,
+  // source in writable process memory, bytes]. Word aligned, 1..512 words.
+  // The entire private code allocation is eligible, including loaded text.
+  NARM_SERVICE_CODE_WRITE = NARM_CODE_WRITE_ID
 };
 
 enum NativeUsbStorageStatus : uint32_t
@@ -171,7 +176,13 @@ enum NativeFileCommandV1 : uint32_t
   NARM_FILE_WRITE_AT = 0x0007,
   NARM_FILE_MKDIR = 0x0008,
   NARM_FILE_RMDIR = 0x0009,
-  NARM_FILE_DIR_ENTRY = 0x000a
+  NARM_FILE_DIR_ENTRY = 0x000a,
+  // File interface 1.1 (API 1.23): SD files that stay open between calls.
+  NARM_FILE_OPEN = 0x000b,  // path, flags, reserve_bytes
+  NARM_FILE_READ = 0x000c,  // handle, buffer, offset, bytes
+  NARM_FILE_WRITE = 0x000d, // handle, buffer, offset, bytes
+  NARM_FILE_SYNC = 0x000e,  // handle
+  NARM_FILE_CLOSE = 0x000f  // handle
 };
 
 enum NativeServiceResult : int32_t

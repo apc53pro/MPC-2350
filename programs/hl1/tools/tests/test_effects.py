@@ -35,6 +35,12 @@ class SpriteTest(unittest.TestCase):
         self.assertEqual({i: c for i, c in enumerate(covers) if c}, {10: 255, 21: 128})
         self.assertEqual({table[t][0] for t in texels if table[t][1]}, {0xFFFF})        # the color itself is not dimmed
 
+    def test_forms(self):
+        """Whether its brightness, its numbers or nothing says how much a color covers."""
+        picture = np.full((4, 4), 128)
+        for form, stored in ((0, 0), (1, 1), (2, 2), (3, 0)):
+            self.assertEqual(struct.unpack_from("<h", convert_sprite(sprite([picture], GRAYS, form)), 6)[0], stored)
+
     def test_long_animations_keep_16_frames_or_fewer(self):
         out = convert_sprite(sprite([np.full((2, 2), 200 + i) for i in range(40)], GRAYS))
         _, _, _, frames, step, w, h, *_ = struct.unpack_from("<4s8h", out)

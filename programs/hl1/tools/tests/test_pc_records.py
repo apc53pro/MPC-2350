@@ -11,6 +11,9 @@ class RecordTest(unittest.TestCase):
     def test_record_bytes_match_sdk(self):
         self.check("same-bytes")
 
+    def test_blended_records(self):
+        self.check("blended")
+
     def test_tiles(self):
         self.check("tiles")
 

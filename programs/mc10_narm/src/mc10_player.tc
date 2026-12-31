@@ -1,6 +1,7 @@
 /* Minecraft 1.0 Entity/EntityLiving/EntityPlayerSP locomotion subset.
  * Binary64 registers 0..5 = pos/motion; 6..11 = persistent AABB. Damage,
- * particles/sounds and collisions with entity objects are pending. Inventory
+ * particles and sounds are in their own modules; collisions with entity
+ * objects are pending. Inventory
  * and first-person presentation are separate guarded player modules. */
 struct MCPhysicalPlayer {
     struct MCAABB box;
@@ -134,7 +135,7 @@ void mc_vector_normalize(int *x,int *y,int *z)
     if(mc_fp_lt(length,D00001)){*x=D0;*y=D0;*z=D0;return;}
     *x=mc_fp_div(*x,length);*y=mc_fp_div(*y,length);*z=mc_fp_div(*z,length);
 }
-int mc_player_material(int x,int y,int z)
+__prefer_sram int mc_player_material(int x,int y,int z)
 {uint id;if(!mc_collision_block(x,y,z,&id))return MC_MATERIAL_AIR;return id==0?MC_MATERIAL_AIR:mc_blocks[id].material;}
 int mc_flow_decay(int material,int x,int y,int z)
 {uint metadata;if(mc_player_material(x,y,z)!=material)return -1;mc_runtime_try_get_metadata(x,y,z,&metadata);return metadata>=8?0:(int)metadata;}
@@ -150,7 +151,7 @@ void mc_fluid_flow(int material,int x,int y,int z,int *vx,int *vy,int *vz)
         decay=mc_flow_decay(material,nx,y,nz);
         if(decay<0)
         {
-            if(!mc_materials[mc_player_material(nx,y,nz)].solid)
+            if(!mc_materials[mc_player_material(nx,y,nz)].blocks_movement) /* getIsSolid: not a web */
             {decay=mc_flow_decay(material,nx,y-1,nz);if(decay>=0){diff=decay-(own-8);*vx=mc_fp_add(*vx,mc_fp_i32((nx-x)*diff));*vz=mc_fp_add(*vz,mc_fp_i32((nz-z)*diff));}}
         }
         else {diff=decay-own;*vx=mc_fp_add(*vx,mc_fp_i32((nx-x)*diff));*vz=mc_fp_add(*vz,mc_fp_i32((nz-z)*diff));}
@@ -160,7 +161,7 @@ void mc_fluid_flow(int material,int x,int y,int z,int *vx,int *vy,int *vz)
     {mc_vector_normalize(vx,vy,vz);*vy=mc_fp_sub(*vy,mc_fp_i32(6));}
     mc_vector_normalize(vx,vy,vz);
 }
-int mc_player_liquid(struct MCAABB *box,int material,int accelerate)
+__prefer_sram int mc_player_liquid(struct MCAABB *box,int material,int accelerate)
 {
     int x0=mc_fp_floor(box->low[0]),x1=mc_fp_floor(mc_fp_add(box->high[0],D1));
     int y0=mc_fp_floor(box->low[1]),y1=mc_fp_floor(mc_fp_add(box->high[1],D1));
@@ -348,7 +349,11 @@ int mc_player_tick(float strafe,float forward,int jump,int sneak)
 #endif
     if(mc_player.sprint_left>0){mc_player.sprint_left=mc_player.sprint_left-1;if(mc_player.sprint_left==0)mc_player.sprint=0;}
     if(mc_player.sprint_timer>0)mc_player.sprint_timer=mc_player.sprint_timer-1;
-    was_forward=mc_player.move_forward>=.8f;mc_player.sneak=sneak;
+    was_forward=mc_player.move_forward>=.8f;
+#ifdef MC10_WORLD_EDIT
+    if(mc_survival.sleeping)sneak=0; /* EntityPlayerSP.isSneaking */
+#endif
+    mc_player.sneak=sneak;
     if(sneak){strafe=mc_fp_to_f32(mc_fp_mul(mc_fp_f32(strafe),mc_fp_bits(0x33333333,0x3fd33333)));forward=mc_fp_to_f32(mc_fp_mul(mc_fp_f32(forward),mc_fp_bits(0x33333333,0x3fd33333)));if(mc_player.y_size<.2f)mc_player.y_size=.2f;}
 #ifdef MC10_WORLD_EDIT
     if(mc_sv_using_item()){strafe=strafe*.2f;forward=forward*.2f;mc_player.sprint_timer=0;}
@@ -375,7 +380,11 @@ int mc_player_tick(float strafe,float forward,int jump,int sneak)
     mc_sv_living_update(); /* EntityPlayer.onLivingUpdate: peaceful regeneration */
 #endif
     if(mc_player.jump_delay>0)mc_player.jump_delay=mc_player.jump_delay-1;
-    if(mc_runtime_player.health<=0){jump=0;strafe=0;forward=0;}
+    if(mc_runtime_player.health<=0
+#ifdef MC10_WORLD_EDIT
+       ||mc_survival.sleeping /* isMovementBlocked */
+#endif
+       ){jump=0;strafe=0;forward=0;}
     if(jump)
     {
         if(mc_player.water||mc_player.lava)mc_fp_store(4,mc_fp_add(4,mc_fp_f32(.04f)));

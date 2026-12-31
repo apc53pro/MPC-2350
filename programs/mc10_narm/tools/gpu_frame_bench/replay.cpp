@@ -19,6 +19,10 @@ int main(int argc, char **argv) {
         bytes.resize(f[2]);
         if (!input.read(reinterpret_cast<char *>(bytes.data()), f[2])) return 4;
         if (!gpu.write_heap(f[1], bytes.data(), f[2], f[0] == 0x10B)) { std::cerr << "heap " << gpu.error() << "\n"; return 5; }
+      } else if (f[0] == 5) {  // COPY_RECT: 14 words follow
+        uint32_t words[14];
+        if (!input.read(reinterpret_cast<char *>(words), sizeof words)) return 4;
+        if (!gpu.copy_rect(words)) { std::cerr << "copy " << gpu.error() << "\n"; return 11; }
       } else if (f[0] == 4) {
         if (!gpu.submit_pass(f[1])) { std::cerr << "pass " << gpu.error() << "\n"; return 6; }
         ++passes;

@@ -26,6 +26,10 @@
 //
 // Section entry (NARM_SECTION_BYTES): u8 type, u8 flags, u16 zero,
 //   file offset, file bytes, memory bytes (file bytes plus zero fill).
+//   Since API 1.26 CODE_SRAM and CODE_PSRAM may have zero-filled tails,
+//   including entire sections with no payload. ADDRESS relocations to
+//   file_bytes and memory_bytes give the start and exclusive end of a tail.
+//   FLASH and SRAM_PREFER must also be usable directly from flash.
 //
 // Relocation (NARM_RELOCATION_BYTES): patch offset, target addend,
 //   u8 patch section, u8 target section, u8 kind, u8 zero.
@@ -74,6 +78,10 @@ enum NarmSectionType : uint8_t
 // NARM_SECTION_FAST_DATA only: every variable in it is __prefer_sram, so the
 // whole section may fall back to PSRAM. Without it the section needs SRAM.
 static const uint8_t NARM_SECTION_FLAG_PREFER = 1u;
+
+// Only for a payload-free CODE_SRAM or CODE_PSRAM reservation. If no
+// memory is available all references to the omitted section become null.
+static const uint8_t NARM_SECTION_FLAG_OPTIONAL = 2u;
 
 enum NarmRelocationKind : uint8_t
 {

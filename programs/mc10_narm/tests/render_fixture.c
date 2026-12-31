@@ -9,6 +9,10 @@
 #define fillQuad3DTexZMask fixture_masked_quad
 #include "narm.tch"
 typedef unsigned int uint;
+#ifndef __prefer_sram
+#define __prefer_sram
+#endif
+#define narm_sqrtf __builtin_sqrtf /* one VSQRT on the board */
 #include "../src/mc10_types.tc"
 #include "../src/mc10_paths.tc"
 #include "../src/mc10_u64.tc"
@@ -30,6 +34,7 @@ struct MCSettings {float gamma_setting;int fancy_graphics;int render_distance;};
 struct MCPhysicalPlayer {int ticks;};
 struct MCResidentChunk {int state;struct MCChunk chunk;struct MCNibbleArray data;struct MCNibbleArray skylight;struct MCNibbleArray blocklight;};
 #define MC_RUNTIME_CHUNKS 9
+#define MC_SURFACE_SLOTS 9
 struct MCResidentChunk mc_runtime_chunks[9];
 struct MCWorldInfo fixture_info;
 struct MCWorldRuntime mc_runtime_world;
@@ -37,6 +42,7 @@ struct MCPlayerState mc_runtime_player;
 struct MCSettings mc_options;
 struct MCPhysicalPlayer mc_player;
 int mc_runtime_center_x,mc_runtime_center_z,mc_runtime_access_ok=1;
+int mc_window_side=3;
 char fixture_blocks[9*32768];char fixture_metadata[9*16384];char fixture_sky[9*16384];char fixture_light[9*16384];char fixture_height[9*256];
 int fixture_block_reads,fixture_light_reads,fixture_clock_calls,fixture_yields;
 uint fixture_clock_now,fixture_clock_increment;

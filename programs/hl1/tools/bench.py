@@ -2,6 +2,10 @@
 
 The CPU is emulated and the GPU is the clocked Nano-20K-GPU model. Memory speed is a guess
 (see CPU_CPI), so real numbers come from the board. Pictures go to data/bench.
+
+The GPU's times are 2 to 3 times too long: the model lacks the board's fast row skipping and look-ahead. For real ones,
+replay data/bench/*.replay on the hardware's own design with ../../mc10_narm/tools/rtl_replay (27 to 54 ms here were 12
+to 23 ms there, in c1a0c on 2026-12-26).
 """
 import collections
 import json
@@ -25,7 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "data/bench"
 GPU = FIRMWARE.parents[1] / "Tang_Nano_20K_GPU/Nano-20K-GPU"
 MSYS = Path("C:/msys64/mingw64/bin")
-CPU_HZ, GPU_HZ, LINK = 375e6, 50.4e6, 28000 / 0.0046        # as in MPC3D's device_bench
+CPU_HZ, GPU_HZ, LINK = 375e6, 67.5e6, 28000 / 0.0046        # the image of 2026-12-24; the link as in MPC3D's device_bench
 CPU_CPI = 1.25
 FRAMES, PLACES = 7, 10      # frames at each place; the last one is measured
 OBJECTS = ("setup renderer hw_mult18x18 hw_bsram hw_tile_pipeline hw_perspective hw_texture hw_walker2d hw_blit hw_sdram "
@@ -36,13 +40,25 @@ NOT_PEOPLE = ("monster_generic", "monster_furniture", "monstermaker", "monster_b
 
 
 def build_model():
+    """Built from the GPU project's sources: an old model refuses today's records.
+
+    The clocked model has no blending and refuses it. Here it draws such things solid, so their time is a lower limit."""
     exe = OUT / "bench.exe"
-    source = Path(__file__).with_name("bench.cpp")
-    if not exe.exists() or exe.stat().st_mtime < source.stat().st_mtime:
+    sources = [Path(__file__).with_name("bench.cpp"), FIRMWARE / "nano_gpu.cpp", FIRMWARE / "font.cpp",
+               *(GPU / f"reference/src/{o}.cpp" for o in OBJECTS)]
+    if not exe.exists() or exe.stat().st_mtime < max(s.stat().st_mtime for s in [*sources, FIRMWARE / "tests/gpu/nano_gpu_test.cpp"]):
         env = dict(os.environ, PATH=f"{MSYS}{os.pathsep}{os.environ['PATH']}")
-        subprocess.run([str(MSYS / "g++"), "-std=c++17", "-O2", "-I", str(FIRMWARE), "-I", str(GPU / "reference/include"),
-                        str(source), str(FIRMWARE / "nano_gpu.cpp"), str(FIRMWARE / "font.cpp"),
-                        *(str(GPU / f"build/{o}.o") for o in OBJECTS), "-o", str(exe)], check=True, env=env)
+        run = lambda *args: subprocess.run([str(MSYS / "g++"), *map(str, args)], check=True, env=env)
+        with tempfile.TemporaryDirectory(dir=OUT) as folder, ThreadPoolExecutor(6) as pool:
+            tiles = GPU / "reference/src/hw_tile_pipeline.cpp"
+            text = tiles.read_text(encoding="utf-8")
+            refusal = 'throw std::invalid_argument("the C++ block model does not implement blending or added color");'
+            assert text.count(refusal) == 1
+            (Path(folder) / tiles.name).write_text(text.replace(refusal, "{}"), encoding="utf-8")
+            compiled = [Path(folder) / s.name if s == tiles else s for s in sources]
+            made = [Path(folder) / f"{s.stem}.o" for s in sources]
+            list(pool.map(lambda s, o: run("-std=c++17", "-O2", "-I", FIRMWARE, "-I", GPU / "reference/include", "-c", s, "-o", o), compiled, made))
+            run("-static", *made, "-o", exe)
     return exe
 
 

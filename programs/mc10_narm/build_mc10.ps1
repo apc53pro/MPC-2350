@@ -186,7 +186,7 @@ if ($NanoGpu) {
     }
     # The Nano GPU program embeds its data: flash565.mc10 and blocksflash.dat
     # are packed from the converted files for direct reads from flash.
-    & $Python (Join-Path $PSScriptRoot 'tools\mc10_flash_pack.py')
+    & $Python (Join-Path $PSScriptRoot 'tools\mc10_flash_pack.py') --jar $MinecraftJar
     if ($LASTEXITCODE -ne 0) { throw 'MC10 flash data packing failed' }
 }
 

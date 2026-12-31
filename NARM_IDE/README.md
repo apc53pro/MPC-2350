@@ -100,7 +100,7 @@ C99 parts added on 2026-12-21:
   it into `ncc/ncc_hdr.tch`.
 
 There is no hosted library: no `stdio.h`, `stdlib.h`, `string.h` or
-`math.h`. Use `con.h`, the `narm_*` built-ins and `memcpy`/`memset`.
+`math.h`. Use `console.h`, the `narm_*` built-ins and `memcpy`/`memset`.
 
 64-bit types, as in NARMCC:
 
@@ -140,7 +140,7 @@ Measured cost under the emulator:
 | Job | Instructions |
 |---|---:|
 | ncc compiling itself (5,700 lines) | about 221 M |
-| hello.c with `con.h` (510 lines) | about 19.5 M |
+| hello.c with `console.h` (510 lines) | about 19.5 M |
 
 At 150 MHz that is about 1.5 s and 0.13 s of pure CPU time. On the board,
 add PSRAM latency and the SD card time for reading sources and for any
@@ -209,11 +209,11 @@ The exit status is 0 on success, 1 on a compile error, 2 if there is no job.
 ## The IDE
 
 An 80x30 text editor, using the same console library that programs use
-(`con.h`, kept here as `lib/console.h`):
+(`lib/console.h`):
 
 - syntax colors;
 - a file panel, folders as a tree, and a tab for each open file;
-- a help reference with every built-in and `con.h` function;
+- a help reference with every built-in and `console.h` function;
 - line numbers;
 - the line with the last error is marked red in the gutter;
 - a mouse pointer, text and block (column) selection, a clipboard;
@@ -233,7 +233,7 @@ An 80x30 text editor, using the same console library that programs use
 | Ctrl+E | Show or hide the file panel |
 | Ctrl+W | Close the tab |
 | Ctrl+Tab, Ctrl+PgDn / Ctrl+Shift+Tab, Ctrl+PgUp | Next / previous tab |
-| Ctrl+N | New program (a `con.h` hello-world template) |
+| Ctrl+N | New program (a `console.h` hello-world template) |
 | Ctrl+F / Ctrl+L | Find (the match is selected) / find again |
 | Ctrl+G | Go to line |
 | Shift + arrows, Home, End, PgUp, PgDn | Select |
@@ -266,7 +266,7 @@ Typing, Tab, Backspace and Delete replace or remove the selection.
 | Drag the panel's right edge | Resize it (12 to 44 columns) |
 | Click a tab / its `x`, or middle click | Show it / close it |
 
-The firmware does not draw a pointer, so the IDE (`con.h`) draws an arrow
+The firmware does not draw a pointer, so the IDE (`console.h`) draws an arrow
 over the text. A block copy is pasted as a block: each piece goes on the
 next line at the cursor column; short lines are padded with spaces, and lines
 are added at the end of the file if needed. A Ctrl+K copy is pasted as whole
@@ -295,10 +295,10 @@ lines above the cursor line.
 ### Help
 
 F1 opens `helpText` (`ide_help.h`): keys, working with files, every compiler
-built-in and `con.h` function with its arguments and what it does, and the
+built-in and `console.h` function with its arguments and what it does, and the
 language. Arrows, PgUp/PgDn and the wheel scroll, 0-9 or a click choose a
 section, Ctrl+F finds and Ctrl+L finds again. **When you add a built-in to
-ncc or a function to `con.h`, add it here too**: `tests/ide/help_test.py`
+ncc or a function to `console.h`, add it here too**: `tests/ide/help_test.py`
 fails otherwise.
 
 ### Text storage
@@ -335,7 +335,7 @@ The IDE remembers the open files, the panel's folder and its width in
 ```
 /ide/ide.narm                 the IDE (any folder works; it finds its own)
 /ide/ncc.narm                 the compiler       (build/ncc.narm)
-/ide/include/con.h            console library   (lib/console.h, renamed)
+/ide/include/console.h        console library   (from lib/)
 /ide/include/con_font.h       its font          (from lib/)
 /ide/include/narm.tch         firmware API      (optional, from ../Compiler_For_NARM)
 /ide/include/narm_gpu.tch     GPU commands      (optional, from the firmware's sdk folder)
@@ -369,7 +369,7 @@ Native programs share one PSRAM arena of 8 MB minus 64 KB
 
 Programs are built with a 16 KB stack and a 4 KB heap.
 
-Each `con.h` program uses its own GPU memory for the row cache:
+Each `console.h` program uses its own GPU memory for the row cache:
 
 - 3.2 MB from `0x280000`;
 - the IDE redraws everything when it gets the screen back, so they can
@@ -379,13 +379,14 @@ Of ncc's bss, 512 KB is the page cache (see "Program size" above) and
 80 KB is the source window plus macro expansion space. Of the IDE's,
 64 KB is the text page cache.
 
-## con.h, the console library
+## console.h, the console library
 
-Its source is `lib/console.h`: Git cannot store a file called `con.h` on
-Windows, where `CON` is a reserved name. Copy it to the card as `con.h`.
+Its source is `lib/console.h`. It was called `con.h` until 2026-12-28, but
+Windows reserves the name `CON`, and the Arduino IDE refuses a sketch folder
+with such a file in it.
 
 ```c
-#include "con.h"
+#include "console.h"
 int main() {
     con_init();
     con_puts("Hello, world!\n");
@@ -472,7 +473,7 @@ python tests/ide/mouse_test.py      # mouse gestures, selections, block paste, s
 python tests/ide/drag_test.py       # drag past the bottom edge scrolls and extends
 python tests/ide/comment_test.py    # comment colours far into a file
 python tests/ide/files_test.py      # panel, picker, tabs, multi-file builds, F8, session
-python tests/ide/help_test.py       # help text against the compiler's and con.h's functions, and the viewer
+python tests/ide/help_test.py       # help text against the compiler's and console.h's functions, and the viewer
 python tests/ide/bigfile_test.py    # a 1.5 MB file, doubled by copy and paste (about 1.5 minutes)
 ```
 

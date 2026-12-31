@@ -505,9 +505,6 @@ void mc_world_draw_list(void)
     int y;
     int x = MC_SCREEN_WIDTH / 2 - 92 - 16;
     int row_height = MC_WORLD_SLOT_HEIGHT - 4;
-    int max_scroll = mc_world_max_scroll();
-    int thumb;
-    int thumb_y;
     struct MCWorldInfo *world;
     for (i = 0; i < mc_world_count; i = i + 1)
     {
@@ -540,6 +537,13 @@ void mc_world_draw_list(void)
                 mc_menu_draw_string(mc_world_label_creative, x + 2, y + 22, 0x808080);
         }
     }
+}
+
+void mc_world_draw_scroll_bar(void)
+{
+    int max_scroll = mc_world_max_scroll();
+    int thumb;
+    int thumb_y;
     if (max_scroll > 0)
     {
         thumb = (MC_WORLD_LIST_BOTTOM - MC_WORLD_LIST_TOP) *
@@ -563,11 +567,20 @@ void mc_world_draw_list(void)
 void mc_world_draw(void)
 {
     int i;
+    /* GuiSlot.drawScreen: the bands above and below cover rows that stick out
+     * of the list, whose edges fade from black over four units. */
     mc_world_draw_tiled_background();
-    narm_half_fill_rect(0, 0, MC_SCREEN_WIDTH, MC_WORLD_LIST_TOP, MC_COLOR_DARK);
+    mc_world_draw_list();
+    narm_half_fill_rect(0, 0, MC_SCREEN_WIDTH, MC_WORLD_LIST_TOP - 1, MC_COLOR_DARK);
     narm_half_fill_rect(0, MC_WORLD_LIST_BOTTOM, MC_SCREEN_WIDTH,
                         MC_SCREEN_HEIGHT, MC_COLOR_DARK);
-    mc_world_draw_list();
+#ifdef MC10_NANO_GPU
+    mc_gpu_gradient(0, MC_WORLD_LIST_TOP, MC_SCREEN_WIDTH, MC_WORLD_LIST_TOP + 4,
+                    0xff000000u, 0x00000000u);
+    mc_gpu_gradient(0, MC_WORLD_LIST_BOTTOM - 4, MC_SCREEN_WIDTH, MC_WORLD_LIST_BOTTOM,
+                    0x00000000u, 0xff000000u);
+#endif
+    mc_world_draw_scroll_bar();
     mc_menu_draw_centered_string(mc_world_label_title, MC_SCREEN_WIDTH / 2,
                                  20, 0xffffff);
     for (i = 0; i < 5; i = i + 1) mc_menu_draw_button(&mc_world_buttons[i]);
@@ -580,7 +593,12 @@ int mc_world_button_pressed(void)
     for (i = 0; i < 5; i = i + 1)
         if (mc_world_buttons[i].enabled &&
             mc_menu_button_hovered(&mc_world_buttons[i]))
+        {
+#ifdef MC10_SOUND
+            mc_sound_click();
+#endif
             return mc_world_buttons[i].id;
+        }
     return -1;
 }
 
@@ -618,6 +636,138 @@ void mc_world_placeholder(char *message)
 {
     mc_ui_draw_status(message);
     mc_wait_for_return();
+}
+
+/* ------------------------------------------------------- deleting a world */
+#ifdef MC10_WORLD_EDIT
+void mc_save_headers_reset(void);
+#endif
+int mc_world_deleted; /* a hardcore world went with its player: back to the title */
+/* SaveFormatOld.deleteWorldDirectory: every file and folder of the world.
+ * 0 when something could not be deleted. */
+int mc_world_delete_files(char *folder)
+{
+    uint length, type;
+    int result, base, i;
+    if (!folder[0] || folder[0] == '.') return 0;
+    for (i = 0; folder[i]; i = i + 1)
+        if (folder[i] == '/' || folder[i] == '\\') return 0; /* only inside saves */
+#ifdef MC10_WORLD_EDIT
+    mc_save_headers_reset(); /* its files are no longer what is remembered */
+#endif
+    mc_world_copy(mc_world_path, MC_WORLD_PATH_CAP, mc_game_saves_path);
+    mc_world_append_char(mc_world_path, MC_WORLD_PATH_CAP, '/');
+    mc_world_append(mc_world_path, MC_WORLD_PATH_CAP, folder);
+    base = mc_world_strlen(mc_world_path);
+    for (;;)
+    {
+        result = narm_dir_entry(mc_world_path, 0, mc_world_dir_name,
+                                MC_WORLD_FOLDER_CAP, &length, &type, mc_game_storage);
+        if (result < 0) return 0;
+        i = mc_world_strlen(mc_world_path);
+        if (result > 0)
+        {
+            if (!length || length >= MC_WORLD_FOLDER_CAP ||
+                i + (int)length + 2 > MC_WORLD_PATH_CAP) return 0;
+            mc_world_append_char(mc_world_path, MC_WORLD_PATH_CAP, '/');
+            mc_world_append(mc_world_path, MC_WORLD_PATH_CAP, mc_world_dir_name);
+            if (type == NARM_DIRECTORY_ENTRY) continue; /* empty it first */
+            narm_file_delete(mc_world_path, mc_game_storage);
+            if (narm_file_exists(mc_world_path, mc_game_storage)) return 0;
+            mc_world_path[i] = 0;
+            continue;
+        }
+        narm_dir_delete(mc_world_path, mc_game_storage);
+        if (narm_file_exists(mc_world_path, mc_game_storage)) return 0;
+        if (i <= base) return 1;
+        while (mc_world_path[i] != '/') i = i - 1;
+        mc_world_path[i] = 0;
+    }
+    return 0;
+}
+
+#ifdef MC10_WORLD_EDIT
+void mc_rename_run(void);
+#endif
+/* GuiYesNo.drawScreen */
+void mc_world_delete_draw(struct MCMenuButton *buttons)
+{
+    int i;
+    mc_world_draw_tiled_background();
+    mc_menu_draw_centered_string("Are you sure you want to delete this world?", 160, 70, 0xffffff);
+    mc_world_line[0] = 0;
+    mc_world_append_char(mc_world_line, 160, '\'');
+    mc_world_append(mc_world_line, 160, mc_world_list[mc_world_selected].level_name);
+    mc_world_append(mc_world_line, 160, "' will be lost forever! (A long time!)");
+    mc_menu_draw_centered_string(mc_world_line, 160, 90, 0xffffff);
+    for (i = 0; i < 2; i = i + 1) mc_menu_draw_button(&buttons[i]);
+    narm_half_present();
+}
+
+/* GuiSelectWorld's delete button: ask, delete, list the worlds again. */
+void mc_world_delete_run(void)
+{
+    unsigned key, action, mods, character;
+    int i, event, press, answer = -1, dirty = 1;
+    struct MCMenuButton buttons[2];
+#ifdef MC10_MOUSE
+    int mouse_event;
+    mc_mouse_ui_reset();
+#endif
+    for (i = 0; i < 2; i = i + 1)
+    {
+        buttons[i].id = i;
+        buttons[i].x_position = 5 + i * 160;
+        buttons[i].y_position = 136;
+        buttons[i].width = 150;
+        buttons[i].height = 20;
+        buttons[i].enabled = 1;
+        buttons[i].draw_button = 1;
+        buttons[i].display_string = i ? "Cancel" : "Delete";
+    }
+    while (answer < 0)
+    {
+        press = 0;
+        if (mc_menu_update_pointer_held(narm_millis())) dirty = 1;
+#ifdef MC10_MOUSE
+        for (i = 0; i < 32; i = i + 1)
+        {
+            mouse_event = mc_mouse_ui_event();
+            if (!mouse_event) break;
+            dirty = 1;
+            if (mouse_event == 1) { press = 1; break; }
+        }
+#endif
+        while (!press && narm_next_key_event(&key, &action, &mods, &character) > 0)
+        {
+            dirty = 1;
+            if (action != NARM_KEY_ACTION_PRESS) continue;
+            if (key == NARM_KEY_ESCAPE) answer = 1;
+            if (key == NARM_KEY_ENTER) press = 1;
+        }
+        if (press)
+            for (i = 0; i < 2; i = i + 1)
+                if (mc_menu_button_hovered(&buttons[i]))
+                {
+                    answer = i;
+#ifdef MC10_SOUND
+                    mc_sound_click();
+#endif
+                }
+        event = narm_poll_system_event();
+        if (event == NARM_EVENT_CLOSE_REQUESTED) answer = 1;
+#ifdef MC10_MOUSE
+        if (event == NARM_EVENT_FOCUS_LOST) mc_mouse_ui_reset();
+        if (event == NARM_EVENT_FOCUS_GAINED) { mc_mouse_ui_reset(); dirty = 1; }
+#endif
+        if (dirty) { mc_world_delete_draw(buttons); dirty = 0; }
+        narm_sleep_ms(2);
+    }
+    if (answer) return;
+    if (!mc_world_delete_files(mc_world_list[mc_world_selected].folder))
+        mc_world_placeholder("COULD NOT DELETE THE WHOLE WORLD");
+    mc_world_scan();
+    mc_world_init_buttons();
 }
 
 int mc_world_activate_pointer(void)
@@ -660,8 +810,12 @@ int mc_world_activate_pointer(void)
 #else
         else if (button == 3) mc_world_placeholder("CREATE WORLD PENDING");
 #endif
+#ifdef MC10_WORLD_EDIT
+        else if (button == 6 && mc_world_selected >= 0) mc_rename_run();
+#else
         else if (button == 6) mc_world_placeholder("RENAME WORLD PENDING");
-        else if (button == 2) mc_world_placeholder("DELETE WORLD PENDING");
+#endif
+        else if (button == 2 && mc_world_selected >= 0) mc_world_delete_run();
 #ifdef MC10_MOUSE
         if (button>=0) mc_mouse_ui_reset();
 #endif
@@ -678,6 +832,7 @@ void mc_select_world_run(void)
 #ifdef MC10_MOUSE
     int mouse_event, mouse_count, wheel;
 #endif
+    mc_world_deleted = 0; mc_world_left = 0;
     if (!mc_world_init())
     {
         mc_world_placeholder("SELECT WORLD INIT FAIL");
@@ -723,6 +878,7 @@ void mc_select_world_run(void)
         if (event == NARM_EVENT_FOCUS_LOST) mc_mouse_ui_reset();
         if (event == NARM_EVENT_FOCUS_GAINED) { mc_mouse_ui_reset(); dirty=1; }
 #endif
+        if (mc_world_deleted || mc_world_left) return;
         if (dirty) { mc_world_draw(); dirty = 0; }
         narm_sleep_ms(2);
     }

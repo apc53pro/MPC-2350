@@ -1,0 +1,24 @@
+hello from the board
+Java 1.8, at most 32 MB of objects
+numbers ok
+speed empty 200000 rounds 131270 us
+speed int 200000 rounds 232131 us
+speed long 200000 rounds 286029 us
+speed fields 200000 rounds 349970 us
+speed static-call 200000 rounds 628797 us
+speed interface-call 200000 rounds 887613 us
+speed double 200000 rounds 463470 us
+speed double-divide 200000 rounds 901521 us
+speed float 200000 rounds 190327 us
+speed new-array 50000 rounds 106776 us
+swap fill 2048 blocks 6569 ms
+swap order 2048 blocks 37012 ms
+swap random 500 blocks 1857 ms
+memory ok
+load java.util.Observable 13313 ms
+load java.util.TimerTask 279 ms
+done
+[stats] start-up 1375 ms, all 67640 ms
+[stats] swap: 2483 reads 33549 ms, 318 write calls 2544 pages 12235 ms
+[stats] collections: 13 of new objects, 0 full
+exit 0

@@ -223,7 +223,7 @@ __prefer_sram int mc_block_static_status(uint id)
     if(id==52||id==54||id==63||id==68||id==116)return 2;
     return 1;
 }
-float mc_block_slipperiness(uint id)
+__prefer_sram float mc_block_slipperiness(uint id)
 {return id==79?.98f:.6f;}
 #endif
 

@@ -686,7 +686,7 @@
         if (i.op == I_ADD && i.b < 0 && irGlobalBase(i.a)) {
             const int64_t off = static_cast<int64_t>(static_cast<uint32_t>(i.imm));
             for (const Global& g : program_.globals) {
-                if (spaceRegister(g.space) != i.a) continue;
+                if (isRxPlacement(g.placement) || spaceRegister(g.space) != i.a) continue;
                 const int64_t lo = g.arenaOffset, hi = lo + g.type.objectBytes();
                 if (off >= lo && off < hi) { r.base = i.a; r.lo = lo; r.hi = hi; r.known = true; return r; }
             }

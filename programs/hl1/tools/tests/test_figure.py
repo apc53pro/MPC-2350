@@ -10,7 +10,7 @@ from hlconv.drawmodel import turn
 from tests.test_game import GameCase
 
 # struct Figure in src/render/figure.h
-FIGURE = struct.Struct("<i3f3f3i2f4B3BxI")
+FIGURE = struct.Struct("<i3f3f3i2f4B3B2B3xI")
 
 
 class Reference:
@@ -109,7 +109,7 @@ class FigureTest(GameCase):
                     continue
                 frame, ahead, control, blend = 37.5 + 11 * sequence % 200, 0.07, (127, 40, 200, 90), 77
                 origin, angles = (100, -50, 20), (10, 130, 5)
-                game.uc.mem_write(place, FIGURE.pack(number, *origin, *angles, sequence, 0, 0, frame, ahead, *control, blend, 0, 0, 0))
+                game.uc.mem_write(place, FIGURE.pack(number, *origin, *angles, sequence, 0, 0, frame, ahead, *control, blend, 0, 0, 0, 255, 0))
                 game.call("figure_pose", place)
                 count = len(source.bones)
                 got = np.frombuffer(game.uc.mem_read(out, 48 * count), "<f4").reshape(-1, 3, 4)

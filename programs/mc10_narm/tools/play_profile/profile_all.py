@@ -277,7 +277,7 @@ def gpu_states(trace):
     heap = bytearray(0x800000); out = []; i = 0
     while i < len(trace):
         kind, a, n = struct.unpack_from('<3I', trace, i); i += 12
-        if kind in (3, 0x10b):
+        if kind in (3, 5, 0x10b):
             heap[a:a + n] = trace[i:i + n]; i += n
         elif kind == 4:
             # What a pass renders depends only on the heap when it is submitted.

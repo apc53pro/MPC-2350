@@ -25,7 +25,7 @@ void mc_greedy_prepare_frustum(void)
     mc_greedy_frustum_plane(5,4,m[13],240.0f-m[15],.05f);
 }
 
-__prefer_sram int mc_greedy_in_view(float *v)
+int mc_greedy_in_view(float *v)
 {
     /* Opposite vertices bound the whole axis-aligned rectangle. A merged
      * face can cross several of the regular renderer's 8-block sections. */
@@ -50,11 +50,17 @@ __prefer_sram int mc_greedy_in_view(float *v)
 #define MC_GREEDY_ORDER_BUCKETS 128
 unsigned short mc_greedy_order[MC_RENDER_GEOMETRY_QUADS];
 unsigned char mc_greedy_order_key[MC_RENDER_GEOMETRY_QUADS];
-unsigned short mc_greedy_order_tmp[MC_RENDER_GEOMETRY_QUADS];
-unsigned char mc_greedy_order_tmp_key[MC_RENDER_GEOMETRY_QUADS];
+/* Only mc_greedy_build_order uses these two, from start to end, so the path
+ * finder of the animals borrows the space (mc10_animals.tc). */
+#ifndef MC_SCRATCH_BYTES
+#define MC_SCRATCH_BYTES (MC_RENDER_GEOMETRY_QUADS*3)
+#endif
+uint mc_scratch[MC_SCRATCH_BYTES/4];
+#define mc_greedy_order_tmp ((unsigned short *)&mc_scratch[0])
+#define mc_greedy_order_tmp_key ((unsigned char *)&mc_scratch[MC_RENDER_GEOMETRY_QUADS/2])
 uint mc_greedy_order_counts[MC_GREEDY_ORDER_BUCKETS];
 int mc_greedy_order_count;
-__prefer_sram void mc_greedy_build_order(void)
+void mc_greedy_build_order(void)
 {
     int i,n=0,b;uint at,count;
     float *m=mc_render_camera,d;
@@ -94,7 +100,7 @@ int mc_greedy_cell(int side,int base_y,int plane,int col,int row)
     return (plane<<11)|(col<<7)|(base_y+row);
 }
 
-__prefer_sram int mc_greedy_store(int cell,int side,int width,int height,uint material)
+int mc_greedy_store(int cell,int side,int width,int height,uint material)
 {
     struct MCResidentChunk *resident=&mc_runtime_chunks[mc_greedy_chunk];
     uint id=(material>>17)&255u,metadata=(material>>25)&15u,texture=(material>>1)&255u;
@@ -141,12 +147,13 @@ __prefer_sram int mc_greedy_store(int cell,int side,int width,int height,uint ma
 }
 
 /* Cell (x<<11|z<<7|y) of the chunk being meshed -> its group+1, 0 = none.
- * 16 bits in fast SRAM: slices read it at random, which cost ~43 ms of
- * PSRAM waits per chunk crossing when it lived in mc_render_run_end. Each
+ * 16 bits. Slices read it at random, which costs waits on PSRAM (some 40 ms
+ * per chunk crossing), but only with greedy meshing on, and that is off
+ * unless the player turns it on: the fast SRAM serves the animals. Each
  * chunk clears the cells it marked. */
-__prefer_sram unsigned short mc_greedy_cells[32768];
+unsigned short mc_greedy_cells[32768];
 /* cell = base + col*col_step + row*row_step (see mc_greedy_cell). */
-__prefer_sram void mc_greedy_slice(int side,int base_y,int plane,uint rows)
+void mc_greedy_slice(int side,int base_y,int plane,uint rows)
 {
     struct MCResidentChunk *resident=&mc_runtime_chunks[mc_greedy_chunk];
     int chunk_x=resident->chunk.x_position*16,chunk_z=resident->chunk.z_position*16;
@@ -231,7 +238,7 @@ void mc_greedy_drop(int owner)
     mc_render_greedy_count=n;
 }
 /* Mesh the groups [first,end) of slot c. */
-__prefer_sram void mc_greedy_mesh(int c,int first,int end)
+void mc_greedy_mesh(int c,int first,int end)
 {
     int group,side,plane,direction;
     mc_greedy_chunk=c;
@@ -270,7 +277,7 @@ __prefer_sram void mc_greedy_mesh(int c,int first,int end)
     for(group=first;group<end;group=group+1)mc_greedy_cells[mc_render_cached_keys[group]&32767u]=0;
 }
 
-__prefer_sram void mc_greedy_draw(int index)
+void mc_greedy_draw(int index)
 {
     struct MCCachedQuad *quad=&mc_render_geometry[index];
     /* Greedy rectangles are opaque full-block faces: tested and occluding. */

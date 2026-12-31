@@ -1,0 +1,340 @@
+/* Minecraft 1.0 ModelQuadruped, ModelPig, ModelCow, ModelSheep1 and 2,
+ * ModelChicken, ModelZombie, ModelSkeleton, ModelSpider and ModelCreeper with
+ * RenderLiving, RenderPig, RenderSheep, RenderChicken, RenderBiped (a skeleton's
+ * bow), RenderSpider and RenderCreeper.
+ * Boxes are given in texels of the 64x32 sheets, as in the models. The source
+ * draws both sides of every face; here only those turned to the camera are
+ * sent, for behind them is always the rest of the box. */
+#ifdef MC10_WORLD_EDIT
+float mc_animal_base[12];   /* the whole model's matrix, in texels */
+uint *mc_animal_pixels,*mc_animal_mask;uint mc_animal_tint;
+int mc_animal_mirror; /* the left limbs of a zombie show the right ones' picture mirrored */
+int mc_animal_glow;   /* the light around a charged creeper: no shading, its picture this far on; -1 only no shading */
+const unsigned char mc_animal_fleeces[48]={255,255,255, 242,179,51, 230,128,217, 153,179,242, 230,230,51, 128,204,26, 242,179,204, 77,77,77,
+    153,153,153, 77,153,179, 179,102,230, 51,102,204, 128,102,77, 102,128,51, 204,77,77, 26,26,26};
+/* A part's joint: rotateAngleX, Y and Z in degrees */
+__prefer_sram void mc_animal_joint(float x,float y,float z,float rx,float ry,float rz)
+{
+    int i;for(i=0;i<12;i=i+1)mc_vm_matrix[i]=mc_animal_base[i];
+    mc_vm_translate(x,y,z);
+    if(rz!=0.0f)mc_vm_rotate(2,rz);if(ry!=0.0f)mc_vm_rotate(1,ry);if(rx!=0.0f)mc_vm_rotate(0,rx);
+    mc_vm_native_transform();
+}
+/* ModelBox: a corner of its sheet's piece, its least corner, its size */
+#ifdef MC10_BOX_CHECK
+int mc_animal_box_same,mc_animal_box_other;uint mc_animal_box_words[256];
+#endif
+__prefer_sram void mc_animal_cube(int u,int v,float x,float y,float z,int w,int h,int d,float more)
+{
+    int c,i,axis,far,side,faces=0,rect[24],*r,right,top;uint colors[6];float lo[3],hi[3],p[3],away,scale,light;const float *m=mc_vm_matrix;const unsigned char *at;
+    lo[0]=x-more;lo[1]=y-more;lo[2]=z-more;hi[0]=x+(float)w+more;hi[1]=y+(float)h+more;hi[2]=z+(float)d+more;
+    for(axis=0;axis<3;axis=axis+1)
+    {
+        /* Of two opposite sides at most one is turned to the eye. */
+        away=m[axis]*m[3]+m[4+axis]*m[7]+m[8+axis]*m[11];scale=m[axis]*m[axis]+m[4+axis]*m[4+axis]+m[8+axis]*m[8+axis];
+        if(away+lo[axis]*scale>0.0f)far=0;else if(away+hi[axis]*scale<0.0f)far=1;else continue;
+        side=axis*2+far;r=&rect[side*4];faces=faces|(1<<side);
+        /* Left, top, right and bottom of the piece of the sheet */
+        if(axis==0){r[0]=far?u+d+w:u;r[1]=v+d;r[2]=r[0]+d;r[3]=r[1]+h;}
+        else if(axis==1){r[0]=far?u+d+w:u+d;r[1]=far?v+d:v;r[2]=r[0]+w;r[3]=far?v:v+d;}
+        else{r[0]=far?u+d+w+d:u+d;r[1]=v+d;r[2]=r[0]+w;r[3]=r[1]+h;}
+        if(mc_animal_mirror)
+        {
+            if(axis==0){r[0]=far?u:u+d+w;r[2]=r[0]+d;}
+            i=r[0];r[0]=r[2];r[2]=i;
+        }
+        light=far?1.0f:-1.0f;
+        if(mc_animal_glow){light=1.0f;for(i=0;i<4&&mc_animal_glow>0;i=i+1)r[i]=r[i]+mc_animal_glow;}
+        else light=mc_vm_face_light(axis==0?light:0.0f,axis==1?light:0.0f,axis==2?light:0.0f);
+        colors[side]=((uint)(int)((float)(mc_animal_tint&255u)*light+.5f)<<16)|((uint)(int)((float)((mc_animal_tint>>8)&255u)*light+.5f)<<8)|(uint)(int)((float)((mc_animal_tint>>16)&255u)*light+.5f);
+    }
+#ifdef MC10_BOX_CHECK
+    uint words=mc_gpu_stage_used,count=mc_gpu_count,refs=mc_gpu_ref_count,all=mc_gpu_record_words,used;
+    if(!mc_gpu_box(lo,hi,faces,rect,colors,mc_animal_pixels,mc_animal_mask,64,32,mc_vm_transform)){}
+    else
+    {
+        used=mc_gpu_stage_used-words;if(mc_gpu_stage_used<words||used>256||mc_gpu_count<count)return;
+        for(i=0;i<(int)used;i=i+1)mc_animal_box_words[i]=mc_gpu_stage[words+i];
+        mc_gpu_stage_used=words;mc_gpu_count=count;mc_gpu_ref_count=refs;mc_gpu_record_words=all;
+#else
+    if(mc_gpu_box(lo,hi,faces,rect,colors,mc_animal_pixels,mc_animal_mask,64,32,mc_vm_transform))return;
+#endif
+    for(side=0;side<6;side=side+1)
+    {
+        if(!(faces&(1<<side)))continue;
+        at=&mc_gpu_box_side[side*4];r=&rect[side*4];
+        for(c=0;c<4;c=c+1)
+        {
+            i=at[c];right=c==0||c==3;top=c<2;
+            p[0]=i&1?hi[0]:lo[0];p[1]=i&2?hi[1]:lo[1];p[2]=i&4?hi[2]:lo[2];
+            mc_vm_vertex(c,p[0],p[1],p[2],(float)(right?r[2]:r[0]),(float)(top?r[1]:r[3]));
+        }
+        mc_gpu_world_quad(&mc_vm_vertices[0],mc_animal_pixels,mc_animal_mask,64,32,0x100,mc_vm_transform,colors[side]);
+    }
+#ifdef MC10_BOX_CHECK
+        c=used==mc_gpu_stage_used-words;for(i=0;c&&i<(int)used;i=i+1)if(mc_animal_box_words[i]!=mc_gpu_stage[words+i])c=0;
+        if(c)mc_animal_box_same=mc_animal_box_same+1;else mc_animal_box_other=mc_animal_box_other+1;
+    }
+#endif
+}
+/* One pass of a model; coat 1 is the saddle or the wool. */
+struct MCAnimalPose{float swing;float amount;float head;float pitch;float wing;float age;int sits;};
+struct MCAnimalPose mc_animal_pose;int mc_animal_bare; /* no saddle or wool on it */
+__prefer_sram void mc_animal_head(int kind,int coat)
+{
+    float more=0;
+    if(kind==MC_CHICKEN)
+    {
+        mc_animal_joint(0,15,-4,0.0f-mc_animal_pose.pitch,mc_animal_pose.head,0);
+        mc_animal_cube(0,0,-2,-6,-2,4,6,3,0);mc_animal_cube(14,0,-2,-4,-4,4,2,2,0);mc_animal_cube(14,4,-1,-2,-3,2,2,2,0);return;
+    }
+    mc_animal_joint(0,kind==MC_PIG?12:(kind==MC_COW?4:6),kind==MC_PIG?-6:-8,mc_animal_pose.pitch,mc_animal_pose.head,0);
+    if(kind==MC_PIG){if(coat)more=.5f;mc_animal_cube(0,0,-4,-4,-8,8,8,8,more);mc_animal_cube(16,16,-2,0,-9,4,3,1,more);}
+    else if(kind==MC_COW){mc_animal_cube(0,0,-4,-4,-6,8,8,6,0);mc_animal_cube(22,0,-5,-5,-4,1,3,1,0);mc_animal_cube(22,0,4,-5,-4,1,3,1,0);}
+    else if(coat)mc_animal_cube(0,0,-3,-4,-4,6,6,6,.6f);
+    else mc_animal_cube(0,0,-3,-4,-6,6,6,8,0);
+}
+__prefer_sram void mc_animal_trunk(int kind,int coat)
+{
+    int i,high=kind==MC_PIG?6:12;float more=0,leg,side;
+    if(kind==MC_CHICKEN)
+    {
+        mc_animal_joint(0,16,0,90,0,0);mc_animal_cube(0,9,-3,-4,-3,6,8,6,0);
+        for(i=0;i<2;i=i+1)
+        {
+            leg=mc_math_cos(mc_animal_pose.swing*.6662f+(i?3.1415927f:0.0f))*1.4f*mc_animal_pose.amount*(180.0f/3.1415927f);
+            mc_animal_joint(i?1:-2,19,1,leg,0,0);mc_animal_cube(26,0,-1,0,-3,3,5,3,0);
+        }
+        leg=mc_animal_pose.wing*(180.0f/3.1415927f);
+        mc_animal_joint(-4,13,0,0,0,leg);mc_animal_cube(24,13,0,0,-3,1,4,6,0);
+        mc_animal_joint(4,13,0,0,0,0.0f-leg);mc_animal_cube(24,13,-1,0,-3,1,4,6,0);
+        return;
+    }
+    if(kind==MC_PIG)
+    {if(coat)more=.5f;mc_animal_joint(0,11,2,90,0,0);mc_animal_cube(28,8,-5,-10,-7,10,16,8,more);}
+    else if(kind==MC_COW)
+    {mc_animal_joint(0,5,2,90,0,0);mc_animal_cube(18,4,-6,-10,-7,12,18,10,0);mc_animal_cube(52,0,-2,2,-8,4,6,1,0);}
+    /* The wool hides all of a sheep's own body. */
+    else if(coat||mc_animal_bare){mc_animal_joint(0,5,2,90,0,0);mc_animal_cube(28,8,-4,-10,-7,8,16,6,coat?1.75f:0.0f);}
+    side=kind==MC_COW?4.0f:3.0f;
+    for(i=0;i<4;i=i+1)
+    {
+        leg=mc_math_cos(mc_animal_pose.swing*.6662f+(i==1||i==2?3.1415927f:0.0f))*1.4f*mc_animal_pose.amount*(180.0f/3.1415927f);
+        mc_animal_joint(i&1?side:0.0f-side,(float)(24-high),i<2?7.0f:(kind==MC_COW?-6.0f:-5.0f),leg,0,0);
+        if(kind==MC_SHEEP&&coat)mc_animal_cube(0,16,-2,0,-2,4,6,4,.5f);
+        else mc_animal_cube(0,16,-2,0,-2,4,high,4,more);
+    }
+}
+/* The arms of ModelZombie, which ModelSkeleton has too, stretched forward */
+void mc_monster_arm(int left)
+{
+    float side=left?1.0f:-1.0f,turn=180.0f/3.1415927f,age=mc_animal_pose.age;
+    mc_animal_joint(side*5.0f,2,0,-90.0f-side*mc_math_sin(age*.067f)*.05f*turn,side*.1f*turn,0.0f-side*(mc_math_cos(age*.09f)*.05f+.05f)*turn);
+}
+const float mc_spider_phase[4]={0,3.1415927f,1.5707964f,4.712389f};
+const float mc_spider_out[4]={45.0f,33.3f,33.3f,45.0f};
+const float mc_spider_along[4]={45.0f,22.5f,-22.5f,-45.0f};
+void mc_spider_head(void){mc_animal_joint(0,15,-3,mc_animal_pose.pitch,mc_animal_pose.head,0);mc_animal_cube(32,4,-4,-4,-8,8,8,8,0);}
+void mc_spider_model(void)
+{
+    int i;float along,up,turn=180.0f/3.1415927f,swing=mc_animal_pose.swing*.6662f;
+    mc_spider_head();
+    mc_animal_joint(0,15,0,0,0,0);mc_animal_cube(0,0,-3,-3,-3,6,6,6,0);
+    mc_animal_joint(0,15,9,0,0,0);mc_animal_cube(0,12,-5,-4,-6,10,8,12,0);
+    for(i=0;i<4;i=i+1)
+    {
+        along=mc_spider_along[i]-mc_math_cos(swing*2.0f+mc_spider_phase[i])*.4f*mc_animal_pose.amount*turn;
+        up=mc_math_sin(swing+mc_spider_phase[i])*.4f;if(up<0.0f)up=0.0f-up;up=up*mc_animal_pose.amount*turn-mc_spider_out[i];
+        mc_animal_joint(-4,15,(float)(2-i),0,along,up);mc_animal_cube(18,0,-15,-1,-1,16,2,2,0);
+        mc_animal_joint(4,15,(float)(2-i),0,0.0f-along,0.0f-up);mc_animal_cube(18,0,-1,-1,-1,16,2,2,0);
+    }
+}
+struct MCItemStack mc_monster_bow;
+/* What is drawn over it: the eyes of a spider, which shine, and the bow in the
+ * right hand of a skeleton. far: the square of the distance */
+void mc_monster_extras(struct MCAnimal *a,float far)
+{
+    uint *pixels,*mask;
+    if(a->e.id==MC_SPIDER&&mc_animal_sheet(a,1))
+    {mc_animal_glow=-1;mc_gpu_blend(MC_GPU_ADD,0);mc_spider_head();mc_gpu_blend_end();mc_animal_glow=0;}
+    if(a->e.id!=MC_SKELETON)return;
+    mc_monster_bow.id=261;mc_monster_bow.count=1;
+    if(!mc_player_ui_icon(&mc_monster_bow,&pixels,&mask))return;
+    mc_monster_arm(0);mc_vm_translate(-1.0f,9.0f,6.0f);mc_vm_rotate(1,-20.0f);mc_vm_scale(10.0f,-10.0f,10.0f);
+    mc_vm_rotate(0,-100.0f);mc_vm_rotate(1,45.0f);
+    mc_vm_item_tint=0xffffff;mc_vm_item_glint=0;mc_vm_flat=far>100.0f;
+    mc_vm_sprite(pixels,mask);mc_vm_flat=0;
+}
+/* ModelZombie and ModelSkeleton, without the hat that their pictures leave
+ * empty, and ModelCreeper; coat 1 is the light around a charged one. */
+void mc_monster_model(int kind,int coat)
+{
+    struct MCAnimalPose *q=&mc_animal_pose;int i;float leg,more=coat?2.0f:0.0f,turn=180.0f/3.1415927f,side,up=kind==MC_CREEPER?4.0f:0.0f;int thin=kind==MC_SKELETON;
+    if(kind==MC_SPIDER){mc_spider_model();return;}
+    mc_animal_joint(0,up,0,q->pitch,q->head,0);mc_animal_cube(0,0,-4,-8,-4,8,8,8,more);
+    mc_animal_joint(0,up,0,0,0,0);mc_animal_cube(16,16,-4,0,-2,8,12,4,more);
+    for(i=0;i<(kind==MC_CREEPER?4:2);i=i+1)
+    {
+        leg=mc_math_cos(q->swing*.6662f+(i==1||i==2?3.1415927f:0.0f))*1.4f*q->amount*turn;side=i&1?2.0f:-2.0f;
+        if(kind==MC_CREEPER){mc_animal_joint(side,16,i<2?4.0f:-4.0f,leg,0,0);mc_animal_cube(0,16,-2,0,-2,4,6,4,more);continue;}
+        mc_animal_mirror=i;
+        if(q->sits)mc_animal_joint(side,12,0,-72.0f,i?-18.0f:18.0f,0);else mc_animal_joint(side,12,0,leg,0,0);
+        if(thin)mc_animal_cube(0,16,-1,0,-1,2,12,2,0);else mc_animal_cube(0,16,-2,0,-2,4,12,4,0);
+        mc_monster_arm(i);
+        if(thin)mc_animal_cube(40,16,-1,-2,-1,2,12,2,0);else mc_animal_cube(40,16,i?-1.0f:-3.0f,-2,-2,4,12,4,0);
+    }
+    mc_animal_mirror=0;
+}
+__prefer_sram void mc_animal_model(struct MCAnimal *a,int coat)
+{
+    int i,kind=a->e.id;float keep[12];
+    if(kind<MC_PIG){mc_monster_model(kind,coat);return;}
+    if(a->growing>=0){mc_animal_head(kind,coat);mc_animal_trunk(kind,coat);return;}
+    /* The young: the head in full size, the rest half as large */
+    for(i=0;i<12;i=i+1){keep[i]=mc_animal_base[i];mc_vm_matrix[i]=keep[i];}
+    mc_vm_translate(0,kind==MC_PIG?4:(kind==MC_CHICKEN?5:8),kind==MC_COW?6:(kind==MC_CHICKEN?2:4));
+    for(i=0;i<12;i=i+1)mc_animal_base[i]=mc_vm_matrix[i];
+    mc_animal_head(kind,coat);
+    for(i=0;i<12;i=i+1)mc_vm_matrix[i]=keep[i];
+    mc_vm_scale(.5f,.5f,.5f);mc_vm_translate(0,24,0);
+    for(i=0;i<12;i=i+1)mc_animal_base[i]=mc_vm_matrix[i];
+    mc_animal_trunk(kind,coat);
+    for(i=0;i<12;i=i+1)mc_animal_base[i]=keep[i];
+}
+__prefer_sram int mc_animal_sheet(struct MCAnimal *a,int coat)
+{
+    int kind=a->e.id;uint c;
+    mc_animal_tint=0xffffff;
+    if(coat&&kind==MC_SHEEP){c=(uint)(a->color&15)*3u;mc_animal_tint=((uint)mc_animal_fleeces[c]<<16)|((uint)mc_animal_fleeces[c+1]<<8)|mc_animal_fleeces[c+2];}
+    if(kind<MC_PIG)return mc_asset_image(kind==MC_ZOMBIE?"mob/zombie.png":kind==MC_SKELETON?"mob/skeleton.png":kind==MC_SPIDER?(coat?"mob/spider_eyes.png":"mob/spider.png"):(coat?"armor/power.png":"mob/creeper.png"),64,32,&mc_animal_pixels,&mc_animal_mask);
+    return mc_asset_image(kind==MC_PIG?(coat?"mob/saddle.png":"mob/pig.png"):(kind==MC_SHEEP?(coat?"mob/sheep_fur.png":"mob/sheep.png"):
+                          (kind==MC_COW?"mob/cow.png":"mob/chicken.png")),64,32,&mc_animal_pixels,&mc_animal_mask);
+}
+/* Render.renderEntityOnFire */
+void mc_animal_flames(struct MCAnimal *a,float *base,float *at)
+{
+    float v[20],s=mc_animal_width(a)*1.4f,left=mc_animal_height(a)/s,half=.5f,down=0,deep=0;int i,k=0,slot,turned;
+    for(i=0;i<16;i=i+1)mc_vm_matrix[i]=base[i];
+    mc_vm_translate(at[0],at[1],at[2]);mc_vm_scale(s,s,s);
+    mc_vm_rotate(1,0.0f-mc_render_float_from_bits(mc_runtime_player.yaw_bits));
+    mc_vm_translate(0,0,-.3f+(float)(int)left*.02f);mc_vm_native_transform();
+    while(left>0.0f)
+    {
+        slot=mc_tfx_tile(MC_TFX_SLOT+MC_TFX_FLAME+(uint)(k&1));turned=(k/2)%2==0;
+        if(slot>=0)
+        {
+            for(i=0;i<4;i=i+1)
+            {
+                v[i*5]=(i==0||i==3)?half:0.0f-half;v[i*5+1]=(i<2?0.0f:1.4f)-down;v[i*5+2]=deep;
+                v[i*5+3]=((i==0||i==3)!=0)!=(turned!=0)?15.99f:0.0f;v[i*5+4]=i<2?15.99f:0.0f;
+            }
+            mc_gpu_world_quad(v,(const uint *)slot,0,16,16,MC_GPU_RESIDENT,mc_vm_transform,0xffffffu);
+        }
+        left=left-.45f;down=down-.45f;half=half*.9f;deep=deep+.03f;k=k+1;
+    }
+}
+__prefer_sram void mc_animal_draw_one(struct MCAnimal *a,float *base,float *at,float partial)
+{
+    int i,mark=mc_fp_next,x,y,z,kind=a->e.id,coat;float body,s,p,level,flash=0;struct MCAnimalPose *q=&mc_animal_pose;
+    x=mc_java_double_floor_i32(&a->e.pos[0]);z=mc_java_double_floor_i32(&a->e.pos[2]);
+    y=mc_fp_floor(mc_fp_add(mc_items_load(&a->e.pos[1]),mc_fp_f32(mc_animal_height(a)*.66f)));mc_fp_next=mark;
+    mc_items_world_light(x,y,z);level=mc_vm_world_light;
+    s=kind==MC_CHICKEN?.3f:(kind==MC_SPIDER?1.0f:(kind<MC_PIG?.5f:.7f));if(a->growing<0)s=s*.5f;
+    mc_fx_shadow(at[0],at[1],at[2],s,1.0f,mc_animal_height(a)*.5f);
+    body=a->prev_body+(a->body-a->prev_body)*partial;
+    q->head=a->prev_yaw+(a->e.yaw-a->prev_yaw)*partial-body;q->pitch=a->prev_pitch+(a->pitch-a->prev_pitch)*partial;
+    q->amount=a->old_limb+(a->limb-a->old_limb)*partial;q->swing=a->phase-a->limb*(1.0f-partial);
+    if(a->growing<0)q->swing=q->swing*3.0f;if(q->amount>1.0f)q->amount=1.0f;
+    s=a->old_wing+(a->wing-a->old_wing)*partial;p=a->old_spread+(a->spread-a->old_spread)*partial;
+    q->wing=(mc_math_sin(s)+1.0f)*p;
+    q->sits=a->mount!=0;
+    q->age=(float)((mc_world_clock_ticks+a->serial*37)&4095)+partial;
+    for(i=0;i<16;i=i+1)mc_vm_matrix[i]=base[i];
+    mc_vm_translate(at[0],at[1],at[2]);mc_vm_rotate(1,180.0f-body);
+    if(a->death_time>0)
+    {
+        s=((float)a->death_time+partial-1.0f)/20.0f*1.6f;s=s>0.0f?narm_sqrtf(s):0.0f;if(s>1.0f)s=1.0f;
+        mc_vm_rotate(2,kind==MC_SPIDER?s*180.0f:s*90.0f);
+    }
+    mc_vm_scale(-1.0f/16.0f,-1.0f/16.0f,1.0f/16.0f);
+    if(kind==MC_CREEPER&&(a->fuse|a->old_fuse))
+    {
+        /* RenderCreeper.updateCreeperScale: it swells and trembles */
+        flash=((float)a->old_fuse+(float)(a->fuse-a->old_fuse)*partial)/28.0f;s=1.0f+mc_math_sin(flash*100.0f)*flash*.01f;
+        p=flash>1.0f?1.0f:flash;p=p*p;p=p*p;
+        mc_vm_scale((1.0f+p*.4f)*s,(1.0f+p*.1f)/s,(1.0f+p*.4f)*s);
+    }
+    mc_vm_translate(0,-24.125f,0);
+    for(i=0;i<12;i=i+1)mc_animal_base[i]=mc_vm_matrix[i];
+    coat=(kind==MC_PIG&&a->saddle)||(kind==MC_SHEEP&&!a->sheared);
+    mc_animal_bare=!coat;
+    if(mc_animal_sheet(a,0))mc_animal_model(a,0);
+    if(coat&&mc_animal_sheet(a,1))mc_animal_model(a,1);
+    if(kind==MC_SKELETON||kind==MC_SPIDER)
+    {s=at[0]-mc_render_view_x;p=at[2]-mc_render_view_z;mc_monster_extras(a,s*s+p*p);}
+    if(kind==MC_CREEPER&&a->charged&&mc_animal_sheet(a,1))
+    {
+        mc_animal_tint=0x808080;mc_animal_glow=1+(int)(q->age*.32f)%31;
+        mc_gpu_blend(MC_GPU_ADD,1);mc_gpu_repeat=NARM_GPU_TEXTURE_U_REPEAT|NARM_GPU_TEXTURE_V_REPEAT;
+        mc_animal_model(a,1);mc_gpu_blend_end();mc_animal_glow=0;
+    }
+    if(a->hurt_time>0||a->death_time>0)
+    {
+        /* Once more in red at .4, over what is there */
+        i=(int)(level*255.0f+.5f);
+        mc_gpu_blend(MC_GPU_OPACITY(6),0);mc_gpu_tint(0,255u,(uint)i);
+        if(mc_animal_sheet(a,0))mc_animal_model(a,0);
+        if(coat&&mc_animal_sheet(a,1))mc_animal_model(a,1);
+        mc_gpu_blend_end();
+    }
+    i=(int)(flash*10.0f);
+    if(i&1)
+    {
+        /* updateCreeperColorMultiplier: white at a fifth of that */
+        i=(int)(flash*3.2f+.5f);
+        if(i>0){mc_gpu_blend(MC_GPU_OPACITY(i),0);mc_gpu_tint(0,255u,255u*0x10101u);if(mc_animal_sheet(a,0))mc_animal_model(a,0);mc_gpu_blend_end();}
+    }
+    if(a->e.fire>0)mc_animal_flames(a,base,at);
+}
+/* 1: all of the box around it is behind terrain drawn nearer */
+__prefer_sram int mc_animal_behind(const float *at,float wide,float high)
+{
+    const float *m=mc_render_camera;int i;float px,py,pz,x,y,w,low=1.0e30f,x0=1.0e30f,x1=-1.0e30f,y0=1.0e30f,y1=-1.0e30f;
+    if(!mc_occ_active)return 0;
+    for(i=0;i<8;i=i+1)
+    {
+        px=at[0]+(i&1?wide:0.0f-wide);py=at[1]+(i&2?high:-.1f);pz=at[2]+(i&4?wide:0.0f-wide);
+        w=m[8]*px+m[9]*py+m[10]*pz+m[11];if(w<=m[16])return 0;
+        x=2.0f*(m[14]+(m[0]*px+m[1]*py+m[2]*pz+m[3])*m[12]/w);y=2.0f*(m[15]-(m[4]*px+m[5]*py+m[6]*pz+m[7])*m[13]/w);
+        if(w<low)low=w;if(x<x0)x0=x;if(x>x1)x1=x;if(y<y0)y0=y;if(y>y1)y1=y;
+    }
+    if(x1<0.0f||y1<0.0f||x0>640.0f||y0>480.0f)return 0;
+    return mc_occ_hidden_rect(x0,y0,x1,y1,low);
+}
+/* 1: out of the view, a ball of 1.4 around a point this far above at */
+__prefer_sram int mc_animal_outside(const float *at,float up)
+{
+    const float *m=mc_render_camera;float x,y=at[1]+up,d,p;
+    d=m[8]*at[0]+m[9]*y+m[10]*at[2]+m[11];if(d< -1.4f||d>m[17]+1.4f)return 1;
+    x=m[0]*at[0]+m[1]*y+m[2]*at[2]+m[3];p=m[14]/m[12];if(x>p*d+1.4f*(1.0f+p)||x<0.0f-p*d-1.4f*(1.0f+p))return 1;
+    x=m[4]*at[0]+m[5]*y+m[6]*at[2]+m[7];p=m[15]/m[13];return x>p*d+1.4f*(1.0f+p)||x<0.0f-p*d-1.4f*(1.0f+p);
+}
+__prefer_sram void mc_animal_draw(float *base,float partial)
+{
+    struct MCAnimal *a;int i,j;float at[3],p,dx,dy,dz,reach;
+    for(i=0;i<mc_animal_count;i=i+1)
+    {
+        a=&mc_animals[i];if(!a->e.active)continue;
+        /* Only on the land that is drawn: the source's own reach goes past it. */
+        if(!mc_window_contains(mc_java_double_floor_i32(&a->e.pos[0])>>4,mc_java_double_floor_i32(&a->e.pos[2])>>4))continue;
+        for(j=0;j<3;j=j+1){p=mc_fp_double_f32(&a->e.prev[j]);at[j]=p+(mc_fp_double_f32(&a->e.pos[j])-p)*partial;}
+        at[0]=at[0]-(float)mc_render_origin_x;at[2]=at[2]-(float)mc_render_origin_z;
+        dx=at[0]-mc_render_view_x;dy=at[1]-mc_render_view_y;dz=at[2]-mc_render_view_z;
+        reach=a->e.id==MC_CHICKEN?27.7f:(a->e.id==MC_PIG?57.6f:(a->e.id<MC_PIG?(a->e.id==MC_SPIDER?78.9f:64.0f):66.1f));
+        if(dx*dx+dy*dy+dz*dz>=reach*reach)continue;
+        if(mc_animal_outside(at,a->e.id<MC_PIG?.9f:.6f))continue;
+        if(mc_animal_behind(at,a->e.id==MC_CHICKEN?.6f:(a->e.id==MC_SPIDER?1.3f:.95f),a->e.fire>0?2.9f:(a->e.id<MC_PIG?2.1f:1.75f)))continue;
+        mc_animal_draw_one(a,base,at,partial);
+    }
+}
+#endif

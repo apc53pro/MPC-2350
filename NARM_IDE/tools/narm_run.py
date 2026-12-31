@@ -244,6 +244,8 @@ class Runner:
                     self.script.append(line)
         self.gpu = keys is not None
         self.queue = []
+        self.handles = {}  # open files: handle -> (host path, writable)
+        self.next_handle = 0
         self.mx, self.my, self.mbuttons = 320, 240, 0
         self.qx, self.qy, self.qbuttons = 320, 240, 0     # as of the end of the queue
         self.mtime = 1000000
@@ -628,13 +630,60 @@ class Runner:
             print('shot %s (frame %d, %d bytes uploaded so far%s)' % (
                 path, self.presents, self.uploads, ', %d instructions' % self.instr if self.count else ''))
 
+    def open_file(self, cmd, a):
+        hp, writable = self.handles.get(a[0], (None, False))
+        if not hp:
+            return -1
+        if cmd == 12:
+            if a[2] > hp.stat().st_size:
+                return -5
+            with open(hp, 'rb') as f:
+                f.seek(a[2])
+                chunk = f.read(a[3])
+            self.emu.mem_write(a[1], chunk)
+            return len(chunk)
+        if cmd == 13:
+            if not writable:
+                return -1
+            if a[2] > hp.stat().st_size:
+                return -5
+            with open(hp, 'r+b') as f:
+                f.seek(a[2])
+                f.write(bytes(self.emu.mem_read(a[1], a[3])))
+            return a[3]
+        if cmd == 15:
+            del self.handles[a[0]]
+        return 0
+
     def file(self, cmd, a, cstr):
         if cmd == 0:
             return 1
+        if cmd >= 12:
+            return self.open_file(cmd, a)
         path = cstr(a[0])
         if any(c in ('.', '..') for c in path.split('/')):
             return -3 if cmd in (5, 6) else 0          # SdFat opens no such path
         hp = self.host(path)
+        if cmd in (2, 3, 4, 7, 11) and any(
+                hp.exists() and hp.samefile(p) and (cmd != 11 or w or a[1] & 2) for p, w in self.handles.values()):
+            return -4 if cmd in (7, 11) else 0         # the file is open
+        if cmd == 11:
+            flags, reserve = a[1], a[2]
+            if (not flags & 3 or flags > 15 or (flags & 12 and not flags & 2)
+                    or (reserve and flags & 14 != 14)):
+                return -1
+            if len(self.handles) >= 4 or hp.is_dir():
+                return -4
+            if not hp.exists() and not flags & 4:
+                return -3
+            if not hp.exists() or flags & 8:
+                hp.write_bytes(b'')
+            if reserve:
+                with open(hp, 'r+b') as f:
+                    f.truncate(reserve)
+            self.next_handle += 8
+            self.handles[self.next_handle] = (hp, bool(flags & 2))
+            return self.next_handle
         if cmd == 1:
             return 1 if hp.exists() else 0
         if cmd == 2:

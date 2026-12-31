@@ -43,6 +43,7 @@
 #define MC_OPT_GREEDY_MESHING 19
 /* Render the world behind the inventory, pause and death screens. */
 #define MC_OPT_WORLD_BEHIND_GUI 20
+#define MC_OPT_DISTANCE_FOG 21
 
 void mc_menu_set_cursor_speed(float value);
 
@@ -55,10 +56,13 @@ struct MCGameSettings {
     int ambient_occlusion; int clouds; int occlusion_culling;
     int key_codes[MC_OPTIONS_KEYS];
     int greedy_meshing;
-    int world_behind_gui;
+    int world_behind_gui; int distance_fog;
 };
 
 struct MCGameSettings mc_options;
+int mc_options_hardcore; /* the world being played is hardcore */
+/* World.difficultySetting */
+int mc_difficulty(void) { return mc_options_hardcore ? 3 : mc_options.difficulty; }
 struct MCMenuButton mc_options_buttons[MC_OPTIONS_BUTTONS];
 int mc_options_button_kind[MC_OPTIONS_BUTTONS];
 int mc_options_button_option[MC_OPTIONS_BUTTONS];
@@ -156,7 +160,7 @@ char *mc_options_fallback_label(int index)
     return "";
 }
 
-__prefer_sram char *mc_options_label(int wanted)
+char *mc_options_label(int wanted)
 {
     int index = 0;
     int offset = 0;
@@ -165,6 +169,7 @@ __prefer_sram char *mc_options_label(int wanted)
     if(wanted==68)return "Occlusion Culling";
     if(wanted==69)return "Greedy Meshing";
     if(wanted==70)return "World Behind Menus";
+    if(wanted==71)return "Distance Fog";
     if (mc_options_fallback_labels) return mc_options_fallback_label(wanted);
     while (index < wanted && offset < (int)mc_options_label_bytes)
     {
@@ -199,7 +204,7 @@ void mc_options_defaults(void)
     mc_options.music_volume = 1.0f; mc_options.sound_volume = 1.0f;
     mc_options.mouse_sensitivity = 0.5f; mc_options.fov_setting = 0.0f;
     mc_options.gamma_setting = 0.0f; mc_options.invert_mouse = 0;
-    mc_options.render_distance = 0; mc_options.gui_scale = 0;
+    mc_options.render_distance = 1; mc_options.gui_scale = 0; /* Far costs more here: see mc_window_place */
     mc_options.particles = 0; mc_options.view_bobbing = 1;
     mc_options.anaglyph = 0; mc_options.advanced_opengl = 0;
     mc_options.limit_framerate = 1; mc_options.difficulty = 2;
@@ -207,7 +212,7 @@ void mc_options_defaults(void)
     mc_options.clouds = 1;
     mc_options.cursor_speed = .5f; mc_options.occlusion_culling = 0;
     mc_options.greedy_meshing = 0;
-    mc_options.world_behind_gui = 0;
+    mc_options.world_behind_gui = 0; mc_options.distance_fog = 1;
     mc_menu_set_cursor_speed(mc_options.cursor_speed);
     mc_options.key_codes[0] = -100; mc_options.key_codes[1] = -99;
     mc_options.key_codes[2] = 17; mc_options.key_codes[3] = 30;
@@ -270,6 +275,9 @@ int mc_options_prefix(char *text, char *prefix)
     return 1;
 }
 
+/* Until Build 81 Far showed the same 3x3 chunks as Normal: a file saved then
+ * has no farChunks, and its Far is read as Normal. */
+int mc_options_far_known;
 void mc_options_apply_line(char *key, char *value)
 {
     int i;
@@ -280,10 +288,12 @@ void mc_options_apply_line(char *key, char *value)
     else if (mc_menu_text_equals(key,"cursorSpeed")) mc_options.cursor_speed=mc_options_parse_float(value);
     else if (mc_menu_text_equals(key,"occlusionCulling")) mc_options.occlusion_culling=mc_menu_text_equals(value,"true");
     else if (mc_menu_text_equals(key,"greedyMeshing")) mc_options.greedy_meshing=mc_menu_text_equals(value,"true");
+    else if (mc_menu_text_equals(key,"distanceFog")) mc_options.distance_fog=mc_menu_text_equals(value,"true");
     else if (mc_menu_text_equals(key,"worldBehindMenus")) mc_options.world_behind_gui=mc_menu_text_equals(value,"true");
     else if (mc_menu_text_equals(key,"fov")) mc_options.fov_setting=mc_options_parse_float(value);
     else if (mc_menu_text_equals(key,"gamma")) mc_options.gamma_setting=mc_options_parse_float(value);
     else if (mc_menu_text_equals(key,"viewDistance")) mc_options.render_distance=mc_options_parse_int(value);
+    else if (mc_menu_text_equals(key,"farChunks")) mc_options_far_known=1;
     else if (mc_menu_text_equals(key,"guiScale")) mc_options.gui_scale=mc_options_parse_int(value);
     else if (mc_menu_text_equals(key,"particles")) mc_options.particles=mc_options_parse_int(value);
     else if (mc_menu_text_equals(key,"bobView")) mc_options.view_bobbing=mc_menu_text_equals(value,"true");
@@ -319,6 +329,7 @@ void mc_options_clamp_loaded(void)
     if (mc_options.gamma_setting<0) mc_options.gamma_setting=0;
     if (mc_options.gamma_setting>1) mc_options.gamma_setting=1;
     mc_options.render_distance=mc_options.render_distance&3;
+    if (mc_options.render_distance==0 && !mc_options_far_known) mc_options.render_distance=1;
     mc_options.gui_scale=mc_options.gui_scale&3;
     if (mc_options.particles<0 || mc_options.particles>2) mc_options.particles=0;
     if (mc_options.limit_framerate<0 || mc_options.limit_framerate>2) mc_options.limit_framerate=1;
@@ -332,7 +343,7 @@ void mc_options_load(void)
     int line=0;
     int colon;
     int end;
-    mc_options_defaults();
+    mc_options_defaults(); mc_options_far_known=0;
     if (!narm_file_exists(&mc_options_path[0],mc_game_storage)) return;
     if (narm_file_size(&mc_options_path[0],mc_game_storage,&size)<0 ||
         size==0 || size>=MC_OPTIONS_FILE_BYTES) return;
@@ -423,9 +434,11 @@ int mc_options_save(void)
     MC_SAVE_BOOL("occlusionCulling",mc_options.occlusion_culling);
     MC_SAVE_BOOL("greedyMeshing",mc_options.greedy_meshing);
     MC_SAVE_BOOL("worldBehindMenus",mc_options.world_behind_gui);
+    MC_SAVE_BOOL("distanceFog",mc_options.distance_fog);
     MC_SAVE_FLOAT("fov",mc_options.fov_setting);
     MC_SAVE_FLOAT("gamma",mc_options.gamma_setting);
     MC_SAVE_INT("viewDistance",mc_options.render_distance);
+    MC_SAVE_INT("farChunks",4);
     MC_SAVE_INT("guiScale",mc_options.gui_scale);
     MC_SAVE_INT("particles",mc_options.particles);
     MC_SAVE_BOOL("bobView",mc_options.view_bobbing);
@@ -485,12 +498,13 @@ void mc_options_cycle(int option)
     else if (option==MC_OPT_ADVANCED_OPENGL) mc_options.advanced_opengl=!mc_options.advanced_opengl;
     else if (option==MC_OPT_ANAGLYPH) mc_options.anaglyph=!mc_options.anaglyph;
     else if (option==MC_OPT_FRAMERATE_LIMIT) mc_options.limit_framerate=(mc_options.limit_framerate+1)%3;
-    else if (option==MC_OPT_DIFFICULTY) mc_options.difficulty=(mc_options.difficulty+1)&3;
+    else if (option==MC_OPT_DIFFICULTY) { if (!mc_options_hardcore) mc_options.difficulty=(mc_options.difficulty+1)&3; }
     else if (option==MC_OPT_GRAPHICS) mc_options.fancy_graphics=!mc_options.fancy_graphics;
     else if (option==MC_OPT_AMBIENT_OCCLUSION) mc_options.ambient_occlusion=!mc_options.ambient_occlusion;
     else if (option==MC_OPT_OCCLUSION_CULLING) mc_options.occlusion_culling=!mc_options.occlusion_culling;
     else if (option==MC_OPT_GREEDY_MESHING) mc_options.greedy_meshing=!mc_options.greedy_meshing;
     else if (option==MC_OPT_WORLD_BEHIND_GUI) mc_options.world_behind_gui=!mc_options.world_behind_gui;
+    else if (option==MC_OPT_DISTANCE_FOG) mc_options.distance_fog=!mc_options.distance_fog;
 }
 
 void mc_options_text_value(int option,char *out)
@@ -521,8 +535,9 @@ void mc_options_text_value(int option,char *out)
     else if (option==MC_OPT_OCCLUSION_CULLING) boolean=mc_options.occlusion_culling;
     else if (option==MC_OPT_GREEDY_MESHING) boolean=mc_options.greedy_meshing;
     else if (option==MC_OPT_WORLD_BEHIND_GUI) boolean=mc_options.world_behind_gui;
+    else if (option==MC_OPT_DISTANCE_FOG) boolean=mc_options.distance_fog;
     else if (option==MC_OPT_RENDER_DISTANCE) mc_world_append(out,64,mc_options_label(30+mc_options.render_distance));
-    else if (option==MC_OPT_DIFFICULTY) mc_world_append(out,64,mc_options_label(34+mc_options.difficulty));
+    else if (option==MC_OPT_DIFFICULTY) mc_world_append(out,64,mc_options_hardcore?"Hardcore":mc_options_label(34+mc_options.difficulty));
     else if (option==MC_OPT_GUI_SCALE) mc_world_append(out,64,mc_options_label(38+mc_options.gui_scale));
     else if (option==MC_OPT_PARTICLES) mc_world_append(out,64,mc_options_label(42+mc_options.particles));
     else if (option==MC_OPT_FRAMERATE_LIMIT) mc_world_append(out,64,mc_options_label(45+mc_options.limit_framerate));
@@ -536,6 +551,7 @@ int mc_options_label_for_option(int option)
     if(option==MC_OPT_OCCLUSION_CULLING)return 68;
     if(option==MC_OPT_GREEDY_MESHING)return 69;
     if(option==MC_OPT_WORLD_BEHIND_GUI)return 70;
+    if(option==MC_OPT_DISTANCE_FOG)return 71;
     if (option<=MC_OPT_FOV) return option+1;
     if (option==MC_OPT_DIFFICULTY) return 6;
     if (option==MC_OPT_GAMMA) return 19;
@@ -603,8 +619,9 @@ void mc_options_build_screen(int screen)
         mc_options_set_button(11,200,60,208,200,MC_OPTIONS_KIND_ACTION,0);
         /* Original Particles occupies the left half of this row. */
         mc_options_set_button(12,MC_OPT_OCCLUSION_CULLING,165,160,150,MC_OPTIONS_KIND_CYCLE,MC_OPT_OCCLUSION_CULLING);
-#ifdef MC10_NANO_GPU
-        mc_options_buttons[12].enabled=0;
+#if defined(MC10_NANO_GPU) && defined(MC10_WORLD_SYSTEMS)
+        /* Culling is always on with the GPU: the place is the fog's. */
+        mc_options_set_button(12,MC_OPT_DISTANCE_FOG,165,160,150,MC_OPTIONS_KIND_CYCLE,MC_OPT_DISTANCE_FOG);
 #endif
         mc_options_button_count=13;
 #ifdef MC10_GREEDY_TERRAIN
@@ -823,6 +840,9 @@ void mc_options_press_pointer(void)
     for(i=0;i<mc_options_button_count;i=i+1)
         if(mc_options_buttons[i].enabled&&mc_menu_button_hovered(&mc_options_buttons[i]))
         {
+#ifdef MC10_SOUND
+            mc_sound_click();
+#endif
             if(mc_options_button_kind[i]==MC_OPTIONS_KIND_SLIDER)
             {
                 previous=mc_options_float_value(mc_options_button_option[i]);

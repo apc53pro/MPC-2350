@@ -1,5 +1,329 @@
 # MC10 NARM compatibility project
 
+## Build 93 skeletons, spiders and spawners
+
+See `mc10_narm_build93_skeletons_spiders/README.md`. **Saves change:** the new monsters are written.
+- Skeletons and spiders are in the animals' list (kinds 51 and 52). `mount` and `rider` are the
+  serials of a jockey; `mc_monster_carry` ticks the rider right after its spider.
+- `mc_animal_by` is the serial of the monster that does a blow. Set it around `mc_animal_attack`.
+- `MCArrow.by` is who shot it: -1 the player, a monster's serial, or 0. Animals tick before arrows.
+- `src/mc10_spawner.tc` has the spawners' tick and drawing; `mc10_tiles.tc` keeps and saves them.
+  Those of monsters that are not ported stay raw NBT.
+- A spider is two blocks wide for the path finder (`mc_path_wide`).
+- `Material.getIsSolid` is `blocks_movement` here, and `isSolid` is `solid`. They differ for a cobweb only.
+- `mc_options_label` and `mc_tp_gui_gpu_quad` moved to flash. 1,248 bytes of fast SRAM are free.
+- Tests: `tests/test_mobs.py`, `run_animals.py --part bones|shoot|leap|cage`,
+  `psram_wait.py --monsters N --kinds 51,52`.
+
+## Build 92 zombies and creepers
+
+See `mc10_narm_build92_zombies_creepers/README.md`. **Saves change:** monsters are written.
+- Monsters are in the animals' list (`struct MCAnimal`, kinds 50 and 54, below `MC_PIG`), so
+  they take almost no PSRAM. They tick on all loaded land, animals only on the drawn part.
+- `mc_animal_spawn(1)` looks for places in every tick. It asks for the biome last,
+  because that took most of its time.
+- `mc_difficulty()` is the difficulty to use everywhere: 3 in a hardcore world.
+- `mc_blast_rays` used the exact, slow way for every ray of a creeper, because its center
+  lies on a side of a block. The center itself is no longer tested. 171 -> 74 ms in the
+  frame of the explosion (`mc10_play.py`).
+- `MC_BLAST_OUT` is how far an explosion can reach, 8 blocks. Tests use 11.
+- Tests: `tests/test_mobs.py` (oracle: the 1.0 classes, with a ladder that has its own
+  shape), `run_animals.py --part monsters|hunt|bang|night|sun`, `psram_wait.py --monsters N`.
+- Pictures and sounds of the mobs come from `mc10_flash_pack.py` and `mc10_sound_pack.py`.
+
+## Build 91 faster animals, random rain
+
+See `mc10_narm_build91_faster_animals/README.md`.
+- Measure speed with `tools/play_profile/psram_wait.py`. `mc10_play.py` leaves out the
+  waits for PSRAM and flash, which hid most of the cost of the animals.
+  `--span FUNCTION` shows what one function and all it calls cost.
+- `mc_fp_values` is in fast SRAM with 3,072 slots; the busiest run seen uses 1,349.
+  `mc_gf_exact_sample` keeps only its sum from one octave to the next.
+- `mc_greedy_cells` and the greedy code left fast SRAM. Fast SRAM: 2,752 bytes free.
+- `mc_gpu_box` draws the faces of a model's box, with the same records as
+  `mc_gpu_world_quad`. Build with `-DMC10_BOX_CHECK=1` to compare the two on every box.
+- `mc_gpu_fog_model` puts models drawn in the world into the fog.
+- Animals off the drawn window (`mc_window_contains`) are not drawn or ticked. 1.0
+  wants 32 blocks of loaded land around an animal, more than is loaded here.
+- Rain: a strip is made of pieces that fall with their drops, each with its own place.
+- Tests: `run_animals.py --part far`, `run_weather.py --part rain`. Both fail on Build 90.
+
+## Build 90 animal footsteps
+
+`mc_sound_step` plays at the player. Anyone else's step needs `mc_sound_step_from`
+with the place of their feet. Test: `run_sound.py --part mobs`.
+
+## Build 89 memory
+
+See `mc10_narm_build89_memory_fix/README.md`. Build 88 did not fit the fast SRAM, so
+the loader put its fast data in PSRAM, which was full: "not enough native memory".
+- Run `python tools/check_fit.py game.narm` on every image. It reads the limits from
+  `native_runtime.h`. `mc10_play.py` refuses an image that does not fit.
+- The path finder runs from flash. Its 21 KB of working space is `mc_scratch`, shared
+  with `mc_greedy_build_order`: both use it only from start to end of one call.
+- `MC_FP_COUNT` 8192, was 16384. The busiest run seen uses 4,755 slots.
+- PSRAM: 123,616 bytes free. Fast SRAM: 928 bytes free, so new `__prefer_sram` code
+  needs other code taken out.
+
+## Build 88 animals, renaming worlds
+
+The notes are in `mc10_narm_build89_memory_fix/README.md`. **Saves change:** animals in a save
+are live now; before, their records were kept as they were.
+- `mc10_animals.tc`: EntityPig, EntitySheep, EntityCow, EntityChicken with what is
+  under them, the path finder and the spawner. An animal starts with a
+  `struct MCWorldItem`. `mc10_animal_draw.tc`: models and renderers. The first is
+  included before `mc10_arrow.tc`, the second after it.
+- `mc_animal_rand` stands for the animals' own Randoms. Sounds and particles do
+  not draw from it.
+- Minecraft has two kinds of solid: `solid` is isSolid, `blocks_movement` is
+  getIsSolid. They differ for cobweb. The path finder wants the second.
+- The crosshair can point at the pig you ride: that is how you get off.
+- Natural spawning counts to 15 animals per 256 loaded chunks, as the source does
+  for the chunks around a player. Few chunks are loaded, so few appear.
+- `MC_ANIMAL_MAX` 80, `MC_PATH_NODES` 640, `MC_ANIMAL_WAY` 40.
+- Rename: `mc10_select_world.tc`, `mc10_create_world.tc`.
+- The two packs changed: run `tools/mc10_flash_pack.py` and
+  `tools/mc10_sound_pack.py`.
+- **Does not start on the board (fast SRAM); use Build 89.**
+- Tests: `tests/test_animals.py` (oracle: the 1.0 classes),
+  `tools/play_profile/run_animals.py` (the real image, and what it costs),
+  `run_gaps.py --part rename`.
+
+## Build 87 beds, bows, sword blocking, bottles
+
+See `mc10_narm_build87_beds_bows/README.md`. **Saves change:** arrows, the bed's
+spawn point, Sleeping and SleepTimer.
+- `mc10_arrow.tc`: EntityArrow and its picture, ItemBow and the zoom. An arrow
+  starts with a `struct MCWorldItem`, so the item code moves, saves and lights it.
+- `mc10_bed.tc`: BlockBed, ItemBed, sleeping, waking, the spawn point and the view
+  from the pillow. It is included before `mc10_ticks.tc`.
+- Blocking, drinking and the slow walk are in `mc10_survival.tc` (`use_count`);
+  bottles are with the buckets in `mc10_fluids.tc`; the poses are in
+  `mc10_viewmodel.tc` and `mc10_third_person.tc`.
+- The GPU's record color has red in the **low** byte (0xBBGGRR). The menus and
+  `mc_part_tint_next` use 0xRRGGBB. Particles mixed the two up in Build 86.
+- The two packs changed: run `tools/mc10_flash_pack.py` and
+  `tools/mc10_sound_pack.py`.
+- PSRAM: 96 KB free.
+- Tests: `tests/test_bow.py` (oracle: the 1.0 classes),
+  `tools/play_profile/run_bow.py` (the real image, and what it costs).
+
+## Build 86 particles and weather
+
+See `mc10_narm_build86_particles_weather/README.md`. **Saves change:** weather
+runs, and lightning lights fires.
+- `mc10_particles.tc`: EffectRenderer and the EntityFX classes, randomDisplayTick
+  (`mc_part_around`, 1000 tries a tick, also starts the sounds of water, fire
+  and portals), and the item that flies to who picks it up. Positions are floats
+  from the corner of a chunk (`mc_part_ox/oz`).
+- `mc10_weather.tc`: World.updateWeather, lightning, rain and snow. What falls in
+  a column, and down to where, is kept in `mc_rain_columns`;
+  `mc_edit_chunk_set` forgets a changed column (`mc_rain_changed`).
+- `mc10_particle_calls.tc` has what the other modules call.
+- `mc_part_shape` must give its `mc_fp` slots back on every way out: without that
+  particles fell through floors after some thousand of them.
+- `mc_gpu_billboard` draws a square that faces the camera. The GPU pays for every
+  pixel of a record's box, drawn or not. rain.png is 97% empty, so
+  `tools/mc10_flash_pack.py` packs its columns into full strips that lie on
+  their side (reading along U is faster): 128 ms per frame became 41.
+- The two packs changed: run `tools/mc10_flash_pack.py` and
+  `tools/mc10_sound_pack.py`.
+- PSRAM: 126 KB free.
+- Tests: `tests/test_weather.py` (oracle: the 1.0 classes),
+  `tools/play_profile/run_weather.py` (the real image, and what it costs).
+
+## Build 85 fire, flint and steel, TNT
+
+See `mc10_narm_build85_fire_tnt/README.md`. **Saves change:** fire spreads.
+- `mc10_fire.tc`: BlockFire, flint and steel, portal frames.
+  `mc10_tnt.tc`: lit TNT (`mc_tnt`, `struct MCWorldItem` with its fuse in
+  `age`) and explosions. `mc10_blast_table.tc` is generated by
+  `tools/mc10_blast_table.py` from the 1.0 classes.
+- A blast's rays advance in units of 1/2^26 block. One that passes a block's
+  side too closely is done again in doubles (`mc_blast_ray_exact`). The order in
+  which the blocks go is that of Java's HashSet.
+- `mc_blast_clear` follows the lines of sight in floats and asks `mc_tp_ray`
+  when it could matter. A line that starts on an edge and goes toward lower
+  coordinates twice is never blocked in the source; keep that.
+- `MC_TNT_BUDGET_US`: explosions per tick. `MC_GAME_FRAME_TICK_US`: after that
+  much of ticks in one frame the rest are dropped, so the picture goes on.
+- `mc_gpu_lighten` adds white to world quads. Added color counts only with an
+  amount per corner.
+- `sounds.mc10` has three new pools at the end: run `tools/mc10_sound_pack.py`.
+- PSRAM: 161 KB free. `struct MCWorldItem` is 184 bytes now.
+- Tests: `tests/test_fire.py` (oracle: a real 1.0 World),
+  `tools/play_profile/run_tnt.py` (the real image, and what it costs).
+
+## Build 84 holes in the terrain
+
+See `mc10_narm_build84_terrain_holes/README.md`. `mc_render_run_hidden` (Build
+82) took the far end of a run from its number of groups. A run is one column
+of a section and may have gaps, so it tested the wrong blocks and lost visible
+ones. `mc_render_runs` now carries the height too (bits 27..29).
+`tools/play_profile/check_runs.py` checks every skipped run block by block; use
+a world with trees.
+
+## Build 83 sound, distance fog, clouds, panorama
+
+See `mc10_narm_build83_sound_fog_clouds_panorama/README.md`.
+- Build the data first: `tools/mc10_sound_pack.py` (add `--music` for the card's
+  folders), `tools/mc10_panorama_pack.py`, `tools/mc10_clouds_pack.py`. The
+  results are Mojang's: they are in `.gitignore`, and so must stay the image.
+- `mc10_sound.tc`: effects are 4-bit IMA ADPCM in flash, unpacked into 16-bit
+  buffers for the firmware's voices; music and records are streamed `.adp`
+  files. `mc10_sound_calls.tc` declares what the game calls,
+  `mc10_sound_table.tc` is generated. The firmware is unchanged.
+- `mc10_fog.tc`: fog is the GPU's added color, an amount per corner, for
+  whatever is drawn with `mc_gpu_fog_matrix`. `mc_gpu_shade_look` adds it to a
+  record. A quad that is all fog has no texture, so it carries a depth per
+  corner, not a plane: a wrong length stops the GPU.
+- Fog records are longer: `mc_gpu_room` also checks the words of the bank.
+- `mc10_clouds.tc`: only cells that are cloud become quads, one each (merged
+  runs leave holes of a pixel). No depth: below the clouds they are drawn after
+  the sky, above them after the world.
+- `mc10_panorama.tc`: six 256x256 pictures with the original's blur baked in,
+  uploaded once (`mc_gpu_panorama_ready`). The menu's gradients are the corner
+  colors of the same triangles.
+- PSRAM: 8,076,100 bytes, 247 KB free: **past the limit for starting from
+  FILEMGR** (727 KB). Fast SRAM: 368,130 of 372,736 bytes.
+- Tests: `tools/play_profile/run_sound.py`, `run_fog.py`, `check_records.py`.
+
+## Build 82 falling sand, creative gaps, faster views downward
+
+See `mc10_narm_build82_falling_sand_hole_fix/README.md`.
+- `mc10_falling.tc`: BlockSand and EntityFallingSand, 64 at most in the air
+  (more drop at once). They land before their chunk leaves or the game quits.
+- Draw order: `mc_render_build_order` sorts the chunks near to far and
+  `mc_render_next_run` fills the queue of `MC_RENDER_ORDER_MAX` runs again
+  when it is empty. Do not draw what does not fit in table order: caves then
+  fill the geometry pool. `mc_render_run_hidden` tests a column run at once.
+- `mc_dial_*` in `mc10_texture_fx.tc` are the compass and the clock. Their
+  pictures change, so they stay outside `mc_gpu_static_region`.
+- `mc_tooltip_*` in `mc10_player_ui.tc`; the names are the asset
+  `mc10/item_names`, made by `tools/mc10_item_names.py` from the 1.0 classes.
+- `mc_world_delete_files` deletes a world's folder; `mc_save_abandon` stops the
+  Hardcore world from being saved again first.
+- `MC10/flash565.mc10` has two new assets: rebuild it with
+  `tools/mc10_flash_pack.py` before building.
+- PSRAM: 7,567,708 bytes, 755 KB free (FILEMGR needs 727 KB). Fast SRAM:
+  366,406 of 372,736 bytes.
+- Tests: `tests/test_falling.py` (oracle: a real 1.0 World),
+  `tools/play_profile/run_gaps.py` (the real image).
+
+## Build 81 creative mode and a larger render distance
+
+See `mc10_narm_build81_creative_render_distance/README.md`.
+- `mc10_creative_table.tc` is generated by `tools/mc10_creative_table.py`; the
+  screen is `MC_CONTAINER_CREATIVE` in `mc10_container.tc`.
+- The view is `mc_window_x0..z1`, no longer always 3x3: use
+  `mc_window_contains`, and `mc_window_place` when the center moves. Far is
+  4x4 with 3 blocks of hysteresis, the rest 3x3. Ticks stay in the 3x3.
+- `farChunks:4` in options.txt marks a file whose Far means 4x4; without it Far
+  is read as Normal.
+- `mc_window_small`: the 4x4 did not fit in the group arena, 3x3 for a while.
+- `MC10/flash565.mc10` has two new pictures: rebuild it with
+  `tools/mc10_flash_pack.py` before building.
+- PSRAM: 7,553,696 bytes, 769 KB free (FILEMGR needs 727 KB).
+- Tests: `tests/test_creative.py` (oracle: GuiContainerCreative),
+  `tools/play_profile/run_creative.py` (the real image).
+
+## Build 80: Builds 78 and 79 together
+
+See `mc10_narm_build80_fluids_fast_chunks/README.md`. **Saves change.**
+- PSRAM: 7.55 of 8.32 MB. FILEMGR stays resident (727 KB) when it starts a
+  program, so at least that much must stay free; Build 78 alone left 235 KB.
+  The NBT buffers (`MC_NBT_IO_BYTES` 256 KB, `MC_NBT_MAX_BYTES` 64 KB, 16-bit
+  `mc_nbt_chars`) and the raw tag pool (`MC_SAVE_EXTRA_POOL` 128 KB) shrank.
+  Check the free size with every new table: `narm_image.py`, DATA plus heap.
+- `TileTicks` are no longer raw tags: they live in the scheduled-update queue.
+
+## Build 79 flowing water and lava
+
+See `mc10_narm_build79_fluids/README.md`. **Saves change:** water and lava
+flow in loaded worlds, and chunks are written with their `TileTicks`.
+- `mc10_fluids.tc`: the queue of scheduled block updates (`mc_sched_*`, 4,096
+  entries keyed by world position, ordered by time and then by insertion),
+  BlockFlowing, BlockStationary, BlockFluid, ItemBucket and the generator's
+  springs.
+- One update can set off others without limit, so they run as small tasks on
+  a stack of their own (`mc_fluid_run`), in the order of Java's nested calls.
+- `mc_sched_run` runs before the random ticks, at most 1,000 updates and 6 ms
+  per tick. An update at the edge of the loaded chunks waits and tries again
+  after 20 ticks; Java forgets it.
+- Updates for blocks that are not ported (redstone) are
+  kept and saved again. Sand and gravel that rest on something are done at
+  once: old worlds hold up to a thousand of those per chunk.
+- `mc_nbt_borrow_ticks`: the `TileTicks` of a chunk are read from the raw
+  bytes, because the tag pool has room for 2,048 tags only.
+- `mc_edit_look` traces a ray with or without liquids, for the buckets.
+- Tests: `tests/test_fluids.py` (oracle: a real 1.0 World against the port),
+  `tools/play_profile/run_fluids.py --part bucket|flood` (the real image).
+
+## Build 78 chunks ready before they are seen
+
+See `mc10_narm_build78_fast_chunks/README.md`.
+- 26 resident chunks (`MC_RUNTIME_CHUNKS`), of which the first 16
+  (`MC_SURFACE_SLOTS`) can be drawn. `mc_surface_arrange` swaps chunks into
+  drawable slots (`mc_stream_swap`): never keep a slot number across frames,
+  and reach a slot's arrays with `MC_SLOT_BLOCKS(s)` and the like, because
+  `mc_runtime_page` maps slots to memory.
+- A chunk is finished when (x,z), (x-1,z), (x,z-1) and (x-1,z-1) are
+  populated. `mc_stream_plan` gives every chunk around the window the distance
+  of the nearest unfinished chunk that waits for it; the lowest comes first and
+  the highest is evicted. World loading finishes the whole first view.
+- Do not call `narm_yield` in long loops: it ends the 5 ms slice and runs the
+  firmware's whole `loop()`. The firmware preempts by itself.
+- `mc_edit_generating` marks changes made by generation, population and light
+  settling (`mc_edit_modified` 2: saved after 600 ticks, or on eviction).
+- Chunk records are one fixed-Huffman deflate block (`mc_save_pack`), matching
+  only 1 byte, 1 column and 16 columns back. A record too large for the staging
+  buffer is stored uncompressed.
+- `mc_runtime_find_chunk` remembers absent chunks: call `mc_runtime_arrived`
+  when a slot's state becomes 1.
+- `mc_edit_update_light` does not spread through absent chunks.
+- Loading fails for a chunk with more than 2,048 NBT tags (`MC_NBT_MAX_TAGS`).
+- Tools: `tools/play_profile/chunk_ready.py` walks into new terrain and reports
+  when each chunk is finished (`--slow MS` profiles long frames).
+
+## Build 77 animated textures
+
+See `mc10_narm_build77_animated_textures/README.md`.
+- `mc10_texture_fx.tc`: water, flowing water, lava, flowing lava and the two
+  flames are computed once per game tick (`mc_tfx_tick`, not while paused), the
+  portal cycles through 32 pictures from `mc10/portal` in the flash package. A
+  picture that was not drawn for 20 ticks stands still.
+- Faces with one of these tiles are captured with tint slot 64 to 72
+  (`mc_tfx_capture`; the slot field of a face's style is 7 bits now) and drawn
+  from 44 tiles above the resident tint tiles, `MC_GPU_TILE_SLOTS` and up. Each
+  computed picture has two, and a new one goes to the tile that no unfinished
+  pass reads.
+- `mc_render_fluid` turns the top of flowing water and lava with the current
+  and draws no face against ice or an opaque block, as in 1.0.
+- Tests: `tests/test_texture_fx.py` (oracle: the real 1.0 classes, the port as
+  ARM code), `run_blend.py --part animated`.
+
+## Build 76 transparency and earlier frames
+
+See `mc10_narm_build76_transparency/README.md`. Needs a GPU image with
+blending (feature bit 0x200 of the capabilities).
+- `mc_gpu_blend(effects, added)` to `mc_gpu_blend_end()` in `mc10_gpu.tc` puts
+  the GPU's effects word on every record in between: opacity in sixteenths,
+  additive or darken. `mc_gpu_gradient` and `mc_gpu_corner_rect` draw
+  rectangles with four corner colors.
+- `mc10_effects.tc`: glint, entity shadows, fire and water in front of the
+  eyes, vignette and pumpkin.
+- `MC_RENDER_PASS_BLEND(id)`: water, ice and portals are kept in a list and
+  drawn after the opaque world, items and the player, without hiding faces.
+- `mc10_flash_pack.py --jar` bakes the pictures that blend, and one frame of
+  `TextureFlamesFX` and `TexturePortalFX`, which 1.0 computes at run time.
+- PRESENT follows the frame's pass at once (before: just ahead of the next
+  frame's pass), and textures for memory that no pass has read yet go up beside
+  the drawing (`mc_gpu_upload_new`). Values that a tool pokes at a present are
+  now seen by the next tick before anything is drawn.
+- Tests: `tools/play_profile/run_blend.py` steps through everything that
+  blends. GPU traces now contain COPY_RECT, and `tools/rtl_replay` has a
+  `stream` mode that overlaps the frames as the game does.
+
 ## Build 75 compact GPU records
 
 Needs a GPU image with protocol 0.4, the firmware with NARM GPU interface 2.0
@@ -705,8 +1029,7 @@ inventory and chunk loading freeze it. Daylight changes cached terrain lighting
 without rebuilding geometry; source sky/biome colors, sunrise/sunset, original
 sun/moon textures, eight moon phases and 780 deterministic source star quads are
 included. Render geometry, UVs, masks and colors remain adapted to 320x240 RGB332.
-Clouds, weather transitions, lightning and source terrain fog are not yet ported.
-Loaded rain/thunder flags affect the sky/daylight, but this is not weather RNG.
+Weather and lightning: Build 86. Clouds and fog: Build 83.
 
 All vanilla IDs 1..122 now have source registration/material/metadata facts.
 Static shape/collision support and source-generated templates cover ordinary
@@ -780,8 +1103,8 @@ survival simulation. Equip, six-tick swing, arm smoothing and hand/item bobbing
 follow source updates. View Bobbing applies to this new path; the proven
 terrain camera remains unchanged. Ordinary item and audited flat-block sprites
 work; GUI cube/slab icons explicitly remain `?`. Crafting, drops, creative
-inventory, character preview, special item-use effects, maps, layered potions,
-animated compass/clock and enchantment glint remain pending dependencies.
+inventory, character preview, special item-use effects, maps, layered potions
+and animated compass/clock remain pending dependencies.
 
 Streaming stages one validated chunk before replacing a coordinate-tagged
 slot. Physics and rendering remain blocked until all nine target chunks and

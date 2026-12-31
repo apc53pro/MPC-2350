@@ -9,8 +9,8 @@ level and the dropped items must be equal.
 
 Operations: updateTick of a block, Item.onItemUse (blocks, hoes, seeds, reeds,
 cake, doors, bone meal), blockActivated, onBlockClicked, setBlockWithNotify
-(neighbor reactions) and freezing/snowing of a column. Water is replaced by a
-version that never flows, because fluids are not ported.
+(neighbor reactions) and freezing/snowing of a column. Fluids react and wait
+for their scheduled updates, which tests/test_fluids.py runs.
 
 Each start is also ticked with only its middle chunk loaded: farmland, reeds,
 vines and leaves on the border must not break for want of their neighbors.
@@ -36,8 +36,6 @@ package net.minecraft.src;
 import java.io.*;import java.util.*;import java.lang.reflect.*;import java.util.concurrent.atomic.AtomicLong;
 public class TicksOracle{
  public static class P extends EntityPlayerSP{public P(){super(null,null,null,0);}public void addStat(StatBase s,int n){}}
- static class Still extends BlockStationary{Still(int i){super(i,Material.water);}
-  public void onNeighborBlockChange(World w,int x,int y,int z,int n){}public void onBlockAdded(World w,int x,int y,int z){}public void updateTick(World w,int x,int y,int z,Random r){}}
  static class Prov implements IChunkProvider{Map<Long,Chunk> m=new HashMap<Long,Chunk>();World w;Prov(World a){w=a;}
   static long k(int x,int z){return ((long)x<<32)|(z&0xffffffffL);}
   public boolean chunkExists(int x,int z){return true;}
@@ -97,8 +95,6 @@ public class TicksOracle{
  public static void main(String[] a)throws Exception{
   Field u=Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe");u.setAccessible(true);U=(sun.misc.Unsafe)u.get(null);
   if(Block.stone.blockID!=1)throw new Error();Block.leaves.setGraphicsLevel(true);/* Fancy, as the port runs */
-  Block.blocksList[9]=null;boolean t9=Block.tickOnLoad[9];Still s=new Still(9);Block.lightOpacity[9]=3;s.setRequiresSelfNotify();
-  Field ws=Block.class.getDeclaredField("waterStill");U.putObject(U.staticFieldBase(ws),U.staticFieldOffset(ws),s);
   int no=Integer.parseInt(a[0]),count=Integer.parseInt(a[1]),dump=Integer.parseInt(a[2]);String dir=a[3];
   g=new Random(no*7919L+5);int kind=no%5;long worldSeed=no*987654321L+77;
   w=(World)alloc(World.class);

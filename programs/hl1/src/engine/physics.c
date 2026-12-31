@@ -17,6 +17,8 @@ Changes for the MPC-2350:
 - Pushers check whether an entity is near before they test it for being stuck.
   Both checks only skip the entity, so the result is the same.
 - The list of pushed entities is bounded.
+- Pushers go through a list of what can be pushed, made once in a step. An entity
+  that becomes pushable in that step is found in the next one.
 - Left out: movement hooks for the game, extended pusher physics, compound
   entities, group masks and error messages.
 */
@@ -604,10 +606,25 @@ static int SV_CanBlock( edict_t *ent )
 	return true;
 }
 
+// What a pusher may move, in order: all that is near where it was and where it is now, so also what stands on it.
+static uint16_t movable[MAX_ENTITIES];
+
+static int list_movable( const edict_t *pusher, const vec3_t old_mins, const vec3_t old_maxs )
+{
+	vec3_t	low, high;
+
+	for( int i = 0; i < 3; i++ )
+	{
+		low[i] = fminf( old_mins[i], pusher->v.absmin[i] ) - 2.0f;
+		high[i] = fmaxf( old_maxs[i], pusher->v.absmax[i] ) + 2.0f;
+	}
+	return link_list( movable, low, high, 0 );
+}
+
 static edict_t *SV_PushMove( edict_t *pusher, float movetime )
 {
 	int		oldsolid;
-	vec3_t		mins, maxs, lmove;
+	vec3_t		mins, maxs, lmove, old_mins, old_maxs;
 	Pushed	*pushed_p;
 
 	if( VectorIsNull( pusher->v.velocity ))
@@ -631,6 +648,9 @@ static edict_t *SV_PushMove( edict_t *pusher, float movetime )
 	VectorCopy( pusher->v.angles, pushed_p->angles );
 	pushed_p++;
 
+	VectorCopy( pusher->v.absmin, old_mins );
+	VectorCopy( pusher->v.absmax, old_maxs );
+
 	// move the pusher to it's final position
 	SV_LinearMove( pusher, movetime, 0.0f );
 	SV_LinkEdict( pusher, false );
@@ -642,9 +662,10 @@ static edict_t *SV_PushMove( edict_t *pusher, float movetime )
 		return NULL;
 
 	// see if any solid entities are inside the final position
-	for( int e = 1; e < server.count; e++ )
+	int near_by = list_movable( pusher, old_mins, old_maxs );
+	for( int m = 0; m < near_by; m++ )
 	{
-		edict_t *check = edict_num( e );
+		edict_t *check = edict_num( movable[m] );
 		int block, standing;
 		if( !valid_edict( check )) continue;
 
@@ -720,7 +741,7 @@ static edict_t *SV_PushRotate( edict_t *pusher, float movetime )
 {
 	int		oldsolid;
 	float		start_l[3][4], end_l[3][4];
-	vec3_t		lmove, amove;
+	vec3_t		lmove, amove, old_mins, old_maxs;
 	Pushed	*pushed_p;
 	vec3_t		org, org2, temp;
 
@@ -744,6 +765,9 @@ static edict_t *SV_PushRotate( edict_t *pusher, float movetime )
 	VectorCopy( pusher->v.angles, pushed_p->angles );
 	pushed_p++;
 
+	VectorCopy( pusher->v.absmin, old_mins );
+	VectorCopy( pusher->v.absmax, old_maxs );
+
 	// move the pusher to it's final position
 	SV_AngularMove( pusher, movetime, pusher->v.friction );
 	SV_LinkEdict( pusher, false );
@@ -758,9 +782,10 @@ static edict_t *SV_PushRotate( edict_t *pusher, float movetime )
 	turn_matrix( pusher->v.angles, pusher->v.origin, end_l );
 
 	// see if any solid entities are inside the final position
-	for( int e = 1; e < server.count; e++ )
+	int near_by = list_movable( pusher, old_mins, old_maxs );
+	for( int m = 0; m < near_by; m++ )
 	{
-		edict_t *check = edict_num( e );
+		edict_t *check = edict_num( movable[m] );
 		int block, standing;
 		if( !valid_edict( check ))
 			continue;
@@ -1283,7 +1308,7 @@ static void SV_Physics_Entity( edict_t *ent )
 		VectorClear( ent->v.basevelocity );
 	}
 
-	ent->v.flags &= ~FL_BASEVELOCITY;
+	if( FBitSet( ent->v.flags, FL_BASEVELOCITY )) ent->v.flags &= ~FL_BASEVELOCITY;     // a write costs as much as a read
 
 	if( server.globals->force_retouch != 0.0f )
 	{
@@ -1325,6 +1350,17 @@ static void SV_Physics_Entity( edict_t *ent )
 }
 
 // One step of the game: every entity but the player. Time moves on afterwards.
+// Most entities only wait for something. The rest of this file would find the same out in many more reads from slow memory.
+static inline int at_rest( const edict_t *ent )
+{
+	float	next = ent->v.nextthink;
+	int	type = ent->v.movetype;
+
+	if( type == MOVETYPE_PUSH ? next > ent->v.ltime : type != MOVETYPE_NONE || ( next > 0.0f && next <= server.time + server.frametime ))
+		return false;
+	return !FBitSet( ent->v.flags, FL_KILLME|FL_BASEVELOCITY|FL_ONGROUND );
+}
+
 void physics_frame( float seconds )
 {
 	server.frametime = seconds;
@@ -1337,7 +1373,7 @@ void physics_frame( float seconds )
 	{
 		edict_t *ent = edict_num( i );
 
-		if( i != PLAYER && !ent->free )
+		if( i != PLAYER && !( server.globals->force_retouch == 0.0f && at_rest( ent )) && !ent->free )
 			SV_Physics_Entity( ent );
 	}
 

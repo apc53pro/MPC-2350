@@ -43,14 +43,16 @@ void mc_gen_cave_begin(struct MCU64 *seed,int cx,int cz,struct MCJDouble *positi
 }
 /* 1 the tunnel ends, 2 it forked and its first branch begins, 0 the slice is
  * used up, -1 stopped. */
-int mc_gen_cave_walk(int cx,int cz,char *blocks)
+/* mc_java_random_next_float, on a state kept in registers. */
+#define MC_CAVE_FLOAT(v) { uint pl_,ph_,nl_; MC_UMUL64(lo,0xdeece66du,pl_,ph_);nl_=pl_+11u; hi=(ph_+lo*5u+hi*0xdeece66du+(nl_<pl_))&0xffffu;lo=nl_; v=(float)(int)((lo>>24)|(hi<<8))*(1.0f/16777216.0f); }
+__prefer_sram int mc_gen_cave_walk(int cx,int cz,char *blocks)
 {
     struct MCCaveNode *q=&mc_cave_node;struct MCJavaRandom *random=&q->random;struct MCJDouble *position=q->position;
     struct MCU64 child_seed;struct MCJDouble child_position[3];
     struct MCJDouble horizontal;struct MCJDouble vertical;struct MCJDouble ratio;
     int step=q->step,end=q->end,large=q->large,fork=q->fork,gentle=q->gentle,done=q->done,h;
     float width=q->width,yaw=q->yaw,pitch=q->pitch,yaw_drift=q->yaw_drift,pitch_drift=q->pitch_drift;
-    float rx=q->rx,rz=q->rz,reach=q->reach,box=q->box,cp,sp,child_width,left,distance;
+    float rx=q->rx,rz=q->rz,reach=q->reach,box=q->box,cp,sp,child_width,left,distance,r0,r1,r2;uint lo,hi;
     for(;step<end;step=step+1)
     {
         if(mc_gen_work>=mc_gen_slice)
@@ -64,8 +66,10 @@ int mc_gen_cave_walk(int cx,int cz,char *blocks)
         rx=rx+mc_carve_move[step*3];rz=rz+mc_carve_move[step*3+2];
         pitch=pitch*(gentle?0.92f:0.7f);pitch=pitch+pitch_drift*0.1f;yaw=yaw+yaw_drift*0.1f;
         pitch_drift=pitch_drift*0.9f;yaw_drift=yaw_drift*(12.0f/16.0f);
-        pitch_drift=pitch_drift+(mc_java_random_next_float(random)-mc_java_random_next_float(random))*mc_java_random_next_float(random)*2.0f;
-        yaw_drift=yaw_drift+(mc_java_random_next_float(random)-mc_java_random_next_float(random))*mc_java_random_next_float(random)*4.0f;
+        lo=random->d0;hi=random->d1;
+        MC_CAVE_FLOAT(r0);MC_CAVE_FLOAT(r1);MC_CAVE_FLOAT(r2);pitch_drift=pitch_drift+(r0-r1)*r2*2.0f;
+        MC_CAVE_FLOAT(r0);MC_CAVE_FLOAT(r1);MC_CAVE_FLOAT(r2);yaw_drift=yaw_drift+(r0-r1)*r2*4.0f;
+        random->d0=lo;random->d1=hi;
         if(!large && step==fork && width>1.0f && end>0)
         {
             /* The branches reuse mc_carve_move: this walk ends here. */

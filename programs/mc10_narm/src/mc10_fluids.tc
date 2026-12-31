@@ -1,0 +1,535 @@
+/* Scheduled block updates, flowing water and lava, and buckets, from
+ * Minecraft 1.0: World.scheduleBlockUpdate/tickUpdates, NextTickListEntry,
+ * ChunkLoader's TileTicks, BlockFluid, BlockFlowing, BlockStationary,
+ * ItemBucket and WorldGenLiquids' immediate updates.
+ *
+ * Platform adaptations:
+ * - Java forgets an update whose surroundings (8 blocks each way) are not
+ *   loaded. Its loaded area is far larger than this one, so here such an
+ *   update waits and is tried again every second: water at the edge of the
+ *   loaded chunks goes on when the player comes closer.
+ * - Up to MC_SCHED_MAX updates can wait. One that does not fit is lost; the
+ *   random ticks that flowing blocks get anyway move them on later.
+ * - A tick spends at most MC_SCHED_BUDGET_US on updates that are due. The
+ *   rest keep their order and run in the next tick.
+ * - A fluid update runs as small tasks on a stack of its own, in the order
+ *   of the source's nested calls. A spring made by the world generator runs
+ *   its whole flow at once, nested far deeper than the program's stack.
+ */
+#ifdef MC10_WORLD_EDIT
+#define MC_SCHED_MAX 4096
+#define MC_SCHED_BUCKETS 1024
+#define MC_SCHED_BUDGET_US 6000
+#define MC_FLUID_TASKS 1536
+
+/* -------------------------------------------------------- pending updates */
+struct MCSchedEntry{int x;int z;uint key;uint time;uint order;}; /* key: y | block id << 8 */
+struct MCSchedEntry mc_sched[MC_SCHED_MAX];
+/* Indices are stored plus one; 0 ends a chain. */
+unsigned short mc_sched_next[MC_SCHED_MAX],mc_sched_bucket[MC_SCHED_BUCKETS],mc_sched_heap[MC_SCHED_MAX];
+int mc_sched_count,mc_sched_free,mc_sched_ready,mc_sched_lost;
+uint mc_sched_order;
+int mc_sched_wait=1; /* 0: forget updates at the edge, as Java does (tests) */
+
+uint mc_sched_now(void){return mc_runtime_world.info?mc_runtime_world.info->world_time_lo:0;}
+void mc_sched_reset(void)
+{
+    int i;
+    for(i=0;i<MC_SCHED_BUCKETS;i=i+1)mc_sched_bucket[i]=0;
+    for(i=0;i<MC_SCHED_MAX;i=i+1)mc_sched_next[i]=(unsigned short)(i+2<=MC_SCHED_MAX?i+2:0);
+    mc_sched_free=1;mc_sched_count=0;mc_sched_order=0;mc_sched_lost=0;mc_sched_ready=1;
+}
+uint mc_sched_hash(int x,int z,uint key)
+{return (((uint)x*73856093u)^((uint)z*19349663u)^(key*83492791u))>>22;}
+/* NextTickListEntry.comparer: time, then age. */
+int mc_sched_before(int a,int b)
+{
+    int d=(int)(mc_sched[a].time-mc_sched[b].time);
+    if(d)return d<0;
+    return (int)(mc_sched[a].order-mc_sched[b].order)<0;
+}
+void mc_sched_up(int at)
+{
+    int e=mc_sched_heap[at],parent;
+    while(at>0)
+    {
+        parent=(at-1)>>1;
+        if(!mc_sched_before(e,mc_sched_heap[parent]))break;
+        mc_sched_heap[at]=mc_sched_heap[parent];at=parent;
+    }
+    mc_sched_heap[at]=(unsigned short)e;
+}
+void mc_sched_down(int at)
+{
+    int e=mc_sched_heap[at],child;
+    for(;;)
+    {
+        child=at*2+1;if(child>=mc_sched_count)break;
+        if(child+1<mc_sched_count&&mc_sched_before(mc_sched_heap[child+1],mc_sched_heap[child]))child=child+1;
+        if(!mc_sched_before(mc_sched_heap[child],e))break;
+        mc_sched_heap[at]=mc_sched_heap[child];at=child;
+    }
+    mc_sched_heap[at]=(unsigned short)e;
+}
+/* An update already waiting for the same block keeps its own time. */
+void mc_sched_insert(int x,int y,int z,uint id,int delay)
+{
+    uint key=(uint)y|(id<<8),h=mc_sched_hash(x,z,key);int e;
+    if(!mc_sched_ready)mc_sched_reset();
+    for(e=mc_sched_bucket[h];e;e=mc_sched_next[e-1])
+        if(mc_sched[e-1].key==key&&mc_sched[e-1].x==x&&mc_sched[e-1].z==z)return;
+    if(!mc_sched_free){mc_sched_lost=mc_sched_lost+1;return;}
+    e=mc_sched_free-1;mc_sched_free=mc_sched_next[e];
+    mc_sched[e].x=x;mc_sched[e].z=z;mc_sched[e].key=key;
+    mc_sched[e].time=mc_sched_now()+(uint)delay;mc_sched[e].order=mc_sched_order;mc_sched_order=mc_sched_order+1;
+    mc_sched_next[e]=mc_sched_bucket[h];mc_sched_bucket[h]=(unsigned short)(e+1);
+    mc_sched_heap[mc_sched_count]=(unsigned short)e;mc_sched_count=mc_sched_count+1;
+    mc_sched_up(mc_sched_count-1);
+}
+/* Out of its chain and onto the free list; the heap is the caller's. */
+void mc_sched_unlink(int e)
+{
+    uint h=mc_sched_hash(mc_sched[e].x,mc_sched[e].z,mc_sched[e].key);int at=mc_sched_bucket[h];
+    if(at==e+1)mc_sched_bucket[h]=mc_sched_next[e];
+    else
+    {
+        while(mc_sched_next[at-1]!=e+1)at=mc_sched_next[at-1];
+        mc_sched_next[at-1]=mc_sched_next[e];
+    }
+    mc_sched_next[e]=(unsigned short)mc_sched_free;mc_sched_free=e+1;
+}
+int mc_sched_in_chunk(int e,int cx,int cz)
+{return (mc_sched[e].x>>4)==cx&&(mc_sched[e].z>>4)==cz;}
+/* A chunk leaves memory (its record holds the updates). */
+void mc_sched_evict(int cx,int cz)
+{
+    int i,n=0,e;
+    for(i=0;i<mc_sched_count;i=i+1)
+    {
+        e=mc_sched_heap[i];
+        if(mc_sched_in_chunk(e,cx,cz))mc_sched_unlink(e);
+        else{mc_sched_heap[n]=(unsigned short)e;n=n+1;}
+    }
+    if(n==mc_sched_count)return;
+    mc_sched_count=n;
+    for(i=(n>>1)-1;i>=0;i=i-1)mc_sched_down(i);
+}
+/* ChunkLoader.storeChunkInCompound: the TileTicks list, absent when empty. */
+void mc_sched_emit(int cx,int cz)
+{
+    int i,e,n=0;uint now=mc_sched_now();
+    for(i=0;i<mc_sched_count;i=i+1)if(mc_sched_in_chunk(mc_sched_heap[i],cx,cz))n=n+1;
+    if(!n)return;
+    mc_save_list("TileTicks",10,n);
+    for(i=0;i<mc_sched_count;i=i+1)
+    {
+        e=mc_sched_heap[i];if(!mc_sched_in_chunk(e,cx,cz))continue;
+        mc_save_int("i",(int)(mc_sched[e].key>>8));
+        mc_save_int("x",mc_sched[e].x);mc_save_int("y",(int)(mc_sched[e].key&255));mc_save_int("z",mc_sched[e].z);
+        mc_save_int("t",(int)(mc_sched[e].time-now));
+        mc_save_end();
+    }
+}
+/* A sand or gravel update over anything it cannot fall through does nothing.
+ * Worlds saved by Minecraft hold up to a thousand of those in one
+ * chunk, more than fit here: they end when the chunk is loaded. */
+int mc_sched_idle(uint id,int x,int y,int z)
+{
+    uint below;
+    if(id!=12&&id!=13)return 0;
+    below=y>0?mc_edit_id(x,y-1,z):0;
+    return !(below==0||below==51||(below>=8&&below<=11));
+}
+/* The list's elements as raw NBT (mc_nbt_parse_named keeps them unparsed). */
+void mc_sched_restore(unsigned char *d,int count,int length)
+{
+    int at=0,type,inner,name,v,i,x,y,z,id,t;
+    for(i=0;i<count&&at>=0&&at<length;i=i+1)
+    {
+        x=0;y=-1;z=0;id=0;t=0;
+        while(at>=0&&at<length)
+        {
+            type=d[at];if(type==0){at=at+1;break;}
+            inner=at+3+((d[at+1]<<8)|d[at+2]);name=inner==at+4?d[at+3]:0;
+            if(type==3)
+            {
+                v=(d[inner]<<24)|(d[inner+1]<<16)|(d[inner+2]<<8)|d[inner+3];
+                if(name=='x')x=v;if(name=='y')y=v;if(name=='z')z=v;if(name=='i')id=v;if(name=='t')t=v;
+            }
+            at=mc_items_nbt_skip(d,inner,length,type);
+        }
+        if(y>=0&&y<MC_WORLD_HEIGHT&&id>0&&id<256&&!mc_sched_idle((uint)id,x,y,z))mc_sched_insert(x,y,z,(uint)id,t);
+    }
+}
+
+/* ----------------------------------------------------------- fluid tasks */
+#define MC_FT_TICK 1     /* BlockFlowing.updateTick, first half */
+#define MC_FT_SPREAD 2   /* its second half; a: decay + 1 */
+#define MC_FT_INTO 3     /* flowIntoBlock; a: level | direction << 4 */
+#define MC_FT_LIGHT 4    /* World.updateAllLightTypes */
+#define MC_FT_NOTIFY 5   /* one neighbor of six; a: which, id: what changed */
+#define MC_FT_EDITED 6   /* World.editingBlocks = false */
+#define MC_FT_SCHEDULE 7 /* World.scheduleBlockUpdate */
+#define MC_FT_ADDED 8    /* the same if the block is still there */
+#define MC_FT_WAKE 9     /* BlockStationary.func_30004_j */
+#define MC_FT_FIZZ 10    /* triggerLavaMixEffects */
+#define MC_FT_SAND 11    /* BlockSand.updateTick, falling at once */
+#define MC_FT_LAND 12    /* the block that fell comes to rest */
+struct MCFluidTask{int x;int z;unsigned char y;unsigned char op;unsigned char a;unsigned char id;};
+struct MCFluidTask mc_fluid_tasks[MC_FLUID_TASKS];
+int mc_fluid_sp,mc_fluid_own,mc_fluid_immediate; /* World.scheduledUpdatesAreImmediate */
+int mc_fluid_dropped,mc_fluid_updates;
+
+void mc_fluid_push(int op,int x,int y,int z,int a,uint id)
+{
+    struct MCFluidTask *t;
+    if(mc_fluid_sp>=MC_FLUID_TASKS){mc_fluid_dropped=mc_fluid_dropped+1;return;}
+    t=&mc_fluid_tasks[mc_fluid_sp];mc_fluid_sp=mc_fluid_sp+1;
+    t->x=x;t->y=(unsigned char)y;t->z=z;t->op=(unsigned char)op;t->a=(unsigned char)a;t->id=(unsigned char)id;
+}
+int mc_fluid_material(uint id){return id==8||id==9?1:(id==10||id==11?2:0);}
+/* BlockFluid.getFlowDecay */
+int mc_fluid_decay(int material,int x,int y,int z)
+{return mc_fluid_material(mc_pop_id(x,y,z))==material?(int)mc_edit_meta(x,y,z):-1;}
+/* BlockFlowing.blockBlocksFlow */
+int mc_fluid_blocked(uint id)
+{
+    if(id==0)return 0;
+    if(id==64||id==71||id==63||id==65||id==83||id==90)return 1;
+    return mc_materials[mc_blocks[id].material].blocks_movement;
+}
+/* BlockFlowing.liquidCanDisplaceBlock */
+int mc_fluid_displaces(int material,uint id)
+{int other=mc_fluid_material(id);return other!=material&&other!=2&&!mc_fluid_blocked(id);}
+
+/* World.setBlock... and its nested calls: the block's own update runs before
+ * the light, and the light before the neighbors hear of it. */
+void mc_fluid_set(int x,int y,int z,uint id,uint meta,int with_meta,int notify)
+{
+    int slot,base=mc_fluid_sp,changed;
+    if(x< -30000000||z< -30000000||x>=30000000||z>=30000000||y<0||y>=MC_WORLD_HEIGHT)return;
+    slot=mc_edit_slot(x,z);if(slot<0)return;
+    if(notify)mc_fluid_push(MC_FT_NOTIFY,x,y,z,0,id);
+    mc_fluid_push(MC_FT_LIGHT,x,y,z,0,0);
+    mc_fluid_own=1;changed=mc_edit_chunk_set(slot,x&15,y,z&15,id,meta,with_meta);mc_fluid_own=0;
+    if(changed){mc_edit_count=mc_edit_count+1;return;}
+    mc_fluid_sp=base;mc_fluid_push(MC_FT_LIGHT,x,y,z,0,0);
+}
+void mc_fluid_schedule(int x,int y,int z,uint id)
+{
+    int near=mc_edit_chunks_exist(x-8,0,z-8,x+8,0,z+8);
+    if(near&&mc_fluid_immediate&&mc_fluid_sp<MC_FLUID_TASKS-64)
+    {if(mc_pop_id(x,y,z)==id)mc_fluid_push(MC_FT_TICK,x,y,z,0,id);return;}
+    if(near||mc_sched_wait)mc_sched_insert(x,y,z,id,id<10?5:30);
+}
+/* BlockFluid.checkForHarden */
+void mc_fluid_harden(uint id,int x,int y,int z)
+{
+    uint meta;
+    if(id<10)return;
+    if(mc_fluid_material(mc_pop_id(x,y,z-1))!=1&&mc_fluid_material(mc_pop_id(x,y,z+1))!=1&&
+       mc_fluid_material(mc_pop_id(x-1,y,z))!=1&&mc_fluid_material(mc_pop_id(x+1,y,z))!=1&&
+       mc_fluid_material(mc_pop_id(x,y+1,z))!=1)return;
+    mc_fluid_push(MC_FT_FIZZ,x,y,z,0,0);
+    meta=mc_edit_meta(x,y,z);
+    if(meta==0)mc_fluid_set(x,y,z,49,0,0,1);
+    else if(meta<=4)mc_fluid_set(x,y,z,4,0,0,1);
+}
+void mc_fluid_hear(uint id,int x,int y,int z)
+{
+    if(id==9||id==11)mc_fluid_push(MC_FT_WAKE,x,y,z,0,id);
+    mc_fluid_harden(id,x,y,z);
+}
+void mc_fluid_update(uint id,int x,int y,int z)
+{
+    int material=id==8?1:2,decay=(int)mc_edit_meta(x,y,z),step=material,settle=1,next,low,sources,v,i;uint below;
+    mc_fluid_updates=mc_fluid_updates+1;
+    if(decay<=0)
+    {
+        mc_fluid_push(MC_FT_SPREAD,x,y,z,decay+1,id);
+        mc_fluid_set(x,y,z,id+1,(uint)decay,1,0);
+        return;
+    }
+    low=-100;sources=0;
+    for(i=0;i<4;i=i+1)
+    {
+        v=mc_fluid_decay(material,x+(i==1)-(i==0),y,z+(i==3)-(i==2));
+        if(v<0)continue;
+        if(v==0)sources=sources+1;
+        if(v>=8)v=0;
+        if(low<0||v<low)low=v;
+    }
+    next=low+step;if(next>=8||low<0)next=-1;
+    v=mc_fluid_decay(material,x,y+1,z);
+    if(v>=0)next=v>=8?v:v+8;
+    if(sources>=2&&material==1)
+    {
+        below=mc_pop_id(x,y-1,z);
+        /* The second condition (own metadata 0) never holds here. */
+        if(mc_pop_solid(x,y-1,z)||(mc_fluid_material(below)==1&&decay==0))next=0;
+    }
+    if(material==2&&decay<8&&next<8&&next>decay&&mc_items_randi(&mc_world_rand,4)!=0){next=decay;settle=0;}
+    mc_fluid_push(MC_FT_SPREAD,x,y,z,next+1,id);
+    if(next==decay){if(settle)mc_fluid_set(x,y,z,id+1,(uint)decay,1,0);}
+    else if(next<0)mc_fluid_set(x,y,z,0,0,0,1);
+    else
+    {
+        mc_fluid_push(MC_FT_NOTIFY,x,y,z,0,id);
+        mc_fluid_push(MC_FT_SCHEDULE,x,y,z,0,id);
+        if(mc_edit_set_metadata(x,y,z,(uint)next))mc_fluid_push(MC_FT_NOTIFY,x,y,z,0,id);
+    }
+}
+/* getOptimalFlowDirections looks up to five blocks away, at most cells
+ * several times: 1 the fluid can enter, 2 and falls there, 4 looked at. */
+unsigned char mc_fluid_cells[121];
+/* BlockFlowing.isOptimalFlowDirection: one array per block, so a nested flow
+ * (a spring's) replaces the directions its caller has yet to follow. */
+int mc_fluid_ways[3];
+int mc_fluid_ox,mc_fluid_oy,mc_fluid_oz,mc_fluid_of;
+int mc_fluid_cell(int dx,int dz)
+{
+    int at=(dx+5)*11+dz+5,x,z,v=mc_fluid_cells[at];uint id;
+    if(v)return v;
+    x=mc_fluid_ox+dx;z=mc_fluid_oz+dz;v=4;id=mc_pop_id(x,mc_fluid_oy,z);
+    if(!mc_fluid_blocked(id)&&(mc_fluid_material(id)!=mc_fluid_of||mc_edit_meta(x,mc_fluid_oy,z)!=0))
+        v=mc_fluid_blocked(mc_pop_id(x,mc_fluid_oy-1,z))?5:7;
+    mc_fluid_cells[at]=(unsigned char)v;
+    return v;
+}
+int mc_fluid_cost(int dx,int dz,int depth,int from)
+{
+    int best=1000,i,v,nx,nz;
+    for(i=0;i<4;i=i+1)
+    {
+        if((i^1)==from)continue; /* not straight back */
+        nx=dx+(i==1)-(i==0);nz=dz+(i==3)-(i==2);
+        v=mc_fluid_cell(nx,nz);
+        if(!(v&1))continue;
+        if(v&2)return depth;
+        if(depth<4){v=mc_fluid_cost(nx,nz,depth+1,i);if(v<best)best=v;}
+    }
+    return best;
+}
+void mc_fluid_spread(uint id,int x,int y,int z,int decay)
+{
+    int material=id==8?1:2,i,v,low=1000,level,cost[4];uint below=mc_pop_id(x,y-1,z);
+    if(mc_fluid_displaces(material,below))
+    {
+        if(material==2&&mc_fluid_material(below)==1)
+        {
+            mc_fluid_push(MC_FT_FIZZ,x,y-1,z,0,0);
+            mc_fluid_set(x,y-1,z,1,0,0,1);
+            return;
+        }
+        /* A fluid that just dried up still falls once, as level 7. */
+        mc_fluid_set(x,y-1,z,id,(uint)(decay>=8?decay:decay+8),1,1);
+        return;
+    }
+    if(decay<0||(decay!=0&&!mc_fluid_blocked(below)))return;
+    level=decay>=8?1:decay+material;
+    /* The source works out the directions first. A block that spreads no
+     * further changes nothing with them, except for its callers' in a spring. */
+    if(level>=8&&!mc_fluid_immediate)return;
+    for(i=0;i<121;i=i+1)mc_fluid_cells[i]=0;
+    mc_fluid_ox=x;mc_fluid_oy=y;mc_fluid_oz=z;mc_fluid_of=material;
+    for(i=0;i<4;i=i+1)
+    {
+        v=mc_fluid_cell((i==1)-(i==0),(i==3)-(i==2));cost[i]=1000;
+        if(v&2)cost[i]=0;
+        else if(v&1)cost[i]=mc_fluid_cost((i==1)-(i==0),(i==3)-(i==2),1,i);
+        if(cost[i]<low)low=cost[i];
+    }
+    v=0;for(i=0;i<4;i=i+1)if(cost[i]==low)v=v|(1<<i);
+    mc_fluid_ways[material]=v;
+    if(level>=8)return;
+    for(i=3;i>=0;i=i-1)mc_fluid_push(MC_FT_INTO,x+(i==1)-(i==0),y,z+(i==3)-(i==2),level|(i<<4),id);
+}
+void mc_fluid_fizz(int x,int y,int z)
+{
+    float pitch;
+    if(!mc_items_seeded)mc_items_seed();
+    pitch=mc_items_randf(&mc_world_rand);pitch=2.6f+(pitch-mc_items_randf(&mc_world_rand))*.8f;
+#ifdef MC10_SOUND
+    mc_sound_at_block(MC_SND_RANDOM_FIZZ,x,y,z,.5f,pitch);
+#endif
+}
+/* BlockFluid.triggerLavaMixEffects */
+void mc_fluid_mix(int x,int y,int z)
+{
+    mc_fluid_fizz(x,y,z);
+#ifdef MC10_PARTICLES
+    mc_part_fizz(x,y,z,8,1.2f,0);
+#endif
+}
+void mc_fluid_notify(int x,int y,int z,int which,uint changed)
+{
+    uint id;
+    if(which<5)mc_fluid_push(MC_FT_NOTIFY,x,y,z,which+1,changed);
+    if(mc_edit_editing)return;
+    x=x+(which==1)-(which==0);y=y+(which==3)-(which==2);z=z+(which==5)-(which==4);
+    id=mc_pop_id(x,y,z);
+    if((id==12||id==13)&&mc_fluid_immediate&&mc_edit_chunks_exist(x-8,0,z-8,x+8,0,z+8))
+    {mc_fluid_push(MC_FT_SAND,x,y,z,0,id);return;}
+    if(id<8||id>11){if(id)mc_edit_neighbor_changed(x,y,z,changed);return;}
+    if(mc_edit_by_tick&&!mc_edit_chunks_exist(x-1,y,z-1,x+1,y,z+1))return;
+    mc_fluid_hear(id,x,y,z);
+}
+void mc_fluid_run(int base)
+{
+    int x,y,z,op,a;uint id,old;struct MCFluidTask *t;
+    while(mc_fluid_sp>base)
+    {
+        mc_fluid_sp=mc_fluid_sp-1;t=&mc_fluid_tasks[mc_fluid_sp];
+        x=t->x;y=t->y;z=t->z;op=t->op;a=t->a;id=t->id;
+        if(op==MC_FT_TICK){if(mc_pop_id(x,y,z)==id)mc_fluid_update(id,x,y,z);}
+        else if(op==MC_FT_SPREAD)mc_fluid_spread(id,x,y,z,a-1);
+        else if(op==MC_FT_INTO)
+        {
+            if(!(mc_fluid_ways[id==8?1:2]&(1<<(a>>4))))continue;
+            a=a&15;old=mc_pop_id(x,y,z);
+            if(!mc_fluid_displaces(id==8?1:2,old))continue;
+            if(old)
+            {
+                if(id==10)mc_fluid_mix(x,y,z);
+                else mc_drops_block(old,mc_edit_meta(x,y,z),x,y,z,0);
+            }
+            mc_fluid_set(x,y,z,id,(uint)a,1,1);
+        }
+        else if(op==MC_FT_LIGHT)mc_edit_update_all_light(x,y,z);
+        else if(op==MC_FT_NOTIFY)mc_fluid_notify(x,y,z,a,id);
+        else if(op==MC_FT_EDITED)mc_edit_editing=0;
+        else if(op==MC_FT_SCHEDULE)mc_fluid_schedule(x,y,z,id);
+        else if(op==MC_FT_ADDED){if(mc_pop_id(x,y,z)==id)mc_fluid_schedule(x,y,z,id);}
+        else if(op==MC_FT_WAKE)
+        {
+            if(mc_pop_id(x,y,z)!=id)continue;
+            mc_edit_editing=1;
+            mc_fluid_push(MC_FT_EDITED,x,y,z,0,0);
+            mc_fluid_push(MC_FT_SCHEDULE,x,y,z,0,id-1);
+            mc_fluid_set(x,y,z,id-1,mc_edit_meta(x,y,z),1,0);
+        }
+        else if(op==MC_FT_FIZZ)mc_fluid_mix(x,y,z);
+        else if(op==MC_FT_SAND)mc_sand_drop(id,x,y,z);
+        else if(op==MC_FT_LAND)mc_sand_land(id,x,y,z);
+    }
+}
+/* onBlockAdded. Set by this file, the tasks join the running ones; set by
+ * anything else, they are done when this returns, as in the source. */
+void mc_fluid_added(uint id,int x,int y,int z)
+{
+    int base=mc_fluid_sp,own=mc_fluid_own;
+    mc_fluid_own=0;
+    if(id==8||id==10)mc_fluid_push(MC_FT_ADDED,x,y,z,0,id);
+    mc_fluid_harden(id,x,y,z);
+    if(!own)mc_fluid_run(base);
+}
+/* onNeighborBlockChange, from outside this file. */
+void mc_fluid_neighbor(uint id,int x,int y,int z)
+{int base=mc_fluid_sp;mc_fluid_hear(id,x,y,z);mc_fluid_run(base);}
+/* updateTick of the four fluid blocks. */
+void mc_fluid_tick(uint id,int x,int y,int z)
+{
+    int base=mc_fluid_sp,i,n;
+    if(id==8||id==10){mc_fluid_push(MC_FT_TICK,x,y,z,0,id);mc_fluid_run(base);return;}
+    if(id!=11)return;
+    n=mc_items_randi(&mc_world_rand,3);
+    for(i=0;i<n;i=i+1)
+    {
+        x=x+mc_items_randi(&mc_world_rand,3)-1;y=y+1;z=z+mc_items_randi(&mc_world_rand,3)-1;
+        id=mc_pop_id(x,y,z);
+        if(id){if(mc_materials[mc_blocks[id].material].blocks_movement)return;continue;}
+        if(mc_materials[mc_pop_material(x-1,y,z)].burns||mc_materials[mc_pop_material(x+1,y,z)].burns||
+           mc_materials[mc_pop_material(x,y,z-1)].burns||mc_materials[mc_pop_material(x,y,z+1)].burns||
+           mc_materials[mc_pop_material(x,y-1,z)].burns||mc_materials[mc_pop_material(x,y+1,z)].burns)
+        {mc_edit_set_notify(x,y,z,51);return;}
+    }
+}
+/* WorldGenLiquids, once its place is chosen: the flow runs to its end. */
+void mc_fluid_spring(uint id,int x,int y,int z)
+{
+    mc_edit_set_notify(x,y,z,id);
+    mc_fluid_immediate=1;mc_fluid_tick(id,x,y,z);mc_fluid_immediate=0;
+}
+
+/* ------------------------------------------------------ World.tickUpdates */
+void mc_sched_run(void)
+{
+    int n=mc_sched_count,e,x,y,z;uint now=mc_sched_now(),started,id;
+    if(!n||(int)(mc_sched[mc_sched_heap[0]].time-now)>0)return;
+    if(!mc_tick_seeded)mc_tick_seed();
+    if(n>1000)n=1000;
+    started=narm_micros();mc_edit_by_tick=1;
+    while(n>0)
+    {
+        n=n-1;e=mc_sched_heap[0];
+        if((int)(mc_sched[e].time-now)>0)break;
+        x=mc_sched[e].x;z=mc_sched[e].z;y=(int)(mc_sched[e].key&255);id=mc_sched[e].key>>8;
+        mc_sched_unlink(e);
+        mc_sched_count=mc_sched_count-1;
+        if(mc_sched_count){mc_sched_heap[0]=mc_sched_heap[mc_sched_count];mc_sched_down(0);}
+        if(!mc_edit_chunks_exist(x-8,0,z-8,x+8,0,z+8))
+        {if(mc_sched_wait&&mc_edit_slot(x,z)>=0)mc_sched_insert(x,y,z,id,20);continue;}
+        if(mc_edit_id(x,y,z)!=id)continue;
+        if(mc_tick_on_load[id>>5]&((uint)1<<(id&31)))mc_tick_block(id,x,y,z);
+        else if(id==12||id==13)mc_sand_tick(id,x,y,z);
+        /* Redstone...: from a saved world, kept until ported. */
+        else mc_sched_insert(x,y,z,id,20);
+        if((uint)(narm_micros()-started)>=MC_SCHED_BUDGET_US)break;
+    }
+    mc_edit_by_tick=0;
+}
+
+/* --------------------------------------------------------------- buckets */
+/* Item.func_40402_a: what the player looks at, 5 blocks away at most, into
+ * mc_tp_ray_block and _side. solid: only blocks with a collision box; else
+ * liquids are seen too. */
+int mc_fluid_look(int solid)
+{
+    int start[3],hit[3],mark=mc_fp_next,found,i;
+    /* posY + 1.62 - yOffset */
+    for(i=0;i<3;i=i+1)start[i]=mc_fp_bits(mc_fp_values[i].lo,mc_fp_values[i].hi);
+    start[1]=mc_fp_sub(mc_fp_add(start[1],mc_fp_bits(0x1eb851ec,0x3ff9eb85)),mc_fp_f32(mc_player.y_offset));
+    mc_tp_ray_liquids=!solid;mc_tp_ray_solid=solid;
+    found=mc_edit_look(start,5.0f,hit);
+    mc_tp_ray_liquids=0;mc_tp_ray_solid=0;mc_third_status=0;mc_fp_next=mark;
+    return found;
+}
+/* ItemBucket.onItemRightClick. An empty bucket sees source blocks; a full
+ * one looks through plants, torches and all that has no collision box. */
+/* ItemGlassBottle.onItemRightClick, which spares nothing in creative mode */
+void mc_fluid_bottle(struct MCItemStack *s)
+{
+    struct MCItemStack full;uint id;
+    if(!mc_fluid_look(0))return;
+    id=mc_pop_id(mc_tp_ray_block[0],mc_tp_ray_block[1],mc_tp_ray_block[2]);if(id!=8&&id!=9)return;
+    full.id=373;full.count=1;full.damage=0;full.tag_offset=0;full.tag_bytes=0;
+    mc_vm_equipped=0;mc_inventory_changed=1;s->count=s->count-1;
+    if(s->count<=0){mc_inventory_copy(s,&full);mc_items_need_icon(373,0);}
+    else if(!mc_items_add_to_inventory(&full))mc_items_drop_player(&full);
+}
+void mc_fluid_bucket(struct MCItemStack *s)
+{
+    int x,y,z,i;uint full=s->id==326?8:(s->id==327?10:0),id;
+    if(!mc_fluid_look(full!=0))return;
+    x=mc_tp_ray_block[0];y=mc_tp_ray_block[1];z=mc_tp_ray_block[2];
+    if(!full)
+    {
+        id=mc_pop_id(x,y,z);
+        if(!mc_fluid_material(id)||mc_edit_meta(x,y,z)!=0)return;
+        mc_edit_set_notify(x,y,z,0);
+        i=id<10?326:327;
+    }
+    else
+    {
+        i=mc_tp_ray_side;
+        if(i==0)y=y-1;if(i==1)y=y+1;if(i==2)z=z-1;if(i==3)z=z+1;if(i==4)x=x-1;if(i==5)x=x+1;
+        if(mc_pop_solid(x,y,z))return;
+        mc_edit_set_meta_notify_block(x,y,z,full,0);
+        i=325;
+    }
+    mc_vm_equipped=0; /* ItemRenderer.func_9450_d */
+    if(mc_inventory_creative)return;
+    s->id=i;s->count=1;s->damage=0;s->tag_offset=0;s->tag_bytes=0;mc_inventory_changed=1;
+    mc_items_need_icon(i,0);
+}
+#endif

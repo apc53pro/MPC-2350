@@ -27,8 +27,15 @@
 #define MC_NBT_MAX_TAGS 2048
 #define MC_NBT_MAX_LINKS 4096
 #define MC_NBT_MAX_CHARS 32768
+/* The game's chunk arrays are not copied (mc_nbt_borrow_arrays): what is left
+ * is small. The largest chunk of 3,400 in real worlds unpacks to 126 KB. */
+#ifdef MC10_WORLD_SYSTEMS
+#define MC_NBT_MAX_BYTES 65536
+#define MC_NBT_IO_BYTES 262144
+#else
 #define MC_NBT_MAX_BYTES 262144
 #define MC_NBT_IO_BYTES 393216
+#endif
 #define MC_NBT_MAX_DEPTH 64
 
 #define MC_NBT_OK 0
@@ -86,12 +93,12 @@ struct MCNBTHuffman {
 struct MCNBTTag mc_nbt_tags[MC_NBT_MAX_TAGS];
 int mc_nbt_link_tag[MC_NBT_MAX_LINKS];
 int mc_nbt_link_next[MC_NBT_MAX_LINKS];
-uint mc_nbt_chars[MC_NBT_MAX_CHARS];
+unsigned short mc_nbt_chars[MC_NBT_MAX_CHARS]; /* UTF-16 */
 #ifdef MC10_WORLD_SYSTEMS
 #include "mc10_workspace.tc"
 #define mc_nbt_io ((unsigned char *)&mc_world_workspace[0])
-#define mc_nbt_file_data ((unsigned char *)&mc_world_workspace[98304])
-#define mc_nbt_bytes ((unsigned char *)&mc_world_workspace[196608])
+#define mc_nbt_file_data ((unsigned char *)&mc_world_workspace[MC_NBT_IO_BYTES/4])
+#define mc_nbt_bytes ((unsigned char *)&mc_world_workspace[MC_NBT_IO_BYTES/2])
 #else
 #define MC_WORKSPACE_TOUCH() {}
 unsigned char mc_nbt_bytes[MC_NBT_MAX_BYTES];
@@ -661,6 +668,23 @@ int mc_nbt_parse_payload(struct MCNBTReader *r, int id, int depth);
  * 82 KB PSRAM copy per chunk. Valid only until the buffer is reused; the
  * chunk loader copies the arrays out and capture reads only small tags. */
 int mc_nbt_borrow_arrays;
+/* So is a TileTicks list: a chunk full of moving water has more pending
+ * updates than there are tags. data_off and data_len give its raw bytes. */
+int mc_items_nbt_skip(unsigned char *d,int at,int end,int type);
+int mc_nbt_borrow_ticks(struct MCNBTReader *r,int id)
+{
+    struct MCNBTTag *tag=&mc_nbt_tags[id];uint start=r->pos;int count,at;
+    if(tag->type!=MC_NBT_LIST||!mc_nbt_key_equals_ascii(id,"TileTicks"))return 0;
+    if(mc_nbt_read_u8(r)!=MC_NBT_COMPOUND){r->pos=start;return 0;}
+    count=(int)mc_nbt_read_u32(r);
+    if(r->error<0||count<0)return 0;
+    at=mc_items_nbt_skip(r->data,(int)start,(int)r->size,MC_NBT_LIST);
+    if(at<0||(uint)at>r->size){r->error=MC_NBT_ERR_FORMAT;return 0;}
+    tag->list_type=MC_NBT_COMPOUND;tag->count=count;
+    tag->data_off=(int)(&r->data[r->pos]-mc_nbt_bytes);tag->data_len=at-(int)r->pos;
+    r->pos=(uint)at;
+    return 1;
+}
 #endif
 
 /* Callers validate source and destination lengths before copying. */
@@ -694,6 +718,10 @@ int mc_nbt_parse_named(struct MCNBTReader *r, int depth)
     if (type == MC_NBT_END) return id;
     result = mc_nbt_read_utf(r, &mc_nbt_tags[id].key_off, &mc_nbt_tags[id].key_len);
     if (result < 0) { r->error = result; return -1; }
+#ifdef MC10_WORLD_EDIT
+    if (mc_nbt_borrow_arrays && mc_nbt_borrow_ticks(r, id)) return id;
+    if (r->error < 0) return -1;
+#endif
     result = mc_nbt_parse_payload(r, id, depth + 1);
     if (result < 0) { r->error = result; return -1; }
     return id;

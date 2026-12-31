@@ -12,6 +12,7 @@ from hlconv.assets import map_files
 from hlconv.bsp import load_bsp
 from hlconv.fontconv import build_fonts, loading_picture, menu_pictures
 from hlconv.hudconv import build_hud
+from hlconv.introconv import convert_film
 from hlconv.musicconv import TRACKS, convert_track
 from hlconv.pack import build_pack
 from hlconv.sdkscan import scan_sdk
@@ -23,9 +24,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC, SD = ROOT / "src", ROOT / "data/sd/hl"
 VALVE = [flag for d in ("pm_shared", "common", "engine", "public", "dlls")
          for flag in ("-isystem", f"{ROOT}/vendor/halflife/{d}")]
-WALK = ("main.c", "menu.c", "platform/plat_narm.c", "platform/divide.c", "platform/format.c", "core/arena.c", "core/pool.c", "core/package.c", "core/assets.c", "core/text_scan.c", "core/brushes.c",
+WALK = ("main.c", "menu.c", "intro.c", "core/cinepak.c", "platform/plat_narm.c", "platform/divide.c", "platform/format.c", "core/arena.c", "core/pool.c", "core/package.c", "core/assets.c", "core/text_scan.c", "core/brushes.c",
         "core/trace.c", "core/move.c", "core/valve_pm.c", "core/valve_math.c", "render/world.c", "render/records.c",
-        "render/surfcache.c", "render/draw.c", "render/figure.c", "render/text.c", "render/sheet.c", "render/decals.c", "render/sprite.c", "sound/sound.c", *(f"engine/{n}.c" for n in ("edict", "models", "link", "physics", "monster_move", "callbacks", "messages", "client", "scene", "save", "events", "effects", "hud")))
+        "render/surfcache.c", "render/draw.c", "render/figure.c", "render/text.c", "render/sheet.c", "render/decals.c", "render/sprite.c", "sound/sound.c", *(f"engine/{n}.c" for n in ("edict", "models", "body", "link", "physics", "monster_move", "callbacks", "messages", "client", "scene", "save", "events", "effects", "hud")))
 HALFLIFE = ROOT / "vendor/halflife"
 HEADERS = [HALFLIFE / d for d in ("dlls", "common", "engine", "public", "pm_shared", "game_shared")]
 # Not part of the single-player game, or included by another file.
@@ -39,7 +40,26 @@ GAME = Library(
      "-Dstricmp=strcasecmp", "-D_stricmp=strcasecmp", "-Dstrnicmp=strncasecmp", "-D_strnicmp=strncasecmp",
      "-D_snprintf=snprintf", "-D_vsnprintf=vsnprintf", *(f"-I{d}" for d in HEADERS), f"-I{HALFLIFE}"],
     HEADERS, ["-fpermissive"],
-    {"util.cpp": [      # saved fields start at multiples of 4: this processor cannot load a float from elsewhere
+    {"util.cpp": [
+        # The engine knows who is near, without a look at every entity.
+        ("int UTIL_EntitiesInBox(", "extern \"C\" int link_list( uint16_t *out, const float *low, const float *high, int flags );\n\nint UTIL_EntitiesInBox("),
+        ("""	if ( !pEdict )
+		return count;
+
+	for ( int i = 1; i < gpGlobals->maxEntities; i++, pEdict++ )
+	{
+		if ( pEdict->free )	// Not in use
+			continue;
+		
+		if ( flagMask""", """	static uint16_t found[900];
+	const int near_by = link_list( found, mins, maxs, flagMask );
+	edict_t *pFirst = pEdict - 1;
+	for ( int i = 0; i < near_by; i++ )
+	{
+		pEdict = pFirst + found[i];
+		
+		if ( flagMask"""),
+        # saved fields start at multiples of 4: this processor cannot load a float from elsewhere
         ("void CSave :: BufferHeader( const char *pname, int size )\n{\n",
          "void CSave :: BufferHeader( const char *pname, int size )\n{\n\twhile ( m_pdata && m_pdata->size & 3 && m_pdata->size < m_pdata->bufferSize )\n\t\tBufferData( \"\", 1 );\n"),
         ("\tASSERT( pheader!=NULL );\n", "\twhile ( m_pdata && m_pdata->size & 3 && !Empty() )\n\t\tBufferSkipBytes( 1 );\n"),
@@ -137,7 +157,7 @@ def decals():
 def model_files(names):
     """The parts of the models that are read in place: animation tables, and corners with animation."""
     paths = [ROOT / f"data/models/{n}.{e}" for n in sorted(names) if n != "player" for e in ("hls", "hlm")]
-    if "player" in names:                       # never seen, so the tables are enough
+    if "player" in names:                       # seen on few maps (map_pack), so the tables are enough
         paths.append(ROOT / "data/models/player.hls")
     return {f"models/{p.name}": p.read_bytes() for p in paths if p.exists()}
 
@@ -173,6 +193,8 @@ def asset_pack():
 def map_pack(name):
     """The models and sprites of one map that are not in flash, and its path graph if it has one."""
     files = model_files(map_models()[name] - common_models()) | sprite_files(map_sprites()[name] - common_sprites())
+    if b"monster_hevsuit_dead" in (INSTALL / f"maps/{name}.bsp").read_bytes():         # it wears the player's model
+        files["models/player.hlm"] = (ROOT / "data/models/player.hlm").read_bytes()
     graph = INSTALL / f"maps/graphs/{name}.nod"
     return build_pack(files), graph.read_bytes() if graph.exists() else None
 
@@ -207,6 +229,15 @@ def copy_music(folder):
             _put(folder / f"music/{track:02}.adp", data)
 
 
+def copy_intro(folder):
+    """Valve's film, and its sound as track 1."""
+    source = INSTALL / "media/valve.webm"
+    if source.exists():
+        film, sound = _kept("intro", _digest(source.stat().st_size, _tools("introconv", "musicconv")), lambda: (convert_film(source), convert_track(source)))
+        _put(folder / "media/valve.hlv", film)
+        _put(folder / "music/01.adp", sound)
+
+
 def build_walk(out, **options):
     return build([SRC / s for s in WALK], out, name="hl1", flags=VALVE, stack=24576, library=GAME, assets=asset_pack(), **options)
 
@@ -220,6 +251,7 @@ def main():
     print("probe.narm", build_probe(SD / "probe.narm"))
     copy_card_files(SD)
     copy_music(SD)
+    copy_intro(SD)
 
 
 if __name__ == "__main__":

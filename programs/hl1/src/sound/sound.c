@@ -27,7 +27,7 @@ typedef struct {
     uint32_t at, stop, keep, step, phase;       // step, phase: 65536 is one sample
     int value, index, before, loud;             // loud: 256 is normal
     // The ring.
-    uint32_t written, played, last;
+    uint32_t written, played, last, quiet;      // quiet: silence is written up to here
 } Channel;
 
 struct SoundStats sound_stats;
@@ -305,7 +305,10 @@ static void pump(Channel *c, int late) {
         c->written += (uint32_t)made;
         if ((uint32_t)made < room && !c->ended) break;
     }
-    for (uint32_t i = c->written; (int32_t)(until - i) > 0; ++i) ring[i & (RING - 1)] = 0;     // never the old samples again
+    // Never the old samples again. What is silent already stays so.
+    uint32_t from = (int32_t)(c->quiet - c->written) > 0 ? c->quiet : c->written;
+    for (uint32_t i = from; (int32_t)(until - i) > 0; ++i) ring[i & (RING - 1)] = 0;
+    c->quiet = until;
     if (c->started && c->ended && (int32_t)(c->played - c->written) >= 0 && v->seen_start == v->start) end(c);
 }
 
@@ -340,7 +343,7 @@ void music_play(int track, int again) {
     if (ready <= 0) return;
     music_stop();
     memset(&music, 0, sizeof music);
-    if (track < 2 || track > 28) return;
+    if (track < 1 || track > 28) return;
     strcpy(music.path, "/hl/music/00.adp");
     music.path[10] = (char)('0' + track / 10);
     music.path[11] = (char)('0' + track % 10);

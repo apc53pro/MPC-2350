@@ -7,7 +7,7 @@ class Pair(ctypes.Structure):_fields_=[('lo',ctypes.c_uint32),('hi',ctypes.c_uin
 def run():
  with tempfile.TemporaryDirectory(prefix='mc10-fp64-') as tmp:
   tmp=Path(tmp);src=tmp/'fp.c';dll=tmp/'fp.dll'
-  src.write_text('typedef unsigned int uint;\n'+''.join(f'#include "{(PROJECT/p).as_posix()}"\n' for p in ['src/mc10_u64.tc','src/mc10_java_double.tc','src/mc10_fp64.tc']),encoding='utf-8')
+  src.write_text('typedef unsigned int uint;\n#define __prefer_sram\n'+''.join(f'#include "{(PROJECT/p).as_posix()}"\n' for p in ['src/mc10_u64.tc','src/mc10_java_double.tc','src/mc10_fp64.tc']),encoding='utf-8')
   subprocess.run(['gcc','-shared','-O2','-fno-strict-aliasing',str(src),'-o',str(dll)],check=True,capture_output=True)
   lib=ctypes.CDLL(str(dll));values=(Pair*16384).in_dll(lib,'mc_fp_values')
   lib.mc_fp_f32.argtypes=[ctypes.c_float];lib.mc_fp_to_f32.restype=ctypes.c_float

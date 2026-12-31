@@ -64,6 +64,16 @@ uint mc_gf_fallback_blocks,mc_gf_fallback_fields,mc_gf_fallback_columns;
 int mc_gf_cell[3*17];
 float mc_gf_t[3*17],mc_gf_t1[3*17],mc_gf_f[3*17],mc_gf_fe[3*17];
 
+/* The same tables of every octave of each call, kept while the call's origin
+ * on that axis stays: y never changes, and the chunks of a row share x or z.
+ * They describe the world of mc_gf_kept_world. */
+float mc_gf_kept[5*MC_GF_ENTRIES*3];
+int mc_gf_kept_origin[5*16*3];unsigned char mc_gf_kept_valid[5*16*3];
+void mc_gf_forget(void){int i;for(i=0;i<5*16*3;i=i+1)mc_gf_kept_valid[i]=0;}
+/* Which noise a field point needs: 1 noise1, 2 noise2; 4 always set. The
+ * density is noise1 where noise3 blends below 0, and noise2 above 1. */
+unsigned char mc_gf_need[425];
+
 float mc_gf_abs(float v){return v<0?0-v:v;}
 #define MC_GF_ABS(v) ((v)<0?0-(v):(v))
 /* lerp(t,a,b) = a + t*(b-a) with its running bound; t >= 0 (a fade). */
@@ -118,10 +128,22 @@ void mc_gf_fade(float t,float et,float *f,float *ef)
 /* Fill the per-axis tables of one octave of a call. */
 void mc_gf_axes(struct MCGfCall *c,int octave)
 {
-    int axis,n,size,slot,cell,entry;float t,ft,eft;
+    int axis,n,size,slot,cell,entry,key,origin;float t,ft,eft,*kept;
     for(axis=0;axis<3;axis=axis+1)
     {
         size=axis==0?c->w:(axis==1?c->h:c->d);
+        key=(c->slot*16+octave)*3+axis;origin=axis==0?c->ox:(axis==1?c->oy:c->oz);
+        entry=c->slot*MC_GF_ENTRIES+octave*51+axis*17;kept=&mc_gf_kept[entry*3];
+        if(mc_gf_kept_valid[key]&&mc_gf_kept_origin[key]==origin)
+        {
+            for(n=axis*17;n<axis*17+size;n=n+1)
+            {
+                t=kept[0];mc_gf_cell[n]=mc_gf_xcell[entry];mc_gf_t[n]=t;mc_gf_t1[n]=t-1.0f;
+                mc_gf_f[n]=kept[1];mc_gf_fe[n]=kept[2];kept=kept+3;entry=entry+1;
+            }
+            continue;
+        }
+        mc_gf_kept_valid[key]=1;mc_gf_kept_origin[key]=origin;
         for(n=0;n<size;n=n+1)
         {
             mc_fp_reset();slot=mc_gf_coord(c,octave,axis,n,&cell);
@@ -132,6 +154,7 @@ void mc_gf_axes(struct MCGfCall *c,int octave)
             mc_gen_store(&mc_gf_xfrac[entry],slot);mc_gf_xcell[entry]=(unsigned char)cell;mc_gf_xfade_ready[entry]=0;
             mc_gf_cell[axis*17+n]=cell;mc_gf_t[axis*17+n]=t;mc_gf_t1[axis*17+n]=t-1.0f;
             mc_gf_fade(t,MC_GF_U,&ft,&eft);mc_gf_f[axis*17+n]=ft;mc_gf_fe[axis*17+n]=eft;
+            kept[0]=t;kept[1]=ft;kept[2]=eft;kept=kept+3;
         }
     }
     mc_fp_reset();
@@ -181,7 +204,8 @@ void mc_gf_octave_flat(struct MCGfCall *c,int octave,int *q,float *e)
 __prefer_sram void mc_gf_octave(struct MCGfCall *c,int octave,int *q)
 {
     char *p=c->gen[octave].permutations;
-    int xi,zi,yi,ix,iz,iy,last_y=-1,a,aa,ab,b,ba,bb,h=c->h,w=c->w,d=c->d,px,px1;
+    int xi,zi,yi,ix,iz,iy,last_y=-1,first=0,fresh=0,bit=c->slot==2?1:(c->slot==3?2:4),a,aa,ab,b,ba,bb,h=c->h,w=c->w,d=c->d,px,px1;
+    unsigned char *need=mc_gf_need;
     float weight=(float)(1<<(octave+MC_GF_SHIFT));
     float x,x1,z,z1,y,y1,fx,fz,fy,noise,t0,t1,t2,t3,g0,g1,u0,u1;
     mc_gf_axes(c,octave);
@@ -194,11 +218,15 @@ __prefer_sram void mc_gf_octave(struct MCGfCall *c,int octave,int *q)
             iz=mc_gf_cell[34+zi];z=mc_gf_t[34+zi];z1=mc_gf_t1[34+zi];fz=mc_gf_f[34+zi];
             for(yi=0;yi<h;yi=yi+1)
             {
-                iy=mc_gf_cell[17+yi];fy=mc_gf_f[17+yi];
-                if(yi==0||iy!=last_y)
+                iy=mc_gf_cell[17+yi];
+                /* The source keeps the y of the first sample in a cell. */
+                if(yi==0||iy!=last_y){last_y=iy;first=yi;fresh=0;}
+                if(!((int)*need&bit)){need=need+1;q=q+1;continue;}
+                need=need+1;fy=mc_gf_f[17+yi];
+                if(!fresh)
                 {
-                    y=mc_gf_t[17+yi];y1=mc_gf_t1[17+yi];
-                    last_y=iy;a=px+iy;
+                    fresh=1;y=mc_gf_t[17+first];y1=mc_gf_t1[17+first];
+                    a=px+iy;
                     aa=(p[a&255]&255)+iz;ab=(p[(a+1)&255]&255)+iz;
                     b=px1+iy;
                     ba=(p[b&255]&255)+iz;bb=(p[(b+1)&255]&255)+iz;
@@ -327,7 +355,7 @@ int mc_gf_xfd(struct MCGfCall *c,int octave,int axis,int n)
  * call, as mc_gen_octaves leaves it in out[at]. Returns an mc_fp slot. */
 int mc_gf_exact_sample(struct MCGfCall *c,int xi,int yi,int zi)
 {
-    int i,out=D0,x,z,yc,x1,z1,y1c,fx,fz,fy,ix,iz,iy,j,a,aa,ab,b,ba,bb,t0,t1,t2,t3,noise;
+    int i,out=D0,x,z,yc,x1,z1,y1c,fx,fz,fy,ix,iz,iy,j,a,aa,ab,b,ba,bb,t0,t1,t2,t3,noise,mark=mc_fp_next;
     struct MCGenPerlin *g;
     for(i=0;i<c->count;i=i+1)
     {
@@ -363,6 +391,8 @@ int mc_gf_exact_sample(struct MCGfCall *c,int xi,int yi,int zi)
         }
         /* out += noise * (1/amplitude), amplitude 2^-i: 1/amplitude = 2^i. */
         out=mc_fp_add(out,mc_fp_mul(noise,mc_fp_bits(0,(uint)(1023+i)<<20)));
+        /* Only the sum is kept from one octave to the next. */
+        mc_fp_store(mark,out);out=mark;mc_fp_next=mark+1;
     }
     return out;
 }
@@ -387,8 +417,8 @@ void mc_gf_exact_field(int at)
     if(mc_gf_exact_ready[at])return;
     mc_fp_reset();
     n6=mc_gf_exact_sample(&mc_gf_n6,x,0,z);depth=mc_gf_exact_depth(n6);
-    low=mc_fp_div(mc_gf_exact_sample(&mc_gf_n1,x,y,z),mc_fp_i32(512));
-    high=mc_fp_div(mc_gf_exact_sample(&mc_gf_n2,x,y,z),mc_fp_i32(512));
+    low=mc_gf_need[at]&1?mc_fp_div(mc_gf_exact_sample(&mc_gf_n1,x,y,z),mc_fp_i32(512)):D0;
+    high=mc_gf_need[at]&2?mc_fp_div(mc_gf_exact_sample(&mc_gf_n2,x,y,z),mc_fp_i32(512)):D0;
     blend=mc_fp_div(mc_fp_add(mc_fp_div(mc_gf_exact_sample(&mc_gf_n3,x,y,z),mc_fp_i32(10)),D1),mc_fp_i32(2));
     height=mc_fp_f32(mc_gf_maximum[x*5+z]);
     level=mc_fp_add(mc_fp_f32(mc_gf_minimum[x*5+z]),mc_fp_mul(depth,mc_fp_bits(0x9999999a,0x3fc99999)));
@@ -412,7 +442,7 @@ void mc_gf_exact_field(int at)
 /* Density at one field point from its three noise sums and their bounds. */
 void mc_gf_combine(int at,float e1,float e2,float e3)
 {
-    int y=at%17,column=at/17;
+    int y=at%17,column=at/17,k;
     float d=mc_gf_depth[column],ed=mc_gf_depth_e[column],maximum=mc_gf_maximum[column],minimum=mc_gf_minimum[column];
     float low,high,elow,ehigh,blend,eblend,r,er,level,elevel,slope,eslope,top,v1,v2,v3,diff;
     level=(minimum+d*0.2f)*17.0f/16.0f;level=8.5f+level*4.0f;
@@ -421,11 +451,12 @@ void mc_gf_combine(int at,float e1,float e2,float e3)
     eslope=(12.0f*elevel+8.0f*MC_GF_U*mc_gf_abs(slope)*maximum)/maximum;
     if(slope<0){slope=slope*4.0f;eslope=eslope*4.0f;}
     else if(slope<eslope)eslope=eslope*4.0f; /* either branch */
+    k=mc_gf_need[at];
     v1=(float)mc_gf_q1[at]/MC_GF_ONE;v2=(float)mc_gf_q2[at]/MC_GF_ONE;v3=(float)mc_gf_q3[at]/MC_GF_ONE;
     low=v1/512.0f;elow=e1/512.0f;
     high=v2/512.0f;ehigh=e2/512.0f;
     blend=(v3/10.0f+1.0f)/2.0f;eblend=e3/20.0f+4.0f*MC_GF_U*(mc_gf_abs(blend)+1.0f);
-    diff=mc_gf_abs(high-low);
+    diff=(k&3)==3?mc_gf_abs(high-low):0.0f; /* one alone: the blend is certain */
     if(blend<0){r=low;er=elow+diff*eblend;}
     else if(blend>1.0f){r=high;er=ehigh+diff*eblend;}
     else
@@ -447,7 +478,8 @@ void mc_gf_refine(int at)
     int x=at/85,z=(at/17)%5,y=at%17;
     if(mc_gf_refined[at])return;
     mc_gf_refined[at]=1;
-    mc_gf_combine(at,mc_gf_sample_bound(&mc_gf_n1,x,y,z,mc_gf_q1[at]),mc_gf_sample_bound(&mc_gf_n2,x,y,z,mc_gf_q2[at]),
+    mc_gf_combine(at,mc_gf_need[at]&1?mc_gf_sample_bound(&mc_gf_n1,x,y,z,mc_gf_q1[at]):0.0f,
+                  mc_gf_need[at]&2?mc_gf_sample_bound(&mc_gf_n2,x,y,z,mc_gf_q2[at]):0.0f,
                   mc_gf_sample_bound(&mc_gf_n3,x,y,z,mc_gf_q3[at]));
 }
 /* ------------------------------------------------------ density field */
@@ -459,7 +491,7 @@ int mc_gf_density_begin(int cx,int cz)
     if(!mc_gen_initialized)return 0;
     if(!mc_biome_region(0,cx*4-2,cz*4-2,10,10,mc_gen_low_biomes,mc_biome_scratch,3072))return 0;
     mc_gf_cx=cx;mc_gf_cz=cz;
-    for(at=0;at<425;at=at+1){mc_gf_exact_ready[at]=0;mc_gf_refined[at]=0;}
+    for(at=0;at<425;at=at+1){mc_gf_exact_ready[at]=0;mc_gf_refined[at]=0;mc_gf_need[at]=4;}
     mc_fp_reset();
     mc_gen_store(&s200,mc_fp_i32(200));mc_gen_store(&s1,D1);
     n=mc_fp_bits(0xc6a7ef9e,0x4085634b);
@@ -471,9 +503,23 @@ int mc_gf_density_begin(int cx,int cz)
     mc_fp_reset();
     return 1;
 }
+/* From noise3 and its bound (as mc_gf_combine has them): the noises that can
+ * matter at each field point. The top point is always -10. */
+void mc_gf_density_need(void)
+{
+    int x,z,y,at=0;float blend,eblend;
+    for(x=0;x<5;x=x+1)for(z=0;z<5;z=z+1)for(y=0;y<17;y=y+1)
+    {
+        blend=((float)mc_gf_q3[at]/MC_GF_ONE/10.0f+1.0f)/2.0f;
+        eblend=(mc_gf_line[x]+mc_gf_line[17+y]+mc_gf_line[34+z])/20.0f+4.0f*MC_GF_U*(mc_gf_abs(blend)+1.0f);
+        eblend=eblend*1.01f+1e-6f;
+        if(y<16)mc_gf_need[at]=(unsigned char)(4|(blend<1.0f+eblend?1:0)|(blend>0.0f-eblend?2:0));
+        at=at+1;
+    }
+}
 void mc_gf_density_noise(int part)
 {
-    if(part==0){mc_gf_call_flat(&mc_gf_n6,mc_gf_q6,mc_gf_e6);mc_gf_call(&mc_gf_n3,mc_gf_q3,0,8);}
+    if(part==0){mc_gf_call_flat(&mc_gf_n6,mc_gf_q6,mc_gf_e6);mc_gf_call(&mc_gf_n3,mc_gf_q3,0,8);mc_gf_density_need();}
     else if(part<=2)mc_gf_call(&mc_gf_n1,mc_gf_q1,part*8-8,part*8);
     else mc_gf_call(&mc_gf_n2,mc_gf_q2,part*8-24,part*8-16);
 }
@@ -585,6 +631,24 @@ __prefer_sram void mc_gf_terrain_slab(char *blocks,int x)
             delta[k]=(mc_gf_field[index+1]-corners[k])*0.125f;
         }
         bound=mc_gf_cell_bound(x,z,y);
+        /* All eight corners on one side: so is everything between them. */
+        a=corners[0];b=a;
+        for(k=0;k<8;k=k+1)
+        {
+            value=mc_gf_field[(((x+(k>>2))*5+z+((k>>1)&1))*17)+y+(k&1)];
+            if(value<a)a=value;if(value>b)b=value;
+        }
+        if(a>bound||b<0-bound)
+        {
+            v=a>bound?0x01010101:(y<7?0x09090909:0); /* y=7: up to 62 is water */
+            for(sx=0;sx<4;sx=sx+1)for(sz=0;sz<4;sz=sz+1)
+            {
+                out=&blocks[((x*4+sx)*16+z*4+sz)*128+y*8];
+                *((int *)out)=v;*((int *)(out+4))=v;
+                if(y==7&&!v){*((int *)out)=0x09090909;*((int *)(out+4))=0x00090909;}
+            }
+            continue;
+        }
         for(sy=0;sy<8;sy=sy+1)
         {
             a=corners[0];b=corners[1];v=y*8+sy;
@@ -658,7 +722,7 @@ int mc_gf_surface_begin(int cx,int cz)
 __prefer_sram int mc_gf_surface_rows(char *blocks,int z,int end)
 {
     uint lo,hi,pl,ph,nl;int bedrock;
-    int x,y,biome,top,filler,thickness,remaining,at,value;
+    int x,y,biome,top,filler,thickness,remaining,value;char *column;
     float temperature;struct MCJDouble random_double;
     for(;z<end;z=z+1)for(x=0;x<16;x=x+1)
     {
@@ -667,41 +731,43 @@ __prefer_sram int mc_gf_surface_rows(char *blocks,int z,int end)
         filler=biome==2?12:3;remaining=-1;
         mc_java_random_next_double_bits(&mc_gen_random,&random_double);
         thickness=mc_gf_thickness(x,z,&random_double);
+        column=&blocks[(x*16+z)*128];lo=mc_gen_random.d0;hi=mc_gen_random.d1;
         for(y=127;y>=0;y=y-1)
         {
-            at=(x*16+z)*128+y;
             /* nextInt(5), of which only y <= 4 can matter. */
-            lo=mc_gen_random.d0;hi=mc_gen_random.d1;
             do
             {
                 MC_UMUL64(lo,0xdeece66du,pl,ph);nl=pl+11u;
                 hi=(ph+lo*5u+hi*0xdeece66du+(nl<pl))&0xffffu;lo=nl;
-                bedrock=(int)((hi<<15)|(lo>>17));
-            }while(bedrock>=0x7ffffffd); /* bits-bits%5+4 overflows */
-            mc_gen_random.d0=lo;mc_gen_random.d1=hi;
-            if(y<=4&&y<=bedrock%5)blocks[at]=7;
+            }while(hi==0xffffu&&(lo>>17)>=0x7ffdu); /* bits-bits%5+4 overflows */
+            value=column[y];
+            if(y<=4)
+            {
+                bedrock=(int)(((hi<<15)|(lo>>17))&0x7fffffffu);
+                if(y<=bedrock%5){column[y]=7;continue;}
+            }
+            if(value==0){remaining=-1;continue;}
+            if(value!=1||(remaining<=0&&remaining!=-1))continue; /* a thickness below -1 stays */
+            if(remaining==-1)
+            {
+                if(thickness<=0){top=0;filler=1;}
+                else if(y>=59 && y<=64)
+                {top=(biome==2)?12:((biome==14 || biome==15)?110:2);filler=biome==2?12:3;}
+                if(y<63 && top==0)top=temperature<0.15f?79:9;
+                remaining=thickness;column[y]=(char)(y>=62?top:filler);
+            }
             else
             {
-                value=blocks[at]&255;
-                if(value==0)remaining=-1;
-                else if(value==1)
+                remaining=remaining-1;column[y]=(char)filler;
+                if(remaining==0 && filler==12)
                 {
-                    if(remaining==-1)
-                    {
-                        if(thickness<=0){top=0;filler=1;}
-                        else if(y>=59 && y<=64)
-                        {top=(biome==2)?12:((biome==14 || biome==15)?110:2);filler=biome==2?12:3;}
-                        if(y<63 && top==0)top=temperature<0.15f?79:9;
-                        remaining=thickness;blocks[at]=(char)(y>=62?top:filler);
-                    }
-                    else if(remaining>0)
-                    {
-                        remaining=remaining-1;blocks[at]=(char)filler;
-                        if(remaining==0 && filler==12){remaining=mc_java_random_next_int_bound(&mc_gen_random,4);filler=24;}
-                    }
+                    mc_gen_random.d0=lo;mc_gen_random.d1=hi;
+                    remaining=mc_java_random_next_int_bound(&mc_gen_random,4);filler=24;
+                    lo=mc_gen_random.d0;hi=mc_gen_random.d1;
                 }
             }
         }
+        mc_gen_random.d0=lo;mc_gen_random.d1=hi;
     }
     return mc_fp_error==0;
 }

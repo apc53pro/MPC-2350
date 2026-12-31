@@ -8,6 +8,169 @@ The normal build verifies the SHA-256 of each audited reference file and writes
 `MC10/source_manifest.json`. A changed or different decompilation stops the
 build until the corresponding port is reviewed again.
 
+## Build 93 skeletons, spiders and spawners
+
+| Source | Port | Status |
+|---|---|---|
+| EntitySkeleton, EntitySpider, Entity.updateRidden | `mc_monster_*`, `mc_animal_*` | exact against the 1.0 classes, one Random for all |
+| EntityArrow shot by a monster | `mc_arrow_shot`, `mc_arrow_head` | exact in flight and hits; the scatter uses the shared Random and is left out of the test |
+| TileEntityMobSpawner | `mc_spawner_*` | exact for the ported kinds; the others do nothing |
+| EntityLiving.getCanSpawnHere, World.getIsAnyLiquid | `mc_animal_fits`, `mc_animal_wet` | exact |
+| ModelSkeleton, ModelSpider, RenderSpider, RenderBiped, TileEntityMobSpawnerRenderer | `mc_monster_model`, `mc_monster_extras`, `mc_spawner_draw` | the source's boxes and angles; a skeleton's hat, which its picture leaves empty, is not drawn; beyond 10 blocks a bow has its two large sides only |
+| World.performSleepSpawning | none | empty in 1.0 |
+
+## Build 92 zombies and creepers
+
+| Source | Port | Status |
+|---|---|---|
+| EntityMob, EntityZombie, EntityCreeper | `mc_monster_*`, `mc_animal_*` | exact against the 1.0 classes, one Random for all; no experience orbs, no music disc from a creeper that a skeleton shot |
+| World.rayTraceBlocks for `canEntityBeSeen` | `mc_animal_sees`, `mc_tp_ray` | exact, but each ladder has its own shape; the source uses that of the last ladder anything touched |
+| Explosion of a creeper | `mc_blast_*` | exact within 8 blocks of the center; the rays of a charged one go to about 10 |
+| SpawnerAnimals.performSpawning for monsters | `mc_animal_spawn(1)` | the source's rules on the loaded chunks, with the limit scaled to them; spiders, skeletons, slimes and endermen are drawn and left out |
+| EntityPlayer.sleepInBedAt, monsters nearby | `mc10_bed.tc` | exact for the monsters that exist |
+| WorldInfo.isHardcoreModeEnabled, difficulty | `mc_difficulty` | Hard |
+| ModelZombie, ModelCreeper, RenderCreeper | `mc_monster_model`, `mc_animal_glow` | the source's boxes, angles, swelling and white flash; the charge is added light |
+
+## Build 91 animals and rain
+
+| Source | Port | Status |
+|---|---|---|
+| World.updateEntityWithOptionalForce | `mc_animal_tick` | animals tick on the drawn land; the source wants 32 loaded blocks around them |
+| EntityRenderer.renderRainSnow | `mc10_weather.tc` | strips in pieces that fall with their drops, each with its own place |
+
+## Build 88 animals and renaming
+
+| Source | Port | State |
+|---|---|---|
+| EntityLiving, EntityCreature, EntityAnimal | `mc_animal_*` | exact against the 1.0 classes, one Random for all; no experience orbs, and a fall does not play the step sound of the block below |
+| EntityPig, EntitySheep, EntityCow, EntityChicken | `mc_animal_*` | exact; lightning only hurts a pig (zombie pigmen are pending) |
+| Pathfinder, Path, PathPoint | `mc_path_*` | exact up to 640 places looked at; 40 steps of a way are kept |
+| SpawnerAnimals.func_35957_a | `mc_animal_populate` | exact; wolves are drawn and left out; mushroom islands get nothing |
+| SpawnerAnimals.performSpawning | `mc_animal_spawn` | the source's rules on the loaded chunks, with the limit scaled to them |
+| EntityRenderer.getMouseOver, EntityPlayer.attackTargetEntityWithCurrentItem, useCurrentItemOnEntity | `mc_animal_pick`, `mc_animal_hit`, `mc_animal_interact` | exact |
+| Entity.mountEntity, updateRidden | `mc_animal_mount`, `mc_animal_ride_*` | exact for the player on a pig |
+| ModelPig, ModelSheep1, ModelSheep2, ModelCow, ModelChicken and their renderers | `mc10_animal_draw.tc` | the source's boxes and angles; faces turned away are not sent |
+| EntityHeartFX | `MC_PART_HEART` | as the other particles |
+| EntityWolf, EntityMooshroom, EntitySquid, EntityEgg | none | their saved records are kept as they are |
+| GuiRenameWorld, SaveFormatOld.renameWorld | `mc10_create_world.tc`, `mc10_select_world.tc` | exact |
+
+## Build 87 beds, bows, blocking and bottles
+
+| Source | Port | State |
+|---|---|---|
+| EntityArrow | `mc_arrow_*` | exact against a real World; 128 at most; they hit animals |
+| ItemBow, EntityPlayerSP.getFOVMultiplier | `mc_bow_*` | exact; 1.0 has no enchantments for it |
+| RenderArrow | `mc_arrow_draw` | the source's model |
+| BlockBed, ItemBed | `mc10_bed.tc` | exact; the explosion in the Nether waits for the Nether |
+| EntityPlayer.sleepInBedAt, wakeUpPlayer, World.wakeUpAllPlayers | `mc10_bed.tc` | exact for one player; monsters nearby are pending with mobs |
+| ItemSword, EntityPlayer.isBlocking, damageEntity | `mc_sv_blocking` | exact |
+| ItemGlassBottle, ItemPotion, BlockCauldron (bottles) | `mc10_fluids.tc`, `mc10_ticks.tc`, `mc10_survival.tc` | filling, drinking and colors; potion effects and throwing are placeholders with a message |
+| EntityCritFX | `mc_part_new` | as the other particles |
+
+## Build 86 particles and weather
+
+| Source | Port | State |
+|---|---|---|
+| World.updateWeather | `mc_weather_tick` | exact, with World.rand |
+| EntityLightningBolt, updateBlocksAndPlayCaveSounds | `mc_bolt_*` | the source's rules; its own Random has no seed; strikes in chunks beyond the loaded ones are only light and noise |
+| EntityRenderer.addRainParticles, renderRainSnow | `mc_rain_tick`, `mc_weather_draw` | which columns, kind and height as the source; drawn with fewer, repacked strips |
+| EntityFX and its classes | `mc_part_new`, `mc_part_update` | paths equal to .002 of a block; first values equal in distribution (Math.random has no seed); 512 at most |
+| randomDisplayTick of all blocks that have one | `mc_part_around` | the source's rules |
+| Explosion, EntityTNTPrimed, EntityItem, ItemFood and other callers of spawnParticle | in their modules | World.rand is drawn as in the source |
+| EntityPickupFX | `mc_pickup_draw` | the source's path |
+| EntitySpellParticleFX, EntityHeartFX, EntitySnowShovelFX, slime | none | pending with mobs and potions |
+
+## Build 85 fire and TNT
+
+| Source | Port | State |
+|---|---|---|
+| BlockFire | `mc10_fire.tc` | exact against a real World; its smoke is pending |
+| ItemFlintAndSteel, World.onBlockHit | `mc_fire_strike`, `mc_fire_put_out` | exact |
+| BlockPortal (tryToCreatePortal, onNeighborBlockChange) | `mc_portal_create`, `mc_portal_neighbor` | exact; travel and the portal's sounds and overlay need the Nether |
+| BlockTNT, EntityTNTPrimed | `mc10_tnt.tc` | exact; 256 at once; saved as PrimedTnt; lighting by redstone is a placeholder (counted) |
+| Explosion, World.func_675_a, rayTraceBlocks | `mc_blast_*` | exact: blocks, order, drops, damage and speed; its time per tick is limited; particles pending |
+| RenderTNTPrimed | `mc_tnt_draw` | the swelling and the blinking; no blinking in the fog |
+
+## Build 83 sound, fog, clouds and panorama
+
+| Source | Port | State |
+|---|---|---|
+| SoundManager, StepSound, World.playSoundEffect and its callers | `mc10_sound.tc`, `mc10_sound_calls.tc` | volume, pitch, distance and direction as the source; 16 voices; only the sounds of ported features |
+| SoundManager.playRandomMusicIfReady, playStreaming | `mc10_sound.tc` | streamed from the card |
+| BlockNote, TileEntityNote, BlockJukeBox, TileEntityRecordPlayer | `mc10_tiles.tc` | played and saved; redstone is pending |
+| EntityRenderer.setupFog, updateFogColor | `mc10_fog.tc` | per corner, with the port's own view distance; the End and Nether fog and blindness are pending |
+| RenderGlobal.renderClouds, renderCloudsFancy, World.drawClouds | `mc10_clouds.tc` | cells instead of an alpha-tested picture; no depth between clouds |
+| GuiMainMenu.renderSkybox, drawPanorama, rotateAndBlurSkybox | `mc10_panorama.tc`, `tools/mc10_panorama_pack.py` | blur baked; mean difference about 3 of 255 |
+
+## Build 82 falling blocks and creative gaps
+
+| Source | Port | State |
+|---|---|---|
+| BlockSand, BlockGravel, EntityFallingSand | `mc10_falling.tc` | exact against a real World; at most 64 at once, and drawn without the source's 32-block condition |
+| TextureCompassFX, TextureWatchFX | `mc_dial_*` in `mc10_texture_fx.tc` | exact in RGB565; the random spin of other dimensions is pending |
+| GuiContainer tooltip, ItemStack.getItemNameandInformation | `mc_tooltip_*` in `mc10_player_ui.tc` | names, enchantments, records and rarity colors; kept inside the 320 screen |
+| ItemLilyPad, ItemReed (cauldron), BlockCauldron | `mc_lily_use`, `mc10_ticks.tc` | placing and the water bucket; bottles: Build 87 |
+| BlockEnchantmentTable, BlockSponge | `mc10_edit.tc` | placing only |
+| GuiYesNo, GuiSelectWorld.deleteWorld, SaveFormatOld.deleteWorldDirectory, GuiGameOver (Hardcore) | `mc_world_delete_*`, `mc_save_abandon` | Rename: Build 88 |
+
+## Build 81 creative mode
+
+| Source | Port | State |
+|---|---|---|
+| ContainerCreative, GuiContainerCreative | `mc_creative_*` in `mc10_container.tc`, `mc10_creative_table.tc` | list, order, clicks and scrolling exact; Page Up/Down are an addition |
+| PlayerControllerCreative | `mc10_edit.tc`, `mc10_game.tc`, `mc10_survival.tc` | starting hotbar, one-click breaking, stacks kept, no damage, fire put out |
+| Minecraft.clickMiddleMouseButton | `mc_edit_pick_block` | blocks; nothing on an animal (the source then reads the block at 0, 0, 0) |
+| Render distance | `mc_window_place` | Far 4x4 chunks and 64 blocks, Normal and Short 3x3 and 48, Tiny 3x3 and 32: far below the original's distances |
+
+## Build 79 flowing water and lava
+
+| Source | Port | State |
+|---|---|---|
+| World.scheduleBlockUpdate, tickUpdates, NextTickListEntry | `mc_sched_insert`, `mc_sched_run` | same order; at most 6 ms per tick, the rest is done in the next one; at the edge of the loaded chunks an update waits instead of being forgotten |
+| Chunk TileTicks (func_41083_e, ChunkLoader) | `mc_sched_restore`, `mc_sched_emit` | i, x, y, z, t; resting sand and gravel are dropped on loading |
+| BlockFlowing | `mc_fluid_update`, `mc_fluid_cost`, `mc_fluid_spread` | exact, with its shared direction array and World.rand draws |
+| BlockStationary, BlockFluid.checkForHarden | `mc_fluid_hear`, `mc_fluid_harden`, `mc_fluid_tick` | obsidian and cobblestone and the fire it lights exact |
+| WorldGenLiquids | `mc_pop_spring`, `mc_fluid_spring` | exact, flows at once |
+| ItemBucket | `mc_fluid_bucket` | exact; cows: `mc_animal_interact` |
+| Smoke and the fizz sound | placeholder | World.rand still advances |
+
+## Build 77 animated textures
+
+| Source | Port | State |
+|---|---|---|
+| RenderEngine.updateDynamicTextures | `mc_tfx_tick` | once per tick, not while paused; a picture out of sight for 20 ticks rests |
+| TextureWaterFX, TextureWaterFlowFX, TextureLavaFX, TextureLavaFlowFX, TextureFlamesFX | `mc10_texture_fx.tc` | exact with the same random numbers; colors in RGB565; the water's changing alpha is one opacity |
+| TexturePortalFX | `mc10_flash_pack.py` `portals` | its 32 pictures, exact |
+| RenderBlocks.renderBlockFluids, BlockFluid.shouldSideBeRendered, getFlowVector, func_293_a | `mc_render_fluid` | faces, corners and turned pictures equal the source's; the swamp's water color is pending |
+
+## Build 76 transparency
+
+Every blend function of 1.0 that the port reaches, and what the GPU does. It
+has one opacity in sixteenths per draw, additive and multiplicative (darken)
+drawing, and no inversion or brightening.
+
+| Source | Blend | Here |
+|---|---|---|
+| RenderGlobal.sortAndRender pass 1 (water, ice, portal) | texture alpha | one opacity: water and ice 10/16, portal 12/16 (average of the tile) |
+| RenderGlobal.renderSky sun, moon, stars | SRC_ALPHA, ONE | additive |
+| RenderGlobal.drawBlockBreaking | DST_COLOR, SRC_COLOR | darken; the gray that would brighten by a fifth is left out |
+| RenderGlobal.drawSelectionBox | black, alpha 0.4 | 6/16 |
+| Render.renderShadow (items, player) | shadow.png alpha | darken |
+| RenderItem, ItemRenderer, RenderLiving glint | SRC_COLOR, ONE | additive, squared picture |
+| RenderLiving hurt overlay | red, alpha 0.4 | 6/16 |
+| ItemRenderer.renderFireInFirstPerson | alpha 0.9 | 14/16 |
+| ItemRenderer.renderWarpedTextureOverlay (water) | alpha 0.5 of the tile | 4/16 |
+| GuiIngame.renderVignette | ZERO, ONE_MINUS_SRC_COLOR | darken, 9x7 samples |
+| GuiIngame.renderPumpkinBlur | picture alpha | darken, 128x128 |
+| GuiIngame hotbar and selection | gui.png alpha | 12/16 and 11/16 |
+| GuiScreen.drawDefaultBackground, GuiGameOver | gradients | darken, then additive, smooth between the corners |
+| GuiSlot list edges | gradient | gradient |
+| GuiContainer hovered slot | white, alpha 0.5 | 8/16 |
+
+Not possible: the crosshair's inversion (still white). Kept as before: the
+sunrise fan, a ramp of composed colors. Pending with their systems: tooltips, experience orbs, mobs, sleep, portal and chat
+overlays.
+
 ## Build 65 furnaces and chests
 
 `mc10_container.tc` adds ContainerChest (one TileEntityChest, or an
@@ -45,8 +208,8 @@ of 64 keeps a chest or furnace raw, and it says so when used.
 All states must match.
 
 Placeholders: the blocks' own Random objects are unseeded in 1.0. Their
-nextGaussian drop scatter is approximated (float polar method). Sounds,
-particles and achievements are not ported. Dispensers, jukeboxes and other
+nextGaussian drop scatter is approximated (float polar method). Achievements
+are not ported. Dispensers, jukeboxes and other
 containers are pending.
 
 ## Build 62 survival
@@ -93,10 +256,9 @@ exhaustion and FoodStats on every difficulty, falls, eating and death drops).
 It requires every state to match.
 
 Placeholders: potion effects (food that would apply one says so); statistics,
-achievements and score sources; XP orbs at death; sounds and particles. The
-player's own Random draws for those are not modelled; the port uses its
-entity Random for the player's drops, as before. Also: rain wetness, sword
-blocking and bows, webs, soul sand and portals, the on-fire overlay and the
+achievements and score sources; XP orbs at death. The
+player's own Random draws for sounds and particles are not modelled; the port uses its
+entity Random for the player's drops, as before. Also: webs, soul sand, travel through portals, the on-fire overlay and the
 red hurt tint of the third-person model, the death FOV change and the dying
 body's rotation, and deleting hardcore worlds (the world is kept).
 
@@ -214,7 +376,7 @@ Java/JAR/PNG files remain local test/import inputs, never source-package files.
 | `World.getSkyColor`, biome colorizers, `RenderGlobal.renderSky/renderClouds` | explicit placeholder | Exact sky/climate and per-coordinate biome colors depend on the not-yet-ported Java binary64 noise path. The static sky remains black; grass uses the separately documented source fallback rather than invented biome data |
 | `RenderGlobal` terrain submission | `mc10_render.tc` platform adapter | Traverses the explicit 3x3 resident window and submits source-shaped faces directly to NARM's depth-tested textured-quad API. Chunk display-list compilation, frustum sorting and incremental rebuilds are not claimed |
 | `GuiSelectWorld.selectWorld` chunk/world start | `mc10_world.tc`, `mc10_render.tc` | Selected `WorldInfo` restores player state, creates the read-only multi-chunk world layer and displays its first static terrain frame |
-| `GuiCreateWorld`, `GuiRenameWorld`, delete confirmation | placeholder | Buttons and source enable states are present; actions are deliberately non-mutating until their source dependencies are ported |
+| `GuiRenameWorld` | `mc10_create_world.tc` | exact |
 | Other main-menu destinations and click sound | placeholder | Multiplayer, texture packs, and owned sound conversion are not ported yet |
 
 ## Build 28 player/streaming foundation (supersedes earlier table boundaries)
@@ -300,7 +462,7 @@ statistics implementation is invented in this update.
 | `AxisAlignedBB`, `World.getCollidingBoundingBoxes` | `mc10_collision.tc` | Sweep/expand/offset, intersection and axis clipping; X/Z/Y source scan order; 512-box fixed pool replaces Java lists |
 | Block collision methods | `mc10_collision.tc` | Resident standard blocks, farmland, stairs, fence, pane, door and ladder shapes; source null boxes for plants/torch/crops/fluids/pressure plate. Unknown block IDs pause instead of becoming invented cubes |
 | `Entity.readFromNBT/setRotation/setAngles/moveFlying/moveEntity` | `mc10_player.tc` | Source motion clamp, rotation remainder, binary64 positions/bounds, sensitivity-scaled look/pitch limits, Y/X/Z collision order, stepping/ySize, grounded/motion clipping and fall-distance tracking |
-| `MovementInputFromOptions`, `EntityPlayerSP.onLivingUpdate/pushOutOfBlocks` | `mc10_player.tc`, `mc10_game.tc` | Configured movement, sneak scaling, push-out, sprint double-tap/timers and Creative flight. Item-use slowdown, potion effects and portals remain pending |
+| `MovementInputFromOptions`, `EntityPlayerSP.onLivingUpdate/pushOutOfBlocks` | `mc10_player.tc`, `mc10_game.tc` | Configured movement, sneak scaling, push-out, sprint double-tap/timers and Creative flight. Potion effects and portals remain pending |
 | `EntityLiving.moveEntityWithHeading/jump`, fluid/vector methods | `mc10_player.tc` | Jump/drag/friction/gravity, water/lava acceleration/escape, ladders and flight's vertical restoration. Damage, hunger/exhaustion and entity-object collisions are not implemented |
 | `Timer`, runtime input/presentation | `mc10_game.tc`, `mc10_render.tc` | 20 Hz integer-ms adapter with 1s elapsed clamp and 10-tick catch-up ceiling; bounded render batches permit input/ticks between submissions. Fixed camera per frame; no partial-tick interpolation, clock drift sync, FPS guarantee or world-time ticking claimed |
 | `GuiIngameMenu` | `mc10_game.tc` | Source button geometry, pause/resume and Options return; disabled Achievements/Stats. Save and quit to title saves the world (World.saveWorld(true), `mc10_save.tc`) and returns to Select World instead of the title screen. Existing owned-texture backdrop is a placeholder for source translucent world overlay |

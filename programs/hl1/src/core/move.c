@@ -16,6 +16,15 @@ playermove_t pm;
 static struct movevars_s vars;
 static const HlMap *map;
 static int (*contents_at)(const float *p);
+int (*move_body)(int entity, const float *start, const float *end, const float *half, struct Trace *out, int *group);
+
+static int body_move(const physent_t *e, const float *start, const float *end, Trace *t, int *group) {
+    vec3_t half;
+    if (!e->studiomodel || !move_body) return 0;
+    VectorSubtract(pm.player_maxs[pm.usehull], pm.player_mins[pm.usehull], half);
+    VectorScale(half, 0.5f, half);
+    return move_body(e->info, start, end, half, t, group);
+}
 
 static int model_of(const struct model_s *m) { return (int)((const HlSubmodel *)m - map->submodels); }
 struct model_s *move_model(int submodel) { return (struct model_s *)&map->submodels[submodel]; }
@@ -60,17 +69,19 @@ static pmtrace_t player_trace(float *start, float *end, int flags, int ignore) {
         if (i && flags & PM_WORLD_ONLY) break;
         if (i == ignore || (flags & PM_GLASS_IGNORE && e->rendermode != kRenderNormal) ||
             (flags & PM_STUDIO_IGNORE && e->studiomodel)) continue;
-        if (!(h = entity_hull(e, start, end, offset))) continue;
-        int turn = turned(e);
-        if (turn) {
-            turn_matrix(e->angles, offset, m);
-            turn_into(m, start, a);
-            turn_into(m, end, b);
-        } else {
-            VectorSubtract(start, offset, a);
-            VectorSubtract(end, offset, b);
+        int turn = turned(e), group = 0;
+        if (!body_move(e, start, end, &t, &group)) {
+            if (!(h = entity_hull(e, start, end, offset))) continue;
+            if (turn) {
+                turn_matrix(e->angles, offset, m);
+                turn_into(m, start, a);
+                turn_into(m, end, b);
+            } else {
+                VectorSubtract(start, offset, a);
+                VectorSubtract(end, offset, b);
+            }
+            trace_hull_move(h, a, b, &t);
         }
-        trace_hull_move(h, a, b, &t);
         if (t.all_solid) t.start_solid = 1;
         if (t.start_solid) t.fraction = 0;
         if (!(t.fraction < best.fraction)) continue;
@@ -79,6 +90,7 @@ static pmtrace_t player_trace(float *start, float *end, int flags, int ignore) {
         best.inopen = t.in_open; best.inwater = t.in_water;
         best.fraction = t.fraction;
         best.ent = i;
+        best.hitgroup = group;
         if (t.start_solid) { VectorCopy(end, best.endpos); continue; }
         for (int k = 0; k < 3; ++k) best.endpos[k] = start[k] + t.fraction * (end[k] - start[k]);
         if (turn) for (int k = 0; k < 3; ++k) best.plane.normal[k] = DotProduct(t.normal, m[k]);
@@ -93,6 +105,12 @@ static int test_position(float *p, pmtrace_t *trace) {
     for (int i = 0; i < pm.numphysent; ++i) {
         const physent_t *e = &pm.physents[i];
         vec3_t offset, q;
+        Trace t;
+        int group;
+        if (body_move(e, p, p, &t, &group)) {
+            if (t.start_solid) return i;
+            continue;
+        }
         const Hull *h = entity_hull(e, p, p, offset);
         if (!h) continue;
         if (turned(e)) {
@@ -168,7 +186,13 @@ const char *info_value(const char *s, const char *key) {      // \name\value\nam
 static void no_print(char *format, ...) { (void)format; }
 static void no_print_at(int index, char *format, ...) { (void)index; (void)format; }
 static void no_particle(float *p, int color, float life, int z, int v) { (void)p; (void)color; (void)life; (void)z; (void)v; }
-static void no_touch(int hit, pmtrace_t *t) { (void)hit; (void)t; }
+static void stuck_touch(int hit, pmtrace_t *t) {
+    for (int i = 0; i < pm.numtouch; ++i) if (pm.touchindex[i].ent == hit) return;
+    if (pm.numtouch >= MAX_PHYSENTS) return;
+    VectorCopy(pm.velocity, t->deltavelocity);
+    t->ent = hit;
+    pm.touchindex[pm.numtouch++] = *t;
+}
 static double clock_seconds(void) { return pm.time * 0.001; }
 static int file_size(char *name) { uint32_t bytes; return asset_find(name, &bytes) ? (int)bytes : 0; }
 static byte *file_open(char *name, int hunk, int *size) {       // read in place
@@ -212,7 +236,7 @@ void move_init(const HlMap *m, int (*contents)(const float *p)) {
     pm.Con_NPrintf = no_print_at;
     pm.Con_DPrintf = pm.Con_Printf = no_print;
     pm.Sys_FloatTime = clock_seconds;
-    pm.PM_StuckTouch = no_touch;
+    pm.PM_StuckTouch = stuck_touch;
     pm.PM_PointContents = point_contents;
     pm.PM_TruePointContents = true_contents;
     pm.PM_HullPointContents = hull_contents;

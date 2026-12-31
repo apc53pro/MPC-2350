@@ -23,6 +23,7 @@ p.add_argument('--yaw', type=float, default=-90.0); p.add_argument('--pitch', ty
 p.add_argument('--edit', type=int, default=0, help='break the block looked at every this many frames')
 p.add_argument('--stay', action='store_true', help='keep the start height (with --edit: on the ground)')
 p.add_argument('--skip', type=int, default=4, help='leave the first frames out of the slowest ones (the view just changed)')
+p.add_argument('--spin', type=int, default=0, help='look around for this many frames first: the geometry pool fills')
 p.add_argument('--forget', action='store_true', help='first forget every saved chunk outside the 3x3 around the player, so new terrain generates')
 p.add_argument('--json', help='write the frame times here')
 p.add_argument('--limit', type=float, default=75.0, help='stop after this many wall seconds')
@@ -92,6 +93,10 @@ def on_frame(g):
     del steps[:-1]; g.file_log = collections.Counter()
     st['t'] = now; g.prof = collections.Counter()
     if len(rows) >= a.frames: g.uc.emu_stop(); return
+    if a.spin and i <= a.spin:
+        yaw, pitch = (a.yaw + 45 * (i + 1), (63, 20, 40, 5)[i // 8 % 4]) if i < a.spin else (a.yaw, a.pitch)
+        g.uc.mem_write(g.gaddr('mc_player') + 24, struct.pack('<ff', yaw, pitch))
+        if i == a.spin: print('looked around: geometry', rd('mc_render_geometry_count'), 'of', rd('mc_render_geometry_limit'))
     want = st['x'] + a.speed * (i + 1); dx = want - pos(0); dy = st['y'] - pos(1)
     for s in (0, 6, 9): put(s, pos(s) + dx)
     if not a.stay:

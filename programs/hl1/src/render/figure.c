@@ -279,7 +279,7 @@ HL_HOT static void draw_mesh(const FigureFile *h, const FigureMesh *mesh, const 
         for (int k = 0; k < 3; ++k) at[k] = m[k][0] * p[0] + m[k][1] * p[1] + m[k][2] * p[2] + m[k][3];
         float lit = 0;
         for (int k = 0; k < 3; ++k) lit += sun[k] * (m[k][0] * (float)v->n[0] + m[k][1] * (float)v->n[1] + m[k][2] * (float)v->n[2]);
-        corners[i].color = scaled(f->light, (int)(168.0f + lit * (lit > 0 ? 88.0f / 127 : 64.0f / 127)));
+        corners[i].color = f->mix == MIX_ADD ? gray_of(f->amount) : scaled(f->light, (int)(168.0f + lit * (lit > 0 ? 88.0f / 127 : 64.0f / 127)));
         corners[i].out = world_corner(at, &corners[i].view, &corners[i].at);
         if (f->held) corners[i].at.z *= 0.05f;
     }
@@ -316,11 +316,11 @@ void figure_draw(const Figure *f) {
     uint32_t start = plat_micros(), before = frame_stats.triangles;
     figure_pose(f);
 
-    // How tall a person would be on screen decides how much detail to draw.
+    // How tall it is on screen decides how much detail to draw. Things smaller than a person count as one.
     ViewVert view;
     ScreenVert at;
     world_corner(f->origin, &view, &at);
-    float tall = 72.0f * (SCREEN_W / 2) / (view.w > 8 ? view.w : 8);
+    float tall = (f->size > 4 ? f->size * 16.0f : 72.0f) * (SCREEN_W / 2) / (view.w > 8 ? view.w : 8);
     int level = f->held || tall > 170 ? 0 : tall > 60 ? 1 : 2;
     if (level >= h->levels) level = h->levels - 1;
     GpuTexture tex, *with = NULL;
@@ -334,12 +334,15 @@ void figure_draw(const Figure *f) {
         with = &tex;
     }
     rec_all_visible();
+    // One that fades hides its own far side; added light does not.
+    rec_blend(f->mix == MIX_ADD ? BLEND_ADD : f->mix == MIX_OVER ? blend_over(f->amount) | BLEND_KEEPS_DEPTH : 0);
     const FigurePart *part = TABLE(h, FigurePart, parts_at);
     for (uint32_t i = 0; i < h->parts; ++i, ++part) {
         if (!part->count) continue;
         uint32_t model = part->first + (part->base ? (uint32_t)f->body / part->base % part->count : 0);
-        draw_mesh(h, TABLE(h, FigureMesh, meshes_at) + (uint32_t)level * h->models + model, f, with, level == 0);
+        draw_mesh(h, TABLE(h, FigureMesh, meshes_at) + (uint32_t)level * h->models + model, f, with, level == 0 && f->mix != MIX_ADD);
     }
+    rec_blend(0);
     ++figure_stats.drawn;
     figure_stats.triangles += (int)(frame_stats.triangles - before);
     figure_stats.us += plat_micros() - start;

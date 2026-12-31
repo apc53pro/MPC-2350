@@ -24,6 +24,8 @@ def make_model():
     struct.pack_into("<f", sequence, 32, 30)
     struct.pack_into("<3i", sequence, 48, 2, events, 31)
     data += sequence
+    struct.pack_into("<2i", data, 156, 2, len(data))
+    data += struct.pack("<2i6f", 3, 1, *range(6)) * 2       # hit boxes
     struct.pack_into("<2i", data, 236, 2, len(data))
     return bytes(data + b"\1\2\3\4")
 
@@ -32,7 +34,7 @@ def tables(data):
     """What the game code can reach."""
     get = lambda at: struct.unpack_from("<i", data, at)[0]
     out = {"eye": data[76:88]}
-    for name, at, size in (("controllers", 148, 24), ("parts", 204, 76), ("attachments", 212, 88)):
+    for name, at, size in (("controllers", 148, 24), ("parts", 204, 76), ("attachments", 212, 88), ("boxes", 156, 32)):
         out[name] = data[get(at + 4):][:get(at) * size]
     out["transitions"] = data[get(240):][:get(236) ** 2]
     out["sequences"] = []

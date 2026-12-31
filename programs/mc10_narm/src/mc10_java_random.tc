@@ -13,7 +13,11 @@
 /* 32x32 -> 64-bit unsigned product from four 16x16 products: plain 32-bit
  * C, which NARMCC's optimizing backend keeps in registers. */
 #ifndef MC_UMUL64
+#ifdef __NARM__
+#define MC_UMUL64(a,b,lo,hi) narm_umul32((a),(b),&(lo),&(hi))
+#else
 #define MC_UMUL64(a,b,lo,hi)     { uint a0_=(a)&0xffffu,a1_=(a)>>16,b0_=(b)&0xffffu,b1_=(b)>>16;       uint p00_=a0_*b0_,p01_=a0_*b1_,p10_=a1_*b0_,p11_=a1_*b1_;       uint mid_=(p00_>>16)+(p01_&0xffffu)+(p10_&0xffffu);       lo=(p00_&0xffffu)|(mid_<<16); hi=p11_+(p01_>>16)+(p10_>>16)+(mid_>>16); }
+#endif
 #endif
 
 
@@ -58,11 +62,17 @@ __prefer_sram uint mc_java_random_next_bits(struct MCJavaRandom *random, int bit
 {
     int shift;
 
+    uint lo = random->d0, hi = random->d1, pl, ph, nl;
     if (bits < 1 || bits > 32) return 0;
-    mc_java_random_advance(random);
+    /* mc_java_random_advance */
+    MC_UMUL64(lo, 0xdeece66du, pl, ph);
+    nl = pl + 11;
+    hi = (ph + lo * 5 + hi * 0xdeece66du + (nl < pl)) & 0xffff;
+    random->d1 = hi;
+    random->d0 = nl;
     shift = 48 - bits;
-    if (shift >= 32) return random->d1 >> (shift - 32);
-    return (random->d0 >> shift) | (random->d1 << (32 - shift));
+    if (shift >= 32) return hi >> (shift - 32);
+    return (nl >> shift) | (hi << (32 - shift));
 }
 
 uint mc_java_random_next_u32(struct MCJavaRandom *random)
@@ -82,34 +92,34 @@ void mc_java_random_next_long(struct MCJavaRandom *random, struct MCU64 *result)
 
 __prefer_sram int mc_java_random_next_int_bound(struct MCJavaRandom *random, int bound)
 {
-    uint bits;
-    uint value;
-    uint rejection_sum;
-    int log2_bound;
-    int test_bound;
+    uint lo = random->d0, hi = random->d1, pl, ph, nl, bits, value;
 
     if (bound <= 0) return -1;
-
-    if ((bound & (bound - 1)) == 0)
-    {
-        log2_bound = 0;
-        test_bound = bound;
-        while (test_bound > 1)
-        {
-            test_bound = test_bound >> 1;
-            log2_bound = log2_bound + 1;
-        }
-        bits = mc_java_random_next_bits(random, 31);
-        return (int)(bits >> (31 - log2_bound));
-    }
-
     for (;;)
     {
-        bits = mc_java_random_next_bits(random, 31);
+        /* next(31) */
+        MC_UMUL64(lo, 0xdeece66du, pl, ph);
+        nl = pl + 11;
+        hi = (ph + lo * 5 + hi * 0xdeece66du + (nl < pl)) & 0xffff;
+        lo = nl;
+        bits = (hi << 15) | (lo >> 17);
+        if ((bound & (bound - 1)) == 0)
+        {
+            /* A power of two: the top bits. */
+#ifdef __NARM__
+            value = bits >> narm_clz32((uint)bound);
+#else
+            value = bits;
+            for (nl = (uint)bound; nl < 0x80000000u; nl = nl << 1) value = value >> 1;
+#endif
+            break;
+        }
         value = bits % (uint)bound;
-        rejection_sum = bits - value + (uint)(bound - 1);
-        if ((rejection_sum & 0x80000000) == 0) return (int)value;
+        if (((bits - value + (uint)(bound - 1)) & 0x80000000) == 0) break;
     }
+    random->d0 = lo;
+    random->d1 = hi;
+    return (int)value;
 }
 
 float mc_java_random_next_float(struct MCJavaRandom *random)

@@ -5,7 +5,8 @@
  * Never overlap a load with submitted drawing or a live compiled cache. */
 #ifndef MC10_WORLD_WORKSPACE_INCLUDED
 #define MC10_WORLD_WORKSPACE_INCLUDED 1
-#define MC_WORLD_WORKSPACE_BYTES 1048576
+/* Two file buffers and the byte arrays (mc10_nbt.tc). */
+#define MC_WORLD_WORKSPACE_BYTES 589824
 uint mc_world_workspace[MC_WORLD_WORKSPACE_BYTES/4];
 /* Advanced by every region/NBT use of the arena: the geometry cache that
  * shares it is only reusable while this is unchanged. */

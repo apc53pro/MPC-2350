@@ -5,6 +5,10 @@
 #include <string.h>
 #include "narm.tch"
 typedef unsigned int uint;
+#ifndef __prefer_sram
+#define __prefer_sram
+#endif
+#define narm_sqrtf __builtin_sqrtf /* one VSQRT on the board */
 #define MC10_AUTOPROFILE 1
 #define MC_WORLD_FOLDER_CAP 64
 #define MC_RUNTIME_OK 0

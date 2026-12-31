@@ -298,7 +298,7 @@ def main():
         src = lambda n: (HERE / 'src' / n).read_text()
         code = C.replace('@ITEMS@', src('mc10_items.tc')).replace('@TABLE@', src('mc10_recipes_table.tc')) \
                 .replace('@RECIPES@', src('mc10_recipes.tc')).replace('@CONTAINER@', src('mc10_container.tc')) \
-                .replace('@FURNACE@', src('mc10_furnace_table.tc')) \
+                .replace('@FURNACE@', src('mc10_furnace_table.tc') + src('mc10_creative_table.tc')) \
                 .replace('@BLOCKS@', src('mc10_blocks.tc') + src('mc10_blocks_extra.tc'))
         (work / 'craft.c').write_text(code)
         exe = work / 'craft.exe'

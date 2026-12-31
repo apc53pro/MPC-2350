@@ -1,0 +1,294 @@
+/* The textures that Minecraft 1.0 computes instead of loading: water, flowing
+ * water, lava, flowing lava, the two flames and the portal. Each function
+ * names its source class. RenderEngine.updateDynamicTextures runs them once
+ * per game tick, and not while the game is paused.
+ *
+ * Their terrain faces are captured with a tint slot of MC_TFX_SLOT and above
+ * (mc_tfx_capture) and drawn from 16x16 tiles in GPU memory, above the
+ * resident tint tiles: 32 slots for the portal, whose 32 pictures repeat
+ * (mc10/portal, uploaded once each), then two for every computed picture. A
+ * new picture goes to the one that no unfinished pass reads, so the GPU takes
+ * it beside its rendering of the previous frame.
+ *
+ * A picture nobody has drawn for a second stands still, which nobody can see. */
+#define MC_TFX_WATER 0
+#define MC_TFX_WATER_FLOW 1
+#define MC_TFX_LAVA 2
+#define MC_TFX_LAVA_FLOW 3
+#define MC_TFX_FLAME 4 /* and 5 */
+#define MC_TFX_COMPUTED 6
+#define MC_TFX_PORTAL 6
+/* Tint slot of a face that shows picture 0..6 inside its 16x16 texels, and of
+ * the turned top faces of flowing water and lava, which repeat it. */
+#define MC_TFX_SLOT 64
+#define MC_TFX_TOP 71
+#define MC_TFX_SEEN 20 /* ticks */
+#define MC_TFX_WARM 200
+
+struct MCTfxFluid { float g[256]; float h[256]; float i[256]; float j[256]; };
+struct MCTfxFluid mc_tfx_fluid[4];
+float mc_tfx_flame[1280]; /* two flames of two 16x20 fields */
+int mc_tfx_odd[MC_TFX_COMPUTED]; /* which of g and h is the current one */
+int mc_tfx_ticks[MC_TFX_COMPUTED]; /* the source's own tick counter */
+int mc_tfx_seen[MC_TFX_COMPUTED];
+int mc_tfx_clock,mc_tfx_started;
+uint mc_tfx_random_state=0x2545f491u;
+uint mc_tfx_copy[MC_TFX_COMPUTED],mc_tfx_pass[MC_TFX_COMPUTED];
+uint mc_tfx_pixels[128];
+
+/* Math.random(), as 24 bits. The source seeds it from the clock. */
+uint mc_tfx_random(void)
+{
+    uint x=mc_tfx_random_state;
+    x=x^(x<<13);x=x^(x>>17);x=x^(x<<5);mc_tfx_random_state=x;
+    return x>>8;
+}
+float mc_tfx_clamp(float v){if(v>1.0f)return 1.0f;if(v<0)return 0;return v;}
+
+/* TextureWaterFX and TextureWaterFlowFX. Below 5% and 20% of 2^24. */
+void mc_tfx_water(int kind)
+{
+    struct MCTfxFluid *f=&mc_tfx_fluid[kind];int x,y,n;float sum,v,drop=kind?.3f:.1f;uint chance=kind?3355444u:838861u;
+    float *g=mc_tfx_odd[kind]?f->h:f->g,*h=mc_tfx_odd[kind]?f->g:f->h,*heat=f->i,*rate=f->j;
+    mc_tfx_ticks[kind]=mc_tfx_ticks[kind]+1;mc_tfx_odd[kind]=1-mc_tfx_odd[kind];
+    if(kind)
+        for(n=0;n<256;n=n+1)
+        {sum=0.0f+g[(n-32)&255];sum=sum+g[(n-16)&255];sum=sum+g[n];h[n]=sum/3.2f+heat[n]*.8f;}
+    else
+        for(n=0;n<256;n=n+1)
+        {y=n&240;sum=0.0f+g[y+((n-1)&15)];sum=sum+g[n];sum=sum+g[y+((n+1)&15)];h[n]=sum/3.3f+heat[n]*.8f;}
+    for(x=0;x<16;x=x+1)for(n=x;n<256;n=n+16)
+    {
+        v=heat[n]+rate[n]*.05f;if(v<0)v=0;heat[n]=v;
+        rate[n]=rate[n]-drop;if(mc_tfx_random()<chance)rate[n]=.5f;
+    }
+}
+
+/* (int)(MathHelper.sin(n*PI*2/16)*1.2F) */
+const int mc_tfx_bend[16]={0,0,0,1,1,1,0,0,0,0,0,-1,-1,-1,0,0};
+/* TextureLavaFX and TextureLavaFlowFX. The heat of a cell changes inside the
+ * loop, so the order of the cells matters. Below 0.5% of 2^24. */
+void mc_tfx_lava(int kind)
+{
+    struct MCTfxFluid *f=&mc_tfx_fluid[kind];int x,y,n,a,b,k,r0,r1,r2,c0,c1,c2;float sum,v;
+    float *g=mc_tfx_odd[kind]?f->h:f->g,*h=mc_tfx_odd[kind]?f->g:f->h,*heat=f->i,*rate=f->j;
+    mc_tfx_ticks[kind]=mc_tfx_ticks[kind]+1;mc_tfx_odd[kind]=1-mc_tfx_odd[kind];
+    for(x=0;x<16;x=x+1)
+    {
+        b=mc_tfx_bend[x];
+        for(y=0;y<16;y=y+1)
+        {
+            n=x+y*16;a=x+mc_tfx_bend[y];k=y+b;
+            c0=(a-1)&15;c1=a&15;c2=(a+1)&15;r0=((k-1)&15)*16;r1=(k&15)*16;r2=((k+1)&15)*16;
+            sum=0.0f+g[c0+r0];sum=sum+g[c0+r1];sum=sum+g[c0+r2];
+            sum=sum+g[c1+r0];sum=sum+g[c1+r1];sum=sum+g[c1+r2];
+            sum=sum+g[c2+r0];sum=sum+g[c2+r1];sum=sum+g[c2+r2];
+            a=(x+1)&15;k=((y+1)&15)*16;
+            v=heat[n]+heat[a+y*16];v=v+heat[a+k];v=v+heat[x+k];
+            h[n]=sum/10.0f+v/4.0f*.8f;
+            v=heat[n]+rate[n]*.01f;if(v<0)v=0;heat[n]=v;
+            rate[n]=rate[n]-.06f;if(mc_tfx_random()<83887u)rate[n]=1.5f;
+        }
+    }
+}
+
+/* TextureFlamesFX: heat rises from a random row below the picture. */
+void mc_tfx_flames(int which)
+{
+    int kind=MC_TFX_FLAME+which,x,y,n;float sum,r;
+    float *g=&mc_tfx_flame[which*640+(mc_tfx_odd[kind]?320:0)],*h=&mc_tfx_flame[which*640+(mc_tfx_odd[kind]?0:320)];
+    mc_tfx_odd[kind]=1-mc_tfx_odd[kind];
+    for(x=0;x<16;x=x+1)
+    {
+        for(y=0;y<19;y=y+1)
+        {
+            n=x+y*16;sum=g[n+16]*18.0f;
+            if(x>0){sum=sum+g[n-1];sum=sum+g[n+15];}
+            sum=sum+g[n];sum=sum+g[n+16];
+            if(x<15){sum=sum+g[n+1];sum=sum+g[n+17];}
+            h[n]=sum/(24.0f*1.06f);
+        }
+        r=(float)mc_tfx_random()/16777216.0f;r=r*((float)mc_tfx_random()/16777216.0f);
+        r=r*((float)mc_tfx_random()/16777216.0f)*4.0f;
+        h[x+304]=r+(float)mc_tfx_random()/16777216.0f*.1f+.2f;
+    }
+}
+
+/* The current picture of a computed texture: 16x16 RGB565, 0 where a flame
+ * is transparent (no flame color is black). */
+void mc_tfx_picture(int kind,uint *out)
+{
+    int n,shift=0;float v,w;uint c,low=0;const float *g;
+    if(kind>=MC_TFX_FLAME)
+    {
+        g=&mc_tfx_flame[(kind-MC_TFX_FLAME)*640+(mc_tfx_odd[kind]?320:0)];
+        for(n=0;n<256;n=n+1)
+        {
+            v=mc_tfx_clamp(g[n]*1.8f);c=0;
+            if(v>=.5f)
+            {
+                w=v*v;
+                c=((uint)(int)(v*155.0f+100.0f)>>3)<<11|((uint)(int)(w*255.0f)>>2)<<5|
+                  (uint)(int)(v*v*v*v*v*v*v*v*v*v*255.0f)>>3;
+            }
+            if(n&1)out[n>>1]=low|c<<16;else low=c;
+        }
+        return;
+    }
+    g=mc_tfx_odd[kind]?mc_tfx_fluid[kind].h:mc_tfx_fluid[kind].g;
+    if(kind==MC_TFX_WATER_FLOW)shift=mc_tfx_ticks[kind]*16;
+    if(kind==MC_TFX_LAVA_FLOW)shift=mc_tfx_ticks[kind]/3*16;
+    for(n=0;n<256;n=n+1)
+    {
+        v=g[(n-shift)&255];
+        if(kind<=MC_TFX_WATER_FLOW)
+        {
+            v=mc_tfx_clamp(v);w=v*v;
+            c=((uint)(int)(32.0f+w*32.0f)>>3)<<11|((uint)(int)(50.0f+w*64.0f)>>2)<<5|31u;
+        }
+        else
+        {
+            v=mc_tfx_clamp(v*2.0f);
+            c=((uint)(int)(v*100.0f+155.0f)>>3)<<11|((uint)(int)(v*v*255.0f)>>2)<<5|(uint)(int)(v*v*v*v*128.0f)>>3;
+        }
+        if(n&1)out[n>>1]=low|c<<16;else low=c;
+    }
+}
+
+void mc_tfx_step(int kind)
+{
+    if(kind>=MC_TFX_FLAME)mc_tfx_flames(kind-MC_TFX_FLAME);
+    else if(kind>=MC_TFX_LAVA)mc_tfx_lava(kind);
+    else mc_tfx_water(kind);
+}
+/* ------------------------------------------------------ compass and clock */
+/* TextureCompassFX and TextureWatchFX: a needle and a dial that swing towards
+ * their angle, once per tick. The picture is made when an icon asks for it.
+ * The other dimensions, where both spin at random, are not ported. */
+float mc_dial_angle[2],mc_dial_speed[2]; /* 0 compass, 1 clock */
+int mc_dial_made[2];
+uint mc_dial_pixels[256],mc_dial_masks[16];
+int mc_tp_atan2(int y,int x);
+
+void mc_dial_turn(int which,float target)
+{
+    float d=target-mc_dial_angle[which];
+    while(d< -3.1415927f)d=d+6.2831855f;
+    while(d>=3.1415927f)d=d-6.2831855f;
+    if(d< -1.0f)d=-1.0f;if(d>1.0f)d=1.0f;
+    mc_dial_speed[which]=(mc_dial_speed[which]+d*.1f)*.8f;
+    d=mc_dial_angle[which]+mc_dial_speed[which];
+    while(d< -6.2831855f)d=d+6.2831855f; /* keeps its precision */
+    while(d>6.2831855f)d=d-6.2831855f;
+    mc_dial_angle[which]=d;mc_dial_made[which]=0;
+}
+void mc_dial_tick(void)
+{
+    struct MCWorldInfo *w=mc_runtime_world.info;int mark=mc_fp_next,dx,dz;
+    if(!w)return;
+    dx=mc_fp_sub(mc_fp_i32(w->spawn_x),0);dz=mc_fp_sub(mc_fp_i32(w->spawn_z),2);
+    mc_dial_turn(0,(mc_player.yaw-90.0f)*.017453293f-mc_fp_to_f32(mc_tp_atan2(dz,dx)));
+    mc_fp_next=mark;
+    mc_dial_turn(1,0.0f-mc_world_celestial_angle(1.0f)*6.2831855f);
+}
+void mc_dial_dot(MCPixel *out,uint *mask,int x,int y,uint color)
+{int at=y*16+x;out[at]=(MCPixel)color;mask[at>>5]=mask[at>>5]|((uint)1<<(31-(at&31)));}
+int mc_dial_icon(int which,uint **pixels,uint **masks)
+{
+    uint *tiles,*tile_masks,bytes,*dial,c,k;unsigned char *shade;int i,x,y,tile;float s,co,u,v;
+    MCPixel *out=(MCPixel *)&mc_dial_pixels[which*128];uint *mask=&mc_dial_masks[which*8];
+    *pixels=(uint *)out;*masks=mask;
+    if(mc_dial_made[which])return 1;
+    if(!mc_asset_image("mc10/tiles/items",16,4096,&tiles,&tile_masks))return 0;
+    tile=which?70:54;
+    memcpy(out,&tiles[tile*128],512);memcpy(mask,&tile_masks[tile*8],32);
+    s=narm_sin(mc_dial_angle[which]);co=narm_cos(mc_dial_angle[which]);
+    if(!which)
+    {
+        for(i=-4;i<=4;i=i+1)
+            mc_dial_dot(out,mask,(int)(8.5f+co*(float)i*.3f),(int)(7.5f-s*(float)i*.3f*.5f),0x632cu); /* 100,100,100 */
+        for(i=-8;i<=16;i=i+1)
+            mc_dial_dot(out,mask,(int)(8.5f+s*(float)i*.3f),(int)(7.5f+co*(float)i*.3f*.5f),i>=0?0xf8a2u:0x632cu); /* 255,20,20 */
+    }
+    else
+    {
+        dial=(uint *)mc_asset_text("mc10/dial",&bytes);if(!dial||bytes!=1280)return 0;
+        shade=(unsigned char *)&dial[256];
+        for(i=0;i<256;i=i+1)
+        {
+            k=shade[i];if(!k)continue;
+            u=.5f-(float)(i&15)/15.0f;v=(float)(i>>4)/15.0f-.5f;
+            x=(int)((u*co+v*s+.5f)*16.0f)&15;y=(int)((v*co-u*s+.5f)*16.0f)&15;
+            c=dial[y*16+x];
+            out[i]=(MCPixel)((((c>>16)&255)*k/255>>3)<<11|(((c>>8)&255)*k/255>>2)<<5|((c&255)*k/255>>3));
+            if(c>>24<128)mask[i>>5]=mask[i>>5]&~((uint)1<<(31-(i&31)));
+        }
+    }
+    mc_dial_made[which]=1;
+    return 1;
+}
+
+/* RenderEngine.updateDynamicTextures. */
+void mc_tfx_tick(void)
+{
+    int kind;
+    mc_dial_tick();
+    mc_tfx_clock=mc_tfx_clock+1;mc_tfx_now[MC_TFX_PORTAL]=0;
+    for(kind=0;kind<MC_TFX_COMPUTED;kind=kind+1)
+        if(mc_tfx_seen[kind]>0){mc_tfx_seen[kind]=mc_tfx_seen[kind]-1;mc_tfx_now[kind]=0;mc_tfx_step(kind);}
+}
+/* The source's fields start cold and have run since the title screen. */
+void mc_tfx_start(void)
+{
+    int kind,i;
+    if(mc_tfx_started)return;
+    mc_tfx_started=1;mc_tfx_random_state=mc_tfx_random_state^narm_micros();if(!mc_tfx_random_state)mc_tfx_random_state=1;
+    for(i=0;i<MC_TFX_WARM;i=i+1)for(kind=0;kind<MC_TFX_COMPUTED;kind=kind+1)mc_tfx_step(kind);
+}
+
+/* The GPU tile that shows a picture in this frame, or -2. */
+int mc_tfx_tile(uint tint_slot)
+{
+    int kind=(int)tint_slot-MC_TFX_SLOT,slot;uint size,bit;char *frames;
+    if(kind>=MC_TFX_TOP-MC_TFX_SLOT)kind=(kind-(MC_TFX_TOP-MC_TFX_SLOT))*2+1;
+    slot=(int)mc_tfx_now[kind];
+    if(slot)return slot;
+    if(!mc_gpu_begin())return -2;
+    if(kind==MC_TFX_PORTAL)
+    {
+        /* TexturePortalFX: 32 pictures from Random(100). */
+        slot=mc_tfx_clock&31;bit=(uint)1<<slot;
+        if(!(mc_tfx_portal_loaded&bit))
+        {
+            frames=mc_asset_text("mc10/portal",&size);
+            if(!frames||size!=16384||!mc_gpu_upload_new(MC_GPU_TILE_BASE+(MC_GPU_TILE_SLOTS+(uint)slot)*512u,frames+slot*512,512,1))return -2;
+            mc_tfx_portal_loaded=mc_tfx_portal_loaded|bit;
+        }
+        slot=slot+MC_GPU_TILE_SLOTS;
+    }
+    else
+    {
+        /* A pass sent since the last upload may still read that copy. */
+        if(mc_tfx_pass[kind]!=mc_gpu_passes_sent)mc_tfx_copy[kind]=mc_tfx_copy[kind]^1u;
+        mc_tfx_pass[kind]=mc_gpu_passes_sent;mc_tfx_seen[kind]=MC_TFX_SEEN;
+        slot=MC_GPU_TILE_SLOTS+32+kind*2+(int)mc_tfx_copy[kind];
+        mc_tfx_picture(kind,mc_tfx_pixels);
+        if(!mc_gpu_upload_new(MC_GPU_TILE_BASE+(uint)slot*512u,mc_tfx_pixels,512,1))return -2;
+        mc_gpu_tile_keys[slot]=kind>=MC_TFX_FLAME?1u:0u; /* color key 0 */
+    }
+    mc_tfx_now[kind]=(uint)slot;
+    return slot;
+}
+
+/* The tint slot of a face with this terrain tile, or 0. */
+int mc_tfx_capture(int tile)
+{
+    if(tile==205)return MC_TFX_SLOT+MC_TFX_WATER;
+    if(tile==206)return MC_TFX_SLOT+MC_TFX_WATER_FLOW;
+    if(tile==237)return MC_TFX_SLOT+MC_TFX_LAVA;
+    if(tile==238)return MC_TFX_SLOT+MC_TFX_LAVA_FLOW;
+    if(tile==31)return MC_TFX_SLOT+MC_TFX_FLAME;
+    if(tile==47)return MC_TFX_SLOT+MC_TFX_FLAME+1;
+    if(tile==14)return MC_TFX_SLOT+MC_TFX_PORTAL;
+    return 0;
+}

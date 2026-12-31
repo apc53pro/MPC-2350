@@ -16,7 +16,7 @@
 #define MC_GPU_RECORDS (MC_GPU_BANK + 0xd000u)
 #define MC_GPU_REF_LIMIT 12288
 #define MC_GPU_RECORD_LIMIT 4096
-#define MC_GPU_RECORD_WORDS 19 /* the longest: keyed, textured, with depth, two triangles */
+#define MC_GPU_RECORD_WORDS 24 /* the longest: keyed, textured, with depth, two triangles, effects, corner colors */
 /* Then the two terrain atlases and the asset ring (UI images, sky tiles,
  * glyphs). */
 #ifdef MC10_RGB565_ASSETS
@@ -24,7 +24,9 @@
 #define MC_GPU_ASSETS 0x568000u
 /* Resident 16x16 tint tiles occupy fixed slots above the asset ring. */
 #define MC_GPU_TILE_SLOTS 2048
-#define MC_GPU_TILE_BASE 0x700000u
+#define MC_GPU_TILE_BASE 0x6fa800u
+/* and 44 more hold the animated pictures (mc10_texture_fx.tc). */
+#define MC_GPU_ANIMATED_SLOTS 44
 #define MC_GPU_ASSET_END MC_GPU_TILE_BASE
 #else
 #define MC_GPU_ATLASES 0x390000u
@@ -38,13 +40,18 @@
 /* World-quad flag: the pixel argument is a resident tile slot. */
 #define MC_GPU_RESIDENT 0x400000u
 #define MC_GPU_REPEAT_TILE 0x800000u
+/* Terrain of render pass 1 (water, ice, portals): its opacity in sixteenths,
+ * 1 to 15, in bits 27..30. Such quads wait for mc_gpu_water_flush. */
+#define MC_GPU_OPACITY_SHIFT 27u
+#define MC_GPU_OPACITY_MASK 0x78000000u
 /* Room for every 8x8 glyph/color pair of the F3 overlay plus UI images. */
 #define MC_GPU_ASSET_COUNT 1024
 /* Sky textures: the 256x1 glow ramp, then the 32x32 sun and moon. */
-#define MC_GPU_SKY_BYTES 4608u
-#define MC_GPU_SKY_KEY 0x0821u /* the color left out of the sun and moon */
+#define MC_GPU_SKY_BYTES 5120u
 /* World-quad flag: a sky quad; the pixel argument is its sky texture. */
 #define MC_GPU_SKY_QUAD 0x4000000u
+#define MC_GPU_PANORAMA 0x200000u /* a picture of the main menu's cube */
+#define MC_GPU_PANORAMA_BYTES 786432u
 #define MC_GPU_LIGHT_FLAG 0x10000u
 #define MC_GPU_LIGHT_SHIFT 12u
 #define MC_GPU_NO_DEPTH 0x20000u
@@ -55,6 +62,47 @@
 #define MC_GPU_NATIVE_TEXTURE 0
 #endif
 
+/* Blending (GPU_CONTROL section 6). Every record built while an effects word is
+ * set carries it: mc_gpu_blend before the draws, mc_gpu_blend_end after them.
+ * The GPU has no EQUAL depth function: an overlay that OpenGL draws with
+ * GL_EQUAL is drawn from the same vertices, texture and mask as its base, with
+ * LEQUAL, so it covers the same pixels at the same depths.
+ * mc_gpu_tint replaces the texture's color by a mix that a quad's single
+ * factor cannot give: texture*multiplier + added*amount. */
+#define MC_GPU_OPACITY(sixteenths) NARM_GPU_EFFECTS(0u,(sixteenths),NARM_GPU_BLEND_OPACITY)
+#define MC_GPU_ADD NARM_GPU_EFFECTS(0u,16u,NARM_GPU_BLEND_ADDITIVE)
+#define MC_GPU_DARKEN NARM_GPU_EFFECTS(0u,16u,NARM_GPU_BLEND_DARKEN)
+/* GuiScreen.drawWorldBackground: the shade between the world and a screen. */
+#define MC_SCREEN_SHADE_TOP 0xc0101010u
+#define MC_SCREEN_SHADE_BOTTOM 0xd0101010u
+__prefer_sram int mc_fx_floor(float x) { int n=(int)x; return (float)n>x?n-1:n; }
+uint mc_gpu_effect;      /* effects word, 0 = solid */
+uint mc_gpu_corner;      /* with mc_gpu_corner_on: multiplier, amount in 31:24 */
+int mc_gpu_corner_on;    /* 1: that multiplier; 2: the quad's own light and all of the added color */
+int mc_gpu_depth_locked; /* test depth but do not write it */
+float mc_gpu_nearer=1.0f; /* scales 1/distance for depth: an overlay not on its base's own vertices */
+uint mc_gpu_repeat;      /* texture word bits: repeat U and V in world quads */
+void mc_gpu_blend(uint effect,int depth_write) { mc_gpu_effect=effect; mc_gpu_depth_locked=!depth_write; }
+void mc_gpu_tint(uint multiplier,uint amount,uint added)
+{
+    mc_gpu_corner_on=1; mc_gpu_corner=(multiplier&0xffffffu)|(amount<<24);
+    mc_gpu_effect=(mc_gpu_effect&0xff000000u)|(added&0xffffffu);
+}
+/* White at this strength over world quads. In the fog it is left out: a quad
+ * has only one added color. */
+void mc_gpu_lighten(uint gray) { mc_gpu_blend(NARM_GPU_EFFECTS(gray*0x010101u,16u,NARM_GPU_BLEND_REPLACE),1); mc_gpu_corner_on=2; }
+void mc_gpu_blend_end(void)
+{
+    mc_gpu_effect=0; mc_gpu_corner=0; mc_gpu_corner_on=0; mc_gpu_depth_locked=0; mc_gpu_repeat=0;
+    mc_gpu_nearer=1.0f;
+}
+
+/* Distance fog (mc10_fog.tc), for whatever is drawn with this matrix: 1 linear
+ * from start to end, 2 exponential with the density in scale. */
+int mc_gpu_fog;
+const float *mc_gpu_fog_matrix,*mc_gpu_fog_model; /* the camera's; and that of the models while those in the world are drawn */
+float mc_gpu_fog_start,mc_gpu_fog_end,mc_gpu_fog_scale;
+uint mc_gpu_fog_color;
 struct MCGpuTexture { uint address; uint width; uint height; int keyed; uint key; };
 uint mc_gpu_args[4], mc_gpu_pass[8];
 __prefer_sram uint mc_gpu_table[600];
@@ -88,12 +136,13 @@ struct MCGpuAsset {
 struct MCGpuAsset mc_gpu_assets[MC_GPU_ASSET_COUNT];
 uint mc_gpu_asset_next = MC_GPU_ASSETS;
 uint mc_gpu_asset_clock, mc_gpu_sky_address;
+uint mc_gpu_panorama_address; /* 0: not in GPU memory */
 uint mc_gpu_sky_valid; /* bit per sky texture: uploaded at mc_gpu_sky_address */
 uint mc_gpu_atlas_rows[32];
 uint mc_gpu_atlas_key;
 uint mc_gpu_key_codes[2048];
 const uint *mc_gpu_atlas_pixels;
-uint mc_gpu_count, mc_gpu_ref_count, mc_gpu_token, mc_gpu_deferred_count;
+uint mc_gpu_count, mc_gpu_ref_count, mc_gpu_token, mc_gpu_deferred_count, mc_gpu_water_count;
 uint mc_gpu_clear_flags, mc_gpu_clear_color;
 int mc_gpu_back = -1, mc_gpu_error, mc_gpu_focused = 1, mc_gpu_palette_ready;
 int mc_gpu_counting;
@@ -159,7 +208,9 @@ void mc_gpu_invalidate_atlas(const uint *pixels)
 /* Tag 0 is empty. Tags are owned by the caller; contents never change while
  * a tag is resident, so a hit needs no hashing or upload. */
 uint mc_gpu_tile_tags[MC_GPU_TILE_SLOTS];
-uint mc_gpu_tile_keys[MC_GPU_TILE_SLOTS];
+uint mc_gpu_tile_keys[MC_GPU_TILE_SLOTS+MC_GPU_ANIMATED_SLOTS];
+uint mc_tfx_now[7]; /* the tile of each animated picture in this frame, or 0 */
+uint mc_tfx_portal_loaded; /* resident portal pictures */
 uint mc_gpu_tile_uploads;
 #endif
 
@@ -167,6 +218,8 @@ void mc_gpu_invalidate_assets(void)
 {
 #ifdef MC10_RGB565_ASSETS
     for (int t=0; t<MC_GPU_TILE_SLOTS; ++t) mc_gpu_tile_tags[t] = 0;
+    for (int t=0; t<7; ++t) mc_tfx_now[t] = 0;
+    mc_tfx_portal_loaded = 0;
 #endif
     mc_gpu_invalidate_atlas(mc_gpu_atlas_pixels);
     for (int i=0; i<MC_GPU_ASSET_COUNT; ++i) {
@@ -175,31 +228,32 @@ void mc_gpu_invalidate_assets(void)
     }
     mc_gpu_asset_next = MC_GPU_ASSETS;
     mc_gpu_asset_clock = 0;
-    mc_gpu_sky_address = 0;
+    mc_gpu_sky_address = 0; mc_gpu_panorama_address = 0;
     /* Focus changes can hand both buffers to someone else. */
     mc_gpu_null_ready = 0;
     mc_gpu_forget_tiles(0); mc_gpu_forget_tiles(1);
 }
 
-/* Frame pipelining. While the previous frame is still rendering (submitted,
- * not yet presented), this frame's records, lists and pass go to the other
- * bank at once (mc_gpu_send): the GPU takes them beside the rendering. Texture
- * uploads may replace texels that the rendering still reads, so they go to a
- * CPU-side log instead: the GPU would hold everything after such an upload
- * until that pass ends. When this frame needs the bus for more, at its end, or
- * when the log is full, the previous frame is presented and the log sent; the
- * new frame's last pass is then left rendering while the CPU builds the next
- * frame. Any GPU use outside a gameplay frame, or a discard, presents the
- * pending frame and sends the log first, so every logged upload reaches VRAM
- * in its original order. Display latency grows by one frame. */
+/* Frame pipelining. A finished frame's PRESENT follows its last pass at once:
+ * the GPU swaps at the vertical blank after its rendering, however long the
+ * CPU takes for the next frame. While it renders, the next frame's records,
+ * lists and pass go to the other bank (mc_gpu_send), and so do textures in
+ * memory that no pass has read yet (mc_gpu_upload_new): the GPU takes both
+ * beside the rendering. An upload that replaces a texture may change texels
+ * that the rendering still reads, and the GPU would hold everything after it
+ * until that pass ends; it goes to a CPU-side log instead. The log is sent
+ * just before the frame's own pass, when this frame needs the bus for
+ * something else, or when it is full. The PRESENT's reply is read by the
+ * firmware before the next command that has one, normally the next PRESENT:
+ * the CPU is never more than one frame ahead. */
 /* In fast SRAM: in PSRAM, writing it and reading it back went through the
  * 16 KB XIP cache (tools/play_profile/psram_wait.py). */
 #define MC_GPU_LOG_WORDS 8192
 __prefer_sram uint mc_gpu_log[MC_GPU_LOG_WORDS];
 #define MC_GPU_LOG_LIMIT MC_GPU_LOG_WORDS
 uint mc_gpu_log_used;
-int mc_gpu_in_frame, mc_gpu_logging, mc_gpu_pending = -1;
-uint mc_gpu_pending_token;
+int mc_gpu_in_frame, mc_gpu_logging;
+int mc_gpu_pending = -1; /* the target last presented, which may still be drawing */
 
 void mc_gpu_drop_pipeline(void)
 {
@@ -222,21 +276,12 @@ __prefer_sram int mc_gpu_direct(uint command, uint *args, uint words)
     return 1;
 }
 
-/* Present the pending frame, then send everything logged since, in order.
- * The present is overlapped: the GPU swaps at the vertical blank after its
- * rendering, and meanwhile takes this frame's uploads and queues its pass.
- * The firmware reads the reply before the next command that has one. */
+/* Send everything logged, in order. */
 __prefer_sram int mc_gpu_sync(void)
 {
     uint args[4], at = 0, start = 0;
-    mc_gpu_logging = 0;
+    mc_gpu_logging = 0; mc_gpu_pending = -1;
     if (mc_gpu_counting) start = narm_micros();
-    if (mc_gpu_pending >= 0)
-    {
-        args[0] = (uint)mc_gpu_pending; args[1] = mc_gpu_pending_token;
-        mc_gpu_pending = -1;
-        if (!mc_gpu_direct(NARM_GPU_PRESENT_BEGIN, args, 2)) { mc_gpu_log_used = 0; return 0; }
-    }
     while (at < mc_gpu_log_used)
     {
         args[0] = mc_gpu_log[at]; args[2] = mc_gpu_log[at + 1];
@@ -248,7 +293,6 @@ __prefer_sram int mc_gpu_sync(void)
     if (mc_gpu_counting) mc_gpu_swap_us += narm_micros() - start;
     return 1;
 }
-
 
 /* Log the upload in mc_gpu_args. Returns 0 when it must be sent directly
  * instead: the log was full and has just been synced. */
@@ -272,6 +316,7 @@ void mc_gpu_discard(void)
     mc_gpu_count = 0;
     mc_gpu_ref_count = 0;
     mc_gpu_deferred_count = 0;
+    mc_gpu_water_count = 0; mc_gpu_blend_end();
     mc_gpu_stage_used = 0; mc_gpu_record_words = 0;
     mc_gpu_clear_flags = 3;
     mc_gpu_clear_color = 0;
@@ -281,6 +326,9 @@ void mc_gpu_discard(void)
 int mc_gpu_poll_event(void)
 {
     int event = narm_poll_system_event();
+#ifdef MC10_SOUND
+    mc_sound_pump();
+#endif
     if (event == NARM_EVENT_FOCUS_LOST || event == NARM_EVENT_FOCUS_GAINED)
     {
         mc_gpu_focused = event == NARM_EVENT_FOCUS_GAINED;
@@ -335,13 +383,18 @@ int mc_gpu_exit_status(void)
     return error;
 }
 
+/* A UI tile that shows these pages is not up to date any more. */
+__prefer_sram void mc_gpu_touch_pages(uint address, uint bytes)
+{
+    if (address >= MC_GPU_ATLASES && bytes)
+        for (uint page = address>>12; page <= (address+bytes-1u)>>12 && page < NARM_GPU_SDRAM_BYTES/4096u; ++page)
+            ++mc_gpu_page_gen[page];
+}
 __prefer_sram int mc_gpu_upload(uint address, const void *source, uint bytes)
 {
     uint count, at = (uint)source;
     uint start=0;
-    if (address >= MC_GPU_ATLASES && bytes)
-        for (uint page = address>>12; page <= (address+bytes-1u)>>12 && page < NARM_GPU_SDRAM_BYTES/4096u; ++page)
-            ++mc_gpu_page_gen[page];
+    mc_gpu_touch_pages(address, bytes);
     if (mc_gpu_counting) start=narm_micros();
     while (bytes)
     {
@@ -377,13 +430,22 @@ __prefer_sram int mc_gpu_send(uint address, const void *source, uint bytes)
     return 1;
 }
 
+/* Upload a texture. is_new: this memory has never held one, so no pass reads
+ * it and the GPU takes it while it draws. */
+int mc_gpu_upload_new(uint address, const void *source, uint bytes, int is_new)
+{
+    if (!is_new) return mc_gpu_upload(address, source, bytes);
+    mc_gpu_touch_pages(address, bytes);
+    return mc_gpu_send(address, source, bytes);
+}
+
 __prefer_sram int mc_gpu_begin(void)
 {
     if (mc_gpu_error || !mc_gpu_focused) return 0;
     if (mc_gpu_back >= 0) return 1;
     if (mc_gpu_pending >= 0 && !mc_gpu_in_frame && !mc_gpu_sync()) return 0;
-    /* A submitted, unpresented frame owns its target; the next frame draws
-     * into the other buffer, which is the back buffer once that one shows. */
+    /* The next frame draws into the buffer that the last PRESENT's swap
+     * releases. Asking for it would wait for that swap. */
     if (mc_gpu_pending >= 0) { mc_gpu_back = 1 - mc_gpu_pending; mc_gpu_logging = 1; }
     else mc_gpu_back = narm_gpu_submit(NARM_GPU_BACK_TARGET, mc_gpu_args, 0);
     if (mc_gpu_back == -4)
@@ -417,7 +479,8 @@ int mc_gpu_check(void)
     if (!mc_gpu_call(NARM_GPU_GET_CAPS,1)) return 0;
     return caps[0]==(0x20080000u | NARM_GPU_PROTOCOL_MINOR << 8 | NARM_GPU_PROTOCOL_MAJOR) &&
            caps[1]==NARM_GPU_SDRAM_BYTES && caps[4]==NARM_GPU_RECORD_BYTES &&
-           caps[5]>=MC_GPU_REF_LIMIT && caps[13]==640 && caps[14]==480;
+           caps[5]>=MC_GPU_REF_LIMIT && caps[13]==640 && caps[14]==480 &&
+           (caps[15]&NARM_GPU_FEATURE_EFFECTS);
 }
 
 /* Coarse occlusion buffer for terrain. Each 4x4-pixel cell holds a far bound
@@ -542,11 +605,36 @@ __prefer_sram uint mc_gpu_deferred[MC_GPU_DEFER_LIMIT*4];
 __prefer_sram float mc_gpu_deferred_vertices[MC_GPU_DEFER_KEEP*20];
 const float *mc_gpu_deferred_transform;
 int mc_gpu_deferred_busy;
+/* Render pass 1 (water, ice, portals) waits until the opaque world is drawn:
+ * vertices, pixels or tile, mask and flags of each quad, as above, and its
+ * place in the order. That is the distance of its center from the center of
+ * the eye's block cell, added over the three axes (* 32, in bits 12 and up;
+ * the quad's index below). Along any ray from the eye no axis distance ever
+ * shrinks, so for faces of a block grid this order is exactly near to far. */
+#define MC_GPU_WATER_LIMIT 4096
+uint mc_gpu_water[MC_GPU_WATER_LIMIT*4], mc_gpu_water_order[MC_GPU_WATER_LIMIT];
+/* Vertices of quads whose own do not outlive their batch. */
+#define MC_GPU_WATER_KEEP 256
+float mc_gpu_water_vertices[MC_GPU_WATER_KEEP*20];
+uint mc_gpu_water_kept;
+float mc_gpu_eye[3]; /* the center of the eye's cell, set at the frame's start */
+int mc_gpu_water_every_layer; /* fast graphics: see mc_gpu_water_flush */
+void mc_gpu_water_flush(void);
 void mc_gpu_deferred_flush(void);
 
-int mc_gpu_flush_pass(int fence);
+int mc_gpu_flush_pass(int fence, int last);
+int mc_gpu_passes_sent;
 int mc_gpu_stage_send(void);
-int mc_gpu_flush(void) { return mc_gpu_flush_pass(1); }
+/* Draw what is queued. Inside a gameplay frame the CPU does not wait for it:
+ * commands stay in order, and textures replaced after it go to the log until
+ * the next pass is sent. */
+int mc_gpu_flush(void)
+{
+    int sent = mc_gpu_passes_sent;
+    if (!mc_gpu_flush_pass(!mc_gpu_in_frame, 0)) return 0;
+    if (mc_gpu_in_frame && sent != mc_gpu_passes_sent) mc_gpu_logging = 1;
+    return 1;
+}
 
 int mc_gpu_submit_built_pass(uint flags, int fence)
 {
@@ -564,7 +652,7 @@ int mc_gpu_submit_built_pass(uint flags, int fence)
     if (!mc_gpu_call(NARM_GPU_SUBMIT_PASS, 1)) return 0;
     /* The GPU accepts a pass once the one before has ended: nothing reads the
      * other bank any more. */
-    mc_gpu_bank ^= 1u;
+    mc_gpu_bank ^= 1u; ++mc_gpu_passes_sent;
     if (fence)
     {
         mc_gpu_args[0] = ++mc_gpu_token;
@@ -665,7 +753,8 @@ __prefer_sram int mc_gpu_flush_ui(int fence)
     return mc_gpu_submit_built_pass(mc_gpu_clear_flags | (skip ? 8u : 0u), fence);
 }
 
-__prefer_sram int mc_gpu_flush_pass(int fence)
+/* fence: wait for the pass. last: the frame's last one. */
+__prefer_sram int mc_gpu_flush_pass(int fence, int last)
 {
     uint i, j, count;
     if (mc_gpu_deferred_count) mc_gpu_deferred_flush();
@@ -686,10 +775,9 @@ __prefer_sram int mc_gpu_flush_pass(int fence)
         }
         if (!mc_gpu_send(MC_GPU_LISTS+i*4, mc_gpu_upload_words, count*4)) return 0;
     }
-    /* A pipelined frame's last pass discards depth: nothing reads it later
-     * (the next frame clears it), so 1.2 MB of depth stores are skipped. Its
-     * PRESENT serves as its fence. */
-    return mc_gpu_submit_built_pass(mc_gpu_clear_flags | (fence ? 0u : 4u), fence);
+    /* A frame's last pass discards depth: nothing reads it later (the next
+     * frame clears it), so 1.2 MB of depth stores are skipped. */
+    return mc_gpu_submit_built_pass(mc_gpu_clear_flags | (last ? 4u : 0u), fence);
 }
 
 /* Send the world records built since the last send. */
@@ -709,6 +797,7 @@ __prefer_sram int mc_gpu_room(int x0, int y0, int x1, int y1)
     if (x0>=x1 || y0>=y1 || !mc_gpu_begin()) return 0;
     refs = (uint)((((x1-1)>>5)-(x0>>5)+1)*(((y1-1)>>5)-(y0>>5)+1));
     if (mc_gpu_count==MC_GPU_RECORD_LIMIT || mc_gpu_ref_count+refs>MC_GPU_REF_LIMIT ||
+        mc_gpu_record_words+MC_GPU_RECORD_WORDS>(MC_GPU_BANK_BYTES-0xd000u)/4u ||
         (mc_gpu_set_ui==1 && mc_gpu_count==MC_GPU_UI_LIMIT))
         if (!mc_gpu_flush()) return 0;
     if (!mc_gpu_count) mc_gpu_set_ui = !mc_gpu_in_frame;
@@ -817,6 +906,7 @@ __prefer_sram int mc_gpu_select_key(const uint *pixels,const uint *mask,uint wid
     return (mc_gpu_key_codes[0]&1u) ? -1 : 0;
 }
 
+uint mc_gpu_atlas_used[32]; /* rows that ever held texels, also after an invalidation */
 __prefer_sram int mc_gpu_atlas_texture(struct MCGpuTexture *out, const uint *pixels,
                          const uint *mask, int first_row, int last_row)
 {
@@ -855,15 +945,16 @@ __prefer_sram int mc_gpu_atlas_texture(struct MCGpuTexture *out, const uint *pix
                 uint b=mc_gpu_opaque(mask,x+1)?mc_gpu_source_texel(pixels,x+1):out->key;
                 data[i/2]=a|(b<<16);
             }
-            if (!mc_gpu_upload(out->address+at*2, data, size*2)) return 0;
+            if (!mc_gpu_upload_new(out->address+at*2, data, size*2, !(mc_gpu_atlas_used[slot] & (1u<<band)))) return 0;
             left -= size;
             at += size;
         }
-        mc_gpu_atlas_rows[slot] |= 1u<<band;
+        mc_gpu_atlas_rows[slot] |= 1u<<band; mc_gpu_atlas_used[slot] |= 1u<<band;
     }
     return 1;
 }
 
+uint mc_gpu_asset_high = MC_GPU_ASSETS; /* no asset was ever stored from here on */
 /* Assets survive frame and pass boundaries. The ring only reclaims VRAM
  * for a new texture after all passes that can reference it have finished. */
 __prefer_sram uint mc_gpu_asset_reserve(uint bytes, int replace)
@@ -884,6 +975,9 @@ __prefer_sram uint mc_gpu_asset_reserve(uint bytes, int replace)
         }
     }
     int overwrite = replace >= 0;
+    if (mc_gpu_panorama_address && mc_gpu_panorama_address < at + bytes && at < mc_gpu_panorama_address + MC_GPU_PANORAMA_BYTES) {
+        overwrite = 1; mc_gpu_panorama_address = 0;
+    }
     for (int i=0; i<MC_GPU_ASSET_COUNT; ++i) {
         struct MCGpuAsset *asset = &mc_gpu_assets[i];
         if (asset->address && asset->address < at + bytes && at < asset->address + asset->bytes)
@@ -962,6 +1056,8 @@ __prefer_sram int mc_gpu_texture(struct MCGpuTexture *out, const uint *pixels, c
     uint bytes = tw * th * 2;
     uint dst = mc_gpu_asset_reserve(bytes, free < 0 ? oldest : -1);
     if (!dst) return 0;
+    int is_new = dst >= mc_gpu_asset_high;
+    if (dst + bytes > mc_gpu_asset_high) mc_gpu_asset_high = dst + bytes;
     int slot = free < 0 ? oldest : free;
     mc_gpu_assets[slot].address = 0;
     out->address = dst;
@@ -975,12 +1071,12 @@ __prefer_sram int mc_gpu_texture(struct MCGpuTexture *out, const uint *pixels, c
             uint b=mc_gpu_opaque(mask,row*(uint)width+second)?mc_gpu_source_texel(pixels,row*stride+second):out->key;
             mc_gpu_upload_words[used++] = a | (b << 16);
             if (used == 239) {
-                if (!mc_gpu_upload(dst,mc_gpu_upload_words,956)) return 0;
+                if (!mc_gpu_upload_new(dst,mc_gpu_upload_words,956,is_new)) return 0;
                 dst += 956; used = 0;
             }
         }
     }
-    if (!mc_gpu_upload(dst,mc_gpu_upload_words,used*4)) return 0;
+    if (!mc_gpu_upload_new(dst,mc_gpu_upload_words,used*4,is_new)) return 0;
     struct MCGpuAsset *asset = &mc_gpu_assets[slot];
     asset->address = out->address; asset->bytes = bytes; asset->shape = shape;
     asset->hash = hash; asset->check = check; asset->age = now; asset->key = out->key;
@@ -992,7 +1088,7 @@ __prefer_sram int mc_gpu_texture(struct MCGpuTexture *out, const uint *pixels, c
  * and its hash/check/shape; a hit is used only while that slot still holds
  * the same texture, so ring reuse or invalidation simply misses. */
 struct MCGpuTexMemo { uint k0; uint k1; uint k2; uint k3; int slot; uint hash; uint check; uint shape; uint tw; uint th; };
-int mc_gpu_memo_valid(struct MCGpuTexMemo *e, struct MCGpuTexture *tex)
+__prefer_sram int mc_gpu_memo_valid(struct MCGpuTexMemo *e, struct MCGpuTexture *tex)
 {
     if (e->slot<0) return 0;
     struct MCGpuAsset *asset=&mc_gpu_assets[e->slot];
@@ -1058,6 +1154,7 @@ int mc_gpu_tile_busy(uint tag)
     return held!=0 && held!=tag;
 }
 
+uint mc_gpu_tile_used[(MC_GPU_TILE_SLOTS+31)/32]; /* slots that ever held a tile */
 /* Upload one 16x16 RGB565 tile (stride 16) for tag; returns its slot. */
 int mc_gpu_tile_store(uint tag,const uint *pixels,const uint *mask)
 {
@@ -1076,7 +1173,9 @@ int mc_gpu_tile_store(uint tag,const uint *pixels,const uint *mask)
         mc_gpu_upload_words[i>>1]=a|(b<<16);
     }
     mc_gpu_tile_tags[slot]=0;
-    if (!mc_gpu_upload(MC_GPU_TILE_BASE+(uint)slot*512u,mc_gpu_upload_words,512)) return -1;
+    a=1u<<(slot&31);
+    if (!mc_gpu_upload_new(MC_GPU_TILE_BASE+(uint)slot*512u,mc_gpu_upload_words,512,!(mc_gpu_tile_used[slot>>5]&a))) return -1;
+    mc_gpu_tile_used[slot>>5]|=a;
     mc_gpu_tile_tags[slot]=tag;
     mc_gpu_tile_keys[slot]=mask?(uint)key+1u:0u;
     ++mc_gpu_tile_uploads;
@@ -1095,15 +1194,16 @@ __prefer_sram void mc_gpu_tile_texture(struct MCGpuTexture *tex,int slot)
  * still sample the old tiles, so they are submitted first. */
 void mc_gpu_tiles_invalidate(void)
 {
+    if (mc_gpu_water_count) mc_gpu_water_flush();
     if (mc_gpu_count) mc_gpu_flush();
     for (int i=0;i<MC_GPU_TILE_SLOTS;++i) mc_gpu_tile_tags[i]=0;
 }
 #endif
 
-uint mc_gpu_log2(uint side) { uint n=0; while (side>1u) { side>>=1; ++n; } return n; }
+__prefer_sram uint mc_gpu_log2(uint side) { uint n=0; while (side>1u) { side>>=1; ++n; } return n; }
 #define MC_GPU_TEXTURE_WORD(tex) (NARM_GPU_TEXTURE((tex)->address, mc_gpu_log2((tex)->width), mc_gpu_log2((tex)->height)))
 
-struct MCGpuPoint { int x; int y; float q; float u; float v; float depth; };
+struct MCGpuPoint { int x; int y; float q; float u; float v; float depth; uint rgb; }; /* rgb: the corner color of records that have them */
 struct MCGpuClip { float x; float y; float w; float u; float v; };
 __prefer_sram struct MCGpuClip mc_gpu_original[4],mc_gpu_clip_a[16],mc_gpu_clip_b[16];
 __prefer_sram struct MCGpuPoint mc_gpu_points[16];
@@ -1244,7 +1344,7 @@ __prefer_sram int mc_gpu_gradients(int ib,int ic,int first)
 }
 
 /* What every record of one quad shares. */
-struct MCGpuLook { uint head; uint texture; uint key; uint state; uint words; uint cull; int first; };
+struct MCGpuLook { uint head; uint texture; uint key; uint state; uint words; uint cull; int first; uint effect; int corner_on; int flat; };
 __prefer_sram void mc_gpu_quad_look(struct MCGpuLook *look,const struct MCGpuTexture *tex,uint cull,uint factor,int first)
 {
     uint pitch=tex->width*2u;
@@ -1252,6 +1352,7 @@ __prefer_sram void mc_gpu_quad_look(struct MCGpuLook *look,const struct MCGpuTex
     look->head=NARM_GPU_KIND_TRIANGLE|NARM_GPU_RECORD_TEXTURE|(factor&0xffffffu);
     look->texture=MC_GPU_TEXTURE_WORD(tex);
     if (cull&MC_GPU_REPEAT_TILE) look->texture|=NARM_GPU_TEXTURE_U_REPEAT|NARM_GPU_TEXTURE_V_REPEAT;
+    look->texture|=mc_gpu_repeat;
     look->state=NARM_GPU_COLOR_WRITE;
     look->words=14u; /* with three points; one more for a fourth */
     look->key=(tex->keyed?tex->key:0u)|(pitch<<14);
@@ -1259,6 +1360,28 @@ __prefer_sram void mc_gpu_quad_look(struct MCGpuLook *look,const struct MCGpuTex
     if (tex->keyed || pitch!=tex->width*2u) { look->head|=NARM_GPU_RECORD_KEY; ++look->words; }
     if (!first) { look->head|=NARM_GPU_RECORD_DEPTH; look->state|=NARM_GPU_DEPTH_TEST|NARM_GPU_DEPTH_WRITE; look->words+=3u; }
     look->cull=cull; look->first=first;
+    look->effect=mc_gpu_effect; look->corner_on=mc_gpu_corner_on&&mc_gpu_effect; look->flat=0;
+    if (mc_gpu_effect)
+    {
+        ++look->words;
+        if (mc_gpu_depth_locked) look->state&=~NARM_GPU_DEPTH_WRITE;
+        if (mc_gpu_corner_on) { look->head|=NARM_GPU_RECORD_COLORS; look->words+=3u; }
+    }
+}
+
+/* The quad's corners get their own colors (MCGpuPoint.rgb) with this effects
+ * word. flat: it is all fog, one color without a picture. */
+void mc_gpu_shade_look(struct MCGpuLook *look,uint effect,int flat)
+{
+    if (flat)
+    {
+        look->flat=1; look->effect=0; look->words=7u;
+        look->head=NARM_GPU_KIND_TRIANGLE|NARM_GPU_RECORD_DEPTH|(effect&0xffffffu);
+        return;
+    }
+    if (!look->effect) ++look->words;
+    if (!look->corner_on) { look->corner_on=1; look->head|=NARM_GPU_RECORD_COLORS; look->words+=3u; }
+    look->effect=effect;
 }
 
 /* 1 or -1, the winding of fan triangle (0,i,i+1), or 0 if it is not drawn. */
@@ -1297,10 +1420,11 @@ __prefer_sram void mc_gpu_fan(int from,int last,const struct MCGpuLook *look)
             }
         }
         if (d) { ++i; known=0; }
-        r=mc_gpu_polygon_record(a,b,c,d,look->words+(d?1u:0u));
+        r=mc_gpu_polygon_record(a,b,c,d,look->words+(d?1u+(uint)(look->corner_on|look->flat):0u));
         if (!r) continue;
         r[0]=look->head|(d?NARM_GPU_RECORD_STRIP:0u);
-        r[1]=look->texture; r+=2;
+        if (look->flat) ++r;
+        else { r[1]=look->texture; r+=2; }
         if (look->head&NARM_GPU_RECORD_KEY) { *r=look->key; ++r; }
         r[0]=NARM_GPU_POINT(b->x,b->y)|look->state;
         /* Depth function LEQUAL, as Minecraft.startGame sets: coplanar
@@ -1308,8 +1432,21 @@ __prefer_sram void mc_gpu_fan(int from,int last,const struct MCGpuLook *look)
         r[1]=NARM_GPU_POINT(c->x,c->y)|(look->first?0u:NARM_GPU_POINT_FUNCTION(NARM_GPU_DEPTH_LEQUAL));
         r[2]=NARM_GPU_POINT(a->x,a->y); r+=3;
         if (d) { *r=NARM_GPU_POINT(d->x,d->y); ++r; }
+        if (look->effect) { r[d?-3:-2]|=NARM_GPU_POINT_EFFECTS; *r=look->effect; ++r; }
+        if (look->flat)
+        {
+            /* Without a picture: a depth per corner, D24.8. */
+            r[0]=(uint)(int)(b->depth*16777215.0f)<<8;r[1]=(uint)(int)(c->depth*16777215.0f)<<8;r[2]=(uint)(int)(a->depth*16777215.0f)<<8;
+            if (d) r[3]=(uint)(int)(d->depth*16777215.0f)<<8;
+            continue;
+        }
         p=mc_gpu_planes;
         if (!look->first) { r[0]=p[0];r[1]=p[1];r[2]=p[2];r+=3; }
+        if (look->corner_on)
+        {
+            r[0]=b->rgb;r[1]=c->rgb;r[2]=a->rgb;r+=3;
+            if (d) { *r=d->rgb; ++r; }
+        }
         r[0]=p[3];r[1]=p[4];r[2]=p[5];r[3]=p[6];r[4]=p[7];r[5]=p[8];r[6]=p[9];r[7]=p[10];r[8]=p[11];
     }
 }
@@ -1636,9 +1773,9 @@ __prefer_sram int mc_gpu_world_visible(const float *vertices,uint cull,const flo
 __prefer_sram void mc_gpu_world_quad(float *vertices,const uint *pixels,const uint *mask,
                        int width,int height,uint cull,const float *m,uint factor)
 {
-    int i,j,count,plane,left,top,have_texture=0,outside=15,clip_mask=0,planar=-1,first=(cull&MC_GPU_NO_DEPTH)?1:0;
-    uint near_code=0;
-    float *v,x,y,w,min_w,max_w,near_inv,depth_scale,slab,next,inv;
+    int i,j,count,plane,left,top,have_texture=0,outside=15,clip_mask=0,planar=-1,first=(cull&MC_GPU_NO_DEPTH)?1:0,fog=0;
+    uint near_code=0,shade=0;
+    float *v,x,y,w,min_w,max_w,near_inv,depth_scale,slab,next,inv,nearer=mc_gpu_nearer;
     struct MCGpuClip *p,*in,*out;
     struct MCGpuPoint *point;
     struct MCGpuTexture tex;
@@ -1680,6 +1817,25 @@ __prefer_sram void mc_gpu_world_quad(float *vertices,const uint *pixels,const ui
         near_code=(uint)(min_w*256.0f);
         if (near_code>=MC_GPU_NEAR_SKY) near_code=MC_GPU_NEAR_SKY-1u;
     }
+    if (cull & MC_GPU_PANORAMA) shade=NARM_GPU_EFFECTS(0xffffffu,16u,0u);
+    if ((m==mc_gpu_fog_matrix || m==mc_gpu_fog_model) && max_w*1.6f>mc_gpu_fog_start && mc_gpu_corner_on!=1 && (mc_gpu_effect>>29)!=NARM_GPU_BLEND_DARKEN)
+    {
+        /* The corners' distances from the eye, squared. */
+        float ix=.5f/m[12],iy=.5f/m[13],cx=2.0f*m[14],cy=2.0f*m[15],d,low=1.0e30f,high=0;
+        p=mc_gpu_original;
+        for (i=0;i<4;++i)
+        {
+            w=p->w;x=(p->x-cx*w)*ix;y=(p->y-cy*w)*iy;d=w*w+x*x+y*y;++p;
+            if (d<low) low=d; if (d>high) high=d;
+        }
+        if (high>mc_gpu_fog_start*mc_gpu_fog_start)
+        {
+            fog=low>=mc_gpu_fog_end*mc_gpu_fog_end?2:1;
+            /* Light added to the picture fades, everything else turns into the fog. */
+            shade=(mc_gpu_effect>>29)==NARM_GPU_BLEND_ADDITIVE?mc_gpu_effect&0xff000000u:
+                  mc_gpu_effect?(mc_gpu_effect&0xff000000u)|mc_gpu_fog_color:NARM_GPU_EFFECTS(mc_gpu_fog_color,16u,0u);
+        }
+    }
     near_inv=1.0f/m[16];depth_scale=1.0f/(near_inv-1.0f/m[17]);
     /* Fixed depth slabs bound max(w)/min(w) to 32 everywhere, including
      * triangles that cross the near plane. The GPU limit is 64. */
@@ -1710,7 +1866,14 @@ __prefer_sram void mc_gpu_world_quad(float *vertices,const uint *pixels,const ui
             {
                 tex.address=mc_gpu_sky_address+((uint)pixels?512u+((uint)pixels-1u)*2048u:0u);
                 tex.width=(uint)width; tex.height=(uint)height;
-                tex.keyed=pixels!=0; tex.key=MC_GPU_SKY_KEY;
+                tex.keyed=0; tex.key=0;
+                left=0; top=0;
+            }
+            else if (cull & MC_GPU_PANORAMA)
+            {
+                tex.address=mc_gpu_panorama_address+(uint)pixels*131072u;
+                tex.width=256; tex.height=256;
+                tex.keyed=0; tex.key=0;
                 left=0; top=0;
             }
             else if (cull & MC_GPU_RESIDENT)
@@ -1735,6 +1898,7 @@ __prefer_sram void mc_gpu_world_quad(float *vertices,const uint *pixels,const ui
                 if (!mc_gpu_world_texture(&tex,pixels,mask,width,height,vertices,&left,&top)) return;
             }
             mc_gpu_quad_look(&look,&tex,cull,factor,first);
+            if (shade) mc_gpu_shade_look(&look,shade,fog==2&&!tex.keyed&&!first&&!mc_gpu_effect);
             have_texture=1;
         }
         float qmax=0;
@@ -1753,11 +1917,27 @@ __prefer_sram void mc_gpu_world_quad(float *vertices,const uint *pixels,const ui
                 point->y=q;
             }
             point->q=inv;point->u=p->u-(float)left;point->v=p->v-(float)top;
-            point->depth=(near_inv-inv)*depth_scale;
+            point->depth=(near_inv-inv*nearer)*depth_scale;
             if (point->depth<0) point->depth=0;
             if (point->depth>1) point->depth=1;
             point->depth=mc_gpu_depth_low+point->depth*mc_gpu_depth_span;
             if (inv>qmax) qmax=inv;
+            point->rgb=mc_gpu_corner_on==2?factor|0xff000000u:mc_gpu_corner;
+            if (fog)
+            {
+                float fx=((float)point->x*.0625f-2.0f*m[14])*.5f/m[12],fy=((float)point->y*.0625f-2.0f*m[15])*.5f/m[13];
+                float d=p->w*narm_sqrtf(1.0f+fx*fx+fy*fy);uint k;
+                if (mc_gpu_fog==2) { d=d*mc_gpu_fog_scale; d=1.0f-1.0f/(1.0f+d*(1.0f+d*(.5f+d*(.16666667f+d*.041666667f)))); }
+                else { d=(d-mc_gpu_fog_start)*mc_gpu_fog_scale; if (d<0) d=0; if (d>1.0f) d=1.0f; }
+                k=256u-(uint)(d*256.0f+.5f);
+                point->rgb=((((factor&0xff00ffu)*k)>>8)&0xff00ffu)|((((factor&0xff00u)*k)>>8)&0xff00u)|((uint)(d*255.0f+.5f)<<24);
+            }
+            else if (shade)
+            {
+                /* drawGradientRect: half white at the top to none, then none to half black at the bottom. */
+                float t=(float)point->y*(1.0f/7680.0f),white=(1.0f-t)*.5019608f,rest=1.0f-t*.5019608f;
+                point->rgb=(uint)((1.0f-white)*rest*255.0f+.5f)*0x010101u|((uint)(white*rest*255.0f+.5f)<<24);
+            }
         }
         /* Start every polygon at its minimum (y,x) vertex. A face and its
          * coplanar overlay then produce identical fans and planes whatever
@@ -1775,13 +1955,13 @@ __prefer_sram void mc_gpu_world_quad(float *vertices,const uint *pixels,const ui
             {
                 struct MCGpuPoint *from=mc_gpu_points+(i+start)%count,*to=mc_gpu_rotated+i;
                 to->x=from->x;to->y=from->y;to->q=from->q;
-                to->u=from->u;to->v=from->v;to->depth=from->depth;
+                to->u=from->u;to->v=from->v;to->depth=from->depth;to->rgb=from->rgb;
             }
             for (i=0;i<count;++i)
             {
                 struct MCGpuPoint *from=mc_gpu_rotated+i,*to=mc_gpu_points+i;
                 to->x=from->x;to->y=from->y;to->q=from->q;
-                to->u=from->u;to->v=from->v;to->depth=from->depth;
+                to->u=from->u;to->v=from->v;to->depth=from->depth;to->rgb=from->rgb;
             }
         }
         /* One q normalization per slab polygon; slabs keep max/min w <= 32,
@@ -1826,6 +2006,131 @@ __prefer_sram void mc_gpu_world_quad(float *vertices,const uint *pixels,const ui
         mc_gpu_near_code=0;
     }
 }
+/* The faces of one box of a model, each as mc_gpu_world_quad would send it (the
+ * same records, bit for bit), but with the eight corners and the picture worked
+ * out once instead of for every face. faces: a bit for each side in the order
+ * -x +x -y +y -z +z; rect: left, top, right and bottom of its piece of the
+ * sheet, by side; factor: its light. 0: the box is cut by the edge of the
+ * picture or by a depth slab, and the caller sends quads. */
+struct MCGpuCorner { float w; float inv; float depth; float far; int x; int y; uint amount; uint keep; };
+__prefer_sram struct MCGpuCorner mc_gpu_corners[8];
+/* The four corners of a side in ModelBox's order; 1, 2 and 4 are +x, +y, +z. */
+const unsigned char mc_gpu_box_side[24]={0,4,6,2, 5,1,3,7, 5,4,0,1, 3,2,6,7, 1,0,2,3, 4,5,7,6};
+__prefer_sram int mc_gpu_box(const float *lo,const float *hi,int faces,const int *rect,const uint *factor,
+                             const uint *pixels,const uint *mask,int width,int height,const float *m)
+{
+    int i,j,side,start,out=0,all=15,fogged=0,fog,kind=-1,left,top;
+    uint shade=0,light;
+    float min_w=m[17],max_w=m[16],near_inv,depth_scale,slab,next,w,x,y,vx,vy,vz,px,py,limit=0,qmax,q,low,high,*attr;
+    const unsigned char *at;
+    struct MCGpuCorner *c;
+    struct MCGpuPoint *point;
+    struct MCGpuTexture tex;
+    struct MCGpuLook look;
+    if (mc_gpu_error || !mc_gpu_focused || !faces) return 1;
+    for (i=0;i<8;++i)
+    {
+        c=mc_gpu_corners+i;
+        vx=i&1?hi[0]:lo[0];vy=i&2?hi[1]:lo[1];vz=i&4?hi[2]:lo[2];
+        x=(vx*m[0]+vy*m[1])+vz*m[2]+m[3];
+        y=(vx*m[4]+vy*m[5])+vz*m[6]+m[7];
+        w=(vx*m[8]+vy*m[9])+vz*m[10]+m[11];
+        px=2.0f*(m[14]*w+x*m[12]);
+        py=2.0f*(m[15]*w-y*m[13]);
+        j=(px<0?1:0)|(px>640.0f*w?2:0)|(py<0?4:0)|(py>480.0f*w?8:0);
+        all=all&j;out=out|j;
+        if (w<min_w) min_w=w;
+        if (w>max_w) max_w=w;
+        c->w=w;c->inv=px;c->depth=py;
+    }
+    if (all || max_w<m[16] || min_w>m[17]) return 1;
+    if (out) return 0;
+    for (slab=m[16];;slab=next)
+    {
+        if (min_w<slab || slab>=m[17]) return 0;
+        next=slab*32.0f;if (next>m[17]) next=m[17];
+        if (max_w<=next) break;
+    }
+    if (!mc_gpu_begin()) return 1;
+    if ((m==mc_gpu_fog_matrix || m==mc_gpu_fog_model) && max_w*1.6f>mc_gpu_fog_start && mc_gpu_corner_on!=1 && (mc_gpu_effect>>29)!=NARM_GPU_BLEND_DARKEN)
+    {
+        fogged=1;limit=mc_gpu_fog_start*mc_gpu_fog_start;
+        shade=(mc_gpu_effect>>29)==NARM_GPU_BLEND_ADDITIVE?mc_gpu_effect&0xff000000u:
+              mc_gpu_effect?(mc_gpu_effect&0xff000000u)|mc_gpu_fog_color:NARM_GPU_EFFECTS(mc_gpu_fog_color,16u,0u);
+    }
+    mc_gpu_palette_init();
+    if (!mc_gpu_world_texture(&tex,pixels,mask,width,height,0,&left,&top)) return 1;
+    near_inv=1.0f/m[16];depth_scale=1.0f/(near_inv-1.0f/m[17]);
+    for (i=0;i<8;++i)
+    {
+        float inv,sc,rem;int s;
+        c=mc_gpu_corners+i;w=c->w;px=c->inv;py=c->depth;inv=1.0f/w;c->inv=inv;
+        sc=px*inv*16.0f;
+        if (sc<=0) s=0; else if (sc>=10240.0f) s=10240;
+        else {s=(int)sc;rem=sc-(float)s;s=s+(rem>0.5f || (rem==0.5f && (s&1)));}
+        c->x=s;
+        sc=py*inv*16.0f;
+        if (sc<=0) s=0; else if (sc>=7680.0f) s=7680;
+        else {s=(int)sc;rem=sc-(float)s;s=s+(rem>0.5f || (rem==0.5f && (s&1)));}
+        c->y=s;
+        sc=(near_inv-inv*mc_gpu_nearer)*depth_scale;
+        if (sc<0) sc=0;
+        if (sc>1) sc=1;
+        c->depth=mc_gpu_depth_low+sc*mc_gpu_depth_span;
+        if (fogged)
+        {
+            float ix=.5f/m[12],iy=.5f/m[13],fx,fy,d;
+            x=(px-2.0f*m[14]*w)*ix;y=(py-2.0f*m[15]*w)*iy;c->far=w*w+x*x+y*y;
+            fx=((float)c->x*.0625f-2.0f*m[14])*.5f/m[12];fy=((float)c->y*.0625f-2.0f*m[15])*.5f/m[13];
+            d=w*narm_sqrtf(1.0f+fx*fx+fy*fy);
+            if (mc_gpu_fog==2) { d=d*mc_gpu_fog_scale; d=1.0f-1.0f/(1.0f+d*(1.0f+d*(.5f+d*(.16666667f+d*.041666667f)))); }
+            else { d=(d-mc_gpu_fog_start)*mc_gpu_fog_scale; if (d<0) d=0; if (d>1.0f) d=1.0f; }
+            c->keep=256u-(uint)(d*256.0f+.5f);c->amount=(uint)(d*255.0f+.5f)<<24;
+        }
+    }
+    for (side=0;side<6;++side)
+    {
+        if (!(faces&(1<<side))) continue;
+        at=&mc_gpu_box_side[side*4];light=factor[side];
+        c=mc_gpu_corners+at[0];start=0;i=c->x;j=c->y;qmax=c->inv;low=c->far;high=low;
+        for (int k=1;k<4;++k)
+        {
+            c=mc_gpu_corners+at[k];
+            if (c->y<j || (c->y==j && c->x<i)) {start=k;i=c->x;j=c->y;}
+            if (c->inv>qmax) qmax=c->inv;
+            if (c->far<low) low=c->far;
+            if (c->far>high) high=c->far;
+        }
+        fog=0;if (fogged && high>limit) fog=low>=mc_gpu_fog_end*mc_gpu_fog_end?2:1;
+        if (fog!=kind)
+        {
+            mc_gpu_quad_look(&look,&tex,0x100,0,0);
+            if (fog) mc_gpu_shade_look(&look,shade,fog==2&&!tex.keyed&&!mc_gpu_effect);
+            kind=fog;
+        }
+        if (!look.flat) look.head=(look.head&0xff000000u)|(light&0xffffffu);
+        float qk=0.5f/qmax;attr=mc_gpu_attr;point=mc_gpu_points;
+        for (i=0;i<4;++i)
+        {
+            j=(i+start)&3;c=mc_gpu_corners+at[j];
+            point->x=c->x;point->y=c->y;point->depth=c->depth;
+            if (fog) point->rgb=((((light&0xff00ffu)*c->keep)>>8)&0xff00ffu)|((((light&0xff00u)*c->keep)>>8)&0xff00u)|c->amount;
+            else point->rgb=mc_gpu_corner_on==2?light|0xff000000u:mc_gpu_corner;
+            q=c->inv*qk;
+            attr[0]=c->depth*4294967040.0f;
+            attr[1]=q*8589934592.0f;
+            attr[2]=(float)rect[side*4+(j==0||j==3?2:0)]*q*8388608.0f;
+            attr[3]=(float)rect[side*4+(j<2?1:3)]*q*8388608.0f;
+            attr=attr+4;++point;
+        }
+        point=mc_gpu_points;
+        i=MC_GPU_AREA(point,point+1,point+2);if (i<0) i=-i;
+        j=MC_GPU_AREA(point,point+2,point+3);if (j<0) j=-j;
+        start=j>i?2:1;if (!(i|j)) continue;
+        if (mc_gpu_gradients(start,start+1,0)) mc_gpu_fan(1,2,&look);
+    }
+    return 1;
+}
 
 int mc_gpu_clear(uint color)
 {
@@ -1834,6 +2139,7 @@ int mc_gpu_clear(uint color)
     mc_gpu_count=0;
     mc_gpu_ref_count=0;
     mc_gpu_stage_used=0;mc_gpu_record_words=0;
+    mc_gpu_water_count=0;mc_gpu_blend_end();
     mc_gpu_clear_flags=3;
     mc_gpu_clear_color=mc_gpu_color565(color);
     mc_gpu_world_depth();
@@ -1859,14 +2165,64 @@ int mc_gpu_physical_rect(int x0,int y0,int x1,int y1,uint color)
     uint *r;
     x0=mc_gpu_bound(x0,0,640);y0=mc_gpu_bound(y0,0,480);
     x1=mc_gpu_bound(x1,0,640);y1=mc_gpu_bound(y1,0,480);
-    r=mc_gpu_area_record(x0,y0,x1,y1,3);
+    r=mc_gpu_area_record(x0,y0,x1,y1,mc_gpu_effect?4u:3u);
     if (r)
     {
         r[0]=NARM_GPU_KIND_RECTANGLE|mc_gpu_rgb(color);
         r[1]=NARM_GPU_POINT(x0*16,y0*16)|NARM_GPU_COLOR_WRITE;
         r[2]=NARM_GPU_POINT(x1*16,y1*16);
+        if (mc_gpu_effect) { r[2]|=NARM_GPU_POINT_EFFECTS; r[3]=mc_gpu_effect; }
     }
     return mc_gpu_error;
+}
+
+/* A rectangle of physical pixels whose corners have their own colors: top
+ * left, top right, bottom left, bottom right. */
+void mc_gpu_corner_rect(int x0,int y0,int x1,int y1,uint c0,uint c1,uint c2,uint c3)
+{
+    uint *r=mc_gpu_area_record(x0,y0,x1,y1,mc_gpu_effect?10u:9u);
+    if (!r) return;
+    if (mc_gpu_counting) mc_gpu_triangles+=2;
+    r[0]=NARM_GPU_KIND_TRIANGLE|NARM_GPU_RECORD_STRIP|NARM_GPU_RECORD_COLORS;
+    r[1]=NARM_GPU_POINT(x0*16,y0*16)|NARM_GPU_COLOR_WRITE;
+    r[2]=NARM_GPU_POINT(x1*16,y0*16);
+    r[3]=NARM_GPU_POINT(x0*16,y1*16);
+    r[4]=NARM_GPU_POINT(x1*16,y1*16);
+    if (mc_gpu_effect) { r[2]|=NARM_GPU_POINT_EFFECTS; r[5]=mc_gpu_effect; ++r; }
+    r[5]=c0; r[6]=c1; r[7]=c2; r[8]=c3;
+}
+
+/* Gui.drawGradientRect, in layout units with exclusive ends: 0xAARRGGBB at the
+ * top and at the bottom, smoothly between them. The picture is multiplied by
+ * 1 - alpha, then alpha * color is added. */
+void mc_gpu_gradient(int x0,int y0,int x1,int y1,uint top,uint bottom)
+{
+    int i,k,n=((top^bottom)&0xffffffu)?4:1,a,y,last;
+    uint keep[5],add[5],any=0;
+    for (i=0;i<=n;++i)
+    {
+        a=(int)(top>>24)+((int)(bottom>>24)-(int)(top>>24))*i/n;
+        keep[i]=(uint)(255-a)*0x010101u; add[i]=0;
+        for (k=0;k<3;++k)
+        {
+            int from=(int)((top>>(16-k*8))&255u),to=(int)((bottom>>(16-k*8))&255u);
+            add[i]|=(uint)(((from+(to-from)*i/n)*a+127)/255)<<(k*8); /* R low */
+        }
+        any|=add[i];
+    }
+    x0*=2;y0*=2;x1*=2;y1*=2;
+    mc_gpu_blend(MC_GPU_DARKEN,0);
+    mc_gpu_corner_rect(x0,y0,x1,y1,keep[0],keep[0],keep[n],keep[n]);
+    if (any)
+    {
+        mc_gpu_blend(MC_GPU_ADD,0);
+        for (i=0;i<n;++i)
+        {
+            y=y0+(y1-y0)*i/n; last=y0+(y1-y0)*(i+1)/n;
+            mc_gpu_corner_rect(x0,y,x1,last,add[i],add[i],add[i+1],add[i+1]);
+        }
+    }
+    mc_gpu_blend_end();
 }
 
 int mc_gpu_rect(int x0,int y0,int x1,int y1,uint color)
@@ -1967,12 +2323,81 @@ int mc_gpu_sky_triangle(const float *xy,uint rgb)
     return mc_gpu_error;
 }
 
+/* A sky quad, corners x, y, z and the share 0..1 of the second color, over
+ * the finished world with mc_gpu_sky_over. */
+int mc_gpu_sky_over;
+void mc_gpu_sky_fade(const float *v,uint from,uint to,const float *m)
+{
+    struct MCGpuClip *in=mc_gpu_clip_a,*out=mc_gpu_clip_b,*swap;struct MCGpuPoint *a,*b,*c,*d;
+    int i,plane,count=4,code,any=0,all=31;float x,y,w,k;uint *r;
+    for (i=0;i<4;++i)
+    {
+        x=v[0]*m[0]+v[1]*m[1]+v[2]*m[2];y=v[0]*m[4]+v[1]*m[5]+v[2]*m[6];w=v[0]*m[8]+v[1]*m[9]+v[2]*m[10];
+        in[i].x=2.0f*(m[14]*w+x*m[12]);in[i].y=2.0f*(m[15]*w-y*m[13]);in[i].w=w;in[i].u=v[3];in[i].v=0;v+=4;
+        x=in[i].x;y=in[i].y;code=w<m[16]?1:0;
+        if (x<0) code|=2; if (x>640.0f*w) code|=4; if (y<0) code|=8; if (y>480.0f*w) code|=16;
+        any|=code;all&=code;
+    }
+    if (all) return;
+    if (any) for (plane=4;plane>=0;--plane)
+    {
+        for (i=0;i<count;++i) if (mc_gpu_distance(in+i,plane,m[16])<0) break;
+        if (i==count) continue;
+        count=mc_gpu_clip(out,in,count,plane,m[16]);
+        if (count<3) return;
+        swap=in;in=out;out=swap;
+    }
+    a=mc_gpu_points;
+    for (i=0;i<count;++i)
+    {
+        w=1.0f/in[i].w;a[i].x=mc_gpu_q4(in[i].x*w,10240);a[i].y=mc_gpu_q4(in[i].y*w,7680);k=in[i].u;
+        a[i].rgb=(uint)((float)(from&255u)*(1.0f-k)+(float)(to&255u)*k+.5f)|
+                 ((uint)((float)((from>>8)&255u)*(1.0f-k)+(float)((to>>8)&255u)*k+.5f)<<8)|
+                 ((uint)((float)((from>>16)&255u)*(1.0f-k)+(float)((to>>16)&255u)*k+.5f)<<16);
+    }
+    if (!mc_gpu_sky_over) mc_gpu_near_code=MC_GPU_NEAR_SKY;
+    for (i=1;i+1<count;i+=2)
+    {
+        b=a+i;c=b+1;d=i+2<count?c+1:0;
+        r=mc_gpu_polygon_record(a,b,c,d,(d?9u:7u)+(uint)(mc_gpu_effect!=0));
+        if (!r) continue;
+        r[0]=NARM_GPU_KIND_TRIANGLE|NARM_GPU_RECORD_COLORS|(d?NARM_GPU_RECORD_STRIP:0u);
+        r[1]=NARM_GPU_POINT(b->x,b->y)|NARM_GPU_COLOR_WRITE;r[2]=NARM_GPU_POINT(c->x,c->y);r[3]=NARM_GPU_POINT(a->x,a->y);
+        if (mc_gpu_effect) r[2]|=NARM_GPU_POINT_EFFECTS;
+        r+=4;
+        if (d) { *r=NARM_GPU_POINT(d->x,d->y);++r; }
+        if (mc_gpu_effect) { *r=mc_gpu_effect;++r; }
+        r[0]=b->rgb;r[1]=c->rgb;r[2]=a->rgb;
+        if (d) r[3]=d->rgb;
+    }
+    mc_gpu_near_code=0;
+}
+/* The main menu's six pictures, sent once and again only after other
+ * textures took their place. */
+int mc_gpu_panorama_ready(const unsigned char *pictures)
+{
+    uint at,i,address;const uint *from=(const uint *)pictures;
+    if (!mc_gpu_begin()) return 0;
+    if (mc_gpu_panorama_address) return 1;
+    address=mc_gpu_asset_reserve(MC_GPU_PANORAMA_BYTES,-1);
+    if (!address) return 0;
+    if (address+MC_GPU_PANORAMA_BYTES>mc_gpu_asset_high) mc_gpu_asset_high=address+MC_GPU_PANORAMA_BYTES;
+    for (at=0;at<MC_GPU_PANORAMA_BYTES;at+=512u)
+    {
+        for (i=0;i<128u;++i) mc_gpu_upload_words[i]=from[i];
+        if (!mc_gpu_upload(address+at,mc_gpu_upload_words,512u)) return 0;
+        from+=128;
+    }
+    mc_gpu_panorama_address=address;
+    return 1;
+}
+
 /* A 2x blit is one textured record of two triangles. The sample coordinates are
  * the centers of the two physical pixels inside each logical texel: q is 1/2,
  * so U and V are a quarter texel per pixel. */
 void mc_gpu_blit_rect(int x0,int y0,int x1,int y1,int x,int y,const struct MCGpuTexture *tex,uint repeat)
 {
-    uint keyed=tex->keyed!=0,*r=mc_gpu_area_record(x0,y0,x1,y1,15u+keyed);
+    uint keyed=tex->keyed!=0,*r=mc_gpu_area_record(x0,y0,x1,y1,15u+keyed+(mc_gpu_effect?1u:0u));
     if (!r) return;
     if (mc_gpu_counting) mc_gpu_triangles+=2;
     r[0]=NARM_GPU_KIND_TRIANGLE|NARM_GPU_RECORD_STRIP|NARM_GPU_RECORD_TEXTURE|0xffffffu|(keyed?NARM_GPU_RECORD_KEY:0u);
@@ -1982,9 +2407,87 @@ void mc_gpu_blit_rect(int x0,int y0,int x1,int y1,int x,int y,const struct MCGpu
     r[3]=NARM_GPU_POINT(x1*16,y0*16);
     r[4]=NARM_GPU_POINT(x0*16,y1*16); /* the planes start here */
     r[5]=NARM_GPU_POINT(x1*16,y1*16);
+    if (mc_gpu_effect) { r[3]|=NARM_GPU_POINT_EFFECTS; r[6]=mc_gpu_effect; ++r; }
     r[6]=(1u<<25)|11u; r[7]=0; r[8]=0;
     r[9]=(uint)(x0-x)<<15|10u; r[10]=1u<<25; r[11]=0;
     r[12]=(uint)(y1-y)<<15|10u; r[13]=0; r[14]=1u<<25;
+}
+/* Physical pixels [x0,x1)x[y0,y1) of a texture (repeated in U and V) placed by
+ * a linear map: texel (u,v) at the corner x0,y0, and its steps per pixel. The
+ * factor multiplies the texture. |u|,|v| <= 1024. */
+void mc_gpu_mapped_rect(int x0,int y0,int x1,int y1,const struct MCGpuTexture *tex,uint factor,
+                        float u,float v,float ux,float uy,float vx,float vy)
+{
+    int over=0; uint *r;
+    float down=(float)(y1-y0);
+    r=mc_gpu_area_record(x0,y0,x1,y1,mc_gpu_effect?16u:15u);
+    if (!r) return;
+    if (mc_gpu_counting) mc_gpu_triangles+=2;
+    r[0]=NARM_GPU_KIND_TRIANGLE|NARM_GPU_RECORD_STRIP|NARM_GPU_RECORD_TEXTURE|(factor&0xffffffu);
+    r[1]=MC_GPU_TEXTURE_WORD(tex)|NARM_GPU_TEXTURE_U_REPEAT|NARM_GPU_TEXTURE_V_REPEAT;
+    r[2]=NARM_GPU_POINT(x0*16,y0*16)|NARM_GPU_COLOR_WRITE;
+    r[3]=NARM_GPU_POINT(x1*16,y0*16);
+    r[4]=NARM_GPU_POINT(x0*16,y1*16);
+    r[5]=NARM_GPU_POINT(x1*16,y1*16);
+    if (mc_gpu_effect) { r[3]|=NARM_GPU_POINT_EFFECTS; r[6]=mc_gpu_effect; ++r; }
+    /* q is 1/2; U*q and V*q are in units of 2^-23 texel (mc_gpu_attr). */
+    r[6]=(1u<<25)|11u; r[7]=0; r[8]=0;
+    MC_GPU_SCALED(r[9],(u+uy*down)*4194304.0f,over);
+    MC_GPU_SCALED(r[10],ux*4194304.0f,over);
+    MC_GPU_SCALED(r[11],uy*4194304.0f,over);
+    MC_GPU_SCALED(r[12],(v+vy*down)*4194304.0f,over);
+    MC_GPU_SCALED(r[13],vx*4194304.0f,over);
+    MC_GPU_SCALED(r[14],vy*4194304.0f,over);
+}
+/* A particle: a square of the screen (its middle and half its side in pixels)
+ * at one distance, showing the texels from u,v to u+span,v+|span|; a negative
+ * span shows them mirrored. far: how far it is from the eye, for the fog. */
+void mc_gpu_billboard(float cx,float cy,float w,float half,const struct MCGpuTexture *tex,
+                      float u,float v,float span,uint factor,float far)
+{
+    int x0=mc_fx_floor(cx-half+.5f),y0=mc_fx_floor(cy-half+.5f),x1=mc_fx_floor(cx+half+.5f),y1=mc_fx_floor(cy+half+.5f),over=0,i;
+    float step=span/(2.0f*half),down=step<0?0.0f-step:step,depth,d;uint *r,keyed=tex->keyed!=0,fog=0,rgb;
+    if (x1<=x0) x1=x0+1; if (y1<=y0) y1=y0+1; /* never nothing */
+    if (x0<0) x0=0; if (y0<0) y0=0; if (x1>640) x1=640; if (y1>480) y1=480;
+    if (x0>=x1 || y0>=y1) return;
+    if (mc_gpu_fog && far>mc_gpu_fog_start)
+    {
+        d=far;
+        if (mc_gpu_fog==2) { d=d*mc_gpu_fog_scale; d=1.0f-1.0f/(1.0f+d*(1.0f+d*(.5f+d*(.16666667f+d*.041666667f)))); }
+        else { d=(d-mc_gpu_fog_start)*mc_gpu_fog_scale; if (d>1.0f) d=1.0f; }
+        fog=(uint)(d*255.0f+.5f);
+    }
+    r=mc_gpu_area_record(x0,y0,x1,y1,18u+keyed+(fog?5u:0u));
+    if (!r) return;
+    if (mc_gpu_counting) mc_gpu_triangles+=2;
+    r[0]=NARM_GPU_KIND_TRIANGLE|NARM_GPU_RECORD_STRIP|NARM_GPU_RECORD_TEXTURE|NARM_GPU_RECORD_DEPTH|(factor&0xffffffu)|
+         (keyed?NARM_GPU_RECORD_KEY:0u)|(fog?NARM_GPU_RECORD_COLORS:0u);
+    r[1]=MC_GPU_TEXTURE_WORD(tex);
+    if (keyed) { r[2]=tex->key|(tex->width<<15); ++r; }
+    r[2]=NARM_GPU_POINT(x0*16,y0*16)|NARM_GPU_COLOR_WRITE|NARM_GPU_DEPTH_TEST|NARM_GPU_DEPTH_WRITE|(keyed?NARM_GPU_COLOR_KEY:0u);
+    r[3]=NARM_GPU_POINT(x1*16,y0*16)|NARM_GPU_POINT_FUNCTION(NARM_GPU_DEPTH_LEQUAL)|(fog?NARM_GPU_POINT_EFFECTS:0u);
+    r[4]=NARM_GPU_POINT(x0*16,y1*16); /* the planes start here */
+    r[5]=NARM_GPU_POINT(x1*16,y1*16);
+    r+=6;
+    if (fog) { *r=NARM_GPU_EFFECTS(mc_gpu_fog_color,16u,NARM_GPU_BLEND_REPLACE); ++r; }
+    depth=(1.0f/mc_render_camera[16]-1.0f/w)/(1.0f/mc_render_camera[16]-1.0f/mc_render_camera[17]);
+    if (depth<0) depth=0; if (depth>1.0f) depth=1.0f;
+    depth=mc_gpu_depth_low+depth*mc_gpu_depth_span;
+    r[0]=(uint)(depth*4294967040.0f);r[1]=0;r[2]=0;r+=3;
+    if (fog)
+    {
+        i=(int)(255u-fog);
+        rgb=((((factor&0xff00ffu)*(uint)(i+1))>>8)&0xff00ffu)|((((factor&0xff00u)*(uint)(i+1))>>8)&0xff00u)|(fog<<24);
+        r[0]=rgb;r[1]=rgb;r[2]=rgb;r[3]=rgb;r+=4;
+    }
+    /* q is 1/2, as in mc_gpu_mapped_rect. */
+    r[0]=(1u<<25)|11u;r[1]=0;r[2]=0;
+    MC_GPU_SCALED(r[3],(u+((float)x0-(cx-half))*step)*4194304.0f,over);
+    MC_GPU_SCALED(r[4],step*4194304.0f,over);
+    r[5]=0;
+    MC_GPU_SCALED(r[6],(v+((float)y1-(cy-half))*down)*4194304.0f,over);
+    r[7]=0;
+    MC_GPU_SCALED(r[8],down*4194304.0f,over);
 }
 int mc_gpu_blit_resident(int x,int y,int width,int height,const struct MCGpuTexture *tex)
 {
@@ -2022,7 +2525,7 @@ void mc_gpu_static_region(const void *start, uint bytes)
         ++mc_gpu_static_count;
     }
 }
-int mc_gpu_is_static(const void *p)
+__prefer_sram int mc_gpu_is_static(const void *p)
 {
     uint at = (uint)p;
     for (int i=0; i<mc_gpu_static_count; ++i)
@@ -2059,7 +2562,6 @@ int mc_gpu_blit_masked(int x,int y,int width,int height,const uint *pixels,const
     return mc_gpu_blit_resident(x,y,width,height,&tex);
 }
 
-// The GPU has no alpha blending: mc10_sky.tc composes the sky's blends.
 uint mc_gpu_rgb888_565(uint color)
 {
     return ((color & 0xf8u) << 8) | ((color >> 5) & 0x7e0u) | ((color >> 19) & 31u);
@@ -2083,12 +2585,13 @@ int mc_gpu_sky_begin(uint base_rgb)
     {
         mc_gpu_sky_valid=0;
         mc_gpu_sky_address=mc_gpu_asset_reserve(MC_GPU_SKY_BYTES,-1);
+        if (mc_gpu_sky_address+MC_GPU_SKY_BYTES>mc_gpu_asset_high) mc_gpu_asset_high=mc_gpu_sky_address+MC_GPU_SKY_BYTES;
     }
     return mc_gpu_sky_address!=0;
 }
 int mc_gpu_sky_resident(int which) { return (int)((mc_gpu_sky_valid>>which)&1u); }
-/* Upload sky texture 0 (256x1) or 1..2 (32x32) from one RGB565 per word. */
-void mc_gpu_sky_texture(int which,int width,int height,const uint *texels,int keyed)
+/* Upload sky texture 0 or 3 (256x1) or 1..2 (32x32) from one RGB565 per word. */
+void mc_gpu_sky_texture(int which,int width,int height,const uint *texels)
 {
     uint address=mc_gpu_sky_address+(which?512u+(uint)(which-1)*2048u:0u),words=(uint)(width*height)/2u,at,i,n;
     for (at=0;at<words;at+=n)
@@ -2101,7 +2604,7 @@ void mc_gpu_sky_texture(int which,int width,int height,const uint *texels,int ke
 }
 void mc_gpu_sky_quad(float *vertices,int which,const float *matrix)
 {
-    mc_gpu_world_quad(vertices,(const uint *)which,0,which?32:256,which?32:1,
+    mc_gpu_world_quad(vertices,(const uint *)which,0,which==1||which==2?32:256,which==1||which==2?32:1,
                       MC_GPU_SKY_QUAD|MC_GPU_NO_DEPTH,matrix,0xffffffu);
 }
 void mc_gpu_sky_rect(int x0,int y0,int x1,int y1,uint color)
@@ -2118,8 +2621,7 @@ int mc_gpu_tiled_background(int step,const uint *pixels)
 {
     return mc_gpu_tiled_image(step,pixels,0);
 }
-/* A keyed (masked) tile repeats the same way: the screen-door shade that
- * stands in for a translucent gradient, since the GPU has no blending. */
+/* A keyed (masked) tile repeats the same way. */
 int mc_gpu_tiled_image(int step,const uint *pixels,const uint *mask)
 {
     struct MCGpuTexture tex;
@@ -2159,7 +2661,7 @@ __prefer_sram int mc_gpu_sprite(int x,int y,int width,int height,const struct MC
     if (y1>480) y1=480;
     if (x0>=x1 || y0>=y1) return mc_gpu_error;
     uint keyed=tex->keyed!=0;
-    r=mc_gpu_area_record(x0,y0,x1,y1,5u+keyed);
+    r=mc_gpu_area_record(x0,y0,x1,y1,5u+keyed+(mc_gpu_effect?1u:0u));
     if (!r) return mc_gpu_error;
     r[0]=NARM_GPU_KIND_SPRITE|NARM_GPU_RECORD_TEXTURE|0xffffffu|(keyed?NARM_GPU_RECORD_KEY:0u);
     r[1]=MC_GPU_TEXTURE_WORD(tex);
@@ -2167,6 +2669,7 @@ __prefer_sram int mc_gpu_sprite(int x,int y,int width,int height,const struct MC
     r[2]=NARM_GPU_POINT(sx*16,sy*16)|NARM_GPU_COLOR_WRITE|(keyed?NARM_GPU_COLOR_KEY:0u);
     r[3]=NARM_GPU_POINT(x0*16,y0*16);
     r[4]=NARM_GPU_POINT(x1*16,y1*16);
+    if (mc_gpu_effect) { r[3]|=NARM_GPU_POINT_EFFECTS; r[5]=mc_gpu_effect; }
     return mc_gpu_error;
 }
 
@@ -2278,7 +2781,7 @@ int mc_gpu_copy_rect(uint kind,int sx,int sy,int dx,int dy,int width,int height,
     mc_gpu_forget_tiles(mc_gpu_back);
     return mc_gpu_direct(NARM_GPU_COPY_RECT, args, 14);
 }
-/* Present a pipelined frame now instead of at the next frame's start. */
+/* Send what a gameplay frame left logged, before work that is not a frame. */
 void mc_gpu_settle(void)
 {
     if (mc_gpu_pending >= 0 && !mc_gpu_in_frame) mc_gpu_sync();
@@ -2344,11 +2847,14 @@ void mc_gpu_cursor(void)
 }
 #endif
 
-/* Gameplay frames pipeline; every other present is synchronous. */
+/* Gameplay frames overlap; every other present waits for the swap. */
 void mc_gpu_frame_begin(void) { mc_gpu_in_frame = 1; }
 
 int mc_gpu_present(void)
 {
+#ifdef MC10_SOUND
+    mc_sound_pump();
+#endif
     if (!mc_gpu_begin()) return mc_gpu_error;
 #ifdef MC10_MOUSE
     mc_gpu_cursor();
@@ -2356,11 +2862,13 @@ int mc_gpu_present(void)
     if (mc_gpu_in_frame)
     {
         uint start = 0;
-        if (!mc_gpu_flush_pass(0)) return mc_gpu_error;
+        uint args[2];
+        if (!mc_gpu_flush_pass(0, 1)) return mc_gpu_error;
         if (mc_gpu_counting) { mc_gpu_swap_us = 0; start = narm_micros(); }
         if (!mc_gpu_sync()) return mc_gpu_error;
+        args[0] = (uint)mc_gpu_back; args[1] = ++mc_gpu_token;
+        if (!mc_gpu_direct(NARM_GPU_PRESENT_BEGIN, args, 2)) return mc_gpu_error;
         mc_gpu_pending = mc_gpu_back;
-        mc_gpu_pending_token = ++mc_gpu_token;
         if (mc_gpu_counting) mc_gpu_swap_us = narm_micros() - start;
         mc_gpu_in_frame = 0;
         mc_gpu_back = -1; mc_gpu_count = 0; mc_gpu_ref_count = 0;
@@ -2368,8 +2876,9 @@ int mc_gpu_present(void)
         mc_gpu_clear_flags = 3; mc_gpu_clear_color = 0;
         return mc_gpu_error;
     }
+    /* The PRESENT waits for the pass: no fence. */
     mc_gpu_ui_final = 1;
-    int flushed = mc_gpu_flush();
+    int flushed = mc_gpu_flush_pass(0, 1);
     mc_gpu_ui_final = 0; mc_gpu_ui_split = 0;
     if (!flushed) return mc_gpu_error;
     mc_gpu_args[0]=(uint)mc_gpu_back;
@@ -2408,6 +2917,69 @@ __prefer_sram void mc_gpu_deferred_flush(void)
     mc_gpu_deferred_busy=0;
 }
 
+/* Keep a quad of render pass 1 (flags with an opacity) for mc_gpu_water_flush. */
+__prefer_sram void mc_gpu_water_add(const uint *c,const float *transform)
+{
+    uint *out,at; const float *v=(const float *)c[0]; float d,sum;
+    if ((c[5]&MC_GPU_OCC_TEST) && mc_occ_active && !mc_gpu_world_visible(v,c[5],transform)) return;
+    if (mc_gpu_water_count==MC_GPU_WATER_LIMIT ||
+        (!(c[5]&MC_GPU_OCC_TEST) && mc_gpu_water_kept==MC_GPU_WATER_KEEP && mc_gpu_water_count)) mc_gpu_water_flush();
+    if (!mc_gpu_water_count) mc_gpu_water_kept=0;
+    mc_gpu_deferred_transform=transform;
+    at=mc_gpu_water_count;
+    out=&mc_gpu_water[at*4];
+    out[0]=c[0];out[1]=c[1];out[2]=c[2];out[3]=c[5];
+    d=(v[0]+v[5]+v[10]+v[15])*.25f-mc_gpu_eye[0]; sum=d<0?-d:d;
+    d=(v[1]+v[6]+v[11]+v[16])*.25f-mc_gpu_eye[1]; sum+=d<0?-d:d;
+    d=(v[2]+v[7]+v[12]+v[17])*.25f-mc_gpu_eye[2]; sum+=d<0?-d:d;
+    mc_gpu_water_order[at]=((uint)(sum*32.0f)<<12)|at;
+    if (!(c[5]&MC_GPU_OCC_TEST))
+    {
+        memcpy(&mc_gpu_water_vertices[mc_gpu_water_kept*20],v,80);
+        out[0]=(uint)&mc_gpu_water_vertices[mc_gpu_water_kept*20]; ++mc_gpu_water_kept;
+    }
+    ++mc_gpu_water_count;
+}
+/* True if a waiting quad samples this resident tile. */
+int mc_gpu_water_uses(int slot)
+{
+    uint i,*c=mc_gpu_water;
+    for (i=mc_gpu_water_count;i;--i) { if ((c[3]&MC_GPU_RESIDENT) && c[1]==(uint)slot) return 1; c+=4; }
+    return 0;
+}
+/* Draw the waiting water, ice and portals over the finished opaque world.
+ * Fancy graphics (EntityRenderer.renderWorld) first writes only the depth of
+ * the whole render pass and then blends its colors, so just the nearest
+ * surface shows at each pixel. Drawn near to far with depth writes, one pass
+ * gives the same picture. Fast graphics blends every layer, far to near. */
+void mc_gpu_water_flush(void)
+{
+    uint i,j,gap,v,n=mc_gpu_water_count,*o=mc_gpu_water_order,*c;
+    if (!n || mc_gpu_deferred_busy) return;
+    if (mc_gpu_deferred_count) mc_gpu_deferred_flush();
+    mc_gpu_deferred_busy=1;
+    /* The terrain comes roughly near to far, so little is left to sort. */
+    for (gap=n>>1;gap;gap>>=1)
+        for (i=gap;i<n;++i)
+        {
+            v=o[i];
+            for (j=i;j>=gap && o[j-gap]>v;j-=gap) o[j]=o[j-gap];
+            o[j]=v;
+        }
+    for (i=0;i<n && !mc_gpu_error && mc_gpu_focused;++i)
+    {
+        int size;
+        c=&mc_gpu_water[(o[mc_gpu_water_every_layer?n-1u-i:i]&4095u)*4u];
+        size=(c[3]&(MC_GPU_RESIDENT|MC_GPU_REPEAT_TILE))?16:256;
+        mc_gpu_blend(MC_GPU_OPACITY((c[3]&MC_GPU_OPACITY_MASK)>>MC_GPU_OPACITY_SHIFT),1);
+        mc_gpu_world_quad((float *)c[0],(const uint *)c[1],(const uint *)c[2],size,size,c[3],
+                          mc_gpu_deferred_transform,0xffffffu);
+    }
+    mc_gpu_blend_end();
+    mc_gpu_water_count=0;
+    mc_gpu_deferred_busy=0;
+}
+
 /* Terrain (MC_GPU_OCC_TEST) goes in two passes. This one only culls and
  * records occluders: it sends nothing, so it runs beside the GPU's rendering
  * of the previous frame however long that takes. The second pass, once the
@@ -2421,6 +2993,7 @@ __prefer_sram int mc_gpu_draw_list(const uint *commands,uint count,const float *
     const uint *c=commands;
     for (i=0;i<count && !mc_gpu_error && mc_gpu_focused;++i)
     {
+        if (c[5]&MC_GPU_OPACITY_MASK) { mc_gpu_water_add(c,transform); c+=7; continue; }
         if ((c[5]&MC_GPU_OCC_TEST) && mc_occ_active)
         {
             if (mc_gpu_world_visible((const float *)c[0],c[5],transform))

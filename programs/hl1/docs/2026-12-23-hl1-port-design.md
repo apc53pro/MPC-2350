@@ -45,7 +45,7 @@ Run single-player Half-Life as a NARM program on the MPC-2350, using Valve's pub
 | GPU heap | 5.5 MB (`0x280000..0x7FFFFF`) | Records, tile lists and all textures |
 | GPU link | 6.1 MB/s, measured earlier on the board | About 400 KB per frame at 15 FPS, minus whatever the GPU pass blocks |
 | Output | 640x480, RGB565, nearest sampling | No filtering |
-| GPU shading | One texture, times a color or vertex colors | **No blending**, so no lightmap pass and no real translucency |
+| GPU shading | One texture, times a color or vertex colors | **No blending**, so no lightmap pass and no real translucency. Blending came on 2026-12-24 and is used since 2026-12-25 (`step5-progress.md`) |
 
 The GPU accepted no uploads while a pass was running, so upload time and render time added up. Since protocol 0.4 most uploads overlap drawing (`step5-progress.md`).
 
@@ -115,7 +115,7 @@ It walks the BSP and writes GPU records itself, using neither MPC3D nor the gene
 **Everything else**
 
 - **Models:** textured with vertex light when near. Far away they use flat triangles of 28 bytes; a textured triangle with vertex light takes 80, and two that share an edge take 88.
-- **Glass, water and glows:** checkerboard transparency through the color key.
+- **Glass, water and glows:** checkerboard transparency through the color key. Replaced by real blending on 2026-12-25.
 - **HUD, sprites, decals:** GPU sprites and small textured polygons.
 - **Sky:** a low-resolution box.
 

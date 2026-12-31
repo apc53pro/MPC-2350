@@ -13,6 +13,7 @@
 #include "render/text.h"
 #include "render/world.h"
 #include "sound/sound.h"
+#include "intro.h"
 
 enum { UPLOAD_BUDGET = 48 * 1024, SAMPLE_EVERY = 16, LOG_US = 5000000, SKY = 0x0000 };
 enum { ENTER_NEW, ENTER_EXIT, ENTER_SAVED };     // how a map is entered: from its start, through an exit, as it was left
@@ -96,13 +97,10 @@ static void nothing(int face, int brush, const ScreenVert *v, int count, float n
     (void)face; (void)brush; (void)v; (void)count; (void)nearest;
 }
 
-// The GPU cannot blend, so a fade switches at its middle.
 static void draw_fade(void) {
-    static const ScreenVert corner[4] = {{0, 0, 0, 1, 0, 0}, {SCREEN_W, 0, 0, 1, 0, 0}, {SCREEN_W, SCREEN_H, 0, 1, 0, 0}, {0, SCREEN_H, 0, 1, 0, 0}};
     uint8_t c[3];
-    if (message_fade(c) < 128) return;
-    rec_all_visible();
-    rec_polygon(corner, 4, 0, c[0] | (uint32_t)c[1] << 8 | (uint32_t)c[2] << 16, 0);
+    int times, amount = message_fade(c, &times);
+    if (times) shade_screen(RGB(c[0], c[1], c[2]), amount); else cover_screen(RGB(c[0], c[1], c[2]), amount);
 }
 
 // The game's own texts, each line centered or where the game wants it. From the end of the screen if below 0.
@@ -110,19 +108,21 @@ static int text_place(float at, int size, int whole, int room) {
     int p = at == -1 ? (room - size) / 2 : at < 0 ? (int)((1 + at) * (float)room) - whole : (int)(at * (float)room);
     return p + size > room ? room - size : p < 0 ? 0 : p;
 }
-static uint32_t faded(const uint8_t *c, float strength) {
-    float s = (float)(int)(strength * 8 + 0.5f) * 0.125f;       // in steps, as each sends the letters again
-    return RGB((float)c[0] * s, (float)c[1] * s, (float)c[2] * s);
+// Between two colors, times a strength.
+static uint32_t between(const uint8_t *a, const uint8_t *b, float part, float strength) {
+    uint32_t c[3];
+    for (int i = 0; i < 3; ++i) c[i] = (uint32_t)(((float)a[i] * (1 - part) + (float)b[i] * part) * strength);
+    return RGB(c[0], c[1], c[2]);
 }
 
 static void draw_messages(void) {
     for (int i = 0; i < MESSAGE_CHANNELS; ++i) {
         float strength;
         const GameText *t = message_shown(i, &strength);
-        if (!t || strength < 0.0625f) continue;
-        int lines = 1, high = type_height(FONT_MESSAGE), widest = 0, number = 0, ink = INK_MESSAGE + i * 2;
-        ink_set(ink, faded(t->color, strength), 0);
-        ink_set(ink + 1, faded(t->start_color, strength), 0);
+        if (!t || strength <= 0) continue;
+        int lines = 1, high = type_height(FONT_MESSAGE), widest = 0, number = 0;
+        uint32_t color = between(t->color, t->color, 0, strength);
+        int flash = t->flicker && random_long(0, 99) < 10;
         for (const char *s = t->text; s; ++lines) {
             int w = type_width(FONT_MESSAGE, s);
             if (w > widest) widest = w;
@@ -133,12 +133,13 @@ static void draw_messages(void) {
         for (const char *s = t->text; *s; y += high) {
             int x = text_place(t->x, type_width(FONT_MESSAGE, s), widest, SCREEN_W);
             if (t->letter <= 0) {
-                type_draw(FONT_MESSAGE, ink, x, y, s);
+                type_light(FONT_MESSAGE, x, y, s, color);
+                if (flash) type_light(FONT_MESSAGE, x, y, s, RGB(t->start_color[0], t->start_color[1], t->start_color[2]));
                 while (*s && *s != '\n') ++s;
             } else for (; *s && *s != '\n'; ++s) {          // written letter by letter
                 char one[2] = {*s, 0};
                 float age = server.time - t->start - t->letter * (float)++number;
-                if (age >= 0) type_draw(FONT_MESSAGE, age < t->bright ? ink + 1 : ink, x, y, one);
+                if (age >= 0) type_light(FONT_MESSAGE, x, y, one, age < t->bright ? between(t->start_color, t->color, age / t->bright, strength) : color);
                 x += type_width(FONT_MESSAGE, one);
             }
             if (*s) ++s;
@@ -308,18 +309,24 @@ static int frame(int number) {
 }
 
 // The game's own picture until the first frame of a map. The surfaces it overwrites are made again for that map.
+// Shows the frame begun before, and waits for it.
+static int show(void) {
+    rec_prepare();
+    int target = plat_gpu(GPU_BACK, 0, 0);
+    if (target < 0 || rec_upload(target) < 0 || rec_submit() < 0) return -1;
+    submitted = target;
+    int result = present(1);
+    submitted = -1;
+    return result;
+}
+
 static void loading(void) {
     present(1);
     submitted = -1;
     sound_pause();
     rec_begin(SKY);
     loading_picture();
-    rec_prepare();
-    int target = plat_gpu(GPU_BACK, 0, 0);
-    if (target < 0 || rec_upload(target) < 0 || rec_submit() < 0) return;
-    submitted = target;
-    present(1);
-    submitted = -1;
+    show();
 }
 
 // To a map, or back to the menu with the reason if that fails.
@@ -412,11 +419,12 @@ static int follow_events(void) {
 
 int main(void) {
     if (text_upload()) return 1;
-    loading();
     sound_init();
+    options_load();
+    if (!first_map[0] && !intro_play(show) && text_upload()) return 1;
+    loading();
     if (!game_init()) return 4;
     map_memory = arena_mark();
-    options_load();
     plat_mouse_capture(1);
     if (first_map[0]) start_game(first_map);
     else menu_open(0);

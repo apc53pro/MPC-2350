@@ -46,21 +46,38 @@ int model_precache(const char *name) {
 }
 
 // The animation tables, in flash. The game code only reads them.
+// Not the largest: an animation that walks across a room has the room's size.
+static int smallest_pose(const studiohdr_t *h) {
+    const mstudioseqdesc_t *s = (const mstudioseqdesc_t *)((const byte *)h + h->seqindex);
+    float least = 1e6f;
+    for (int i = 0; i < h->numseq; ++i) {
+        float side = 0;
+        for (int k = 0; k < 3; ++k) if (s[i].bbmax[k] - s[i].bbmin[k] > side) side = s[i].bbmax[k] - s[i].bbmin[k];
+        if (side < least) least = side;
+    }
+    return h->numseq ? (int)least : 0;
+}
+
 void *model_tables(int index) {
-    const Model *m = model_get(index);
+    Model *m = model_get(index);
     char path[96];
     if (!m || m->type != MODEL_STUDIO) return NULL;
+    if (m->looked) return (void *)m->tables;
+    m->looked = 1;
     const char *name = strrchr(m->name, '/');
     snprintf(path, sizeof path, "models/%s", name ? name + 1 : m->name);
     char *dot = strrchr(path, '.');
     if (!dot || dot - path > (int)sizeof path - 5) return NULL;
     strcpy(dot, ".hls");
-    return (void *)asset_find(path, NULL);
+    m->tables = asset_find(path, NULL);
+    m->size = m->tables ? smallest_pose(m->tables) : 0;
+    return (void *)m->tables;
 }
 
 void models_new_map(void) {
     char name[64];
     sprites_new_map();
+    body_new_map();
     count = 1;
     for (int i = 0; i < (int)server.map->count[SEC_SUBMODELS] && count < MAX_MODELS; ++i, ++count) {
         const HlSubmodel *from = &server.map->submodels[i];
@@ -71,8 +88,8 @@ void models_new_map(void) {
         m->name = string_text(string_alloc(name));
         m->submodel = i;
         m->frames = 1;
-        VectorCopy(from->mins, m->mins);
-        VectorCopy(from->maxs, m->maxs);
+        // A unit larger on each side than in the map: the game's doors and lifts count on it to go the whole way.
+        for (int k = 0; k < 3; ++k) { m->mins[k] = from->mins[k] - 1; m->maxs[k] = from->maxs[k] + 1; }
     }
     first_other = count;
 }

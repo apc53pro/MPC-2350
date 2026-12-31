@@ -20,7 +20,11 @@ static unsigned mc_sd_clz(unsigned x){return x?(unsigned)__builtin_clz(x):32u;}
 /* 32x32 -> 64-bit unsigned product from four 16x16 products: plain 32-bit
  * C, which NARMCC's optimizing backend keeps in registers. */
 #ifndef MC_UMUL64
+#ifdef __NARM__
+#define MC_UMUL64(a,b,lo,hi) narm_umul32((a),(b),&(lo),&(hi))
+#else
 #define MC_UMUL64(a,b,lo,hi)     { uint a0_=(a)&0xffffu,a1_=(a)>>16,b0_=(b)&0xffffu,b1_=(b)>>16;       uint p00_=a0_*b0_,p01_=a0_*b1_,p10_=a1_*b0_,p11_=a1_*b1_;       uint mid_=(p00_>>16)+(p01_&0xffffu)+(p10_&0xffffu);       lo=(p00_&0xffffu)|(mid_<<16); hi=p11_+(p01_>>16)+(p10_>>16)+(mid_>>16); }
+#endif
 #endif
 
 uint mc_sd_lo,mc_sd_hi;
@@ -199,7 +203,7 @@ __prefer_sram void mc_sd_div(uint alo,uint ahi,uint blo,uint bhi)
     mc_sd_pack(s,ae-be+1023,mh,ml);
 }
 /* int to binary64: exact. */
-void mc_sd_from_i32(int x)
+__prefer_sram void mc_sd_from_i32(int x)
 {
     uint s=x<0,m=s?0-(uint)x:(uint)x,c;
     if(!m){mc_sd_hi=0;mc_sd_lo=0;return;}
@@ -207,7 +211,7 @@ void mc_sd_from_i32(int x)
     mc_sd_hi=(s<<31)|((uint)(1023+31-c)<<20)|(m>>12);mc_sd_lo=m<<20;
 }
 /* binary32 to binary64: exact. */
-void mc_sd_from_f32(uint bits)
+__prefer_sram void mc_sd_from_f32(uint bits)
 {
     uint s=bits>>31,e=(bits>>23)&255u,m=bits&0x7fffffu,c;
     if(e==255){mc_sd_hi=(s<<31)|0x7ff00000u|(m>>3);mc_sd_lo=m<<29;if(m)mc_sd_hi=mc_sd_hi|0x80000u;return;}
@@ -220,7 +224,7 @@ void mc_sd_from_f32(uint bits)
     mc_sd_hi=(s<<31)|((uint)((int)e-127+1023)<<20)|(m>>3);mc_sd_lo=m<<29;
 }
 /* binary64 to binary32: round to nearest even. */
-uint mc_sd_to_f32(uint lo,uint hi)
+__prefer_sram uint mc_sd_to_f32(uint lo,uint hi)
 {
     uint s=hi>>31,mh,ml,q,round,sticky;int e,sh;
     if(mc_sd_is_special(hi))return mc_sd_is_nan(lo,hi)?0x7fc00000u:(s<<31)|0x7f800000u;
@@ -240,28 +244,29 @@ uint mc_sd_to_f32(uint lo,uint hi)
     return (s<<31)|((q>>23)&1u?(uint)e<<23:0u)|(q&0x7fffffu);
 }
 
-#define MC_FP_COUNT 16384
+/* In fast SRAM: all physics and every animal works in these. */
+#define MC_FP_COUNT 3072
 #define MC_FP_TEMP_START 256
-struct MCJDouble mc_fp_values[MC_FP_COUNT];
+__prefer_sram struct MCJDouble mc_fp_values[MC_FP_COUNT];
 int mc_fp_next=MC_FP_TEMP_START;
 int mc_fp_error;
 
-int mc_fp_bits(uint lo,uint hi)
+__prefer_sram int mc_fp_bits(uint lo,uint hi)
 {
     int slot=mc_fp_next;
     if (slot>=MC_FP_COUNT) { mc_fp_error=1; return 16; }
     mc_fp_next=slot+1; mc_fp_values[slot].lo=lo; mc_fp_values[slot].hi=hi;
     return slot;
 }
-void mc_fp_store(int slot,int value)
+__prefer_sram void mc_fp_store(int slot,int value)
 { mc_fp_values[slot].lo=mc_fp_values[value].lo; mc_fp_values[slot].hi=mc_fp_values[value].hi; }
-int mc_fp_neg(int a)
+__prefer_sram int mc_fp_neg(int a)
 { return mc_fp_bits(mc_fp_values[a].lo,mc_fp_values[a].hi^0x80000000); }
-int mc_fp_abs(int a)
+__prefer_sram int mc_fp_abs(int a)
 { return mc_fp_bits(mc_fp_values[a].lo,mc_fp_values[a].hi&0x7fffffff); }
-int mc_fp_zero(int a)
+__prefer_sram int mc_fp_zero(int a)
 { return (mc_fp_values[a].hi&0x7fffffff)==0 && mc_fp_values[a].lo==0; }
-int mc_fp_cmp(int a,int b)
+__prefer_sram int mc_fp_cmp(int a,int b)
 {
     uint ah=mc_fp_values[a].hi,bh=mc_fp_values[b].hi;
     uint al=mc_fp_values[a].lo,bl=mc_fp_values[b].lo;
@@ -271,11 +276,11 @@ int mc_fp_cmp(int a,int b)
     magnitude=ah==bh?(al==bl?0:(al<bl?-1:1)):(ah<bh?-1:1);
     return (ah>>31)?-magnitude:magnitude;
 }
-int mc_fp_eq(int a,int b) { return mc_fp_cmp(a,b)==0; }
-int mc_fp_lt(int a,int b) { return mc_fp_cmp(a,b)<0; }
-int mc_fp_gt(int a,int b) { return mc_fp_cmp(a,b)>0; }
+__prefer_sram int mc_fp_eq(int a,int b) { return mc_fp_cmp(a,b)==0; }
+__prefer_sram int mc_fp_lt(int a,int b) { return mc_fp_cmp(a,b)<0; }
+__prefer_sram int mc_fp_gt(int a,int b) { return mc_fp_cmp(a,b)>0; }
 int mc_fp_le(int a,int b) { return mc_fp_cmp(a,b)<=0; }
-int mc_fp_ge(int a,int b) { return mc_fp_cmp(a,b)>=0; }
+__prefer_sram int mc_fp_ge(int a,int b) { return mc_fp_cmp(a,b)>=0; }
 
 void mc_fp_shr_jam(struct MCU64 *v,int n)
 {
@@ -318,37 +323,37 @@ int mc_fp_pack(uint sign,int e,struct MCU64 *v)
 }
 #ifdef __NARM__
 /* Bit-preserving bridge to the compiler's binary64 scalar representation. */
-double mc_fp_native_value(int slot)
+__prefer_sram double mc_fp_native_value(int slot)
 {
     double value;uint *words=(uint *)&value;
     words[0]=mc_fp_values[slot].lo;words[1]=mc_fp_values[slot].hi;
     return value;
 }
-int mc_fp_native_result(double value)
+__prefer_sram int mc_fp_native_result(double value)
 {
     uint *words=(uint *)&value;return mc_fp_bits(words[0],words[1]);
 }
 #endif
-int mc_fp_add(int a,int b)
+__prefer_sram int mc_fp_add(int a,int b)
 {
     /* Exact binary64 in integer arithmetic (mc_sd_add), also on NARM. */
     mc_sd_add(mc_fp_values[a].lo,mc_fp_values[a].hi,mc_fp_values[b].lo,mc_fp_values[b].hi);
     return mc_fp_bits(mc_sd_lo,mc_sd_hi);
 }
-int mc_fp_sub(int a,int b) { return mc_fp_add(a,mc_fp_neg(b)); }
-int mc_fp_mul(int a,int b)
+__prefer_sram int mc_fp_sub(int a,int b) { return mc_fp_add(a,mc_fp_neg(b)); }
+__prefer_sram int mc_fp_mul(int a,int b)
 {
     mc_sd_mul(mc_fp_values[a].lo,mc_fp_values[a].hi,mc_fp_values[b].lo,mc_fp_values[b].hi);
     return mc_fp_bits(mc_sd_lo,mc_sd_hi);
 }
-int mc_fp_div(int a,int b)
+__prefer_sram int mc_fp_div(int a,int b)
 {
     uint sign=(mc_fp_values[a].hi^mc_fp_values[b].hi)>>31;
     if(mc_fp_zero(b)){mc_fp_error=2;return mc_fp_bits(0,(sign<<31)|0x7ff00000);}
     mc_sd_div(mc_fp_values[a].lo,mc_fp_values[a].hi,mc_fp_values[b].lo,mc_fp_values[b].hi);
     return mc_fp_bits(mc_sd_lo,mc_sd_hi);
 }
-int mc_fp_sqrt(int a)
+__prefer_sram int mc_fp_sqrt(int a)
 {
 #ifdef __NARM__
     if(mc_fp_zero(a))return a;
@@ -377,21 +382,23 @@ int mc_fp_sqrt(int a)
 
 #endif
 }
-int mc_fp_i32(int x)
+__prefer_sram int mc_fp_i32(int x)
 {
     if(x==0)return 16;
     mc_sd_from_i32(x);return mc_fp_bits(mc_sd_lo,mc_sd_hi);
 }
-int mc_fp_f32(float value)
+__prefer_sram int mc_fp_f32(float value)
 {
     mc_sd_from_f32(*((uint *)&value));return mc_fp_bits(mc_sd_lo,mc_sd_hi);
 }
-float mc_fp_to_f32(int a)
+__prefer_sram float mc_fp_double_f32(struct MCJDouble *d)
+{uint bits=mc_sd_to_f32(d->lo,d->hi);return *(float *)&bits;}
+__prefer_sram float mc_fp_to_f32(int a)
 {
     uint bits=mc_sd_to_f32(mc_fp_values[a].lo,mc_fp_values[a].hi);
     return *((float *)&bits);
 }
-int mc_fp_floor(int a) { return mc_java_double_floor_i32(&mc_fp_values[a]); }
+__prefer_sram int mc_fp_floor(int a) { return mc_java_double_floor_i32(&mc_fp_values[a]); }
 int mc_fp_trunc(int a)
 { int n=mc_fp_floor(a);return mc_fp_values[a].hi>>31 && !mc_fp_eq(a,mc_fp_i32(n))?n+1:n; }
 void mc_fp_reset(void) {mc_fp_next=MC_FP_TEMP_START;mc_fp_error=0;}

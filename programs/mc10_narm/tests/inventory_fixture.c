@@ -3,6 +3,10 @@
 #include <string.h>
 #include "narm.tch"
 typedef unsigned int uint;
+#ifndef __prefer_sram
+#define __prefer_sram
+#endif
+#define narm_sqrtf __builtin_sqrtf /* one VSQRT on the board */
 #define MC10_PLAYER_FOUNDATION
 #define MC10_LEGACY_FONT
 #define MC_SCREEN_WIDTH 320

@@ -431,7 +431,7 @@ void mc_bench_format_metadata(void)
     mc_bench_meta("effective_smooth_lighting","off; flat per-face saved light and directional shading");
     mc_bench_meta_int("effective_fancy_grass",mc_options.fancy_graphics);
     mc_bench_meta_uint("effective_gamma_milli",(uint)(mc_options.gamma_setting*1000.0f+0.5f));
-    mc_bench_meta("inactive_options","FOV; render distance; smooth lighting; clouds; particles; bobbing; anaglyph; Advanced OpenGL; FPS limit; GUI scale");
+    mc_bench_meta("inactive_options","FOV; render distance; smooth lighting; clouds; bobbing; anaglyph; Advanced OpenGL; FPS limit; GUI scale");
     mc_bench_meta_int("stored_render_distance",mc_options.render_distance);
     mc_bench_meta_uint("stored_fov_milli",(uint)(mc_options.fov_setting*1000.0f+0.5f));
     mc_bench_meta_int("stored_smooth_lighting",mc_options.ambient_occlusion);

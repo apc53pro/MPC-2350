@@ -6,7 +6,7 @@
  *   not a space          a declaration, in the color of source code
  *   a space              text (14 or more: a declaration going on)
  * Lines are at most 79 characters. tests/ide/help_test.py checks that every
- * built-in of the compiler and every con.h function is here, with the right
+ * built-in of the compiler and every console.h function is here, with the right
  * number of arguments.
  */
 char helpText[] =
@@ -130,6 +130,26 @@ char helpText[] =
     "                    unsigned byte_count, unsigned storage)\n"
     "    Writes at position file_offset, creating the file if needed; the rest of\n"
     "    the file stays. Returns how many bytes were written, or an error.\n"
+    "\n"
+    "  Those calls open and close the file each time, about 9 ms on the SD card.\n"
+    "  For many small reads or writes, keep the file open. SD card only, at most\n"
+    "  4 open files; they are closed when the program ends. While a file is open,\n"
+    "  it cannot be deleted, renamed or written by the calls above.\n"
+    "\n"
+    "int narm_file_open(const char *path, unsigned flags, unsigned reserve_bytes)\n"
+    "    flags: 1 read + 2 write + 4 create if missing + 8 empty it. Returns a\n"
+    "    handle above 0, or an error. reserve_bytes: 0, or with flags 14 or 15 the\n"
+    "    size to reserve in one piece (-7 if there is no such free piece).\n"
+    "int narm_file_read_open(int handle, void *buffer, unsigned file_offset,\n"
+    "                        unsigned byte_count)\n"
+    "    As narm_file_read. -2 if the card was changed: open the file again.\n"
+    "int narm_file_write_open(int handle, const void *buffer, unsigned file_offset,\n"
+    "                         unsigned byte_count)\n"
+    "    As narm_file_write.\n"
+    "int narm_file_sync(int handle)\n"
+    "    Puts everything written on the card, with the new size. 0, or an error.\n"
+    "int narm_file_close(int handle)\n"
+    "    The same, then closes the file. 0, or an error.\n"
     "int narm_dir_make(const char *path, unsigned storage)\n"
     "    Creates a folder. 1 if done, else 0.\n"
     "int narm_dir_delete(const char *path, unsigned storage)\n"
@@ -144,7 +164,7 @@ char helpText[] =
     "=Input|KEYBOARD AND MOUSE\n"
     "\n"
     "  Keys are USB HID numbers: NARM_KEY_A is 4, ENTER 0x28, ESCAPE 0x29, F1 0x3A,\n"
-    "  RIGHT 0x4F, LEFT 0x50, DOWN 0x51, UP 0x52. con.h has simpler key functions.\n"
+    "  RIGHT 0x4F, LEFT 0x50, DOWN 0x51, UP 0x52. console.h has simpler calls.\n"
     "\n"
     "int narm_key_down(unsigned key)\n"
     "    1 while the key is held, else 0. For games and Shift, Ctrl, Alt.\n"
@@ -233,7 +253,7 @@ char helpText[] =
     "\n"
     "  A frame: get the back target, draw into it, present it. Images and records\n"
     "  live in GPU memory from NARM_GPU_USER_HEAP (0x280000) to 0x7FFFFF; upload\n"
-    "  them once and reuse them. Text programs can use con.h instead. Calls return\n"
+    "  them once and reuse them. Text programs can use console.h. Calls return\n"
     "  0 when done and a negative error unless noted.\n"
     "\n"
     "int narm_gpu_back_target(void)\n"
@@ -284,9 +304,9 @@ char helpText[] =
     "int narm_gpu_submit(unsigned command, const unsigned *args, unsigned arg_words)\n"
     "    Any GPU command by number, with its arguments in an array.\n"
     "\n"
-    "=con.h|CON.H: TEXT SCREEN, KEYS AND MOUSE\n"
+    "=console.h|CONSOLE.H: TEXT SCREEN, KEYS AND MOUSE\n"
     "\n"
-    "  #include \"con.h\". 80 columns by 30 rows, 16 colors, drawn by the GPU.\n"
+    "  #include \"console.h\". 80 columns by 30 rows, 16 colors, drawn by the GPU.\n"
     "  Colors: CON_BLACK 0, BLUE 1, GREEN 2, CYAN 3, RED 4, MAGENTA 5, BROWN 6,\n"
     "  LIGHTGRAY 7, DARKGRAY 8, LIGHTBLUE 9, LIGHTGREEN 10, LIGHTCYAN 11,\n"
     "  LIGHTRED 12, LIGHTMAGENTA 13, YELLOW 14, WHITE 15.\n"
@@ -367,7 +387,7 @@ char helpText[] =
     "  Headers: stddef.h stdint.h stdbool.h stdarg.h limits.h float.h iso646.h.\n"
     "  Not supported: _Complex.\n"
     "\n"
-    "  There is no printf, malloc or stdio.h: use con.h to print, narm_file_\n"
+    "  There is no printf, malloc or stdio.h: use console.h to print, narm_file_\n"
     "  functions for files, and global arrays for memory. A program has a stack\n"
     "  of 16 KB: make big arrays global.\n";
 

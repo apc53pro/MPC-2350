@@ -18,12 +18,12 @@ def also(keys, more):
 
 
 class PlayCase(TempCase):
-    def play(self, maps, start=None, kind=Game, **options):
+    def play(self, maps, start=None, kind=Game, frame_us=50000, **options):
         image, symbols = program()
         shutil.rmtree(self.tmp / "hl", ignore_errors=True)
         copy_card_files(self.tmp / "hl", maps)
         values = {"first_map": start.encode() + b"\0"} if start else {}
-        game = kind(image, root=self.tmp, symbols=symbols, frame_us=50000, values=values, **options)
+        game = kind(image, root=self.tmp, symbols=symbols, frame_us=frame_us, values=values, **options)
         game.run(9_000_000_000)
         return game
 

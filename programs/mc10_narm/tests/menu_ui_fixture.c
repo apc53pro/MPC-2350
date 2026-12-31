@@ -6,6 +6,10 @@
 #include <stdio.h>
 #include "narm.tch"
 typedef unsigned int uint;
+#ifndef __prefer_sram
+#define __prefer_sram
+#endif
+#define narm_sqrtf __builtin_sqrtf /* one VSQRT on the board */
 #define MC_SCREEN_WIDTH 320
 #define MC_SCREEN_HEIGHT 240
 #define MC_COLOR_BLACK 0

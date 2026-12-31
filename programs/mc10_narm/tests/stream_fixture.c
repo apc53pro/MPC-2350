@@ -1,5 +1,9 @@
 /* Host-only region/cache adapter; exercises the actual fixed-pool provider. */
 typedef unsigned int uint;
+#ifndef __prefer_sram
+#define __prefer_sram
+#endif
+#define narm_sqrtf __builtin_sqrtf /* one VSQRT on the board */
 #include "mc10_types.tc"
 #include "mc10_u64.tc"
 #include "mc10_java_double.tc"

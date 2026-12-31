@@ -1,4 +1,4 @@
-"""The part of a studio model the game code reads: sequences, their events, controllers and body parts.
+"""The part of a studio model the game code reads: sequences, their events, controllers, body parts and hit boxes.
 
 The result is again a studio header with tables, at new offsets, so the game code reads it unchanged.
 Bones, meshes, textures and animation are left out and their counts are zero.
@@ -9,7 +9,7 @@ from .bsp import FormatError
 
 HEADER, SEQUENCE, EVENT = 244, 176, 76
 # Header field offsets: count, index, bytes per entry.
-CONTROLLERS, SEQUENCES, PARTS, ATTACHMENTS = (148, 152, 24), (164, 168, SEQUENCE), (204, 208, 76), (212, 216, 88)
+CONTROLLERS, BOXES, SEQUENCES, PARTS, ATTACHMENTS = (148, 152, 24), (156, 160, 32), (164, 168, SEQUENCE), (204, 208, 76), (212, 216, 88)
 TRANSITIONS = (236, 240)
 EVENTS, PIVOTS, ANIMATION = (48, 52), (60, 64), 124      # in a sequence
 
@@ -31,7 +31,7 @@ def model_info(data):
         out.extend(chunk)
         return at
 
-    for count_at, index_at, size in (CONTROLLERS, PARTS, ATTACHMENTS):
+    for count_at, index_at, size in (CONTROLLERS, BOXES, PARTS, ATTACHMENTS):
         count, index = (struct.unpack_from("<i", data, a)[0] for a in (count_at, index_at))
         struct.pack_into("<i", out, count_at, count)
         struct.pack_into("<i", out, index_at, add(take(index, count * size)) if count else 0)

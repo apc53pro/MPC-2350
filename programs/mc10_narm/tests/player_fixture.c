@@ -1,6 +1,10 @@
 /* Test-only read-only world adapter. Production player/collision/math modules
  * are included unchanged; synthetic worlds isolate collision and locomotion. */
 typedef unsigned int uint;
+#ifndef __prefer_sram
+#define __prefer_sram
+#endif
+#define narm_sqrtf __builtin_sqrtf /* one VSQRT on the board */
 #define NARM_STORAGE_SD 1
 int narm_file_read(const char *p,void *out,uint off,uint bytes,uint storage){return -1;}
 #include "../src/mc10_types.tc"

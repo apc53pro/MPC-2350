@@ -4,7 +4,8 @@
  * onCraftGuiClosed), Slot, SlotArmor, SlotCrafting, InventoryCrafting and
  * InventoryCraftResult; ContainerChest (with InventoryLargeChest),
  * ContainerFurnace and SlotFurnace; TileEntityChest/TileEntityFurnace
- * contents and TileEntityFurnace.updateEntity with FurnaceRecipes.
+ * contents and TileEntityFurnace.updateEntity with FurnaceRecipes;
+ * ContainerCreative and GuiContainerCreative's clicks and scroll bar.
  *
  * A stack with a count of 0 or less stands for Java's null. The crafting
  * result is recomputed exactly where the source calls onCraftMatrixChanged:
@@ -21,6 +22,7 @@
 #define MC_CONTAINER_WORKBENCH 1
 #define MC_CONTAINER_CHEST 2
 #define MC_CONTAINER_FURNACE 3
+#define MC_CONTAINER_CREATIVE 4
 #define MC_CONTAINER_OUTSIDE (-999)
 #define MC_CONTAINER_LEFT 72   /* GuiContainer: (320 - xSize 176) / 2 */
 /* TileEntityChest (27 slots) and TileEntityFurnace (3 slots, burn and cook
@@ -48,22 +50,89 @@ void mc_items_drop_player(struct MCItemStack *stack);
 void mc_tile_dirty(struct MCTile *t); /* TileEntity.onInventoryChanged */
 #endif
 
+/* GuiContainerCreative: 8 x 9 slots show the item list from a row that the
+ * scroll bar (0 to 1) selects. */
+#define MC_CREATIVE_SLOTS 72
+#define MC_CREATIVE_ROWS (MC_CREATIVE_COUNT/8-8+1) /* rows to scroll by */
+struct MCItemStack mc_creative_shown[MC_CREATIVE_SLOTS];
+float mc_creative_scroll;
+int mc_creative_dragging,mc_creative_was_down;
+/* ContainerCreative.func_35374_a */
+void mc_creative_scroll_to(float scroll)
+{
+    int i,at,row;float place;struct MCItemStack *s;
+    if(scroll<0)scroll=0;if(scroll>1.0f)scroll=1.0f;
+    mc_creative_scroll=scroll;place=scroll*(float)MC_CREATIVE_ROWS;
+    row=(int)place;if(place-(float)row>=.5f)row=row+1;
+    for(i=0;i<MC_CREATIVE_SLOTS;i=i+1)
+    {
+        s=&mc_creative_shown[i];mc_inventory_empty(s);at=row*8+i;
+        if(at<MC_CREATIVE_COUNT){s->id=mc_creative_items[at*2];s->damage=mc_creative_items[at*2+1];s->count=1;}
+    }
+}
+/* handleMouseInput: a wheel step moves the list by one row. */
+void mc_creative_wheel(int steps)
+{
+    while(steps>0){mc_creative_scroll_to(mc_creative_scroll-1.0f/(float)MC_CREATIVE_ROWS);steps=steps-1;}
+    while(steps<0){mc_creative_scroll_to(mc_creative_scroll+1.0f/(float)MC_CREATIVE_ROWS);steps=steps+1;}
+}
+/* drawScreen's scroll bar; x and y are relative to the panel. 1: moved. */
+int mc_creative_drag(int down,int x,int y)
+{
+    if(!mc_creative_was_down&&down&&x>=155&&y>=17&&x<169&&y<179)mc_creative_dragging=1;
+    if(!down)mc_creative_dragging=0;
+    mc_creative_was_down=down;
+    if(!mc_creative_dragging)return 0;
+    mc_creative_scroll_to((float)(y-25)/146.0f);
+    return 1;
+}
+/* func_35309_a on a slot of the list: button 0 left, 1 right. */
+void mc_creative_click(struct MCItemStack *seen,int button,int shift)
+{
+    struct MCItemStack *held=&mc_inventory_carried;
+    if(held->count>0&&seen->count>0&&held->id==seen->id)
+    {
+        if(button==0)
+        {
+            if(shift)held->count=mc_item_limit(held->id);
+            else if(held->count<mc_item_limit(held->id))held->count=held->count+1;
+        }
+        else if(held->count<=1)mc_inventory_empty(held);
+        else held->count=held->count-1;
+    }
+    else if(held->count>0||seen->count<=0)mc_inventory_empty(held);
+    else{mc_inventory_copy(held,seen);if(shift)held->count=mc_item_limit(held->id);}
+}
+/* PlayerControllerCreative.func_6473_b: when a world starts and after a
+ * respawn, blocks fill the empty hotbar slots. */
+void mc_creative_hotbar(void)
+{
+    int blocks[9]={1,4,45,3,5,17,18,50,44},i;
+    for(i=0;i<9;i=i+1)
+        if(mc_inventory_slots[i].count<=0)
+        {mc_inventory_empty(&mc_inventory_slots[i]);mc_inventory_slots[i].id=blocks[i];mc_inventory_slots[i].count=1;}
+    mc_inventory_changed=1;
+}
+
 int mc_container_grid_width(void){return mc_container_kind==MC_CONTAINER_WORKBENCH?3:2;}
 int mc_container_slots(void)
 {
     if(mc_container_kind==MC_CONTAINER_CHEST)return mc_container_rows*9+36;
     if(mc_container_kind==MC_CONTAINER_FURNACE)return 39;
+    if(mc_container_kind==MC_CONTAINER_CREATIVE)return MC_CREATIVE_SLOTS+9;
     return mc_container_kind==MC_CONTAINER_WORKBENCH?46:45;
 }
-/* GuiContainer.ySize: 166, or GuiChest's 114 + rows * 18. */
-int mc_container_height(void){return mc_container_kind==MC_CONTAINER_CHEST?114+mc_container_rows*18:166;}
+/* GuiContainer.ySize: 166, GuiContainerCreative's 208, or GuiChest's 114 + rows * 18. */
+int mc_container_height(void){if(mc_container_kind==MC_CONTAINER_CREATIVE)return 208;return mc_container_kind==MC_CONTAINER_CHEST?114+mc_container_rows*18:166;}
 int mc_container_top(void){return (240-mc_container_height())/2;}
 /* Slot kind: 0 crafting result, 1 crafting grid, 2 armor, 3 player inventory,
- * 4 a tile entity slot. index is the grid cell, the InventoryPlayer slot
+ * 4 a tile entity slot, 5 the creative list. index is the grid cell, the InventoryPlayer slot
  * (armor 36..39) or the chest/furnace slot (a large chest's 0..53). */
 int mc_container_slot_kind(int slot,int *index)
 {
     int n;
+    if(mc_container_kind==MC_CONTAINER_CREATIVE)
+    {if(slot<MC_CREATIVE_SLOTS){*index=slot;return 5;}*index=slot-MC_CREATIVE_SLOTS;return 3;}
     if(mc_container_kind==MC_CONTAINER_CHEST||mc_container_kind==MC_CONTAINER_FURNACE)
     {
         n=mc_container_kind==MC_CONTAINER_CHEST?mc_container_rows*9:3;
@@ -84,6 +153,8 @@ int mc_container_slot_kind(int slot,int *index)
 void mc_container_slot_pos(int slot,int *x,int *y)
 {
     int index,kind=mc_container_slot_kind(slot,&index),three=mc_container_kind==MC_CONTAINER_WORKBENCH,shift;
+    if(mc_container_kind==MC_CONTAINER_CREATIVE)
+    {*x=8+(kind==5?index%8:index)*18;*y=kind==5?18+(index/8)*18:184;return;}
     if(mc_container_kind==MC_CONTAINER_FURNACE)
     {
         if(kind==4){*x=index==2?116:56;*y=index==0?17:(index==1?53:35);return;}
@@ -113,6 +184,7 @@ struct MCItemStack *mc_container_stack(int slot)
     int index,kind=mc_container_slot_kind(slot,&index);
     if(kind==0)return &mc_craft_result;
     if(kind==1)return &mc_craft_grid[index];
+    if(kind==5)return &mc_creative_shown[index];
     if(kind==4)
     {
         if(index>=27)return &mc_tiles[mc_container_tile_b].items[index-27];
@@ -270,6 +342,12 @@ void mc_container_click(int slot,int button,int shift)
 #endif
         return;
     }
+    if(mc_container_kind==MC_CONTAINER_CREATIVE)
+    {
+        if(slot<0||slot>=mc_container_slots())return;
+        if(slot<MC_CREATIVE_SLOTS){mc_creative_click(&mc_creative_shown[slot],button,shift);return;}
+        if(shift)return; /* Container.transferStackInSlot moves nothing here */
+    }
     if(shift)
     {
         /* func_35373_b repeats the click while the slot keeps the item. */
@@ -332,7 +410,8 @@ void mc_container_click(int slot,int button,int shift)
 void mc_container_open(int kind)
 {
     int i;mc_container_kind=kind;
-    if(kind<=MC_CONTAINER_WORKBENCH){mc_container_tile_a=-1;mc_container_tile_b=-1;}
+    if(kind<=MC_CONTAINER_WORKBENCH||kind==MC_CONTAINER_CREATIVE){mc_container_tile_a=-1;mc_container_tile_b=-1;}
+    if(kind==MC_CONTAINER_CREATIVE){mc_creative_dragging=0;mc_creative_was_down=0;mc_creative_scroll_to(0);}
     if(kind==MC_CONTAINER_CHEST)
     {
         /* ContainerChest's constructor: openChest on both halves. */
@@ -358,7 +437,7 @@ int mc_container_can_close(void)
 void mc_container_close(void)
 {
     struct MCItemStack copy;int i,size=mc_container_grid_width();size=size*size;
-    if(mc_container_kind>MC_CONTAINER_WORKBENCH)size=0; /* chests and furnaces have no grid */
+    if(mc_container_kind>MC_CONTAINER_WORKBENCH)size=0; /* the others have no grid */
 #ifdef MC10_WORLD_EDIT
     if(mc_inventory_carried.count>0)
     {mc_inventory_copy(&copy,&mc_inventory_carried);mc_inventory_empty(&mc_inventory_carried);mc_items_drop_player(&copy);}

@@ -204,7 +204,7 @@ def read_tga(path):
 
 
 def menu_pictures(valve):
-    """[(name, color, brightness)]: glow_<entry> behind the chosen entry, big_<n> the large blurred letters at a fourth of the
+    """[(name, brightness)]: glow_<entry> behind the chosen entry, big_<n> the large blurred letters at a fourth of the
     size of a screen 1280 wide, pointer."""
     valve, out, text = Path(valve), [], words(valve)
     line, letters = windows_font(*scheme_fonts(valve)["MenuBlurLarge"])
@@ -216,12 +216,12 @@ def menu_pictures(valve):
             y, x = top + 12, pen + left
             canvas[y:y + image.shape[0], x:x + image.shape[1]] = np.maximum(canvas[y:y + image.shape[0], x:x + image.shape[1]], image)
             pen += advance
-        out.append((f"glow_{i}", 3, (blur(canvas, 3.4) * 1.3).clip(0, 255)))
+        out.append((f"glow_{i}", (blur(canvas, 3.4) * 1.3).clip(0, 255)))
     for i in range(4):
         image = read_tga(valve / f"resource/logo_big_blurred_{i}.tga")          # made for a screen 800 wide
         h, w = int(image.shape[0] * 0.4), int(image.shape[1] * 0.4)
         y, x = np.arange(h) * 5 // 2, np.arange(w) * 5 // 2
-        out.append((f"big_{i}", 4, blur(image, 1.2)[np.ix_(y, x)] * 1.8))       # color 4 is as much darker
+        out.append((f"big_{i}", blur(image, 1.2)[np.ix_(y, x)] * 1.8))          # drawn as much darker
     rows = POINTER.strip("\n").split("\n")
-    out.append(("pointer", 2, np.array([[{"#": 17, ".": 255}.get(c, 0) for c in r.ljust(12)] for r in rows], float)))
+    out.append(("pointer", np.array([[{"#": 17, ".": 255}.get(c, 0) for c in r.ljust(12)] for r in rows], float)))
     return out

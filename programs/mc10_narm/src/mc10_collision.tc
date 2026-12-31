@@ -6,21 +6,21 @@ struct MCAABB mc_collision_boxes[MC_COLLISION_MAX];
 int mc_collision_count;
 int mc_collision_error;
 
-void mc_box_copy(struct MCAABB *out,struct MCAABB *in)
+__prefer_sram void mc_box_copy(struct MCAABB *out,struct MCAABB *in)
 {int a;for(a=0;a<3;a=a+1){out->low[a]=in->low[a];out->high[a]=in->high[a];}}
-void mc_box_offset(struct MCAABB *box,int x,int y,int z)
+__prefer_sram void mc_box_offset(struct MCAABB *box,int x,int y,int z)
 {int d[3];int a;d[0]=x;d[1]=y;d[2]=z;for(a=0;a<3;a=a+1){box->low[a]=mc_fp_add(box->low[a],d[a]);box->high[a]=mc_fp_add(box->high[a],d[a]);}}
-void mc_box_expand(struct MCAABB *out,struct MCAABB *box,int x,int y,int z)
+__prefer_sram void mc_box_expand(struct MCAABB *out,struct MCAABB *box,int x,int y,int z)
 {int d[3];int a;d[0]=x;d[1]=y;d[2]=z;for(a=0;a<3;a=a+1){out->low[a]=mc_fp_sub(box->low[a],d[a]);out->high[a]=mc_fp_add(box->high[a],d[a]);}}
-void mc_box_sweep(struct MCAABB *out,struct MCAABB *box,int x,int y,int z)
+__prefer_sram void mc_box_sweep(struct MCAABB *out,struct MCAABB *box,int x,int y,int z)
 {
     int d[3];int a;d[0]=x;d[1]=y;d[2]=z;mc_box_copy(out,box);
     for(a=0;a<3;a=a+1) if(mc_fp_lt(d[a],D0))out->low[a]=mc_fp_add(out->low[a],d[a]);
         else if(mc_fp_gt(d[a],D0))out->high[a]=mc_fp_add(out->high[a],d[a]);
 }
-int mc_box_intersects(struct MCAABB *a,struct MCAABB *b)
+__prefer_sram int mc_box_intersects(struct MCAABB *a,struct MCAABB *b)
 {int i;for(i=0;i<3;i=i+1)if(!mc_fp_gt(b->high[i],a->low[i])||!mc_fp_lt(b->low[i],a->high[i]))return 0;return 1;}
-int mc_box_axis_offset(struct MCAABB *obstacle,struct MCAABB *box,int d,int axis)
+__prefer_sram int mc_box_axis_offset(struct MCAABB *obstacle,struct MCAABB *box,int d,int axis)
 {
     int a,gap;
     for(a=0;a<3;a=a+1) if(a!=axis && (!mc_fp_gt(box->high[a],obstacle->low[a])||!mc_fp_lt(box->low[a],obstacle->high[a])))return d;
@@ -30,7 +30,7 @@ int mc_box_axis_offset(struct MCAABB *obstacle,struct MCAABB *box,int d,int axis
     {gap=mc_fp_sub(obstacle->high[axis],box->low[axis]);if(mc_fp_gt(gap,d))d=gap;}
     return d;
 }
-int mc_collision_block(int x,int y,int z,uint *id)
+__prefer_sram int mc_collision_block(int x,int y,int z,uint *id)
 {
     if(!mc_runtime_try_get_block(x,y,z,id)){mc_collision_error=1;return 0;}
     if(*id!=0 && (*id>=256||!mc_blocks[*id].present)){mc_collision_error=2;return 0;}
@@ -51,7 +51,7 @@ int mc_collision_connects(int id,int x,int y,int z)
     return neighbor==102||mc_block_is_opaque(neighbor);
 #endif
 }
-void mc_collision_add(struct MCAABB *query,int x,int y,int z,
+__prefer_sram void mc_collision_add(struct MCAABB *query,int x,int y,int z,
                        float x0,float y0,float z0,float x1,float y1,float z1,int fence)
 {
     struct MCAABB box;
@@ -65,7 +65,7 @@ void mc_collision_add(struct MCAABB *query,int x,int y,int z,
     if(mc_collision_count>=MC_COLLISION_MAX){mc_collision_error=3;return;}
     mc_box_copy(&mc_collision_boxes[mc_collision_count],&box);mc_collision_count=mc_collision_count+1;
 }
-void mc_collision_shape(struct MCAABB *query,uint id,uint metadata,int x,int y,int z)
+__prefer_sram void mc_collision_shape(struct MCAABB *query,uint id,uint metadata,int x,int y,int z)
 {
     float x0,y0,z0,x1,y1,z1;int nx,px,nz,pz,any;
 #ifdef MC10_WORLD_SYSTEMS
@@ -134,7 +134,7 @@ void mc_collision_shape(struct MCAABB *query,uint id,uint metadata,int x,int y,i
     else mc_block_bounds_for_state(id,metadata,&x0,&y0,&z0,&x1,&y1,&z1);
     mc_collision_add(query,x,y,z,x0,y0,z0,x1,y1,z1,0);
 }
-int mc_collision_query(struct MCAABB *box)
+__prefer_sram int mc_collision_query(struct MCAABB *box)
 {
     int x0=mc_fp_floor(box->low[0]),x1=mc_fp_floor(mc_fp_add(box->high[0],D1));
     int y0=mc_fp_floor(box->low[1]),y1=mc_fp_floor(mc_fp_add(box->high[1],D1));
@@ -154,6 +154,16 @@ int mc_collision_query(struct MCAABB *box)
     }
     return mc_collision_count;
 }
-int mc_collision_resolve(struct MCAABB *box,int d,int axis)
+__prefer_sram int mc_collision_resolve(struct MCAABB *box,int d,int axis)
 {int i;for(i=0;i<mc_collision_count;i=i+1)d=mc_box_axis_offset(&mc_collision_boxes[i],box,d,axis);return d;}
 
+/* Block.getCollisionBoundingBoxFromPool != null, for ray traces. */
+int mc_collision_has_box(uint id,uint metadata,int x,int y,int z)
+{
+    struct MCAABB all;int i,count,mark=mc_fp_next,at[3];
+    at[0]=x;at[1]=y;at[2]=z;
+    for(i=0;i<3;i=i+1){all.low[i]=mc_fp_i32(at[i]-1);all.high[i]=mc_fp_i32(at[i]+2);}
+    mc_collision_count=0;mc_collision_error=0;mc_collision_shape(&all,id,metadata,x,y,z);
+    count=mc_collision_count;mc_collision_count=0;mc_collision_error=0;mc_fp_next=mark;
+    return count>0;
+}

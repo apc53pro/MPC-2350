@@ -9,7 +9,7 @@ typedef struct {
     double depth[3], q[3], u[3], v[3];  // value there and steps per sixteenth. Depth 0 to 1, q 0 to 1, u and v: texels * q
     uint32_t colors[3];
 } RecTriangle;
-typedef struct { uint32_t words; int triangles; RecTriangle t[2]; } RecView;
+typedef struct { uint32_t words, effects; int triangles; RecTriangle t[2]; } RecView;
 
 static double rec_scaled(uint32_t word) { return (double)((int32_t)word >> 4) * (double)(1 << (word & 15)) / 4096; }
 
@@ -34,7 +34,9 @@ static RecView rec_view(const uint32_t *r) {
     if (head & KEYED) ++r;
     int x[4], y[4];
     for (int i = 0; i < corners; ++i) { x[i] = r[i] & 0x3fff; y[i] = r[i] >> 16 & 0x3fff; }
+    int blended = (r[1] & POINT_EFFECTS) != 0;
     r += corners;
+    if (blended) view.effects = *r++;
     const uint32_t *depth = r;
     r += textured ? 3 : corners;
     const uint32_t *colors = head & COLORED ? r : NULL;

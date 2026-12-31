@@ -78,7 +78,11 @@ int mc_biome_climate(int biome,int rainfall)
 /* 32x32 -> 64-bit unsigned product from four 16x16 products: plain 32-bit
  * C, which NARMCC's optimizing backend keeps in registers. */
 #ifndef MC_UMUL64
+#ifdef __NARM__
+#define MC_UMUL64(a,b,lo,hi) narm_umul32((a),(b),&(lo),&(hi))
+#else
 #define MC_UMUL64(a,b,lo,hi)     { uint a0_=(a)&0xffffu,a1_=(a)>>16,b0_=(b)&0xffffu,b1_=(b)>>16;       uint p00_=a0_*b0_,p01_=a0_*b1_,p10_=a1_*b0_,p11_=a1_*b1_;       uint mid_=(p00_>>16)+(p01_&0xffffu)+(p10_&0xffffu);       lo=(p00_&0xffffu)|(mid_<<16); hi=p11_+(p01_>>16)+(p10_>>16)+(mid_>>16); }
+#endif
 #endif
 /* (ah:al)*(bh:bl) mod 2^64 = al*bl + ((al*bh + ah*bl) mod 2^32) << 32. */
 #define MC_BIOME_MUL64(al,ah,bl,bh,lo,hi)     { uint pl_,ph_; MC_UMUL64((al),(bl),pl_,ph_); lo=pl_; hi=ph_+(al)*(bh)+(ah)*(bl); }

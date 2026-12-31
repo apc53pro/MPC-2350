@@ -75,12 +75,19 @@ int mc_item_flat_block_icon(int id,int damage)
     if(id==101)return 85;if(id==102)return 49;if(id==106)return 143;if(id==111)return 76;
     return -1;
 }
+/* PotionHelper.func_40358_a and func_40360_b: only the low four bits of the
+ * damage choose the color, and which have an effect. */
+const int mc_potion_colors[16]={0x385dc6,0xcd5cab,0x7cafc6,0xe49a3a,0x4e9331,0xf82423,0x385dc6,0x385dc6,
+                                0x484d48,0x932423,0x5a6c81,0x385dc6,0x430a09,0x385dc6,0x385dc6,0x385dc6};
+int mc_potion_works(int damage){return (0x173e>>(damage&15))&1;}
+#define MC_POTION_SPLASH 16384
 uint mc_item_icon_color(int id,int damage)
 {
     /* ItemColored delegates to the block's inventory render color, not the
      * current biome. ItemSapling and the other audited ItemBlocks are white. */
     if((id==31&&damage!=0)||id==106)return 4764952;
     if(id==111)return 2129968;
+    if(id==373)return (uint)mc_potion_colors[damage&15];
     return 0xffffff;
 }
 /* Cache key for a stack's icon. A damageable item's damage is its
@@ -91,11 +98,13 @@ int mc_item_icon_key(int id,int damage)
 int mc_item_icon(int id,int damage)
 {
     /* Only source flat block types use terrain sprites. 3D block items require
-     * their inventory geometry, never a flat top-face substitute. Potion color
-     * layers and animated compass/clock remain pending. */
+     * their inventory geometry, never a flat top-face substitute. A potion's
+     * tile is what is in it; mc_ui_cache_item puts the bottle over it. The
+     * compass and the clock are mc_dial_icon's. */
     if(id>=2256&&id<=2266)return 240+id-2256;
     if(id<256)return mc_item_flat_block_icon(id,damage);
-    if(id>382||id==373||id==345||id==347)return -1;
+    if(id>382||id==345||id==347)return -1;
+    if(id==373)return 141;
     if(id==351){if(damage<0)damage=0;if(damage>15)damage=15;return 78+(damage%8)*16+damage/8;}
     return (int)mc_item_icons[id-256];
 }
@@ -112,10 +121,14 @@ const int mc_food_table[MC_FOOD_COUNT*6]={
     367,4,1036831949,0,17,1061997773, 375,2,1061997773,0,19,1065353216};
 int mc_item_food(int id)
 {int i;for(i=0;i<MC_FOOD_COUNT;i=i+1)if(mc_food_table[i*6]==id)return i;return -1;}
-/* Item.getItemUseAction: 1 eat (ItemFood), 2 drink (milk, potion), 0 none.
- * Bows and swords have actions too; they are not ported. */
+/* Item.getItemUseAction: 1 eat (ItemFood), 2 drink (milk, potion), 3 block
+ * (swords), 4 bow, 0 none. */
 int mc_item_use_action(int id)
-{if(mc_item_food(id)>=0)return 1;if(id==335||id==373)return 2;return 0;}
+{
+    if(mc_item_food(id)>=0)return 1;if(id==335||id==373)return 2;
+    if(id==267||id==268||id==272||id==276||id==283)return 3;
+    return id==261?4:0;
+}
 int mc_item_stackable(struct MCItemStack *stack)
 {return stack->count>0&&mc_item_limit(stack->id)>1&&!(mc_item_max_damage(stack->id)>0&&stack->damage>0);}
 #endif

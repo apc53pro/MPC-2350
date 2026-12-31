@@ -44,6 +44,68 @@ fences are counted per frame. Reports are estimates, not board timings.
     python run_play.py game.narm game.map --root WORKDIR --fresh --frames 3 --trace t.bin
     #   --f3 (overlay on), --scenario (pause, F3, inventory, turning), --options FILE
 
+Everything that blends (water, glint, overlays, screens), one part per run:
+
+    python run_blend.py game.narm game.map --part world --root W --out world
+    #   parts: world, held, person, menus. Writes world.bin (GPU trace) and
+    #   world.json {scene: present}; replay a picture with tools/rtl_replay
+
+Animals (Build 88): pictures of them, playing with them, and what they cost per
+frame. `load` opens the world that `save` saved:
+
+    python run_animals.py game.narm game.map --part kinds|coats|harm|ride|clicks|danger|wild|monsters|bones|shoot|leap|cage|hunt|bang|night|sun|crowd|far|save|load --root W [--animals N] [--prof] [--trace DIR]
+
+Bows, beds, blocking and bottles (Build 87): what they cost per frame, a world
+saved with arrows and a sleeper (`save`, then `load` with the same W), and the
+colors of the sparks (`flying`):
+
+    python run_bow.py game.narm game.map --part hand|third|arrows|floor|flying|bed|save|load --root W [--arrows N] [--pitch P] [--prof] [--trace DIR]
+
+Weather and particles (Build 86): what they cost per frame. `--dry` is the same
+place without them:
+
+    python run_weather.py game.narm game.map --part rain|snow|storm|torches|fire|break --root W [--dry] [--prof] [--trace DIR]
+
+Fire and TNT (Build 85): what they cost per frame, and playing with them. `load`
+opens the world that `strike` saved:
+
+    python run_tnt.py game.narm game.map --part one|cube|field|fire --root W [--prof] [--trace DIR]
+    python run_tnt.py game.narm game.map --part strike --root W
+    python run_tnt.py game.narm game.map --part load --root W   # the same W
+
+Does the terrain skip only what cannot be seen (Build 84)? Use a world with
+trees or caves in view: the flat test world never fails.
+
+    python check_runs.py game.narm game.map --root W --world SAVE_FOLDER [--options options.txt]
+
+Sound, through the firmware's own mixer (`sound.py`; needs g++ and ffmpeg),
+about a minute a part:
+
+    python run_sound.py game.narm game.map --part hands|body|blocks|notes|jukebox|music|mobs --root W
+
+Pictures of the title screen (`--menu`), fog and clouds for the RTL renderer
+(`--fixed` makes two images comparable), and a check of every record sent:
+
+    python run_fog.py game.narm game.map --root W --trace DIR --views day,dusk,sky,above
+    python check_records.py DIR/trace.bin
+
+Item names, compass and clock, falling sand, cauldron, lily pad, deleting and
+renaming worlds and Hardcore, one part per run (about a minute or less each):
+
+    python run_gaps.py game.narm game.map --part delete|rename|items|hardcore --root W [--trace DIR]
+
+Creative mode (screen, flying, placing, pick block; about half a minute):
+
+    python run_creative.py game.narm game.map --root W [--trace DIR]
+    #   --trace writes DIR/trace.bin and pictures.txt (name, present)
+
+Flowing water, one part per run (about a minute each):
+
+    python run_fluids.py game.narm game.map --part bucket --root W1
+    python run_fluids.py game.narm game.map --part flood --root W2
+    #   bucket: pour and take back. flood: frame times and costly functions
+    #   while 100 sources fall, then saving and loading the waiting updates
+
 Loading and streaming:
 
     python run_play.py game.narm game.map --root W --fresh --profile-load --out L

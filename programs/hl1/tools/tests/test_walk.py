@@ -52,7 +52,7 @@ class WalkTest(TempCase):
             def _do_gpu(self, command, pointer, words):
                 if command in sent and self.frame > 6:
                     address, _, size = self._args(pointer, words)
-                    sent[command] += size if address < 0x528000 else 0
+                    sent[command] += size if address < 0x520000 else 0
                 return super()._do_gpu(command, pointer, words)
         self.start(kind=Watch, frame_us=50000, frames=60, keys={W: [(8, 60)]}, mouse={f: (60, 0) for f in range(8, 60)})
         self.assertGreater(sent[0x10B], 9 * sent[3])

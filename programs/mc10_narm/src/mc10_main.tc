@@ -59,8 +59,21 @@ int mc_main_find_paths(void)
            mc_game_join_path(mc_game_profile_world_path, directory, "profile_world.txt");
 }
 
+#ifdef MC10_SOUND
+/* The music's folders are beside the program too. */
+void mc_main_sound(void)
+{
+    char directory[MC_GAME_PATH_CAP];int i,end=0;
+    for(i=0;mc_options_path[i];i=i+1){directory[i]=mc_options_path[i];if(directory[i]=='/')end=i;}
+    directory[end+1]=0;
+    mc_sound_init(directory);
+}
+#endif
 int mc_main_activate_button(int button_id)
 {
+#ifdef MC10_SOUND
+    if (button_id >= 0) mc_sound_click();
+#endif
     if (button_id == 4) return 1;
     if (button_id == 1) mc_select_world_run();
     else if (button_id == 0)
@@ -123,6 +136,9 @@ int main(void)
     mc_boot_menu_ok = mc_menu_self_test();
     if (!mc_options_init()) mc_boot_options_ok = 0;
     else mc_boot_options_ok = mc_options_self_test();
+#ifdef MC10_SOUND
+    mc_main_sound();
+#endif
 
 #ifdef MC10_MOUSE
     mc_mouse_ui_reset();
@@ -136,7 +152,7 @@ int main(void)
         {
             mc_menu_update_screen();
             last_tick = last_tick + 50;
-            dirty = 1;
+            mc_menu_ticked = last_tick;
         }
         if (mc_menu_update_pointer_held(now)) dirty = 1;
 
@@ -190,6 +206,9 @@ int main(void)
 #ifdef MC10_MOUSE
         if (event == NARM_EVENT_FOCUS_LOST) mc_mouse_ui_reset();
         if (event == NARM_EVENT_FOCUS_GAINED) { mc_mouse_ui_reset(); dirty=1; }
+#endif
+#ifdef MC10_NANO_GPU
+        dirty = mc_gpu_focused; /* the view behind the menu turns */
 #endif
         if (dirty)
         {

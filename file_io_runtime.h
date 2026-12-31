@@ -19,8 +19,16 @@ enum FileIoResult : int32_t
   FILE_IO_ERR_NOT_FOUND = -3,
   FILE_IO_ERR_OPEN = -4,
   FILE_IO_ERR_SEEK = -5,
-  FILE_IO_ERR_IO = -6
+  FILE_IO_ERR_IO = -6,
+  FILE_IO_ERR_SPACE = -7 // no free piece large enough to reserve
 };
+
+static constexpr size_t FILE_IO_PATH_BYTES = 256u;
+
+// The path as the file systems take it, in `scratch` if it had to change, or
+// null if it is not valid.
+const char *file_io_normalized_path(uint32_t storage, const char *path,
+                                    char (&scratch)[FILE_IO_PATH_BYTES]);
 
 bool file_io_mount(uint32_t storage);
 bool file_io_exists(uint32_t storage, const char *path);

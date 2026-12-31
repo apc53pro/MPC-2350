@@ -3,6 +3,10 @@
 #include <string.h>
 #include "narm.tch"
 typedef unsigned int uint;
+#ifndef __prefer_sram
+#define __prefer_sram
+#endif
+#define narm_sqrtf __builtin_sqrtf /* one VSQRT on the board */
 struct MCMenuButton {int id,x_position,y_position,width,height,enabled,draw_button;char *display_string;};
 struct MCWorldInfo {int unused;};
 struct MCSettings {int key_codes[13];int occlusion_culling;};

@@ -8,7 +8,7 @@ enum { HULL_STAND, HULL_CROUCH, HULL_POINT, HULL_LARGE };
 enum { CONTENTS_EMPTY = -1, CONTENTS_SOLID = -2, CONTENTS_WATER = -3, CONTENTS_SKY = -6 };
 #endif
 
-typedef struct {
+typedef struct Trace {
     int all_solid, start_solid, in_open, in_water;
     float fraction, end[3], normal[3], dist;
     int brush;              // index into brushes, -1 for the world, -2 for no hit

@@ -1,5 +1,5 @@
 /* Source World.tick's time advancement and WorldProvider/World sky values.
- * Does not pretend to implement scheduled ticks, weather RNG, mobs or saving.
+ * Scheduled ticks, weather and saving are in their own modules; no mobs.
  * Elapsed real time/render frames never directly advance this state. */
 #ifdef MC10_WORLD_SYSTEMS
 uint mc_world_clock_ticks;
@@ -13,8 +13,17 @@ void mc_world_clock_init(void)
     mc_world_thunder_strength=mc_runtime_world.info->raining&&mc_runtime_world.info->thundering?1.0f:0.0f;
     mc_world_skylight=mc_world_skylight_subtracted(1.0f);
 }
+#ifdef MC10_WORLD_EDIT
+void mc_bed_night(void);
+#endif
 void mc_world_clock_tick(void)
 {
+#ifdef MC10_WEATHER
+    mc_weather_tick();
+#endif
+#ifdef MC10_WORLD_EDIT
+    mc_bed_night();
+#endif
     mc_world_skylight=mc_world_skylight_subtracted(1.0f);
     uint lo=mc_runtime_world.info->world_time_lo+1;
     mc_runtime_world.info->world_time_hi=mc_runtime_world.info->world_time_hi+(lo==0?1:0);

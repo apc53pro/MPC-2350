@@ -2,6 +2,7 @@
 #include "check.h"
 #include "../../src/core/arena.h"
 #include "../../src/core/brushes.h"
+#include "../../src/core/mix.h"
 #include "../../src/core/trace.h"
 #include "../../src/render/world.h"
 #include <math.h>
@@ -88,6 +89,7 @@ static void nothing_missing(void) {
         ++cameras;
         poly_count = 0;
         world_draw(eye, angles, 90, collect);
+        for (int b = 0; b < brush_count; ++b) if (brushes[b].flags & BRUSH_DRAWN && brushes[b].mix != MIX_SOLID) world_brush(b);    // the see-through ones
         world_axes(angles, f, r, u);
         for (int sy = 0; sy < 18; ++sy) for (int sx = 0; sx < 24; ++sx) {
             float x = 13 + sx * 26.6f, y = 14 + sy * 26.6f, d[3], best = 1e9f, best_margin = 0;

@@ -29,7 +29,7 @@ static void random_triangle(ScreenVert v[3], float size) {
     }
 }
 
-static void same_bytes(void) {
+static void same_bytes(int blended) {
     static const float sizes[] = {3, 30, 300, 700};
     int compared = 0, slivers = 0;
     for (int i = 0; i < 40000; ++i) {
@@ -39,7 +39,14 @@ static void same_bytes(void) {
         int textured = i % 3 != 0, gouraud = i % 5 == 0, repeat = i % 7 == 0 ? 3 : 0;
         GpuTexture tex = {.base = 0x300000, .width = 256, .height = 128, .pitch = 512, .repeat = (uint8_t)repeat,
                           .keyed = i % 11 == 0, .s_scale = 1, .t_scale = 1, .s_max = 256, .t_max = 128};
+        if (blended) {
+            static const uint32_t blends[] = {0, BLEND_OVER | 7 << 24, BLEND_ADD | 16 << 24, BLEND_DARKEN, BLEND_OVER | 3 << 24 | BLEND_KEEPS_DEPTH};
+            sdk_blend = blends[i % 5 ? (i >> 3) % 5 : 3];
+            // Amounts of the added color are for textures with corner colors.
+            if (textured && gouraud && sdk_blend == blends[3]) for (int k = (sdk_blend |= 0xffffff, 0); k < 3; ++k) colors[k] |= (seed >> k * 3 & 255) << 24;
+        }
         rec_begin(0);
+        rec_blend(blended ? sdk_blend : 0);
         int mine = rec_polygon(v, 3, textured ? &tex : NULL, gouraud ? 0xffffff : 0x123456, gouraud ? colors : NULL);
         uint32_t fallbacks = gdExactFallbacks, words;
         const uint32_t *theirs = sdk_triangle(v, textured ? &tex : NULL, gouraud ? 0xffffff : 0x123456, gouraud ? colors : NULL), *r = rec_records(&words);
@@ -60,7 +67,34 @@ static void same_bytes(void) {
         }
         ++compared;
     }
+    rec_blend(0);
     CHECK(compared > 30000 && slivers);
+}
+
+// Boxes, pictures and letters, against the GPU's description of their records.
+static void flat_ones(void) {
+    uint32_t words;
+    for (int on = 0; on < 2; ++on) {
+        rec_begin(0);
+        rec_blend(on ? BLEND_OVER | 9 << 24 : 0);
+        rec_box(10, 20, 30, 40, 0x123456);
+        const uint32_t *r = rec_records(&words);
+        CHECK_EQ(words, 3 + (uint32_t)on);
+        CHECK_EQ(r[2], (40 << 4 | 60 << 20 | (on ? 0x80000000u : 0)));
+        if (on) CHECK_EQ(r[3], 0x29000000);
+        rec_begin(0);
+        rec_blend(on ? BLEND_OVER | 9 << 24 : 0);
+        rec_image(10, 20, 30, 40, 5, 6, 0x8090a0);
+        r = rec_records(&words);
+        CHECK_EQ(words, 6 + (uint32_t)on);
+        CHECK_EQ(r[0] & 0xffffff, 0x8090a0);
+        CHECK_EQ(r[4], (10 << 4 | 20 << 20 | (on ? 0x80000000u : 0)));  // the second point, after the place in the picture
+        CHECK_EQ(r[5], (40 << 4 | 60 << 20));
+        if (on) CHECK_EQ(r[6], 0x29000000);
+        uint32_t refs[8];
+        CHECK_EQ(rec_tile_refs(0, refs, 8), 1);
+    }
+    rec_blend(0);
 }
 
 // Triangles and four-sided polygons: every tile with a covered pixel lists the record, and the record covers what the
@@ -165,7 +199,8 @@ static void polygon(void) {
 
 int main(int argc, char **argv) {
     CHECK(argc == 2);
-    if (!strcmp(argv[1], "same-bytes")) same_bytes();
+    if (!strcmp(argv[1], "same-bytes")) same_bytes(0);
+    else if (!strcmp(argv[1], "blended")) { same_bytes(1); flat_ones(); }
     else if (!strcmp(argv[1], "tiles")) tiles();
     else if (!strcmp(argv[1], "polygon")) polygon();
     else if (!strcmp(argv[1], "full")) {

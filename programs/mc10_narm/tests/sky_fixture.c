@@ -1,6 +1,10 @@
 #include <stdio.h>
 #include <math.h>
 typedef unsigned int uint;
+#ifndef __prefer_sram
+#define __prefer_sram
+#endif
+#define narm_sqrtf __builtin_sqrtf /* one VSQRT on the board */
 #define MC10_WORLD_SYSTEMS 1
 #define NARM_STORAGE_SD 0
 char fixture_sky_path[1024];
@@ -25,7 +29,6 @@ float mc_render_camera[18];uint mc_asset_pixels[19200];
 float mc_render_double_to_float(struct MCJDouble *v){return mc_fp_to_f32(mc_fp_bits(v->lo,v->hi));}
 int mc_third_interpolated_eye_y(float partial){return mc_fp_bits(mc_runtime_player.pos_y.lo,mc_runtime_player.pos_y.hi);}
 #ifdef MC10_NANO_GPU
-#define __prefer_sram
 static int mc_gpu_min(int a,int b){return a<b?a:b;}
 static void mc_gpu_sky(uint *canvas){(void)canvas;}
 #endif

@@ -1,0 +1,91 @@
+/* Weather and particles: the whole game's code, driven by
+ * tests/test_weather.py. */
+#define main mc10_unused_entry
+#include "mc10_narm.tc"
+#undef main
+
+void fixture_copy(char *to,char *from,int n){for(int i=0;i<n;++i)to[i]=from[i];}
+struct MCWorldInfo fixture_info;
+uint fixture_hash(uint h,uint v){return (h^v)*16777619u;}
+/* World.updateWeather from the given numbers; a hash of them after each. */
+void fixture_clock(int *in,int *out,int cases)
+{
+    int n,t;uint h;struct MCWorldInfo *w=&fixture_info;
+    mc_runtime_world.info=w;mc_items_seed();
+    for(n=0;n<cases;++n)
+    {
+        w->rain_time=in[0];w->raining=in[1];w->thunder_time=in[2];w->thundering=in[3];
+        mc_world_rain_strength=*(float *)&in[4];mc_world_thunder_strength=*(float *)&in[5];
+        mc_java_random_seed_u32(&mc_world_rand,(uint)in[6]);h=2166136261u;
+        for(t=0;t<in[7];++t)
+        {
+            mc_weather_tick();
+            h=fixture_hash(h,(uint)w->rain_time);h=fixture_hash(h,(uint)w->raining);h=fixture_hash(h,(uint)w->thunder_time);h=fixture_hash(h,(uint)w->thundering);
+            h=fixture_hash(h,*(uint *)&mc_world_rain_strength);h=fixture_hash(h,*(uint *)&mc_world_thunder_strength);h=fixture_hash(h,(uint)mc_world_rand.d0);
+        }
+        *out=(int)h;++out;in+=8;
+    }
+}
+int main(void)
+{
+    int *in=(int *)0x5000000,*out=(int *)0x5400000;char *state=(char *)0x5100000;int slot=0,cx=in[1],cz=in[2],n,t,k;float *f;
+    struct MCU64 seed;struct MCPart *p;
+    mc_options_defaults();mc_blocks_init();mc_blocks_set_graphics_level(1);mc_fp_reset();
+    if(in[0]==0){fixture_clock(in+8,out,in[3]);return 0;}
+    mc_runtime_center_x=cx;mc_runtime_center_z=cz;
+    for(int i=0;i<MC_RUNTIME_CHUNKS;++i)mc_runtime_chunks[i].state=0;
+    for(int x=-1;x<=1;++x)for(int z=-1;z<=1;++z)
+    {
+        struct MCResidentChunk *r=&mc_runtime_chunks[slot];
+        fixture_copy(&mc_runtime_blocks[slot*32768],state,32768);state=state+32768;
+        fixture_copy(&mc_runtime_metadata[slot*16384],state,16384);state=state+16384;
+        fixture_copy(&mc_runtime_skylight[slot*16384],state,16384);state=state+16384;
+        fixture_copy(&mc_runtime_blocklight[slot*16384],state,16384);state=state+16384;
+        fixture_copy(&mc_runtime_heightmap[slot*256],state,256);state=state+256;
+        mc_nibble_array_bind(&r->data,&mc_runtime_metadata[slot*16384],7);
+        mc_nibble_array_bind(&r->skylight,&mc_runtime_skylight[slot*16384],7);
+        mc_nibble_array_bind(&r->blocklight,&mc_runtime_blocklight[slot*16384],7);
+        mc_chunk_bind(&r->chunk,&mc_runtime_blocks[slot*32768],&mc_runtime_heightmap[slot*256],&r->data,&r->skylight,&r->blocklight,cx+x,cz+z);
+        r->chunk.is_terrain_populated=1;r->state=1;mc_runtime_arrived();++slot;
+    }
+    mc_items_reset();mc_edit_reset();mc_items_seed();
+    mc_runtime_player.block_x=cx*16+8;mc_runtime_player.block_y=66;mc_runtime_player.block_z=cz*16+8;
+    mc_part_ox=cx*16;mc_part_oz=cz*16;mc_part_prepare();mc_options.particles=2; /* nothing spawns others */
+    int mode=in[0],count=in[3],each=in[4];in=in+8;f=(float *)out;
+    if(mode==1)
+    {
+        /* From the state the original's constructor made, where they go. */
+        for(n=0;n<count;++n)
+        {
+            float *q=(float *)(in+2);
+            p=&mc_part[0];mc_part_count=1;mc_part_chunk=0;
+            p->kind=(unsigned char)in[0];p->life=(unsigned short)in[1];p->age=0;p->hang=(unsigned char)(in[0]==MC_PART_DRIP_WATER||in[0]==MC_PART_DRIP_LAVA?40:0);
+            p->x=q[0];p->y=q[1];p->z=q[2];p->px=q[0];p->py=q[1];p->pz=q[2];p->vx=q[3];p->vy=q[4];p->vz=q[5];p->size=1.0f;
+            for(t=0;t<48;++t)
+            {
+                k=mc_part_update(p);
+                f[0]=p->x;f[1]=p->y;f[2]=p->z;
+                if(p->kind==MC_PART_PORTAL||p->kind==MC_PART_ENCHANT)
+                {float a,b;mc_part_path(p->kind,(int)p->age-1,p->life,&a,&b);f[0]=p->x+p->vx*a;f[1]=p->y+p->vy*a+b;f[2]=p->z+p->vz*a;}
+                out[3]=k;out=out+4;f=(float *)out;
+                if(!k){out=out+(47-t)*4;f=(float *)out;break;}
+            }
+            in=in+8;
+        }
+        return 0;
+    }
+    /* What the constructors make. */
+    for(n=0;n<count;++n)
+    {
+        float *q=(float *)(in+1);
+        for(t=0;t<each;++t)
+        {
+            mc_part_count=0;mc_part_tile_next=1;mc_part_tint_next=0xffffffu;
+            p=mc_part_new(in[0],8.0f,100.0f,8.0f,q[0],q[1],q[2]);
+            f[0]=p->vx;f[1]=p->vy;f[2]=p->vz;f[3]=p->size;f[4]=(float)p->life;f[5]=(float)p->red;f[6]=(float)p->green;f[7]=(float)p->blue;
+            f[8]=(float)p->tile;f[9]=p->y;f=f+10;
+        }
+        in=in+4;
+    }
+    return 0;
+}
